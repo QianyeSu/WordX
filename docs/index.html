@@ -3,11 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>wordx v0.4.0 — Pure-Rust Surgical OOXML CLI &amp; MCP Server</title>
-  <meta name="description" content="Pure-Rust, zero-dependency, surgical OOXML (.docx) CLI and sandboxed MCP server built for AI agents and academic manuscripts." />
+  <title>wordx v0.4.0 — Pure-Rust Surgical OOXML Engine</title>
+  <meta name="description" content="Surgical UTF-8 byte-span OOXML (.docx) CLI and sandboxed MCP server built in pure Rust for academic manuscripts and AI agents." />
   <link rel="icon" type="image/svg+xml" href="assets/wordx-tile-icon.svg" />
 
-  <!-- Editorial Craft Typography: Instrument Serif, Archivo, Geist Mono / JetBrains Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -18,15 +17,14 @@
       try {
         var saved = localStorage.getItem('wordx-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-        var theme = saved || (prefersDark ? 'dark' : 'light');
-        document.documentElement.setAttribute('data-theme', theme);
+        document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
       } catch (e) {}
     })();
   </script>
 </head>
 <body>
 
-  <!-- Top Editorial Utility Bar -->
+  <!-- Top Editorial Bar -->
   <header class="topbar">
     <div class="container topbar-inner">
       <a href="#top" class="brand-mini" aria-label="wordx home">
@@ -36,11 +34,11 @@
       </a>
 
       <nav class="topbar-nav" aria-label="Primary navigation">
-        <a href="#architecture" data-i18n="nav.architecture">Architecture</a>
-        <a href="#capabilities" data-i18n="nav.capabilities">Capabilities</a>
-        <a href="#comparison" data-i18n="nav.comparison">Comparison</a>
+        <a href="#inside" data-i18n="nav.inside">What’s Inside</a>
+        <a href="#architecture" data-i18n="nav.architecture">Pipeline</a>
+        <a href="#reference" data-i18n="nav.reference">Reference</a>
+        <a href="#comparison" data-i18n="nav.comparison">Compare</a>
         <a href="#quickstart" data-i18n="nav.quickstart">Quickstart</a>
-        <a href="#deploy" data-i18n="nav.deploy">Deploy</a>
       </nav>
 
       <div class="topbar-actions">
@@ -61,170 +59,171 @@
   </header>
 
   <main id="top">
-    <!-- Centered ArtCraft Hero -->
+    <!-- Minimal Hero + Auto-Cycling Split Live Stage -->
     <section class="hero">
       <div class="container">
-        <div class="hero-eyebrow">
-          <span class="hero-eyebrow-dot" aria-hidden="true"></span>
-          <span data-i18n="hero.eyebrow">Pure-Rust Surgical OOXML Engine · Built for AI Agents &amp; Academic Manuscripts</span>
+        <div class="hero-head">
+          <div class="hero-brand-row">
+            <img class="hero-tile" src="assets/wordx-tile-icon.svg" alt="wordx cobalt blue tile icon" width="44" height="44" />
+            <img id="hero-wordmark" class="hero-wordmark" src="assets/wordx-wordmark.svg" alt="wordx v0.4.0 wordmark" width="164" height="36" />
+          </div>
+
+          <span class="hero-kicker" data-i18n="hero.kicker">DOCX ENGINE · V0.4.0</span>
+          <h1 class="hero-title" data-i18n="hero.title">Edit Word at <em>byte</em> precision.</h1>
+          <p class="hero-subtitle" data-i18n="hero.subtitle">
+            Surgical UTF-8 span patching for .docx manuscripts—preserving native OMML math, Track Changes, and offline Zotero fields intact.
+          </p>
+
+          <div class="hero-ctas">
+            <a href="#quickstart" class="cta-btn cta-btn--primary" data-i18n="hero.ctaPrimary">Quickstart</a>
+            <a href="https://github.com/QianyeSu/wordx" class="cta-btn" target="_blank" rel="noopener noreferrer" data-i18n="hero.ctaGithub">GitHub ↗</a>
+          </div>
+
+          <p class="hero-caption" data-i18n="hero.caption">Pure Rust · Zero runtime deps · macOS · Windows · Linux</p>
         </div>
 
-        <div class="hero-lockup">
-          <img class="hero-tile" src="assets/wordx-tile-icon.svg" alt="wordx cobalt blue tile icon" width="84" height="84" />
-          <img id="hero-wordmark" class="hero-wordmark" src="assets/wordx-wordmark.svg" alt="wordx v0.4.0 wordmark" width="310" height="68" />
-        </div>
+        <!-- Auto-Cycling Split Terminal + Live Word Preview -->
+        <div id="hero-stage" class="stage-card" aria-label="Interactive live manuscript preview">
+          <div class="stage-bar">
+            <div class="stage-presets" role="tablist" aria-label="Hero preview presets">
+              <button type="button" class="stage-preset-btn is-active" role="tab" aria-selected="true" data-stage="track" data-i18n="stage.p1">Track Changes &amp; Math</button>
+              <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="zotero" data-i18n="stage.p2">Offline Zotero</button>
+              <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="xref" data-i18n="stage.p3">Chinese Xref</button>
+              <button type="button" class="stage-preset-btn" role="tab" aria-selected="false" data-stage="mcp" data-i18n="stage.p4">MCP Sandbox</button>
+            </div>
+            <span id="stage-status" class="stage-status" data-i18n="stage.auto">Auto-cycling · hover to pause</span>
+            <div id="stage-progress" class="stage-progress is-running" aria-hidden="true"></div>
+          </div>
 
-        <h1 class="hero-title" data-i18n="hero.title">
-          Edit Word manuscripts at byte precision without breaking a single equation or citation.
-        </h1>
-
-        <p class="hero-subtitle" data-i18n="hero.subtitle">
-          wordx patches .docx archives via UTF-8 byte-span slicing instead of full-DOM re-serialization—preserving mc:Ignorable namespaces, native OMML math, Track Changes, and offline Zotero/EndNote fields intact.
-        </p>
-
-        <div class="badge-row" aria-label="Release badges">
-          <span class="badge badge--accent">v0.4.0</span>
-          <span class="badge" data-i18n="badge.rust">Pure Rust</span>
-          <span class="badge" data-i18n="badge.deps">Zero Runtime Deps</span>
-          <span class="badge">macOS · Windows · Linux</span>
-          <span class="badge" data-i18n="badge.mcp">MCP Server (39 Tools)</span>
-        </div>
-
-        <div class="hero-jump-nav">
-          <a href="#capabilities" class="jump-pill jump-pill--primary" data-i18n="hero.ctaPrimary">Explore Capabilities</a>
-          <a href="#architecture" class="jump-pill" data-i18n="hero.ctaArch">7-Crate Architecture</a>
-          <a href="#quickstart" class="jump-pill" data-i18n="hero.ctaQuick">Quickstart &amp; MCP</a>
-          <a href="#comparison" class="jump-pill" data-i18n="hero.ctaCmp">Compare Alternatives</a>
+          <div id="stage-split" class="stage-split">
+            <!-- Populated by app.js -->
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- Visual Schematics & 7-Crate Workspace -->
-    <section id="architecture" class="section">
+    <!-- Infinite Capability Marquee -->
+    <div class="marquee-band" aria-label="wordx capabilities marquee">
+      <div id="marquee-track" class="marquee-track">
+        <!-- Populated by app.js for seamless EN/ZH dual-track loop -->
+      </div>
+    </div>
+
+    <!-- What's Inside: Open 3x2 Hairline Grid -->
+    <section id="inside" class="section reveal">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker" data-i18n="arch.kicker">01 / Architecture</span>
-            <h2 class="section-title" data-i18n="arch.title">Surgical Byte-Span Pipeline &amp; Offline Zotero Flow</h2>
+            <span class="section-kicker" data-i18n="inside.kicker">01 / What’s Inside</span>
+            <h2 class="section-title" data-i18n="inside.title">Six primitives, zero DOM corruption.</h2>
+          </div>
+          <p class="section-lead" data-i18n="inside.lead">
+            Built to edit complex academic manuscripts safely without opening Word or re-serializing XML trees.
+          </p>
+        </div>
+
+        <div class="hairline-grid">
+          <article class="hairline-cell">
+            <span class="cell-num">01</span>
+            <h3 class="cell-title" data-i18n="cell.c1Title">OOXML Span Surgery</h3>
+            <p class="cell-desc" data-i18n="cell.c1Desc">Indexes UTF-8 byte offsets across body, headers, footers, and notes while skipping textbox Fallback duplicates.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">02</span>
+            <h3 class="cell-title" data-i18n="cell.c2Title">Native Word OMML Math</h3>
+            <p class="cell-desc" data-i18n="cell.c2Desc">Compiles inline and display LaTeX into native Word &lt;m:oMath&gt; fractions, delimiters, and right-aligned #(n) equations.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">03</span>
+            <h3 class="cell-title" data-i18n="cell.c3Title">Offline Zotero Engine</h3>
+            <p class="cell-desc" data-i18n="cell.c3Desc">Reads zotero.sqlite strictly read-only, injects live ADDIN ZOTERO_ITEM and BIBL fields, and unlinks cleanly for submission.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">04</span>
+            <h3 class="cell-title" data-i18n="cell.c4Title">Bilingual Thesis Cross-Refs</h3>
+            <p class="cell-desc" data-i18n="cell.c4Desc">Auto-numbers Figures, Tables, and Equations across Nature Extended Data and Chinese chapter-numbered theses via SEQ/REF fields.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">05</span>
+            <h3 class="cell-title" data-i18n="cell.c5Title">Sandboxed MCP Server</h3>
+            <p class="cell-desc" data-i18n="cell.c5Desc">Exposes 39 stdio JSON-RPC tools confined to --allow-dir roots with --toolset scoping and --untrusted-fence isolation.</p>
+          </article>
+          <article class="hairline-cell">
+            <span class="cell-num">06</span>
+            <h3 class="cell-title" data-i18n="cell.c6Title">Zero-SSD Validation</h3>
+            <p class="cell-desc" data-i18n="cell.c6Desc">Passthrough ZIP media copy, SHA-256 --if-match locks, single rolling session backup, and pre-write XML/JSON gates.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- De-Cramped VectorCraft SVG Schematics -->
+    <section id="architecture" class="section reveal">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker" data-i18n="arch.kicker">02 / Architecture</span>
+            <h2 class="section-title" data-i18n="arch.title">How bytes flow untouched.</h2>
           </div>
           <p class="section-lead" data-i18n="arch.lead">
-            Seven focused Rust crates isolate ZIP passthrough, zero-copy XML span indexing, OMML compilation, citation safety, and OS Word synchronization.
+            Every mutation passes strict root, schema, and citation JSON gates before atomic replacement.
           </p>
         </div>
 
-        <div class="plates-grid">
-          <figure class="plate-card">
+        <div class="plates-stack">
+          <figure class="plate-card" style="margin: 0;">
             <div class="plate-frame">
-              <img src="assets/architecture-pipeline.svg" alt="7-crate surgical OOXML byte-span pipeline diagram" width="960" height="440" loading="lazy" />
+              <img src="assets/architecture-pipeline.svg" alt="4-stage surgical OOXML byte-span pipeline" width="960" height="280" loading="lazy" />
             </div>
-            <figcaption class="plate-caption">
-              <strong>FIG. 01 · wordx-pkg → wordx-span → wordx-cli</strong>
-              <span data-i18n="arch.fig1">Descending byte-span patches keep &lt;w:document&gt; roots, media streams, and namespaces byte-identical.</span>
-            </figcaption>
           </figure>
-
-          <figure class="plate-card">
+          <figure class="plate-card" style="margin: 0;">
             <div class="plate-frame">
-              <img src="assets/zotero-offline-flow.svg" alt="Offline Zotero SQLite to ADDIN ZOTERO_ITEM and Word Refresh flow diagram" width="960" height="400" loading="lazy" />
+              <img src="assets/zotero-offline-flow.svg" alt="4-stage offline Zotero SQLite to Word field flow" width="960" height="280" loading="lazy" />
             </div>
-            <figcaption class="plate-caption">
-              <strong>FIG. 02 · Read-Only SQLite → CSL Field Injection → Word Refresh</strong>
-              <span data-i18n="arch.fig2">6-level Zotero discovery opens zotero.sqlite strictly read-only (mode=ro / immutable=1) with pre-write JSON gates.</span>
-            </figcaption>
           </figure>
         </div>
+      </div>
+    </section>
 
-        <div class="crate-grid">
-          <div class="crate-card">
-            <span class="crate-name">wordx-pkg</span>
-            <p class="crate-desc" data-i18n="crate.pkg">Zero-recompression raw_copy_file media passthrough, SHA-256 --if-match concurrency guard, single rolling *.backup_session.docx, and atomic replace.</p>
+    <!-- 4 Minimal Underline Reference Tabs -->
+    <section id="reference" class="section reveal">
+      <div class="container">
+        <div class="section-header">
+          <div>
+            <span class="section-kicker" data-i18n="ref.kicker">03 / Reference</span>
+            <h2 class="section-title" data-i18n="ref.title">Four workflows, one binary.</h2>
           </div>
-          <div class="crate-card">
-            <span class="crate-name">wordx-span</span>
-            <p class="crate-desc" data-i18n="crate.span">quick-xml UTF-8 byte indexer across body, headers, footers, footnotes, endnotes, and comments; skips mc:Fallback textboxes; id:&lt;HEX&gt; &amp; bm:&lt;NAME&gt; locators.</p>
+          <p class="section-lead" data-i18n="ref.lead">
+            Copy-ready commands across surgical CLI edits, MCP sandboxing, offline Zotero, and manuscript redlining.
+          </p>
+        </div>
+
+        <div class="ref-tabs-wrap">
+          <div id="underline-tabs" class="underline-tabs" role="tablist" aria-label="Reference workflows">
+            <button type="button" class="u-tab" role="tab" aria-selected="true" data-tab="cli" data-i18n="rtab.cli">CLI</button>
+            <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="mcp" data-i18n="rtab.mcp">MCP Tools</button>
+            <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="zotero" data-i18n="rtab.zotero">Zotero Offline</button>
+            <button type="button" class="u-tab" role="tab" aria-selected="false" data-tab="diff" data-i18n="rtab.diff">Word Diff</button>
+            <div id="u-tab-indicator" class="u-tab-indicator" aria-hidden="true"></div>
           </div>
-          <div class="crate-card">
-            <span class="crate-name">wordx-omml</span>
-            <p class="crate-desc" data-i18n="crate.omml">Bidirectional LaTeX-subset to native ECMA-376 &lt;m:oMath&gt;, &lt;m:f&gt; stacked fractions, &lt;m:d&gt; delimiters, and Nature &lt;m:eqArr&gt; #(n) equations.</p>
-          </div>
-          <div class="crate-card">
-            <span class="crate-name">wordx-cite</span>
-            <p class="crate-desc" data-i18n="crate.cite">Zotero, EndNote, Mendeley &amp; NoteExpress field protection, read-only SQLite &amp; .bib/.ris search, ZOTERO_TRACK_HAZARD detection, and lossless unlink.</p>
-          </div>
-          <div class="crate-card">
-            <span class="crate-name">wordx-review</span>
-            <p class="crate-desc" data-i18n="crate.review">LCS word diff, nested Track Changes accept/reject, threaded comments, footnotes, hyperlinks, SVG Blip figures, multi-journal &amp; CN xrefs, tables, lists, TOC &amp; linting.</p>
-          </div>
-          <div class="crate-card">
-            <span class="crate-name">wordx-bridge</span>
-            <p class="crate-desc" data-i18n="crate.bridge">macOS AppleScript &amp; Windows PowerShell COM live Word sync (--word-sync), real page/line locate, PDF export &amp; DPI PNG rasterization with headless LibreOffice fallback.</p>
-          </div>
-          <div class="crate-card">
-            <span class="crate-name">wordx-cli</span>
-            <p class="crate-desc" data-i18n="crate.cli">Unified CLI binary, transactional batch JSON runner, ~/.config/wordx/config.toml support, and sandboxed 39-tool JSON-RPC 2.0 MCP server.</p>
+
+          <div id="ref-panel" class="ref-panel" role="tabpanel">
+            <!-- Populated by app.js -->
           </div>
         </div>
       </div>
     </section>
 
-    <!-- Interactive Capability & Command Tabs -->
-    <section id="capabilities" class="section">
+    <!-- Clean 5-Row Comparison Matrix -->
+    <section id="comparison" class="section reveal">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker" data-i18n="cap.kicker">02 / Capabilities &amp; CLI</span>
-            <h2 class="section-title" data-i18n="cap.title">Everything in wordx v0.4.0, Organized by Workflow</h2>
-          </div>
-          <p class="section-lead" data-i18n="cap.lead">
-            Select a domain below to inspect supported XML primitives, safety invariants, and copy-ready CLI commands.
-          </p>
-        </div>
-
-        <div class="tabs-shell">
-          <div class="tabs-bar" role="tablist" aria-label="wordx v0.4.0 capabilities">
-            <button type="button" class="tab-btn" role="tab" aria-selected="true" data-tab="surgical">
-              <span class="tab-dot" aria-hidden="true"></span><span data-i18n="tab.surgical">Surgical Edits &amp; Track Changes</span>
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="zotero">
-              <span class="tab-dot" aria-hidden="true"></span><span data-i18n="tab.zotero">Offline Zotero &amp; Citations</span>
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="xref">
-              <span class="tab-dot" aria-hidden="true"></span><span data-i18n="tab.xref">Multi-Journal &amp; CN Xrefs</span>
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="omml">
-              <span class="tab-dot" aria-hidden="true"></span><span data-i18n="tab.omml">OMML Math &amp; Linter</span>
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="layout">
-              <span class="tab-dot" aria-hidden="true"></span><span data-i18n="tab.layout">Layout, Styles, TOC &amp; Tables</span>
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="figures">
-              <span class="tab-dot" aria-hidden="true"></span><span data-i18n="tab.figures">SVG Figures &amp; Native Lists</span>
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="review">
-              <span class="tab-dot" aria-hidden="true"></span><span data-i18n="tab.review">Diff, Sanitize, Notes &amp; Links</span>
-            </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="mcp">
-              <span class="tab-dot" aria-hidden="true"></span><span data-i18n="tab.mcp">Sandboxed MCP &amp; SHA-256</span>
-            </button>
-          </div>
-
-          <div id="tab-panel" class="tab-panel" role="tabpanel">
-            <!-- Dynamically populated by app.js -->
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Competitor Comparison Table -->
-    <section id="comparison" class="section">
-      <div class="container">
-        <div class="section-header">
-          <div>
-            <span class="section-kicker" data-i18n="cmp.kicker">03 / Comparison</span>
-            <h2 class="section-title" data-i18n="cmp.title">Why Surgical Byte-Span Beats Full-DOM Rewriters</h2>
+            <span class="section-kicker" data-i18n="cmp.kicker">04 / Comparison</span>
+            <h2 class="section-title" data-i18n="cmp.title">Engineered against DOM drift.</h2>
           </div>
           <p class="section-lead" data-i18n="cmp.lead">
-            Architectural comparison across runtime overhead, namespace preservation, academic citations, cross-references, and agent sandboxing.
+            Why byte-span surgery outperforms full-DOM rewriters on academic .docx files.
           </p>
         </div>
 
@@ -235,75 +234,51 @@
                 <th data-i18n="cmp.colFeature">Capability</th>
                 <th class="col-wordx">wordx v0.4.0</th>
                 <th>python-docx</th>
-                <th>Office-Word-MCP-Server</th>
+                <th>Office-Word-MCP</th>
                 <th>word-mcp-live</th>
                 <th>OfficeCLI</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td data-i18n="cmp.row1">Runtime &amp; Footprint</td>
-                <td class="col-wordx"><span class="pill-yes" data-i18n="cmp.rustBinary">Pure Rust binary</span></td>
-                <td>Python + lxml</td>
-                <td>Python + python-docx</td>
-                <td>Node / COM bridge</td>
-                <td>.NET / Python stack</td>
+                <td data-i18n="cmp.r1">Runtime</td>
+                <td class="col-wordx" data-i18n="cmp.r1w">Pure Rust</td>
+                <td>Python lxml</td>
+                <td>Python</td>
+                <td>Node COM</td>
+                <td>.NET</td>
               </tr>
               <tr>
-                <td data-i18n="cmp.row2">Mutation Strategy (mc:Ignorable &amp; Textboxes)</td>
-                <td class="col-wordx"><span class="pill-yes" data-i18n="cmp.byteSpan">Byte-span PatchSet</span></td>
-                <td><span class="pill-no" data-i18n="cmp.domRewrite">Full DOM re-serialize</span></td>
-                <td><span class="pill-no" data-i18n="cmp.domRewrite">Full DOM re-serialize</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.liveCom">Requires live Word</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.domWrapper">SDK DOM wrapper</span></td>
+                <td data-i18n="cmp.r2">XML Mutation</td>
+                <td class="col-wordx" data-i18n="cmp.r2w">Byte-span</td>
+                <td data-i18n="cmp.dom">DOM rewrite</td>
+                <td data-i18n="cmp.dom">DOM rewrite</td>
+                <td data-i18n="cmp.live">Live COM</td>
+                <td data-i18n="cmp.sdk">SDK wrapper</td>
               </tr>
               <tr>
-                <td data-i18n="cmp.row3">Offline Zotero SQLite &amp; Native CSL Fields</td>
-                <td class="col-wordx"><span class="pill-yes" data-i18n="cmp.zoteroFull">6-level RO + ZOTERO_ITEM/BIBL</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
+                <td data-i18n="cmp.r3">Offline Zotero SQLite</td>
+                <td class="col-wordx"><span class="mark-yes">✓</span></td>
+                <td><span class="mark-no">—</span></td>
+                <td><span class="mark-no">—</span></td>
+                <td><span class="mark-no">—</span></td>
+                <td><span class="mark-no">—</span></td>
               </tr>
               <tr>
-                <td data-i18n="cmp.row4">Multi-Journal &amp; Chinese Chapter Xrefs</td>
-                <td class="col-wordx"><span class="pill-yes" data-i18n="cmp.xrefFull">Fig/Tab/Eq + SEQ/REF</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.manual">Manual UI only</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
+                <td data-i18n="cmp.r4">Bilingual Xrefs &amp; OMML</td>
+                <td class="col-wordx"><span class="mark-yes">✓</span></td>
+                <td><span class="mark-no">—</span></td>
+                <td><span class="mark-no">—</span></td>
+                <td data-i18n="cmp.partial">Partial</td>
+                <td data-i18n="cmp.partial">Partial</td>
               </tr>
               <tr>
-                <td data-i18n="cmp.row5">LaTeX-Subset → Native OMML &amp; Linter</td>
-                <td class="col-wordx"><span class="pill-yes" data-i18n="cmp.ommlFull">&lt;m:oMath&gt; + eqArr + lint</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.basic">Basic insert</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.partial">Partial</span></td>
-              </tr>
-              <tr>
-                <td data-i18n="cmp.row6">Track Changes, LCS Diff &amp; Sanitize</td>
-                <td class="col-wordx"><span class="pill-yes" data-i18n="cmp.diffFull">LCS diff + selective accept/reject</span></td>
-                <td><span class="pill-no" data-i18n="cmp.none">None</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.partial">Basic track</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.liveCom">Live Word only</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.partial">Partial</span></td>
-              </tr>
-              <tr>
-                <td data-i18n="cmp.row7">MCP Sandbox (--allow-dir, --toolset, --untrusted-fence)</td>
-                <td class="col-wordx"><span class="pill-yes" data-i18n="cmp.mcpFull">39 tools + SHA-256 --if-match</span></td>
-                <td><span class="pill-no" data-i18n="cmp.na">N/A</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.unfiltered">Unfiltered stdio</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.unfiltered">Live session</span></td>
-                <td><span class="pill-no" data-i18n="cmp.na">N/A</span></td>
-              </tr>
-              <tr>
-                <td data-i18n="cmp.row8">Zero-Recompress Media &amp; Rolling Session Backup</td>
-                <td class="col-wordx"><span class="pill-yes" data-i18n="cmp.backupFull">raw_copy + *.backup_session.docx</span></td>
-                <td><span class="pill-no" data-i18n="cmp.rezip">Re-zips all parts</span></td>
-                <td><span class="pill-no" data-i18n="cmp.rezip">Re-zips all parts</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.liveCom">Word autosave</span></td>
-                <td><span class="pill-partial" data-i18n="cmp.rezip">Re-zips all parts</span></td>
+                <td data-i18n="cmp.r5">Sandboxed MCP &amp; SHA-256</td>
+                <td class="col-wordx"><span class="mark-yes">✓</span></td>
+                <td><span class="mark-no">—</span></td>
+                <td data-i18n="cmp.unfiltered">Unfiltered</td>
+                <td data-i18n="cmp.liveOnly">Live only</td>
+                <td><span class="mark-no">—</span></td>
               </tr>
             </tbody>
           </table>
@@ -311,114 +286,49 @@
       </div>
     </section>
 
-    <!-- Quickstart + MCP JSON -->
-    <section id="quickstart" class="section">
+    <!-- Compact 2-Column Quickstart & Free Deploy -->
+    <section id="quickstart" class="section reveal">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker" data-i18n="qs.kicker">04 / Quickstart &amp; MCP</span>
-            <h2 class="section-title" data-i18n="qs.title">Build, Inspect, and Wire Into Any MCP Client</h2>
+            <span class="section-kicker" data-i18n="qs.kicker">05 / Quickstart &amp; Deploy</span>
+            <h2 class="section-title" data-i18n="qs.title">Build once. Deploy anywhere.</h2>
           </div>
-          <p class="section-lead" data-i18n="qs.lead">
-            Zero runtime dependencies. Compile once from source or point Antigravity, Claude Code, or Cursor directly at the binary.
-          </p>
         </div>
 
         <div class="two-col">
           <div class="panel-card">
-            <h3 data-i18n="qs.buildTitle">1. Build &amp; First Surgical Inspection</h3>
-            <p data-i18n="qs.buildDesc">Build the release binary from source (uses macOS RAM-disk script when available to avoid SSD writes) and inspect any manuscript with SHA-256 digest verification.</p>
+            <h3 data-i18n="qs.installTitle">Install &amp; Wire MCP</h3>
+            <p data-i18n="qs.installDesc">Compile the release binary with Cargo and connect any stdio MCP client.</p>
             <div class="code-card">
               <div class="code-head">
-                <span>bash</span>
-                <button type="button" class="copy-btn" data-copy-target="code-build" data-i18n="btn.copy">Copy</button>
+                <span>bash + mcp.json</span>
+                <button type="button" class="copy-btn" data-copy-target="code-qs" data-i18n="btn.copy">Copy</button>
               </div>
-              <pre id="code-build" class="code-body"><code>git clone https://github.com/QianyeSu/wordx.git
-cd wordx
-cargo build --release -p wordx-cli
+              <pre id="code-qs" class="code-body"><code>cargo install --git https://github.com/QianyeSu/wordx wordx-cli
 
-# Inspect structure, SHA-256 digest &amp; citation health
-./target/release/wordx inspect manuscript.docx --json
-
-# Optimistic concurrency edit with Track Changes &amp; OMML math
-./target/release/wordx edit replace-text manuscript.docx \
-  --anchor "Hadley circulation" \
-  --old "old" --new "eddy \$u'v'\$ (*p* &lt; 0.01)" \
-  --if-match &lt;SHA256&gt; --track</code></pre>
+# Sandboxed MCP (39 tools, directory-scoped)
+wordx mcp --allow-dir ./manuscripts --toolset core,cite --untrusted-fence</code></pre>
             </div>
           </div>
 
           <div class="panel-card">
-            <h3 data-i18n="qs.mcpTitle">2. Sandboxed MCP Server Config</h3>
-            <p data-i18n="qs.mcpDesc">Confine the 39-tool stdio server to explicit directories with --allow-dir, filter exposed capabilities via --toolset, and fence document reads with --untrusted-fence.</p>
-            <div class="code-card">
-              <div class="code-head">
-                <span>mcpServers.json</span>
-                <button type="button" class="copy-btn" data-copy-target="code-mcp" data-i18n="btn.copy">Copy</button>
-              </div>
-              <pre id="code-mcp" class="code-body"><code>{
-  "mcpServers": {
-    "wordx": {
-      "command": "/path/to/wordx",
-      "args": [
-        "mcp",
-        "--allow-dir", "/path/to/manuscripts",
-        "--toolset", "core,cite,xref,review,layout",
-        "--untrusted-fence"
-      ]
-    }
-  }
-}</code></pre>
-            </div>
-            <p style="margin-top: 14px; margin-bottom: 8px;" data-i18n="qs.cfgDesc">Optional defaults in <code>~/.config/wordx/config.toml</code> (or <code>%APPDATA%\wordx\config.toml</code>):</p>
-            <div class="code-card">
-              <div class="code-head">
-                <span>config.toml</span>
-                <button type="button" class="copy-btn" data-copy-target="code-toml" data-i18n="btn.copy">Copy</button>
-              </div>
-              <pre id="code-toml" class="code-body"><code>author = "Author Name"
-default_profile = "academic"
-citation_mode = "live"
-zotero_db_path = "/path/to/Zotero"
-session_backup = true</code></pre>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Free Deployment Guide -->
-    <section id="deploy" class="section">
-      <div class="container">
-        <div class="section-header">
-          <div>
-            <span class="section-kicker" data-i18n="dep.kicker">05 / Free Static Hosting</span>
-            <h2 class="section-title" data-i18n="dep.title">Zero-Build Deployment on GitHub Pages or Cloudflare Pages</h2>
-          </div>
-          <p class="section-lead" data-i18n="dep.lead">
-            The entire docs/ directory is pure HTML, CSS, ES5-compatible JS, and validated SVG assets—no Node.js, npm, or bundler required.
-          </p>
-        </div>
-
-        <div class="two-col">
-          <div class="panel-card">
-            <h3 data-i18n="dep.ghTitle">GitHub Pages (Included Workflow)</h3>
-            <p data-i18n="dep.ghDesc">Automatically deploys whenever docs/ or .github/workflows/pages.yml changes on main.</p>
-            <ol class="steps-list">
-              <li data-i18n="dep.ghStep1">Open repository <strong>Settings → Pages</strong> on GitHub.</li>
-              <li data-i18n="dep.ghStep2">Under <strong>Build and deployment → Source</strong>, select <strong>GitHub Actions</strong>.</li>
-              <li data-i18n="dep.ghStep3">Push to <code>main</code> or manually trigger <strong>Deploy GitHub Pages</strong> from the Actions tab.</li>
-            </ol>
-          </div>
-
-          <div class="panel-card">
-            <h3 data-i18n="dep.cfTitle">Cloudflare Pages (Instant Edge Mirror)</h3>
-            <p data-i18n="dep.cfDesc">Deploy globally at zero cost with zero build commands.</p>
-            <ol class="steps-list">
-              <li data-i18n="dep.cfStep1">In Cloudflare Dashboard, go to <strong>Workers &amp; Pages → Create → Pages → Connect to Git</strong>.</li>
-              <li data-i18n="dep.cfStep2">Set <strong>Framework preset</strong> to <code>None</code> and leave <strong>Build command</strong> blank.</li>
-              <li data-i18n="dep.cfStep3">Set <strong>Build output directory</strong> to <code>docs</code> and click <strong>Save and Deploy</strong>.</li>
-            </ol>
+            <h3 data-i18n="qs.deployTitle">1-Click Static Hosting</h3>
+            <p data-i18n="qs.deployDesc">Zero Node.js or build step—serve docs/ directly on any free static host.</p>
+            <ul class="deploy-list">
+              <li>
+                <strong>GitHub Pages</strong>
+                <span data-i18n="qs.gh">Included <code>.github/workflows/pages.yml</code> deploys <code>docs/</code> automatically on push to <code>main</code>.</span>
+              </li>
+              <li>
+                <strong>Cloudflare Pages</strong>
+                <span data-i18n="qs.cf">Connect repo, set Framework preset to <code>None</code>, output directory <code>docs</code>.</span>
+              </li>
+              <li>
+                <strong>Vercel</strong>
+                <span data-i18n="qs.vc">Import repository, set Root Directory to <code>docs</code>, and deploy with zero build command.</span>
+              </li>
+            </ul>
           </div>
         </div>
       </div>
@@ -427,12 +337,15 @@ session_backup = true</code></pre>
 
   <footer class="footer">
     <div class="container footer-inner">
-      <span data-i18n="footer.copy">wordx v0.4.0 · Dual-licensed under MIT OR Apache-2.0 · Pure-Rust Surgical OOXML</span>
+      <div class="footer-brand">
+        <img src="assets/wordx-tile-icon.svg" alt="wordx icon" width="22" height="22" />
+        <span data-i18n="footer.copy">wordx v0.4.0 · MIT OR Apache-2.0 · Pure-Rust OOXML</span>
+      </div>
       <div class="footer-links">
-        <a href="https://github.com/QianyeSu/wordx" target="_blank" rel="noopener noreferrer">Repository</a>
-        <a href="https://github.com/QianyeSu/wordx/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">ARCHITECTURE.md</a>
-        <a href="https://github.com/QianyeSu/wordx/blob/main/skills/wordx/SKILL.md" target="_blank" rel="noopener noreferrer">Agent Skill</a>
-        <a href="#top" data-i18n="footer.top">Back to top ↑</a>
+        <a href="https://github.com/QianyeSu/wordx" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/QianyeSu/wordx/blob/main/ARCHITECTURE.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+        <a href="https://github.com/QianyeSu/wordx/blob/main/skills/wordx/SKILL.md" target="_blank" rel="noopener noreferrer">Skill</a>
+        <a href="#top" data-i18n="footer.top">Top ↑</a>
       </div>
     </div>
   </footer>
