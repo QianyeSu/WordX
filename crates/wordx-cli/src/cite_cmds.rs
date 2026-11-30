@@ -1439,13 +1439,6 @@ pub fn parse_preview_cite_style(raw: &str) -> Result<PreviewCiteStyle, String> {
     }
 }
 
-pub fn apply_cite_sync_preview(
-    pkg: &mut DocxPackage,
-    style_mode: PreviewCiteStyle,
-) -> Result<SyncPreviewReport, String> {
-    apply_cite_sync_preview_with_opts(pkg, style_mode, false)
-}
-
 pub fn apply_cite_sync_preview_with_opts(
     pkg: &mut DocxPackage,
     style_mode: PreviewCiteStyle,
