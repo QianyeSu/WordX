@@ -1,10 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr};
+use wordx_span::{
+    ByteSpan, DocumentIndex, PatchSet, RunBuilder, ensure_even_and_odd_headers, escape_xml_attr,
+    escape_xml_text, verify_well_formed_xml,
+};
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
+use crate::format::AlignKind;
 
 /// Page margins (in twips) extracted from a `<w:sectPr>` element.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -673,6 +679,1016 @@ pub fn set_section_page_numbers(
     Ok(patches.apply(doc_xml)?)
 }
 
+/// Target slot (`header` or `footer`) for section header/footer operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderFooterSlot {
+    Header,
+    Footer,
+}
+
+impl HeaderFooterSlot {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "header" | "hdr" => Ok(Self::Header),
+            "footer" | "ftr" => Ok(Self::Footer),
+            other => Err(ReviewError::Edit(format!(
+                "invalid header/footer slot '{other}' (expected header or footer)"
+            ))),
+        }
+    }
+
+    pub fn ref_tag(self) -> &'static str {
+        match self {
+            Self::Header => "w:headerReference",
+            Self::Footer => "w:footerReference",
+        }
+    }
+
+    pub fn root_tag(self) -> &'static str {
+        match self {
+            Self::Header => "w:hdr",
+            Self::Footer => "w:ftr",
+        }
+    }
+
+    pub fn part_prefix(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Footer => "footer",
+        }
+    }
+
+    pub fn rel_type(self) -> &'static str {
+        match self {
+            Self::Header => "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header",
+            Self::Footer => "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer",
+        }
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Header => "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+            Self::Footer => "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml",
+        }
+    }
+}
+
+/// Section header/footer variant (`default`, `first`, or `even`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderFooterKind {
+    Default,
+    First,
+    Even,
+}
+
+impl HeaderFooterKind {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "odd" => Ok(Self::Default),
+            "first" => Ok(Self::First),
+            "even" => Ok(Self::Even),
+            other => Err(ReviewError::Edit(format!(
+                "invalid header/footer kind '{other}' (expected default, first, or even)"
+            ))),
+        }
+    }
+
+    pub fn as_w_type(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::First => "first",
+            Self::Even => "even",
+        }
+    }
+}
+
+/// Metadata for a single `<w:headerReference>` or `<w:footerReference>` in a section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderFooterRefInfo {
+    pub slot: HeaderFooterSlot,
+    pub kind: HeaderFooterKind,
+    pub r_id: String,
+    pub target: Option<String>,
+    pub part_path: Option<String>,
+    pub shared: bool,
+    pub shared_sections: Vec<usize>,
+    pub text_preview: Option<String>,
+}
+
+/// Per-section header/footer summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionHeaderFooterInfo {
+    pub section_idx: usize,
+    pub is_body_trailing: bool,
+    pub title_pg: bool,
+    pub headers: Vec<HeaderFooterRefInfo>,
+    pub footers: Vec<HeaderFooterRefInfo>,
+}
+
+/// Full report returned by `list_headers_footers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderFooterListReport {
+    pub even_and_odd_headers: bool,
+    pub sections: Vec<SectionHeaderFooterInfo>,
+}
+
+/// Content & property specification for `set_header_footer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetHeaderFooterSpec {
+    pub text: Option<String>,
+    pub align: Option<AlignKind>,
+    pub page_num: bool,
+    pub num_pages: bool,
+    pub style_ref: Option<String>,
+    pub title_pg: Option<bool>,
+}
+
+/// Result returned by `set_header_footer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetHeaderFooterResult {
+    pub section_idx: usize,
+    pub slot: HeaderFooterSlot,
+    pub kind: HeaderFooterKind,
+    pub r_id: String,
+    pub part_path: String,
+    pub created_new_part: bool,
+    pub title_pg_enabled: bool,
+    pub even_and_odd_enabled: bool,
+    pub updated_doc_xml: String,
+    pub updated_part_xml: String,
+    pub updated_content_types_xml: Option<String>,
+    pub updated_rels_xml: Option<String>,
+    pub updated_settings_xml: Option<String>,
+}
+
+/// Result returned by `unlink_header_footer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkHeaderFooterResult {
+    pub section_idx: usize,
+    pub slot: HeaderFooterSlot,
+    pub kind: HeaderFooterKind,
+    pub old_r_id: Option<String>,
+    pub old_part_path: Option<String>,
+    pub new_r_id: String,
+    pub new_part_path: String,
+    pub cloned_rels_part: Option<(String, String)>,
+    pub updated_doc_xml: String,
+    pub new_part_xml: String,
+    pub updated_content_types_xml: Option<String>,
+    pub updated_rels_xml: Option<String>,
+    pub updated_settings_xml: Option<String>,
+}
+
+fn parse_doc_rels_map(rels_xml: &str) -> Result<(BTreeMap<String, String>, usize), ReviewError> {
+    let mut reader = Reader::from_str(rels_xml);
+    reader.config_mut().trim_text(false);
+    let mut map = BTreeMap::new();
+    let mut max_id = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == b"Relationship" =>
+            {
+                let mut id = None;
+                let mut target = None;
+                for attr in e.attributes().flatten() {
+                    let val = attr
+                        .unescape_value()
+                        .map(|v| v.into_owned())
+                        .unwrap_or_default();
+                    match attr.key.as_ref() {
+                        b"Id" => {
+                            if let Some(num) =
+                                val.strip_prefix("rId").and_then(|s| s.parse::<usize>().ok())
+                            {
+                                max_id = max_id.max(num);
+                            }
+                            id = Some(val);
+                        }
+                        b"Target" => target = Some(val),
+                        _ => {}
+                    }
+                }
+                if let (Some(k), Some(v)) = (id, target) {
+                    map.insert(k, v);
+                }
+            }
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+
+    Ok((map, max_id))
+}
+
+fn resolve_word_part_path(target: &str) -> String {
+    let norm = target.replace('\\', "/");
+    if let Some(stripped) = norm.strip_prefix('/') {
+        stripped.to_string()
+    } else if norm.starts_with("word/") {
+        norm
+    } else {
+        format!("word/{}", norm.trim_start_matches("./"))
+    }
+}
+
+fn settings_has_even_and_odd(settings_xml: Option<&str>) -> bool {
+    let Some(xml) = settings_xml else {
+        return false;
+    };
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == b"evenAndOddHeaders" =>
+            {
+                let mut val_ok = true;
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == b"val" {
+                        let v = String::from_utf8_lossy(&attr.value);
+                        if matches!(v.trim(), "0" | "false" | "off") {
+                            val_ok = false;
+                        }
+                    }
+                }
+                return val_ok;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn extract_hf_text_preview(part_xml: &str) -> Option<String> {
+    let idx = DocumentIndex::parse(part_xml).ok()?;
+    let joined: Vec<String> = idx
+        .paragraphs
+        .iter()
+        .map(|p| p.final_text.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.join(" | "))
+    }
+}
+
+fn upsert_sect_hf_ref(
+    children: &mut Vec<SectChild>,
+    slot: HeaderFooterSlot,
+    kind: HeaderFooterKind,
+    r_id: &str,
+) {
+    let tag_name = slot.ref_tag();
+    let kind_str = kind.as_w_type();
+    let attrs = vec![
+        ("w:type".to_string(), kind_str.to_string()),
+        ("r:id".to_string(), r_id.to_string()),
+    ];
+    let raw_xml = render_empty_tag(tag_name, &attrs);
+    if let Some(existing) = children
+        .iter_mut()
+        .find(|c| c.name == tag_name && attr_str(&c.attrs, "w:type") == Some(kind_str))
+    {
+        existing.attrs = attrs;
+        existing.raw_xml = raw_xml;
+    } else {
+        let rank = sect_child_rank(tag_name);
+        let pos = children
+            .iter()
+            .position(|c| sect_child_rank(&c.name) > rank)
+            .unwrap_or(children.len());
+        children.insert(
+            pos,
+            SectChild {
+                name: tag_name.to_string(),
+                attrs,
+                raw_xml,
+            },
+        );
+    }
+}
+
+fn insert_before_closing_or_expand_root(
+    xml: &str,
+    close_tag: &str,
+    open_prefix: &str,
+    insert_xml: &str,
+    part_name: &str,
+) -> Result<String, ReviewError> {
+    let mut patches = PatchSet::new();
+    if let Some(pos) = xml.rfind(close_tag) {
+        patches.insert_at(pos, insert_xml);
+    } else if let Some(start) = xml.find(open_prefix) {
+        if let Some(rel_end) = xml[start..].find("/>") {
+            let end = start + rel_end + 2;
+            let prefix = xml[start..start + rel_end].trim_end();
+            patches.replace(
+                ByteSpan { start, end },
+                format!("{prefix}>{insert_xml}{close_tag}"),
+            );
+        } else {
+            return Err(ReviewError::Xml(format!(
+                "missing '{close_tag}' in {part_name}"
+            )));
+        }
+    } else {
+        return Err(ReviewError::Xml(format!(
+            "missing '{open_prefix}' in {part_name}"
+        )));
+    }
+    Ok(patches.apply(xml)?)
+}
+
+fn ensure_hf_in_content_types(
+    ct_xml: &str,
+    part_path: &str,
+    content_type: &str,
+) -> Result<(String, bool), ReviewError> {
+    let target_part = if part_path.starts_with('/') {
+        part_path.to_string()
+    } else {
+        format!("/{part_path}")
+    };
+    let mut reader = Reader::from_str(ct_xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == b"Override" =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"PartName"
+                        && String::from_utf8_lossy(&attr.value) == target_part
+                    {
+                        return Ok((ct_xml.to_string(), false));
+                    }
+                }
+            }
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+
+    let tag = format!(
+        r#"<Override PartName="{}" ContentType="{}"/>"#,
+        escape_xml_attr(&target_part),
+        escape_xml_attr(content_type)
+    );
+    let updated = insert_before_closing_or_expand_root(
+        ct_xml,
+        "</Types>",
+        "<Types",
+        &tag,
+        "[Content_Types].xml",
+    )?;
+    Ok((updated, true))
+}
+
+fn append_hf_relationship(
+    rels_xml: &str,
+    rel_type: &str,
+    target_rel: &str,
+) -> Result<(String, String), ReviewError> {
+    let (_, max_id) = parse_doc_rels_map(rels_xml)?;
+    let new_rid = format!("rId{}", max_id + 1);
+    let tag = format!(
+        r#"<Relationship Id="{new_rid}" Type="{}" Target="{}"/>"#,
+        escape_xml_attr(rel_type),
+        escape_xml_attr(target_rel)
+    );
+    let updated = insert_before_closing_or_expand_root(
+        rels_xml,
+        "</Relationships>",
+        "<Relationships",
+        &tag,
+        "word/_rels/document.xml.rels",
+    )?;
+    Ok((updated, new_rid))
+}
+
+fn allocate_next_hf_part_name(
+    slot: HeaderFooterSlot,
+    existing_part_names: &[String],
+    rels_map: &BTreeMap<String, String>,
+) -> (String, String) {
+    let mut used: BTreeSet<String> = existing_part_names
+        .iter()
+        .map(|s| s.replace('\\', "/").trim_start_matches('/').to_string())
+        .collect();
+    for target in rels_map.values() {
+        used.insert(resolve_word_part_path(target));
+    }
+
+    let prefix = slot.part_prefix();
+    let mut n = 1usize;
+    loop {
+        let rel_target = format!("{prefix}{n}.xml");
+        let full_path = format!("word/{rel_target}");
+        if !used.contains(&full_path) {
+            return (rel_target, full_path);
+        }
+        n += 1;
+    }
+}
+
+fn build_simple_field_runs(instr: &str, placeholder: &str) -> String {
+    format!(
+        concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>{}</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+        ),
+        escape_xml_text(instr),
+        escape_xml_text(placeholder),
+    )
+}
+
+fn compile_hf_inline(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(open_idx) = rest.find("{{") {
+        let before = &rest[..open_idx];
+        if !before.is_empty() {
+            out.push_str(&RunBuilder::new(before).build_xml());
+        }
+        let after_open = &rest[open_idx + 2..];
+        if let Some(close_idx) = after_open.find("}}") {
+            let token = after_open[..close_idx].trim();
+            let upper = token.to_ascii_uppercase();
+            if upper == "PAGE" {
+                out.push_str(&build_simple_field_runs(" PAGE ", "1"));
+            } else if upper == "NUMPAGES" {
+                out.push_str(&build_simple_field_runs(" NUMPAGES ", "1"));
+            } else if upper == "SECTIONPAGES" {
+                out.push_str(&build_simple_field_runs(" SECTIONPAGES ", "1"));
+            } else if let Some(style_arg) = token
+                .strip_prefix("STYLEREF:")
+                .or_else(|| token.strip_prefix("styleref:"))
+                .or_else(|| token.strip_prefix("StyleRef:"))
+            {
+                let clean = style_arg.trim().replace('"', "");
+                let instr = format!(r#" STYLEREF "{clean}" "#);
+                out.push_str(&build_simple_field_runs(&instr, &clean));
+            } else {
+                let literal = &rest[open_idx..open_idx + 2 + close_idx + 2];
+                out.push_str(&RunBuilder::new(literal).build_xml());
+            }
+            rest = &after_open[close_idx + 2..];
+        } else {
+            out.push_str(&RunBuilder::new(rest).build_xml());
+            rest = "";
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        out.push_str(&RunBuilder::new(rest).build_xml());
+    }
+    out
+}
+
+fn build_header_footer_paragraphs_xml(spec: &SetHeaderFooterSpec) -> String {
+    let mut raw_text = spec.text.clone().unwrap_or_default();
+
+    if let Some(ref st) = spec.style_ref {
+        if !raw_text.to_ascii_uppercase().contains("{{STYLEREF:") {
+            let token = format!("{{{{STYLEREF:{}}}}}", st.trim());
+            if raw_text.is_empty() {
+                raw_text = token;
+            } else {
+                raw_text = format!("{token} {raw_text}");
+            }
+        }
+    }
+
+    let has_page_token = raw_text.to_ascii_uppercase().contains("{{PAGE}}");
+    let has_numpages_token = raw_text.to_ascii_uppercase().contains("{{NUMPAGES}}");
+
+    if spec.page_num && !has_page_token {
+        let suffix = if spec.num_pages && !has_numpages_token {
+            "{{PAGE}} / {{NUMPAGES}}".to_string()
+        } else {
+            "{{PAGE}}".to_string()
+        };
+        if raw_text.is_empty() {
+            raw_text = suffix;
+        } else {
+            raw_text = format!("{raw_text} | {suffix}");
+        }
+    } else if spec.num_pages && !has_numpages_token {
+        if raw_text.is_empty() {
+            raw_text = "{{NUMPAGES}}".to_string();
+        } else {
+            raw_text = format!("{raw_text} / {{{{NUMPAGES}}}}");
+        }
+    }
+
+    let ppr_xml = match spec.align {
+        Some(al) => {
+            let jc = match al {
+                AlignKind::Left => "left",
+                AlignKind::Center => "center",
+                AlignKind::Right => "right",
+                AlignKind::Both => "both",
+            };
+            format!(r#"<w:pPr><w:jc w:val="{jc}"/></w:pPr>"#)
+        }
+        None => String::new(),
+    };
+
+    if raw_text.is_empty() {
+        return format!("<w:p>{ppr_xml}</w:p>");
+    }
+
+    let mut out = String::new();
+    for line in raw_text.split('\n') {
+        let runs = compile_hf_inline(line);
+        out.push_str(&format!("<w:p>{ppr_xml}{runs}</w:p>"));
+    }
+    out
+}
+
+fn wrap_new_header_footer_xml(slot: HeaderFooterSlot, paras_xml: &str) -> Result<String, ReviewError> {
+    let root = slot.root_tag();
+    let xml = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<{root} xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" "#,
+            r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" "#,
+            r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+            r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+            r#"mc:Ignorable="w14">{paras_xml}</{root}>"#,
+        ),
+        root = root,
+        paras_xml = paras_xml,
+    );
+    verify_well_formed_xml(&xml)?;
+    DocumentIndex::parse(&xml)?;
+    Ok(xml)
+}
+
+fn replace_header_footer_part_body(
+    existing_xml: &str,
+    slot: HeaderFooterSlot,
+    paras_xml: &str,
+) -> Result<String, ReviewError> {
+    let root = slot.root_tag();
+    let open_prefix = format!("<{root}");
+    let close_tag = format!("</{root}>");
+
+    let mut reader = Reader::from_str(existing_xml);
+    reader.config_mut().trim_text(false);
+    let mut open_end: Option<usize> = None;
+    let mut close_start: Option<usize> = None;
+    let mut self_closing: Option<ByteSpan> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if e.name().as_ref() == root.as_bytes() && open_end.is_none() => {
+                open_end = Some(ev_end);
+            }
+            Event::Empty(ref e) if e.name().as_ref() == root.as_bytes() && open_end.is_none() => {
+                self_closing = Some(ByteSpan {
+                    start: ev_start,
+                    end: ev_end,
+                });
+                break;
+            }
+            Event::End(ref e) if e.name().as_ref() == root.as_bytes() => {
+                close_start = Some(ev_start);
+            }
+            _ => {}
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    if let Some(sp) = self_closing {
+        let prefix = sp.slice(existing_xml).trim_end_matches("/>").trim_end();
+        patches.replace(sp, format!("{prefix}>{paras_xml}{close_tag}"));
+    } else if let (Some(oe), Some(cs)) = (open_end, close_start) {
+        patches.replace(ByteSpan { start: oe, end: cs }, paras_xml);
+    } else {
+        return Err(ReviewError::Xml(format!(
+            "missing '{open_prefix}' root element in header/footer XML"
+        )));
+    }
+
+    Ok(patches.apply(existing_xml)?)
+}
+
+/// Lists all sections with their bound `<w:headerReference>` / `<w:footerReference>`
+/// parts (`default`, `first`, `even`), sharing status across sections, `titlePg`,
+/// and `settings.xml` `evenAndOddHeaders`.
+pub fn list_headers_footers(
+    doc_xml: &str,
+    rels_xml: Option<&str>,
+    settings_xml: Option<&str>,
+    part_contents: &BTreeMap<String, String>,
+) -> Result<HeaderFooterListReport, ReviewError> {
+    let slots = find_body_section_slots(doc_xml)?;
+    let rels_map = if let Some(rxml) = rels_xml {
+        parse_doc_rels_map(rxml)?.0
+    } else {
+        BTreeMap::new()
+    };
+
+    // First pass: collect raw references per section and count sharing by part/rId.
+    struct RawRef {
+        slot: HeaderFooterSlot,
+        kind: HeaderFooterKind,
+        r_id: String,
+        target: Option<String>,
+        part_path: Option<String>,
+    }
+
+    let mut per_section_raw: Vec<(bool, bool, Vec<RawRef>)> = Vec::with_capacity(slots.len());
+    let mut part_or_rid_sections: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+
+    for (sec_idx, slot) in slots.iter().enumerate() {
+        let sect_xml = slot.span.slice(doc_xml);
+        let (_, children) = parse_sect_children(sect_xml)?;
+        let mut title_pg = false;
+        let mut refs = Vec::new();
+
+        for c in &children {
+            match c.name.as_str() {
+                "w:titlePg" => {
+                    title_pg = match attr_str(&c.attrs, "w:val") {
+                        Some(v) => !matches!(v.trim(), "0" | "false" | "off"),
+                        None => true,
+                    };
+                }
+                "w:headerReference" | "w:footerReference" => {
+                    let hf_slot = if c.name == "w:headerReference" {
+                        HeaderFooterSlot::Header
+                    } else {
+                        HeaderFooterSlot::Footer
+                    };
+                    let kind = attr_str(&c.attrs, "w:type")
+                        .and_then(|t| HeaderFooterKind::parse(t).ok())
+                        .unwrap_or(HeaderFooterKind::Default);
+                    let r_id = attr_str(&c.attrs, "r:id").unwrap_or("").to_string();
+                    let target = rels_map.get(&r_id).cloned();
+                    let part_path = target.as_deref().map(resolve_word_part_path);
+                    let share_key = part_path
+                        .clone()
+                        .unwrap_or_else(|| format!("rid:{r_id}"));
+                    part_or_rid_sections
+                        .entry(share_key)
+                        .or_default()
+                        .push(sec_idx);
+                    refs.push(RawRef {
+                        slot: hf_slot,
+                        kind,
+                        r_id,
+                        target,
+                        part_path,
+                    });
+                }
+                _ => {}
+            }
+        }
+        per_section_raw.push((slot.is_body_trailing, title_pg, refs));
+    }
+
+    let mut sections = Vec::with_capacity(per_section_raw.len());
+    for (sec_idx, (is_body_trailing, title_pg, raw_refs)) in
+        per_section_raw.into_iter().enumerate()
+    {
+        let mut headers = Vec::new();
+        let mut footers = Vec::new();
+
+        for r in raw_refs {
+            let share_key = r
+                .part_path
+                .clone()
+                .unwrap_or_else(|| format!("rid:{}", r.r_id));
+            let shared_sections: Vec<usize> = part_or_rid_sections
+                .get(&share_key)
+                .map(|v| {
+                    let mut others: Vec<usize> =
+                        v.iter().copied().filter(|&i| i != sec_idx).collect();
+                    others.sort_unstable();
+                    others.dedup();
+                    others
+                })
+                .unwrap_or_default();
+            let text_preview = r
+                .part_path
+                .as_deref()
+                .and_then(|pp| part_contents.get(pp))
+                .and_then(|xml| extract_hf_text_preview(xml));
+
+            let info = HeaderFooterRefInfo {
+                slot: r.slot,
+                kind: r.kind,
+                r_id: r.r_id,
+                target: r.target,
+                part_path: r.part_path,
+                shared: !shared_sections.is_empty(),
+                shared_sections,
+                text_preview,
+            };
+            match r.slot {
+                HeaderFooterSlot::Header => headers.push(info),
+                HeaderFooterSlot::Footer => footers.push(info),
+            }
+        }
+
+        sections.push(SectionHeaderFooterInfo {
+            section_idx: sec_idx,
+            is_body_trailing,
+            title_pg,
+            headers,
+            footers,
+        });
+    }
+
+    Ok(HeaderFooterListReport {
+        even_and_odd_headers: settings_has_even_and_odd(settings_xml),
+        sections,
+    })
+}
+
+/// Creates or updates a section's `header`/`footer` (`default`/`first`/`even`).
+/// Creates a new `word/headerN.xml`/`word/footerN.xml` + `[Content_Types].xml`
+/// + `word/_rels/document.xml.rels` entries when absent, keeps strict `CT_SectPr`
+/// child order, enables `<w:titlePg/>` for `first`, and enables
+/// `<w:evenAndOddHeaders/>` in `word/settings.xml` for `even`.
+#[allow(clippy::too_many_arguments)]
+pub fn set_header_footer(
+    doc_xml: &str,
+    rels_xml: &str,
+    content_types_xml: &str,
+    settings_xml: Option<&str>,
+    existing_part_names: &[String],
+    part_contents: &BTreeMap<String, String>,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind: HeaderFooterKind,
+    spec: &SetHeaderFooterSpec,
+) -> Result<SetHeaderFooterResult, ReviewError> {
+    let slots = find_body_section_slots(doc_xml)?;
+    let sect_slot = slots.get(section_idx).ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "section index {section_idx} out of range (0..{})",
+            slots.len()
+        ))
+    })?;
+
+    let existing_sect = sect_slot.span.slice(doc_xml);
+    let (open_tag, mut children) = parse_sect_children(existing_sect)?;
+    let (rels_map, _) = parse_doc_rels_map(rels_xml)?;
+
+    let existing_ref_rid = children
+        .iter()
+        .find(|c| c.name == slot.ref_tag() && attr_str(&c.attrs, "w:type") == Some(kind.as_w_type()))
+        .and_then(|c| attr_str(&c.attrs, "r:id").map(str::to_string));
+
+    let paras_xml = build_header_footer_paragraphs_xml(spec);
+
+    let (r_id, part_path, created_new_part, updated_part_xml, updated_rels_xml, updated_content_types_xml) =
+        if let Some(ref rid) = existing_ref_rid {
+            let part_path = rels_map
+                .get(rid)
+                .map(|t| resolve_word_part_path(t))
+                .ok_or_else(|| {
+                    ReviewError::Edit(format!(
+                        "section {section_idx} references missing relationship '{rid}'"
+                    ))
+                })?;
+            let updated_part = if let Some(prev_xml) = part_contents.get(&part_path) {
+                replace_header_footer_part_body(prev_xml, slot, &paras_xml)?
+            } else {
+                wrap_new_header_footer_xml(slot, &paras_xml)?
+            };
+            let (ct_out, ct_changed) =
+                ensure_hf_in_content_types(content_types_xml, &part_path, slot.content_type())?;
+            (
+                rid.clone(),
+                part_path,
+                false,
+                updated_part,
+                None,
+                if ct_changed { Some(ct_out) } else { None },
+            )
+        } else {
+            let (rel_target, full_path) =
+                allocate_next_hf_part_name(slot, existing_part_names, &rels_map);
+            let (rels_out, new_rid) =
+                append_hf_relationship(rels_xml, slot.rel_type(), &rel_target)?;
+            let (ct_out, ct_changed) =
+                ensure_hf_in_content_types(content_types_xml, &full_path, slot.content_type())?;
+            let new_part_xml = wrap_new_header_footer_xml(slot, &paras_xml)?;
+            upsert_sect_hf_ref(&mut children, slot, kind, &new_rid);
+            (
+                new_rid,
+                full_path,
+                true,
+                new_part_xml,
+                Some(rels_out),
+                if ct_changed { Some(ct_out) } else { None },
+            )
+        };
+
+    let want_title_pg = match spec.title_pg {
+        Some(tp) => Some(tp),
+        None if kind == HeaderFooterKind::First => Some(true),
+        None => None,
+    };
+    if let Some(tp) = want_title_pg {
+        if tp {
+            upsert_sect_child(&mut children, "w:titlePg", Vec::new());
+        } else {
+            children.retain(|c| c.name != "w:titlePg");
+        }
+    }
+    let title_pg_enabled = children.iter().any(|c| c.name == "w:titlePg");
+
+    let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+    let rebuilt_sect = format!("{open_tag}{inner}</w:sectPr>");
+    let mut doc_patches = PatchSet::new();
+    doc_patches.replace(sect_slot.span, rebuilt_sect);
+    let updated_doc_xml = doc_patches.apply(doc_xml)?;
+
+    let updated_settings_xml = if kind == HeaderFooterKind::Even {
+        if let Some(sxml) = settings_xml {
+            ensure_even_and_odd_headers(sxml)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let even_and_odd_enabled = settings_has_even_and_odd(
+        updated_settings_xml.as_deref().or(settings_xml),
+    );
+
+    Ok(SetHeaderFooterResult {
+        section_idx,
+        slot,
+        kind,
+        r_id,
+        part_path,
+        created_new_part,
+        title_pg_enabled,
+        even_and_odd_enabled,
+        updated_doc_xml,
+        updated_part_xml,
+        updated_content_types_xml,
+        updated_rels_xml,
+        updated_settings_xml,
+    })
+}
+
+/// Unlinks `section_idx`'s `header`/`footer` (`default`/`first`/`even`) from any
+/// shared section part by cloning the XML (and any part-level `.rels`) into a new
+/// unique `word/headerM.xml`/`word/footerM.xml` + new `rId`, or creates a fresh
+/// empty part when missing. Leaves all other sections untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn unlink_header_footer(
+    doc_xml: &str,
+    rels_xml: &str,
+    content_types_xml: &str,
+    settings_xml: Option<&str>,
+    existing_part_names: &[String],
+    part_contents: &BTreeMap<String, String>,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind: HeaderFooterKind,
+) -> Result<UnlinkHeaderFooterResult, ReviewError> {
+    let list_rep = list_headers_footers(doc_xml, Some(rels_xml), settings_xml, part_contents)?;
+    let sec_info = list_rep.sections.get(section_idx).ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "section index {section_idx} out of range (0..{})",
+            list_rep.sections.len()
+        ))
+    })?;
+
+    let refs = match slot {
+        HeaderFooterSlot::Header => &sec_info.headers,
+        HeaderFooterSlot::Footer => &sec_info.footers,
+    };
+    let existing_ref = refs.iter().find(|r| r.kind == kind).cloned();
+
+    // Already unlinked (unique to this section)? Return idempotent no-op.
+    if let Some(ref er) = existing_ref {
+        if !er.shared {
+            if let Some(ref pp) = er.part_path {
+                let existing_xml = part_contents
+                    .get(pp)
+                    .cloned()
+                    .unwrap_or_else(|| wrap_new_header_footer_xml(slot, "<w:p/>").unwrap());
+                return Ok(UnlinkHeaderFooterResult {
+                    section_idx,
+                    slot,
+                    kind,
+                    old_r_id: Some(er.r_id.clone()),
+                    old_part_path: Some(pp.clone()),
+                    new_r_id: er.r_id.clone(),
+                    new_part_path: pp.clone(),
+                    cloned_rels_part: None,
+                    updated_doc_xml: doc_xml.to_string(),
+                    new_part_xml: existing_xml,
+                    updated_content_types_xml: None,
+                    updated_rels_xml: None,
+                    updated_settings_xml: None,
+                });
+            }
+        }
+    }
+
+    let slots = find_body_section_slots(doc_xml)?;
+    let sect_slot = &slots[section_idx];
+    let existing_sect = sect_slot.span.slice(doc_xml);
+    let (open_tag, mut children) = parse_sect_children(existing_sect)?;
+    let (rels_map, _) = parse_doc_rels_map(rels_xml)?;
+
+    let (rel_target, new_part_path) =
+        allocate_next_hf_part_name(slot, existing_part_names, &rels_map);
+    let (rels_out, new_r_id) = append_hf_relationship(rels_xml, slot.rel_type(), &rel_target)?;
+    let (ct_out, ct_changed) =
+        ensure_hf_in_content_types(content_types_xml, &new_part_path, slot.content_type())?;
+
+    let old_r_id = existing_ref.as_ref().map(|r| r.r_id.clone());
+    let old_part_path = existing_ref.as_ref().and_then(|r| r.part_path.clone());
+
+    let new_part_xml = if let Some(ref old_pp) = old_part_path {
+        if let Some(src_xml) = part_contents.get(old_pp) {
+            verify_well_formed_xml(src_xml)?;
+            src_xml.clone()
+        } else {
+            wrap_new_header_footer_xml(slot, "<w:p/>")?
+        }
+    } else {
+        wrap_new_header_footer_xml(slot, "<w:p/>")?
+    };
+
+    let cloned_rels_part = old_part_path.as_deref().and_then(|old_pp| {
+        let old_file = old_pp.rsplit('/').next()?;
+        let old_rels_path = format!("word/_rels/{old_file}.rels");
+        let rels_content = part_contents.get(&old_rels_path)?;
+        let new_file = new_part_path.rsplit('/').next()?;
+        let new_rels_path = format!("word/_rels/{new_file}.rels");
+        Some((new_rels_path, rels_content.clone()))
+    });
+
+    upsert_sect_hf_ref(&mut children, slot, kind, &new_r_id);
+    if kind == HeaderFooterKind::First {
+        upsert_sect_child(&mut children, "w:titlePg", Vec::new());
+    }
+
+    let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+    let rebuilt_sect = format!("{open_tag}{inner}</w:sectPr>");
+    let mut doc_patches = PatchSet::new();
+    doc_patches.replace(sect_slot.span, rebuilt_sect);
+    let updated_doc_xml = doc_patches.apply(doc_xml)?;
+
+    let updated_settings_xml = if kind == HeaderFooterKind::Even {
+        if let Some(sxml) = settings_xml {
+            ensure_even_and_odd_headers(sxml)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(UnlinkHeaderFooterResult {
+        section_idx,
+        slot,
+        kind,
+        old_r_id,
+        old_part_path,
+        new_r_id,
+        new_part_path,
+        cloned_rels_part,
+        updated_doc_xml,
+        new_part_xml,
+        updated_content_types_xml: if ct_changed { Some(ct_out) } else { None },
+        updated_rels_xml: Some(rels_out),
+        updated_settings_xml,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +1780,171 @@ mod tests {
         assert!(pg_num_pos < cols_pos);
         assert!(cols_pos < title_pg_pos);
         assert!(title_pg_pos < doc_grid_pos);
+    }
+
+    #[test]
+    fn lists_sets_and_unlinks_per_section_headers_and_footers() {
+        let ct_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#;
+        let settings_xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:defaultTabStop w:val="420"/><w:compat/></w:settings>"#;
+
+        let doc_no_hdr = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:r><w:t>Section 0 text</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Section 1 text</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        // 1. Set default header on single section with STYLEREF + alignment.
+        let mut parts = BTreeMap::new();
+        let mut part_names = vec!["word/document.xml".to_string(), "word/settings.xml".to_string()];
+        let r1 = set_header_footer(
+            doc_no_hdr,
+            rels_xml,
+            ct_xml,
+            Some(settings_xml),
+            &part_names,
+            &parts,
+            0,
+            HeaderFooterSlot::Header,
+            HeaderFooterKind::Default,
+            &SetHeaderFooterSpec {
+                text: Some("Running {{STYLEREF:Heading 1}}".to_string()),
+                align: Some(AlignKind::Right),
+                page_num: true,
+                num_pages: false,
+                style_ref: None,
+                title_pg: None,
+            },
+        )
+        .unwrap();
+        assert!(r1.created_new_part);
+        assert_eq!(r1.part_path, "word/header1.xml");
+        assert!(r1.updated_part_xml.contains(r#"STYLEREF "Heading 1""#));
+        assert!(r1.updated_part_xml.contains(" PAGE "));
+        assert!(r1.updated_part_xml.contains(r#"<w:jc w:val="right"/>"#));
+        let rels1 = r1.updated_rels_xml.unwrap();
+        let ct1 = r1.updated_content_types_xml.unwrap();
+        assert!(ct1.contains("/word/header1.xml"));
+        parts.insert(r1.part_path.clone(), r1.updated_part_xml.clone());
+        part_names.push(r1.part_path.clone());
+
+        // Check ECMA-376 child ordering in sectPr: headerReference < pgSz < pgMar
+        let href_pos = r1.updated_doc_xml.find("<w:headerReference").unwrap();
+        let pgsz_pos = r1.updated_doc_xml.find("<w:pgSz").unwrap();
+        assert!(href_pos < pgsz_pos);
+
+        // 2. Split into 2 sections (both now share rId2 -> word/header1.xml).
+        let doc2 = wrap_range_as_landscape_section(
+            &r1.updated_doc_xml,
+            &ParaSelector::Index(1),
+            &ParaSelector::Index(1),
+        )
+        .unwrap();
+        let list1 = list_headers_footers(&doc2, Some(&rels1), Some(settings_xml), &parts).unwrap();
+        assert_eq!(list1.sections.len(), 2);
+        assert!(list1.sections[0].headers[0].shared);
+        assert_eq!(list1.sections[0].headers[0].shared_sections, vec![1]);
+        assert!(list1.sections[1].headers[0].shared);
+        assert_eq!(list1.sections[1].headers[0].shared_sections, vec![0]);
+
+        // 3. Unlink section 1 header -> clones to word/header2.xml, leaving section 0 untouched.
+        let unlinked = unlink_header_footer(
+            &doc2,
+            &rels1,
+            &ct1,
+            Some(settings_xml),
+            &part_names,
+            &parts,
+            1,
+            HeaderFooterSlot::Header,
+            HeaderFooterKind::Default,
+        )
+        .unwrap();
+        assert_eq!(unlinked.new_part_path, "word/header2.xml");
+        assert_ne!(unlinked.new_r_id, r1.r_id);
+        let rels2 = unlinked.updated_rels_xml.unwrap();
+        let ct2 = unlinked.updated_content_types_xml.unwrap();
+        parts.insert(unlinked.new_part_path.clone(), unlinked.new_part_xml.clone());
+        part_names.push(unlinked.new_part_path.clone());
+
+        // 4. Edit section 1 header after unlink and verify section 0's header1.xml is unchanged.
+        let r2 = set_header_footer(
+            &unlinked.updated_doc_xml,
+            &rels2,
+            &ct2,
+            Some(settings_xml),
+            &part_names,
+            &parts,
+            1,
+            HeaderFooterSlot::Header,
+            HeaderFooterKind::Default,
+            &SetHeaderFooterSpec {
+                text: Some("Landscape Table Section".to_string()),
+                align: Some(AlignKind::Center),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!r2.created_new_part);
+        assert_eq!(r2.part_path, "word/header2.xml");
+        parts.insert(r2.part_path.clone(), r2.updated_part_xml.clone());
+
+        let list2 = list_headers_footers(&r2.updated_doc_xml, Some(&rels2), Some(settings_xml), &parts).unwrap();
+        assert!(!list2.sections[0].headers[0].shared);
+        assert!(!list2.sections[1].headers[0].shared);
+        assert!(list2.sections[0].headers[0].text_preview.as_deref().unwrap().contains("Running"));
+        assert_eq!(
+            list2.sections[1].headers[0].text_preview.as_deref(),
+            Some("Landscape Table Section")
+        );
+
+        // 5. Set first-page and even-page footers -> enables titlePg and settings.xml evenAndOddHeaders.
+        let f_first = set_header_footer(
+            &r2.updated_doc_xml,
+            &rels2,
+            &ct2,
+            Some(settings_xml),
+            &part_names,
+            &parts,
+            0,
+            HeaderFooterSlot::Footer,
+            HeaderFooterKind::First,
+            &SetHeaderFooterSpec {
+                text: Some("First Page Footer".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(f_first.title_pg_enabled);
+        let rels3 = f_first.updated_rels_xml.unwrap();
+        let ct3 = f_first.updated_content_types_xml.unwrap();
+        parts.insert(f_first.part_path.clone(), f_first.updated_part_xml.clone());
+        part_names.push(f_first.part_path.clone());
+
+        let f_even = set_header_footer(
+            &f_first.updated_doc_xml,
+            &rels3,
+            &ct3,
+            Some(settings_xml),
+            &part_names,
+            &parts,
+            0,
+            HeaderFooterSlot::Footer,
+            HeaderFooterKind::Even,
+            &SetHeaderFooterSpec {
+                page_num: true,
+                num_pages: true,
+                align: Some(AlignKind::Left),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(f_even.even_and_odd_enabled);
+        let s_out = f_even.updated_settings_xml.unwrap();
+        assert!(s_out.contains("<w:evenAndOddHeaders/>"));
+        assert!(s_out.find("<w:evenAndOddHeaders/>").unwrap() < s_out.find("<w:compat/>").unwrap());
     }
 }

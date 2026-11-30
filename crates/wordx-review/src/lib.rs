@@ -49,8 +49,11 @@ pub use hyperlinks::{
     validate_hyperlinks,
 };
 pub use layout::{
-    PageNumberFormat, SectionInfo, SectionMargins, insert_page_break, list_sections,
-    set_section_page_numbers, wrap_range_as_landscape_section,
+    HeaderFooterKind, HeaderFooterListReport, HeaderFooterRefInfo, HeaderFooterSlot,
+    PageNumberFormat, SectionHeaderFooterInfo, SectionInfo, SectionMargins, SetHeaderFooterResult,
+    SetHeaderFooterSpec, UnlinkHeaderFooterResult, insert_page_break, list_headers_footers,
+    list_sections, set_header_footer, set_section_page_numbers, unlink_header_footer,
+    wrap_range_as_landscape_section,
 };
 pub use numbering::{
     AddListResult, ListItemInput, ListKind, NumberedParaInfo, add_list_items,

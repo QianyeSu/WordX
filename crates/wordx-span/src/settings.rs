@@ -69,6 +69,56 @@ const POST_TRACK_REVISIONS: &[&[u8]] = &[
     b"chartTrackingRefBased",
 ];
 
+const POST_EVEN_AND_ODD_HEADERS: &[&[u8]] = &[
+    b"bookFoldRevPrinting",
+    b"bookFoldPrinting",
+    b"bookFoldPrintingSheets",
+    b"drawingGridHorizontalSpacing",
+    b"drawingGridVerticalSpacing",
+    b"displayHorizontalDrawingGridEvery",
+    b"displayVerticalDrawingGridEvery",
+    b"doNotUseMarginsForDrawingGridOrigin",
+    b"drawingGridHorizontalOrigin",
+    b"drawingGridVerticalOrigin",
+    b"doNotShadeFormData",
+    b"noPunctuationKerning",
+    b"characterSpacingControl",
+    b"printTwoOnOne",
+    b"strictFirstAndLastChars",
+    b"noLineBreaksAfter",
+    b"noLineBreaksBefore",
+    b"savePreviewPicture",
+    b"doNotValidateAgainstSchema",
+    b"saveInvalidXml",
+    b"ignoreMixedContent",
+    b"alwaysShowPlaceholderText",
+    b"doNotDemarcateInvalidXml",
+    b"saveXmlDataOnly",
+    b"useXSLTWhenSaving",
+    b"saveThroughXslt",
+    b"showXMLTags",
+    b"alwaysMergeEmptyNamespace",
+    b"updateFields",
+    b"hdrShapeDefaults",
+    b"footnotePr",
+    b"endnotePr",
+    b"compat",
+    b"docVars",
+    b"rsids",
+    b"mathPr",
+    b"uiCompat97To2003",
+    b"attachedSchema",
+    b"themeFontLang",
+    b"clrSchemeMapping",
+    b"doNotIncludeSubdocsInStats",
+    b"doNotAutoCompressPictures",
+    b"compatSetting",
+    b"decimalSymbol",
+    b"listSeparator",
+    b"docId",
+    b"chartTrackingRefBased",
+];
+
 const POST_UPDATE_FIELDS: &[&[u8]] = &[
     b"hdrShapeDefaults",
     b"footnotePr",
@@ -111,6 +161,18 @@ pub fn ensure_update_fields(settings_xml: &str) -> Result<Option<String>, SpanEr
         "<w:updateFields",
         r#"<w:updateFields w:val="true"/>"#,
         POST_UPDATE_FIELDS,
+    )
+}
+
+/// Surgically ensures `<w:evenAndOddHeaders/>` is present inside `word/settings.xml`
+/// in ECMA-376 `CT_Settings` sequence order.
+/// Returns `Ok(None)` if already enabled, or `Ok(Some(updated_xml))` if inserted.
+pub fn ensure_even_and_odd_headers(settings_xml: &str) -> Result<Option<String>, SpanError> {
+    ensure_setting_element(
+        settings_xml,
+        "<w:evenAndOddHeaders",
+        "<w:evenAndOddHeaders/>",
+        POST_EVEN_AND_ODD_HEADERS,
     )
 }
 
@@ -257,8 +319,15 @@ mod tests {
         let i_zoom = with_both.find("<w:zoom").unwrap();
         let i_tr = with_both.find("<w:trackRevisions/>").unwrap();
         let i_tab = with_both.find("<w:defaultTabStop").unwrap();
-        let i_uf = with_both.find(r#"<w:updateFields w:val="true"/>"#).unwrap();
-        let i_compat = with_both.find("<w:compat/>").unwrap();
-        assert!(i_zoom < i_tr && i_tr < i_tab && i_tab < i_uf && i_uf < i_compat, "{with_both}");
+        let i_eo = ensure_even_and_odd_headers(&with_both).unwrap().unwrap();
+        verify_well_formed_xml(&i_eo).unwrap();
+        let pos_tr = i_eo.find("<w:trackRevisions/>").unwrap();
+        let pos_tab = i_eo.find("<w:defaultTabStop").unwrap();
+        let pos_eo = i_eo.find("<w:evenAndOddHeaders/>").unwrap();
+        let pos_uf = i_eo.find(r#"<w:updateFields w:val="true"/>"#).unwrap();
+        let pos_compat = i_eo.find("<w:compat/>").unwrap();
+        assert!(i_zoom < i_tr && i_tr < i_tab);
+        assert!(pos_tr < pos_tab && pos_tab < pos_eo && pos_eo < pos_uf && pos_uf < pos_compat, "{i_eo}");
+        assert!(ensure_even_and_odd_headers(&i_eo).unwrap().is_none());
     }
 }
