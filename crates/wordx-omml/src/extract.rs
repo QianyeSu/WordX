@@ -728,7 +728,12 @@ mod tests {
         let numbered = compile_latex_to_omml(r"E = mc^2 #(1)", true).unwrap();
         let num_s = extract_readable_math(&numbered);
         assert!(!num_s.contains(r"\begin{aligned}"), "got: {num_s}");
-        assert!(num_s.contains("#(1)"), "got: {num_s}");
+        assert!(num_s.contains(r"#\left(1\right)"), "got: {num_s}");
+
+        let multi_numbered = r#"<m:oMathPara><m:oMath><m:eqArr><m:e><m:r><m:t>a=1</m:t></m:r><m:r><m:t>#</m:t></m:r><m:d><m:e><m:r><m:t>1</m:t></m:r></m:e></m:d></m:e><m:e><m:r><m:t>b=2</m:t></m:r></m:e></m:eqArr></m:oMath></m:oMathPara>"#;
+        let multi_num_s = extract_readable_math(multi_numbered);
+        assert!(!multi_num_s.contains(r"\begin{aligned}"), "got: {multi_num_s}");
+        assert!(multi_num_s.contains(" ; "), "got: {multi_num_s}");
 
         let ob = compile_latex_to_omml(r"\overbrace{a+b}^{n}", false).unwrap();
         assert_eq!(extract_readable_math(&ob), r"\overbrace{a+b}^n");
