@@ -3,11 +3,12 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    EditOptions, EditReport, EquationSyncReport, LinkEquationXrefReport, LinkTableXrefReport,
-    RichMode, TableReorderReport, TableScope, TableSyncReport, link_equation_xrefs_with_opts,
-    link_table_xrefs_with_opts, reorder_tables_by_label, sync_equations_auto_with_opts,
-    sync_tables_auto_with_opts, table_delete_row, table_insert_row, table_merge_cells,
-    table_set_col_widths, table_split_cell, table_style_three_line,
+    CellMarginsSpec, CellVAlign, EditOptions, EditReport, EquationSyncReport,
+    LinkEquationXrefReport, LinkTableXrefReport, RichMode, TablePropsSpec, TableReorderReport,
+    TableScope, TableSyncReport, link_equation_xrefs_with_opts, link_table_xrefs_with_opts,
+    reorder_tables_by_label, sync_equations_auto_with_opts, sync_tables_auto_with_opts,
+    table_delete_row, table_insert_row, table_merge_cells, table_set_col_widths, table_set_props,
+    table_split_cell, table_style_three_line_with_opts,
 };
 
 use crate::commands::{CommitOptions, commit_package};
@@ -256,6 +257,16 @@ pub fn apply_table_style(
     table_idx: usize,
     preset: &str,
 ) -> Result<EditReport, String> {
+    apply_table_style_with_opts(pkg, table_idx, preset, true, true)
+}
+
+pub fn apply_table_style_with_opts(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    preset: &str,
+    repeat_header: bool,
+    cant_split: bool,
+) -> Result<EditReport, String> {
     match preset.trim().to_ascii_lowercase().as_str() {
         "three-line" | "three_line" | "threeline" | "academic" => {}
         other => {
@@ -267,22 +278,27 @@ pub fn apply_table_style(
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) = table_style_three_line(&doc_xml, table_idx).map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        table_style_three_line_with_opts(&doc_xml, table_idx, repeat_header, cant_split)
+            .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     Ok(rep)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_table_style(
     input: &Path,
     output: Option<&Path>,
     table_idx: usize,
     preset: &str,
+    repeat_header: bool,
+    cant_split: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_style(&mut pkg, table_idx, preset)?;
+    let rep = apply_table_style_with_opts(&mut pkg, table_idx, preset, repeat_header, cant_split)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
@@ -757,6 +773,166 @@ pub fn cmd_table_widths(
         println!(
             "{prefix} Updated table {table_idx} column widths (percent={is_percent}){}",
             rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn parse_usize_list(raw: &str, flag: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("invalid integer '{trimmed}' in {flag}"))?;
+        out.push(val);
+    }
+    if out.is_empty() {
+        return Err(format!("{flag} cannot be empty"));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_table_props_spec(
+    rows: Option<Vec<usize>>,
+    cols: Option<Vec<usize>>,
+    tbl_header: Option<bool>,
+    cant_split: Option<bool>,
+    shading: Option<&str>,
+    v_align: Option<&str>,
+    margin: Option<u32>,
+    margin_top: Option<u32>,
+    margin_bottom: Option<u32>,
+    margin_left: Option<u32>,
+    margin_right: Option<u32>,
+) -> Result<TablePropsSpec, String> {
+    let parsed_valign = v_align
+        .map(CellVAlign::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let parsed_shading = shading.map(|s| {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("clear") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
+    let top = margin_top.or(margin);
+    let bottom = margin_bottom.or(margin);
+    let left = margin_left.or(margin);
+    let right = margin_right.or(margin);
+    let cell_margins = if top.is_some() || bottom.is_some() || left.is_some() || right.is_some() {
+        Some(CellMarginsSpec {
+            top,
+            bottom,
+            left,
+            right,
+        })
+    } else {
+        None
+    };
+
+    Ok(TablePropsSpec {
+        rows,
+        cols,
+        tbl_header,
+        cant_split,
+        shading: parsed_shading,
+        v_align: parsed_valign,
+        cell_margins,
+    })
+}
+
+pub fn apply_table_props(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    spec: &TablePropsSpec,
+) -> Result<EditReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = table_set_props(&doc_xml, table_idx, spec).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_props(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    rows_raw: Option<&str>,
+    cols_raw: Option<&str>,
+    tbl_header: Option<bool>,
+    cant_split: Option<bool>,
+    shading: Option<&str>,
+    v_align: Option<&str>,
+    margin: Option<u32>,
+    margin_top: Option<u32>,
+    margin_bottom: Option<u32>,
+    margin_left: Option<u32>,
+    margin_right: Option<u32>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let rows = rows_raw
+        .map(|r| parse_usize_list(r, "--rows"))
+        .transpose()?;
+    let cols = cols_raw
+        .map(|c| parse_usize_list(c, "--cols"))
+        .transpose()?;
+    let spec = build_table_props_spec(
+        rows,
+        cols,
+        tbl_header,
+        cant_split,
+        shading,
+        v_align,
+        margin,
+        margin_top,
+        margin_bottom,
+        margin_left,
+        margin_right,
+    )?;
+
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_props(&mut pkg, table_idx, &spec)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct TablePropsCliReport {
+        table: usize,
+        updates: usize,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = TablePropsCliReport {
+        table: table_idx,
+        updates: rep.replacements,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated table {table_idx} properties ({} update(s)){}",
+            out.updates,
+            out.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()

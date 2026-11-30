@@ -47,8 +47,8 @@ use review_cmds::{
 };
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_insert_row, cmd_table_link,
-    cmd_table_merge, cmd_table_reorder, cmd_table_split, cmd_table_style, cmd_table_sync,
-    cmd_table_widths,
+    cmd_table_merge, cmd_table_props, cmd_table_reorder, cmd_table_split, cmd_table_style,
+    cmd_table_sync, cmd_table_widths,
 };
 
 use crate::batch::cmd_batch;
@@ -573,6 +573,10 @@ enum TableCmd {
         table: usize,
         #[arg(long, default_value = "three-line")]
         preset: String,
+        #[arg(long)]
+        no_repeat_header: bool,
+        #[arg(long)]
+        allow_row_split: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -683,6 +687,44 @@ enum TableCmd {
         widths: String,
         #[arg(long)]
         percent: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set row/cell/table properties (tblHeader, cantSplit, shading, vAlign, tblCellMar)
+    Props {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
+        #[arg(long)]
+        rows: Option<String>,
+        #[arg(long)]
+        cols: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        tbl_header: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        cant_split: Option<bool>,
+        #[arg(long)]
+        shading: Option<String>,
+        #[arg(long)]
+        v_align: Option<String>,
+        #[arg(long)]
+        margin: Option<u32>,
+        #[arg(long)]
+        margin_top: Option<u32>,
+        #[arg(long)]
+        margin_bottom: Option<u32>,
+        #[arg(long)]
+        margin_left: Option<u32>,
+        #[arg(long)]
+        margin_right: Option<u32>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2284,6 +2326,8 @@ fn main() {
                 file,
                 table,
                 preset,
+                no_repeat_header,
+                allow_row_split,
                 output,
                 dry_run,
                 word_sync,
@@ -2294,6 +2338,8 @@ fn main() {
                 output.as_deref(),
                 table,
                 &preset,
+                !no_repeat_header,
+                !allow_row_split,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -2399,6 +2445,43 @@ fn main() {
                 table,
                 &widths,
                 percent,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            TableCmd::Props {
+                file,
+                table,
+                rows,
+                cols,
+                tbl_header,
+                cant_split,
+                shading,
+                v_align,
+                margin,
+                margin_top,
+                margin_bottom,
+                margin_left,
+                margin_right,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_table_props(
+                &file,
+                output.as_deref(),
+                table,
+                rows.as_deref(),
+                cols.as_deref(),
+                tbl_header,
+                cant_split,
+                shading.as_deref(),
+                v_align.as_deref(),
+                margin,
+                margin_top,
+                margin_bottom,
+                margin_left,
+                margin_right,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
