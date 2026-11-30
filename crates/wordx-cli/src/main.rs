@@ -2010,20 +2010,21 @@ fn main() {
             word_sync,
             if_match,
             json,
-        } => {
-            let parsed_view = wordx_review::StatsView::parse(&view).map_err(|e| e.to_string())?;
-            cmd_stats(
-                &file,
-                output.as_deref(),
-                parsed_view,
-                by_section,
-                exclude_tables,
-                include_footnotes,
-                sync_app_xml,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            )
-        }
+        } => wordx_review::StatsView::parse(&view)
+            .map_err(|e| e.to_string())
+            .and_then(|parsed_view| {
+                cmd_stats(
+                    &file,
+                    output.as_deref(),
+                    parsed_view,
+                    by_section,
+                    exclude_tables,
+                    include_footnotes,
+                    sync_app_xml,
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                )
+            }),
         Commands::Read {
             file,
             range,

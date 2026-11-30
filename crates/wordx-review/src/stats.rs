@@ -632,11 +632,11 @@ mod tests {
 
         let rep = compute_document_stats(doc, None, None, None, &StatsOptions::default()).unwrap();
         // P0: Hello(1) state-of-the-art(2) world(3) Don't(4) stop(5) -> 5
-        // P1: 15 CJK ideographs (excluding trailing '。') -> 0 EN, 15 CJK
+        // P1: 16 CJK ideographs (excluding trailing '。') -> 0 EN, 16 CJK
         // P2: "在"(1) + "CMIP6"(1 EN) + "模式中评估"(5 CJK) -> 1 EN, 6 CJK
         assert_eq!(rep.en_words, 6);
-        assert_eq!(rep.cjk_chars, 21);
-        assert_eq!(rep.total_words_equivalent, 27);
+        assert_eq!(rep.cjk_chars, 22);
+        assert_eq!(rep.total_words_equivalent, 28);
         assert_eq!(rep.paragraphs, 3);
         assert_eq!(rep.non_empty_paragraphs, 3);
         assert!(rep.reading_time_minutes > 0.0);

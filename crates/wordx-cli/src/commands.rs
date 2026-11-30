@@ -2322,7 +2322,7 @@ mod tests {
             CommitOptions {
                 dry_run: false,
                 word_sync: false,
-                backup: false,
+                session_backup: false,
                 expected_sha256: None,
             },
             false,
