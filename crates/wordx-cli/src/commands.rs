@@ -13,7 +13,7 @@ use wordx_cite::{
     validate_citations,
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
-use wordx_pkg::{DocxPackage, SaveOptions, SaveReport};
+use wordx_pkg::{DocxPackage, SaveOptions, SaveReport, resolve_rel_target_checked};
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, LintIssue, LintProfile,
     LintSeverity, StatsOptions, StatsView, compute_document_stats, extract_inline_outline_lvl,
@@ -1394,6 +1394,49 @@ fn parse_declared_rel_ids(rels_xml: &str) -> Result<std::collections::HashSet<St
     Ok(ids)
 }
 
+fn validate_rels_targets(rels_part: &str, rels_xml: &str, part_errors: &mut Vec<String>) {
+    let mut reader = Reader::from_str(rels_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == b"Relationship" {
+                    let mut id = String::new();
+                    let mut target = None;
+                    let mut is_external = false;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            b"Id" => id = String::from_utf8_lossy(&attr.value).into_owned(),
+                            b"Target" => {
+                                target = Some(String::from_utf8_lossy(&attr.value).into_owned())
+                            }
+                            b"TargetMode" => {
+                                is_external = String::from_utf8_lossy(&attr.value)
+                                    .trim()
+                                    .eq_ignore_ascii_case("external");
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !is_external {
+                        if let Some(t) = target {
+                            if !t.starts_with('#') {
+                                if let Err(err) = resolve_rel_target_checked(rels_part, &t) {
+                                    let rel_label = if id.is_empty() { "?" } else { id.as_str() };
+                                    part_errors.push(format!(
+                                        "{rels_part}: Relationship '{rel_label}' unsafe Target '{t}': {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let doc_xml = pkg
@@ -1437,13 +1480,16 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
     let bookmark_errors = validate_bookmarks(&doc_xml);
 
     let declared_rels = match doc_rels_xml.as_deref() {
-        Some(rels_xml) => match parse_declared_rel_ids(rels_xml) {
-            Ok(ids) => Some(ids),
-            Err(e) => {
-                part_errors.push(format!("word/_rels/document.xml.rels: XML error: {e}"));
-                None
+        Some(rels_xml) => {
+            validate_rels_targets("word/_rels/document.xml.rels", rels_xml, &mut part_errors);
+            match parse_declared_rel_ids(rels_xml) {
+                Ok(ids) => Some(ids),
+                Err(e) => {
+                    part_errors.push(format!("word/_rels/document.xml.rels: XML error: {e}"));
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
 
@@ -1462,6 +1508,8 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                 part_name.as_str(),
                 "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
             );
+        let is_extra_rels =
+            part_name.ends_with(".rels") && part_name != "word/_rels/document.xml.rels";
         let is_other_xml = matches!(
             part_name.as_str(),
             "_rels/.rels"
@@ -1494,11 +1542,13 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                 },
                 Err(e) => part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {e}")),
             }
-        } else if is_other_xml {
+        } else if is_other_xml || is_extra_rels {
             match pkg.read_part_string(&part_name) {
                 Ok(xml) => {
                     if let Err(e) = check_xml_well_formed(&xml) {
                         part_errors.push(format!("{part_name}: XML error: {e}"));
+                    } else if is_extra_rels {
+                        validate_rels_targets(&part_name, &xml, &mut part_errors);
                     }
                 }
                 Err(e) => part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {e}")),
@@ -2334,5 +2384,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(app.contains("<Words>9</Words>"));
         assert!(app.contains("<Paragraphs>2</Paragraphs>"));
+    }
+
+    #[test]
+    fn validate_catches_escaping_and_unsafe_rels_targets() {
+        let dir = std::env::temp_dir().join(format!("wordx_rels_escape_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("escape.docx");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../outside.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../../../secret.txt"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org" TargetMode="External"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.save_atomic(
+            &path,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let rep = build_validate_report(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!rep.ok);
+        let joined = rep.part_errors.join("\n");
+        assert!(joined.contains("../../../secret.txt"), "{joined}");
+        assert!(joined.contains("../outside.xml"), "{joined}");
+        assert!(!joined.contains("https://example.org"), "{joined}");
     }
 }

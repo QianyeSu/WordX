@@ -35,6 +35,8 @@ pub enum PkgError {
     ConcurrentModification { expected: String, actual: String },
     #[error("ZIP bomb / resource limit exceeded: {0}")]
     ZipBombLimitExceeded(String),
+    #[error("invalid/unsafe ZIP part name: {0}")]
+    InvalidPartName(String),
 }
 
 /// Resource and ZIP-bomb protection limits enforced when opening or reading `.docx` archives.
@@ -115,6 +117,158 @@ pub struct DocxPackage {
 /// Normalizes ZIP entry paths to forward slashes (`/`), preventing Windows backslash corruption.
 pub fn normalize_part_name(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+/// Strictly validates an OOXML ZIP part name and returns its canonical relative path
+/// (with leading `/` stripped).
+///
+/// Rejects empty/whitespace-only names, NUL bytes, ASCII control chars (`< 0x20` or `0x7F`),
+/// backslashes (`\`), Windows drive/URI colons (`:`), trailing slashes, empty segments, and
+/// `.` / `..` path traversal segments.
+pub fn validate_part_name(name: &str) -> Result<String, PkgError> {
+    if name.trim().is_empty() {
+        return Err(PkgError::InvalidPartName(
+            "part name cannot be empty or whitespace-only".to_string(),
+        ));
+    }
+    if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(PkgError::InvalidPartName(format!(
+            "part name '{name}' contains NUL or ASCII control characters"
+        )));
+    }
+    if name.contains('\\') {
+        return Err(PkgError::InvalidPartName(format!(
+            "part name '{name}' contains disallowed backslash '\\'"
+        )));
+    }
+    if name.contains(':') {
+        return Err(PkgError::InvalidPartName(format!(
+            "part name '{name}' contains disallowed colon ':'"
+        )));
+    }
+    let trimmed = name.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return Err(PkgError::InvalidPartName(format!(
+            "part name '{name}' has empty or trailing-slash path"
+        )));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg.trim().is_empty() || seg == "." || seg == ".." {
+            return Err(PkgError::InvalidPartName(format!(
+                "part name '{name}' contains invalid path segment '{seg}'"
+            )));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_archive_entry_name(raw_name: &str, is_dir: bool) -> Result<String, PkgError> {
+    if raw_name.trim().is_empty() {
+        return Err(PkgError::InvalidPartName(
+            "archive entry name cannot be empty".to_string(),
+        ));
+    }
+    if raw_name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(PkgError::InvalidPartName(format!(
+            "archive entry '{raw_name}' contains NUL or ASCII control characters"
+        )));
+    }
+    if raw_name.contains(':') {
+        return Err(PkgError::InvalidPartName(format!(
+            "archive entry '{raw_name}' contains disallowed colon ':'"
+        )));
+    }
+    if raw_name.starts_with("\\\\") {
+        return Err(PkgError::InvalidPartName(format!(
+            "archive entry '{raw_name}' uses disallowed UNC path"
+        )));
+    }
+    let norm = normalize_part_name(raw_name);
+    if is_dir && norm.ends_with('/') {
+        let stripped = norm.trim_end_matches('/');
+        if !stripped.is_empty() {
+            validate_part_name(stripped)?;
+        }
+        return Ok(norm);
+    }
+    validate_part_name(&norm)
+}
+
+/// Resolves an internal OOXML relationship `target` relative to `rels_part`
+/// (such as `_rels/.rels` or `word/_rels/document.xml.rels`), rejecting
+/// directory traversals that escape the package root, backslashes, control chars,
+/// and drive colons.
+pub fn resolve_rel_target_checked(rels_part: &str, target: &str) -> Result<String, PkgError> {
+    let rels_norm = validate_part_name(rels_part)?;
+    if target.trim().is_empty() {
+        return Err(PkgError::InvalidPartName(format!(
+            "empty relationship target in '{rels_part}'"
+        )));
+    }
+    if target.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(PkgError::InvalidPartName(format!(
+            "relationship target '{target}' in '{rels_part}' contains control characters"
+        )));
+    }
+    if target.contains('\\') || target.contains(':') {
+        return Err(PkgError::InvalidPartName(format!(
+            "relationship target '{target}' in '{rels_part}' contains disallowed '\\' or ':'"
+        )));
+    }
+
+    let rels_segs: Vec<&str> = rels_norm.split('/').collect();
+    let base_segments: &[&str] = if rels_segs.len() >= 2 && rels_segs[rels_segs.len() - 2] == "_rels"
+    {
+        &rels_segs[..rels_segs.len() - 2]
+    } else if rels_segs.len() > 1 {
+        &rels_segs[..rels_segs.len() - 1]
+    } else {
+        &[]
+    };
+
+    let mut stack: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        base_segments.to_vec()
+    };
+
+    let rel_raw = target.trim_start_matches('/');
+    if rel_raw.is_empty() || rel_raw.ends_with('/') {
+        return Err(PkgError::InvalidPartName(format!(
+            "relationship target '{target}' in '{rels_part}' is empty or ends with '/'"
+        )));
+    }
+    for seg in rel_raw.split('/') {
+        match seg {
+            "" | "." => {
+                return Err(PkgError::InvalidPartName(format!(
+                    "relationship target '{target}' in '{rels_part}' contains invalid segment '{seg}'"
+                )));
+            }
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err(PkgError::InvalidPartName(format!(
+                        "relationship target '{target}' in '{rels_part}' escapes package root"
+                    )));
+                }
+            }
+            other => {
+                if other.trim().is_empty() {
+                    return Err(PkgError::InvalidPartName(format!(
+                        "relationship target '{target}' in '{rels_part}' contains blank segment"
+                    )));
+                }
+                stack.push(other);
+            }
+        }
+    }
+
+    if stack.is_empty() {
+        return Err(PkgError::InvalidPartName(format!(
+            "relationship target '{target}' in '{rels_part}' resolves to empty package root"
+        )));
+    }
+    validate_part_name(&stack.join("/"))
 }
 
 fn read_raw_cd_entry_names<R: Read + Seek>(
@@ -220,7 +374,8 @@ fn read_raw_cd_entry_names<R: Read + Seek>(
             break;
         }
         let raw_name = String::from_utf8_lossy(&cd_buf[name_start..name_end]);
-        names.push(normalize_part_name(&raw_name));
+        let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+        names.push(validate_archive_entry_name(&raw_name, is_dir)?);
         cursor = name_end + extra_len + comment_len;
     }
     Ok(names)
@@ -245,7 +400,9 @@ fn build_entry_index<R: Read + Seek>(
         let raw_file = archive.by_index_raw(i)?;
         let uncompressed = raw_file.size();
         let compressed = raw_file.compressed_size();
-        let norm = normalize_part_name(raw_file.name());
+        let raw_name = raw_file.name();
+        let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+        let norm = validate_archive_entry_name(raw_name, is_dir)?;
 
         if uncompressed > limits.max_part_bytes {
             return Err(PkgError::ZipBombLimitExceeded(format!(
@@ -383,7 +540,7 @@ impl DocxPackage {
 
     /// Reads raw bytes for `name` (reflecting any in-memory edits) via `O(1)` ZIP index lookup.
     pub fn read_part_bytes(&self, name: &str) -> Result<Vec<u8>, PkgError> {
-        let norm = normalize_part_name(name);
+        let norm = validate_part_name(name)?;
         if self.removed_parts.contains(&norm) {
             return Err(PkgError::MissingPart(norm));
         }
@@ -409,16 +566,40 @@ impl DocxPackage {
 
     /// Reads UTF-8 XML/text content for `name`.
     pub fn read_part_string(&self, name: &str) -> Result<String, PkgError> {
-        let norm = normalize_part_name(name);
+        let norm = validate_part_name(name)?;
         let bytes = self.read_part_bytes(&norm)?;
         String::from_utf8(bytes).map_err(|source| PkgError::Utf8 { part: norm, source })
     }
 
-    /// Inserts or replaces a part in memory without mutating untouched entries.
-    pub fn set_part_bytes(&mut self, name: impl AsRef<str>, data: Vec<u8>) {
-        let norm = normalize_part_name(name.as_ref());
+    /// Validates `name` and inserts or replaces a part in memory without mutating untouched entries.
+    pub fn try_set_part_bytes(
+        &mut self,
+        name: impl AsRef<str>,
+        data: Vec<u8>,
+    ) -> Result<(), PkgError> {
+        let norm = validate_part_name(name.as_ref())?;
         self.removed_parts.remove(&norm);
         self.modified_parts.insert(norm, data);
+        Ok(())
+    }
+
+    /// Validates `name` and inserts or replaces a UTF-8 part in memory.
+    pub fn try_set_part_string(
+        &mut self,
+        name: impl AsRef<str>,
+        content: &str,
+    ) -> Result<(), PkgError> {
+        self.try_set_part_bytes(name, content.as_bytes().to_vec())
+    }
+
+    /// Inserts or replaces a part in memory without mutating untouched entries.
+    /// Unsafe/invalid traversal part names are ignored; prefer [`Self::try_set_part_bytes`]
+    /// when propagating validation errors.
+    pub fn set_part_bytes(&mut self, name: impl AsRef<str>, data: Vec<u8>) {
+        if let Ok(norm) = validate_archive_entry_name(name.as_ref(), false) {
+            self.removed_parts.remove(&norm);
+            self.modified_parts.insert(norm, data);
+        }
     }
 
     /// Convenience helper for setting a UTF-8 part in memory.
@@ -450,7 +631,7 @@ impl DocxPackage {
 
     /// Returns the uncompressed byte size of `name` without decompressing its payload.
     pub fn part_size(&self, name: &str) -> Result<u64, PkgError> {
-        let norm = normalize_part_name(name);
+        let norm = validate_part_name(name)?;
         if self.removed_parts.contains(&norm) {
             return Err(PkgError::MissingPart(norm));
         }
@@ -529,7 +710,9 @@ impl DocxPackage {
 
         for i in 0..archive.len() {
             let raw_file = archive.by_index_raw(i)?;
-            let norm = normalize_part_name(raw_file.name());
+            let raw_name = raw_file.name();
+            let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
+            let norm = validate_archive_entry_name(raw_name, is_dir)?;
             if self.removed_parts.contains(&norm) {
                 continue;
             }
@@ -1124,5 +1307,117 @@ mod tests {
             .read_part_bytes("word/deceptive.txt")
             .unwrap_err();
         assert!(matches!(err_stream, PkgError::ZipBombLimitExceeded(_)));
+    }
+
+    #[test]
+    fn zip_slip_and_rels_traversal_guards_reject_unsafe_paths() {
+        // 1. validate_part_name rejects traversal, NUL, control chars, backslashes, drive colons, `.`, empty.
+        assert_eq!(
+            validate_part_name("/word/document.xml").unwrap(),
+            "word/document.xml"
+        );
+        assert_eq!(validate_part_name("_rels/.rels").unwrap(), "_rels/.rels");
+        for bad in [
+            "../../etc/passwd",
+            "/../../etc/passwd",
+            "word/../secret.xml",
+            "word/./document.xml",
+            "word/doc\0.xml",
+            "word/\x07doc.xml",
+            r"C:\evil.xml",
+            "C:evil.xml",
+            r"word\evil.xml",
+            "",
+            "   ",
+            "/",
+            "word/",
+            "word//document.xml",
+        ] {
+            assert!(
+                matches!(validate_part_name(bad), Err(PkgError::InvalidPartName(_))),
+                "expected InvalidPartName for '{bad}'"
+            );
+        }
+
+        // 2. DocxPackage::from_bytes rejects traversal / colon / NUL ZIP entries on open.
+        for evil_entry in [
+            "../../etc/passwd",
+            r"C:\evil.xml",
+            "word/\x01bad.xml",
+            "word/./dot.xml",
+        ] {
+            let evil_zip =
+                build_sample_docx_bytes(&[(evil_entry, b"pwn", CompressionMethod::Stored)]);
+            assert!(
+                matches!(
+                    DocxPackage::from_bytes(evil_zip),
+                    Err(PkgError::InvalidPartName(_))
+                ),
+                "expected open to reject evil ZIP entry '{evil_entry}'"
+            );
+        }
+
+        // 3. read_part_bytes / read_part_string / try_set_part_bytes reject unsafe part names.
+        let src = build_sample_docx_bytes(&[]);
+        let mut pkg = DocxPackage::from_bytes(src).unwrap();
+        assert!(matches!(
+            pkg.read_part_bytes("../../etc/passwd"),
+            Err(PkgError::InvalidPartName(_))
+        ));
+        assert!(matches!(
+            pkg.read_part_string(r"C:\evil.xml"),
+            Err(PkgError::InvalidPartName(_))
+        ));
+        assert!(matches!(
+            pkg.try_set_part_bytes("../../etc/passwd", b"x".to_vec()),
+            Err(PkgError::InvalidPartName(_))
+        ));
+        assert!(matches!(
+            pkg.try_set_part_string("word/doc\0.xml", "<x/>"),
+            Err(PkgError::InvalidPartName(_))
+        ));
+        pkg.set_part_string("../../etc/passwd", "ignored");
+        assert!(!pkg.has_part("../../etc/passwd"));
+
+        // 4. resolve_rel_target_checked resolves valid relative/root targets and rejects root escapes.
+        assert_eq!(
+            resolve_rel_target_checked("_rels/.rels", "word/document.xml").unwrap(),
+            "word/document.xml"
+        );
+        assert_eq!(
+            resolve_rel_target_checked("word/_rels/document.xml.rels", "media/image1.png").unwrap(),
+            "word/media/image1.png"
+        );
+        assert_eq!(
+            resolve_rel_target_checked("word/_rels/document.xml.rels", "../customXml/item1.xml")
+                .unwrap(),
+            "customXml/item1.xml"
+        );
+        assert_eq!(
+            resolve_rel_target_checked("word/_rels/document.xml.rels", "/word/styles.xml").unwrap(),
+            "word/styles.xml"
+        );
+        for escaping in [
+            "../../../secret.txt",
+            "../../secret.txt",
+            "media/../../../secret.txt",
+            r"C:\evil.xml",
+            "word/\0evil.xml",
+            "..",
+            ".",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    resolve_rel_target_checked("word/_rels/document.xml.rels", escaping),
+                    Err(PkgError::InvalidPartName(_))
+                ),
+                "expected escaping target '{escaping}' to fail"
+            );
+        }
+        assert!(matches!(
+            resolve_rel_target_checked("_rels/.rels", "../secret.txt"),
+            Err(PkgError::InvalidPartName(_))
+        ));
     }
 }
