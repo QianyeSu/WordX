@@ -1,0 +1,855 @@
+use std::collections::HashMap;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use wordx_span::{
+    ByteSpan, DocumentIndex, PatchSet, RunBuilder, escape_xml_attr, escape_xml_text,
+    extract_editable_clusters, extract_para_style_template, space_preserve_attr,
+    verify_well_formed_xml,
+};
+
+use crate::{EditOptions, ReviewError, TrackChangeBuilder};
+
+const EMU_PER_INCH: f64 = 914_400.0;
+const EMU_PER_CM: f64 = 360_000.0;
+const DEFAULT_DPI: f64 = 96.0;
+/// ~6.5 inches (standard printable text width on Letter/A4 with 1-inch margins).
+const MAX_TEXTWIDTH_EMU: u64 = 5_943_600;
+const IMAGE_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+        }
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            ImageFormat::Png => "image/png",
+            ImageFormat::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageInfo {
+    pub format: ImageFormat,
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
+/// Parses PNG or JPEG pixel dimensions in pure Rust without external image crates.
+pub fn read_image_info(bytes: &[u8]) -> Result<ImageInfo, ReviewError> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let width_px = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height_px = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if width_px == 0 || height_px == 0 {
+            return Err(ReviewError::Edit("PNG image has zero dimension".into()));
+        }
+        return Ok(ImageInfo {
+            format: ImageFormat::Png,
+            width_px,
+            height_px,
+        });
+    }
+
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut pos = 2usize;
+        while pos < bytes.len() {
+            while pos < bytes.len() && bytes[pos] != 0xFF {
+                pos += 1;
+            }
+            while pos < bytes.len() && bytes[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let marker = bytes[pos];
+            pos += 1;
+
+            // Standalone markers without a length field
+            if marker == 0x00 || marker == 0x01 || marker == 0xD9 || (0xD0..=0xD8).contains(&marker)
+            {
+                if marker == 0xD9 {
+                    break;
+                }
+                continue;
+            }
+
+            if pos + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > bytes.len() {
+                break;
+            }
+
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let height_px = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as u32;
+                let width_px = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as u32;
+                if width_px == 0 || height_px == 0 {
+                    return Err(ReviewError::Edit("JPEG image has zero dimension".into()));
+                }
+                return Ok(ImageInfo {
+                    format: ImageFormat::Jpeg,
+                    width_px,
+                    height_px,
+                });
+            }
+
+            pos += seg_len;
+        }
+    }
+
+    Err(ReviewError::Edit(
+        "unsupported or corrupt image format (supported: PNG, JPEG)".into(),
+    ))
+}
+
+/// Computes target `(cx_emu, cy_emu)` preserving image aspect ratio.
+pub fn compute_target_emu(
+    info: &ImageInfo,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+) -> (u64, u64) {
+    let aspect = info.width_px as f64 / info.height_px as f64;
+    match (width_cm, height_cm) {
+        (Some(w), Some(h)) => (
+            (w * EMU_PER_CM).round().max(1.0) as u64,
+            (h * EMU_PER_CM).round().max(1.0) as u64,
+        ),
+        (Some(w), None) => {
+            let cx = (w * EMU_PER_CM).round().max(1.0);
+            let cy = (cx / aspect).round().max(1.0);
+            (cx as u64, cy as u64)
+        }
+        (None, Some(h)) => {
+            let cy = (h * EMU_PER_CM).round().max(1.0);
+            let cx = (cy * aspect).round().max(1.0);
+            (cx as u64, cy as u64)
+        }
+        (None, None) => {
+            let mut cx = (info.width_px as f64 / DEFAULT_DPI) * EMU_PER_INCH;
+            let mut cy = (info.height_px as f64 / DEFAULT_DPI) * EMU_PER_INCH;
+            if cx > MAX_TEXTWIDTH_EMU as f64 {
+                let scale = MAX_TEXTWIDTH_EMU as f64 / cx;
+                cx = MAX_TEXTWIDTH_EMU as f64;
+                cy *= scale;
+            }
+            (cx.round().max(1.0) as u64, cy.round().max(1.0) as u64)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtentSpan {
+    pub span: ByteSpan,
+    pub tag_name: String,
+    pub cx: u64,
+    pub cy: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FigureEntry {
+    pub index: usize,
+    pub para_index: usize,
+    pub para_span: ByteSpan,
+    pub drawing_span: ByteSpan,
+    pub blip_rid: Option<String>,
+    pub media_target: Option<String>,
+    pub name: Option<String>,
+    pub descr: Option<String>,
+    pub cx_emu: Option<u64>,
+    pub cy_emu: Option<u64>,
+    #[serde(skip)]
+    pub extent_spans: Vec<ExtentSpan>,
+}
+
+/// Parses `word/_rels/document.xml.rels` into `rId -> normalized archive path`.
+pub fn parse_image_rels(rels_xml: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut reader = Reader::from_str(rels_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == b"Relationship" {
+                    let mut id = None;
+                    let mut target = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            b"Id" => id = Some(String::from_utf8_lossy(&attr.value).into_owned()),
+                            b"Target" => {
+                                target = Some(String::from_utf8_lossy(&attr.value).into_owned())
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let (Some(rid), Some(t)) = (id, target) {
+                        let norm = if let Some(stripped) = t.strip_prefix('/') {
+                            stripped.to_string()
+                        } else if t.starts_with("word/") {
+                            t
+                        } else {
+                            format!("word/{t}")
+                        };
+                        map.insert(rid, norm);
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    map
+}
+
+/// Lists all `<w:drawing>` figures in document order alongside their paragraph indices,
+/// `r:embed` relationship IDs, resolved media paths, and EMU dimensions.
+pub fn list_figures(
+    doc_xml: &str,
+    rels_xml: Option<&str>,
+) -> Result<Vec<FigureEntry>, ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let rels_map = rels_xml.map(parse_image_rels).unwrap_or_default();
+    let mut figures = Vec::new();
+
+    for (para_idx, para) in index.paragraphs.iter().enumerate() {
+        let p_xml = para.span.slice(doc_xml);
+        let mut reader = Reader::from_str(p_xml);
+        reader.config_mut().trim_text(false);
+
+        let mut drawing_depth = 0usize;
+        let mut drawing_start = 0usize;
+        let mut blip_rid: Option<String> = None;
+        let mut doc_pr_name: Option<String> = None;
+        let mut doc_pr_descr: Option<String> = None;
+        let mut primary_cx: Option<u64> = None;
+        let mut primary_cy: Option<u64> = None;
+        let mut extents: Vec<ExtentSpan> = Vec::new();
+
+        loop {
+            let ev_start = reader.buffer_position() as usize;
+            let ev = reader
+                .read_event()
+                .map_err(|e| ReviewError::Xml(e.to_string()))?;
+            let ev_end = reader.buffer_position() as usize;
+
+            match ev {
+                Event::Eof => break,
+                Event::Start(ref e) if e.name().as_ref() == b"w:drawing" => {
+                    if drawing_depth == 0 {
+                        drawing_start = ev_start;
+                        blip_rid = None;
+                        doc_pr_name = None;
+                        doc_pr_descr = None;
+                        primary_cx = None;
+                        primary_cy = None;
+                        extents.clear();
+                    }
+                    drawing_depth += 1;
+                }
+                Event::End(ref e) if e.name().as_ref() == b"w:drawing" && drawing_depth > 0 => {
+                    drawing_depth -= 1;
+                    if drawing_depth == 0 {
+                        let media_target = blip_rid.as_ref().and_then(|r| rels_map.get(r).cloned());
+                        figures.push(FigureEntry {
+                            index: figures.len(),
+                            para_index: para_idx,
+                            para_span: para.span,
+                            drawing_span: ByteSpan {
+                                start: para.span.start + drawing_start,
+                                end: para.span.start + ev_end,
+                            },
+                            blip_rid: blip_rid.take(),
+                            media_target,
+                            name: doc_pr_name.take(),
+                            descr: doc_pr_descr.take(),
+                            cx_emu: primary_cx.take(),
+                            cy_emu: primary_cy.take(),
+                            extent_spans: std::mem::take(&mut extents),
+                        });
+                    }
+                }
+                Event::Start(ref e) | Event::Empty(ref e) if drawing_depth > 0 => {
+                    let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let local = e.local_name();
+                    if local.as_ref() == b"blip" {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"r:embed" || attr.key.as_ref() == b"embed" {
+                                blip_rid = Some(String::from_utf8_lossy(&attr.value).into_owned());
+                            }
+                        }
+                    } else if local.as_ref() == b"docPr" && doc_pr_name.is_none() {
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                b"name" => {
+                                    doc_pr_name =
+                                        Some(String::from_utf8_lossy(&attr.value).into_owned());
+                                }
+                                b"descr" => {
+                                    doc_pr_descr =
+                                        Some(String::from_utf8_lossy(&attr.value).into_owned());
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if local.as_ref() == b"extent" || local.as_ref() == b"ext" {
+                        let mut cx = None;
+                        let mut cy = None;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                b"cx" => {
+                                    cx = String::from_utf8_lossy(&attr.value).parse::<u64>().ok();
+                                }
+                                b"cy" => {
+                                    cy = String::from_utf8_lossy(&attr.value).parse::<u64>().ok();
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let (Some(w), Some(h)) = (cx, cy) {
+                            if primary_cx.is_none() {
+                                primary_cx = Some(w);
+                                primary_cy = Some(h);
+                            }
+                            if matches!(qname.as_str(), "wp:extent" | "a:ext") {
+                                extents.push(ExtentSpan {
+                                    span: ByteSpan {
+                                        start: para.span.start + ev_start,
+                                        end: para.span.start + ev_end,
+                                    },
+                                    tag_name: qname,
+                                    cx: w,
+                                    cy: h,
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(figures)
+}
+
+/// Ensures `[Content_Types].xml` declares `<Default Extension="..." ContentType="..."/>`.
+pub fn ensure_image_content_type(
+    ct_xml: &str,
+    ext: &str,
+    content_type: &str,
+) -> Result<(String, bool), ReviewError> {
+    let mut reader = Reader::from_str(ct_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == b"Default" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"Extension" {
+                            let val = String::from_utf8_lossy(&attr.value);
+                            if val.eq_ignore_ascii_case(ext) {
+                                return Ok((ct_xml.to_string(), false));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+
+    let tag = format!(
+        r#"<Default Extension="{}" ContentType="{}"/>"#,
+        escape_xml_attr(ext),
+        escape_xml_attr(content_type)
+    );
+    let close_idx = ct_xml
+        .rfind("</Types>")
+        .ok_or_else(|| ReviewError::Xml("missing </Types> in [Content_Types].xml".into()))?;
+    let mut updated = String::with_capacity(ct_xml.len() + tag.len());
+    updated.push_str(&ct_xml[..close_idx]);
+    updated.push_str(&tag);
+    updated.push_str(&ct_xml[close_idx..]);
+    verify_well_formed_xml(&updated)?;
+    Ok((updated, true))
+}
+
+/// Allocates a new `rId` and appends an image relationship to `word/_rels/document.xml.rels`.
+pub fn append_image_relationship(
+    rels_xml: &str,
+    media_rel_target: &str,
+) -> Result<(String, String), ReviewError> {
+    let mut reader = Reader::from_str(rels_xml);
+    let mut max_id = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == b"Relationship" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"Id" {
+                            let val = String::from_utf8_lossy(&attr.value);
+                            if let Some(num) = val.strip_prefix("rId").and_then(|s| s.parse().ok())
+                            {
+                                max_id = max_id.max(num);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+
+    let rid = format!("rId{}", max_id + 1);
+    let rel_tag = format!(
+        r#"<Relationship Id="{}" Type="{IMAGE_REL_TYPE}" Target="{}"/>"#,
+        escape_xml_attr(&rid),
+        escape_xml_attr(media_rel_target)
+    );
+    let close_idx = rels_xml
+        .rfind("</Relationships>")
+        .ok_or_else(|| ReviewError::Xml("missing </Relationships>".into()))?;
+    let mut updated = String::with_capacity(rels_xml.len() + rel_tag.len());
+    updated.push_str(&rels_xml[..close_idx]);
+    updated.push_str(&rel_tag);
+    updated.push_str(&rels_xml[close_idx..]);
+    verify_well_formed_xml(&updated)?;
+    Ok((updated, rid))
+}
+
+/// Computes the next available `word/media/imageN.{ext}` path and relative `media/imageN.{ext}` target.
+pub fn next_media_paths(existing_entries: &[String], ext: &str) -> (String, String) {
+    let mut max_num = 0usize;
+    for name in existing_entries {
+        if let Some(rest) = name.strip_prefix("word/media/image") {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                max_num = max_num.max(n);
+            }
+        }
+    }
+    let next = max_num + 1;
+    (
+        format!("word/media/image{next}.{ext}"),
+        format!("media/image{next}.{ext}"),
+    )
+}
+
+/// Computes the next unused `<wp:docPr id="...">` integer inside `document.xml`.
+pub fn next_doc_pr_id(doc_xml: &str) -> u64 {
+    let mut reader = Reader::from_str(doc_xml);
+    let mut max_id = 0u64;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == b"docPr" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"id" {
+                            if let Ok(id) = String::from_utf8_lossy(&attr.value).parse::<u64>() {
+                                max_id = max_id.max(id);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    max_id + 1
+}
+
+/// Builds a self-contained `<w:drawing ...>` XML block with in-place namespace declarations
+/// (`xmlns:wp`, `xmlns:a`, `xmlns:pic`, `xmlns:r`) so `<w:document>` root is never polluted.
+pub fn build_inline_drawing_xml(
+    rid: &str,
+    cx_emu: u64,
+    cy_emu: u64,
+    doc_pr_id: u64,
+    name: &str,
+    descr: Option<&str>,
+) -> String {
+    let descr_attr = descr
+        .map(|d| format!(r#" descr="{}""#, escape_xml_attr(d)))
+        .unwrap_or_default();
+    let esc_name = escape_xml_attr(name);
+    let esc_rid = escape_xml_attr(rid);
+
+    format!(
+        r#"<w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx_emu}" cy="{cy_emu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{doc_pr_id}" name="{esc_name}"{descr_attr}/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="{esc_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{esc_rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx_emu}" cy="{cy_emu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#
+    )
+}
+
+/// Updates `<wp:extent>` and `<a:ext>` inside an existing figure span with new `(cx_emu, cy_emu)`.
+pub fn patch_drawing_dimensions(
+    doc_xml: &str,
+    figure: &FigureEntry,
+    cx_emu: u64,
+    cy_emu: u64,
+) -> Result<String, ReviewError> {
+    if figure.extent_spans.is_empty() {
+        return Ok(doc_xml.to_string());
+    }
+    let mut patches = PatchSet::new();
+    for ext in &figure.extent_spans {
+        let orig = ext.span.slice(doc_xml);
+        let self_closing = orig.trim_end().ends_with("/>");
+        let close = if self_closing { "/>" } else { ">" };
+        let replacement = format!(r#"<{} cx="{cx_emu}" cy="{cy_emu}"{close}"#, ext.tag_name);
+        patches.replace(ext.span, replacement);
+    }
+    Ok(patches.apply(doc_xml)?)
+}
+
+/// Inserts a new centered paragraph containing an inline `<w:drawing>` after `after_para_idx`
+/// (or appends at the end of `w:body` if `after_para_idx` is `None`).
+pub fn insert_figure_paragraph(
+    doc_xml: &str,
+    drawing_xml: &str,
+    caption: Option<&str>,
+    after_para_idx: Option<usize>,
+) -> Result<(String, usize), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let insert_offset = if let Some(idx) = after_para_idx {
+        let para = index
+            .paragraphs
+            .get(idx)
+            .ok_or_else(|| ReviewError::Edit(format!("paragraph index {idx} out of range")))?;
+        para.span.end
+    } else {
+        doc_xml
+            .rfind("<w:sectPr")
+            .or_else(|| doc_xml.rfind("</w:body>"))
+            .ok_or_else(|| ReviewError::Xml("missing <w:sectPr>/<w:body>".into()))?
+    };
+
+    let fig_para_xml =
+        format!(r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r>{drawing_xml}</w:r></w:p>"#);
+    let cap_para_xml = if let Some(cap) = caption.filter(|c| !c.trim().is_empty()) {
+        let run = RunBuilder::new(cap).build_xml();
+        format!(r#"<w:p><w:pPr><w:jc w:val="left"/></w:pPr>{run}</w:p>"#)
+    } else {
+        String::new()
+    };
+
+    let mut patches = PatchSet::new();
+    patches.insert_at(insert_offset, format!("{fig_para_xml}{cap_para_xml}"));
+    let updated = patches.apply(doc_xml)?;
+
+    let new_para_idx = match after_para_idx {
+        Some(idx) => idx + 1,
+        None => index.paragraphs.len(),
+    };
+    Ok((updated, new_para_idx))
+}
+
+/// Simultaneous, collision-free renumbering rule for `Figure N` / `Fig. N` references.
+#[derive(Debug, Clone)]
+pub enum RenumberRule {
+    Shift { from: usize, delta: isize },
+    Map(HashMap<usize, usize>),
+}
+
+impl RenumberRule {
+    pub fn apply_num(&self, n: usize) -> Option<usize> {
+        match self {
+            RenumberRule::Shift { from, delta } => {
+                if n < *from {
+                    return None;
+                }
+                let shifted = n as isize + *delta;
+                if shifted <= 0 || shifted as usize == n {
+                    None
+                } else {
+                    Some(shifted as usize)
+                }
+            }
+            RenumberRule::Map(m) => m.get(&n).copied().filter(|&new_n| new_n != n),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenumberChange {
+    pub para_index: usize,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenumberReport {
+    pub replacements: usize,
+    pub paragraphs_modified: usize,
+    pub changes: Vec<RenumberChange>,
+}
+
+/// Safely renumbers `Figure N` / `Fig. N` citations across editable prose & captions
+/// in a single simultaneous pass (preventing `3->4` colliding into `4->5`), skipping
+/// `Extended Data Fig.` and `Supplementary Fig.` unless specifically targeted, and
+/// supporting Track Changes (`--track`).
+pub fn renumber_figures(
+    doc_xml: &str,
+    rule: &RenumberRule,
+    opts: &EditOptions,
+) -> Result<(String, RenumberReport), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let mut tb = TrackChangeBuilder::new(
+        &opts.author,
+        opts.resolved_date(),
+        index.revision_stats.max_id,
+    );
+    let fig_re = Regex::new(r"\b(Figures?|Figs?\.?)(\s+)(\d+)([a-zA-Z]?)\b")
+        .map_err(|e| ReviewError::Edit(e.to_string()))?;
+
+    let mut patches = PatchSet::new();
+    let mut changes = Vec::new();
+    let mut modified_paras = std::collections::BTreeSet::new();
+
+    for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        let style = extract_para_style_template(para.span.slice(doc_xml));
+        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+
+        for cluster in clusters {
+            if cluster.runs.is_empty() {
+                continue;
+            }
+            let hay = &cluster.combined_text;
+            let mut local_edits: Vec<(usize, usize, String, String)> = Vec::new();
+            for caps in fig_re.captures_iter(hay) {
+                let full = caps.get(0).unwrap();
+                let before_ctx = &hay[..full.start()];
+                let lower_ctx = before_ctx.to_ascii_lowercase();
+                if lower_ctx.ends_with("extended data ")
+                    || lower_ctx.ends_with("supplementary ")
+                    || lower_ctx.ends_with("supp. ")
+                {
+                    continue;
+                }
+
+                let num_match = caps.get(3).unwrap();
+                let Ok(old_num) = num_match.as_str().parse::<usize>() else {
+                    continue;
+                };
+                let Some(new_num) = rule.apply_num(old_num) else {
+                    continue;
+                };
+
+                let prefix = caps.get(1).unwrap().as_str();
+                let space = caps.get(2).unwrap().as_str();
+                let panel = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let replacement = format!("{prefix}{space}{new_num}{panel}");
+
+                local_edits.push((
+                    full.start(),
+                    full.end(),
+                    full.as_str().to_string(),
+                    replacement,
+                ));
+            }
+
+            if local_edits.is_empty() {
+                continue;
+            }
+
+            for (_, _, before, after) in &local_edits {
+                changes.push(RenumberChange {
+                    para_index: p_idx,
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                modified_paras.insert(p_idx);
+            }
+
+            let cluster_span = ByteSpan {
+                start: cluster.runs.first().unwrap().run_span.start,
+                end: cluster.runs.last().unwrap().run_span.end,
+            };
+            let base_rpr = cluster
+                .runs
+                .first()
+                .and_then(|r| r.rpr_xml.clone())
+                .unwrap_or_else(|| RunBuilder::from_style("", &style.run_style).build_rpr_xml());
+
+            let replacement_xml = if opts.track_changes {
+                let mut xml = String::new();
+                let mut c = 0usize;
+                for (s, e, before, after) in &local_edits {
+                    if *s > c {
+                        let seg = &hay[c..*s];
+                        xml.push_str(&format!(
+                            "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
+                            space_preserve_attr(seg),
+                            escape_xml_text(seg)
+                        ));
+                    }
+                    if cluster.ins_wrapper.is_some() {
+                        xml.push_str("</w:ins>");
+                    }
+                    let del_run = format!(
+                        "<w:r>{base_rpr}<w:delText{}>{}</w:delText></w:r>",
+                        space_preserve_attr(before),
+                        escape_xml_text(before)
+                    );
+                    xml.push_str(&tb.wrap_deletion(&del_run)?);
+                    let ins_run = format!(
+                        "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
+                        space_preserve_attr(after),
+                        escape_xml_text(after)
+                    );
+                    xml.push_str(&tb.wrap_insertion(&ins_run)?);
+                    if let Some(ref ins) = cluster.ins_wrapper {
+                        xml.push_str(&ins.open_tag);
+                    }
+                    c = *e;
+                }
+                if c < hay.len() {
+                    let tail = &hay[c..];
+                    xml.push_str(&format!(
+                        "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
+                        space_preserve_attr(tail),
+                        escape_xml_text(tail)
+                    ));
+                }
+                xml
+            } else {
+                let mut new_text = String::with_capacity(hay.len());
+                let mut cursor = 0usize;
+                for (s, e, _, after) in &local_edits {
+                    new_text.push_str(&hay[cursor..*s]);
+                    new_text.push_str(after);
+                    cursor = *e;
+                }
+                new_text.push_str(&hay[cursor..]);
+                format!(
+                    "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
+                    space_preserve_attr(&new_text),
+                    escape_xml_text(&new_text)
+                )
+            };
+
+            patches.replace(cluster_span, replacement_xml);
+        }
+    }
+
+    let report = RenumberReport {
+        replacements: changes.len(),
+        paragraphs_modified: modified_paras.len(),
+        changes,
+    };
+
+    if report.replacements == 0 {
+        return Ok((doc_xml.to_string(), report));
+    }
+    Ok((patches.apply(doc_xml)?, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_png_and_jpeg_headers_and_aspect_ratio() {
+        // Minimal 1200x600 PNG header bytes
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1200u32.to_be_bytes());
+        png.extend_from_slice(&600u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let info = read_image_info(&png).unwrap();
+        assert_eq!(info.format, ImageFormat::Png);
+        assert_eq!(info.width_px, 1200);
+        assert_eq!(info.height_px, 600);
+
+        let (cx, cy) = compute_target_emu(&info, Some(10.0), None);
+        assert_eq!(cx, 3_600_000);
+        assert_eq!(cy, 1_800_000);
+
+        // Minimal JPEG SOI + SOF0 640x480
+        let jpg = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x01, 0xE0, 0x02, 0x80, 0x03, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        let jinfo = read_image_info(&jpg).unwrap();
+        assert_eq!(jinfo.format, ImageFormat::Jpeg);
+        assert_eq!(jinfo.width_px, 640);
+        assert_eq!(jinfo.height_px, 480);
+    }
+
+    #[test]
+    fn builds_four_piece_drawingml_preserving_root() {
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let (ct2, added) = ensure_image_content_type(ct, "png", "image/png").unwrap();
+        assert!(added);
+        assert!(ct2.contains(r#"Extension="png""#));
+
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId3" Type="t" Target="styles.xml"/></Relationships>"#;
+        let (rels2, rid) = append_image_relationship(rels, "media/image1.png").unwrap();
+        assert_eq!(rid, "rId4");
+        assert!(rels2.contains(r#"Target="media/image1.png""#));
+
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Intro.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let drawing = build_inline_drawing_xml(&rid, 3_600_000, 1_800_000, 1, "Fig1", Some("desc"));
+        let (doc2, p_idx) = insert_figure_paragraph(doc, &drawing, Some("Figure 1 | Test."), Some(0)).unwrap();
+        assert_eq!(p_idx, 1);
+        verify_well_formed_xml(&doc2).unwrap();
+
+        let figs = list_figures(&doc2, Some(&rels2)).unwrap();
+        assert_eq!(figs.len(), 1);
+        assert_eq!(figs[0].blip_rid.as_deref(), Some("rId4"));
+        assert_eq!(figs[0].media_target.as_deref(), Some("word/media/image1.png"));
+        assert_eq!(figs[0].cx_emu, Some(3_600_000));
+
+        let doc3 = patch_drawing_dimensions(&doc2, &figs[0], 5_000_000, 2_500_000).unwrap();
+        let figs2 = list_figures(&doc3, Some(&rels2)).unwrap();
+        assert_eq!(figs2[0].cx_emu, Some(5_000_000));
+        assert_eq!(figs2[0].cy_emu, Some(2_500_000));
+    }
+
+    #[test]
+    fn renumbers_figures_without_collision_and_skips_extended_data() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>As shown in Fig. 3 and Figure 4a, plus Extended Data Fig. 3.</w:t></w:r></w:p></w:body></w:document>"#;
+        let opts = EditOptions {
+            track_changes: false,
+            author: "Tester".into(),
+            date_iso: None,
+            mode: crate::RichMode::Markup,
+            allow_citation_delete: false,
+        };
+        let rule = RenumberRule::Shift { from: 3, delta: 1 };
+        let (out, rep) = renumber_figures(doc, &rule, &opts).unwrap();
+        assert_eq!(rep.replacements, 2);
+        assert!(out.contains("Fig. 4 and Figure 5a, plus Extended Data Fig. 3."));
+
+        let mut swap = HashMap::new();
+        swap.insert(4, 5);
+        swap.insert(5, 4);
+        let (swapped, srep) =
+            renumber_figures(&out, &RenumberRule::Map(swap), &opts).unwrap();
+        assert_eq!(srep.replacements, 2);
+        assert!(swapped.contains("Fig. 5 and Figure 4a"));
+    }
+}

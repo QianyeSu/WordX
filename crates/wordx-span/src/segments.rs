@@ -1,0 +1,352 @@
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+use crate::{ByteSpan, SpanError};
+
+/// Metadata about an enclosing `<w:ins ...>...</w:ins>` wrapper around editable runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsWrapperInfo {
+    pub ins_span: ByteSpan,
+    pub open_tag: String,
+}
+
+/// A single normal text `<w:r>` run eligible for surgical text replacement.
+#[derive(Debug, Clone)]
+pub struct EditableRun {
+    pub run_span: ByteSpan,
+    pub text: String,
+    pub rpr_xml: Option<String>,
+    pub ins_wrapper: Option<InsWrapperInfo>,
+}
+
+/// Contiguous editable runs sharing the same revision context, never crossing
+/// protected barriers (Zotero/EndNote fields, `<m:oMath>`, `<w:del>`, figures, tabs).
+#[derive(Debug, Clone)]
+pub struct EditableCluster {
+    pub runs: Vec<EditableRun>,
+    pub combined_text: String,
+    pub ins_wrapper: Option<InsWrapperInfo>,
+}
+
+/// Extracts contiguous editable run clusters inside `para_span` with absolute
+/// byte offsets into `doc_xml`.
+pub fn extract_editable_clusters(
+    doc_xml: &str,
+    para_span: ByteSpan,
+) -> Result<Vec<EditableCluster>, SpanError> {
+    if para_span.end > doc_xml.len() || para_span.start > para_span.end {
+        return Err(SpanError::InvalidSpan {
+            start: para_span.start,
+            end: para_span.end,
+            len: doc_xml.len(),
+        });
+    }
+
+    let base = para_span.start;
+    let para_xml = para_span.slice(doc_xml);
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut clusters: Vec<EditableCluster> = Vec::new();
+    let mut cur_runs: Vec<EditableRun> = Vec::new();
+    let mut cur_ins: Option<(usize, String, Vec<usize>)> = None; // (abs_start, open_tag, cluster_indices)
+
+    let mut p_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut sdt_depth = 0usize;
+    let mut fld_simple_depth = 0usize;
+    let mut drawing_depth = 0usize;
+    let mut complex_field_depth = 0usize;
+    let mut ppr_depth = 0usize;
+
+    struct ActiveRun {
+        abs_start: usize,
+        rpr_start: Option<usize>,
+        rpr_xml: Option<String>,
+        text: String,
+        has_wt: bool,
+        wt_count: usize,
+        has_barrier: bool,
+        fld_begin: bool,
+        fld_end: bool,
+    }
+    let mut active_run: Option<ActiveRun> = None;
+    let mut in_wt = false;
+
+    let flush_cluster = |clusters: &mut Vec<EditableCluster>,
+                         cur_runs: &mut Vec<EditableRun>,
+                         cur_ins: &mut Option<(usize, String, Vec<usize>)>| {
+        if cur_runs.is_empty() {
+            return;
+        }
+        let combined_text: String = cur_runs.iter().map(|r| r.text.as_str()).collect();
+        let wrapper = cur_ins.as_ref().map(|(s, tag, _)| InsWrapperInfo {
+            ins_span: ByteSpan { start: *s, end: *s },
+            open_tag: tag.clone(),
+        });
+        let idx = clusters.len();
+        clusters.push(EditableCluster {
+            runs: std::mem::take(cur_runs),
+            combined_text,
+            ins_wrapper: wrapper,
+        });
+        if let Some((_, _, indices)) = cur_ins.as_mut() {
+            indices.push(idx);
+        }
+    };
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: base + ev_start,
+            detail: e.to_string(),
+        })?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                match qn.as_ref() {
+                    b"w:p" => {
+                        p_depth += 1;
+                    }
+                    b"w:pPr" if p_depth == 1 => {
+                        ppr_depth += 1;
+                    }
+                    b"w:del" if p_depth == 1 && ppr_depth == 0 => {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        del_depth += 1;
+                    }
+                    b"m:oMath" | b"m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        math_depth += 1;
+                    }
+                    b"w:sdt" if p_depth == 1 && ppr_depth == 0 => {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        sdt_depth += 1;
+                    }
+                    b"w:fldSimple" if p_depth == 1 && ppr_depth == 0 => {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        fld_simple_depth += 1;
+                    }
+                    b"w:drawing" if p_depth == 1 && ppr_depth == 0 => {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        drawing_depth += 1;
+                    }
+                    b"w:ins"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && del_depth == 0
+                            && math_depth == 0
+                            && sdt_depth == 0
+                            && fld_simple_depth == 0
+                            && drawing_depth == 0
+                            && complex_field_depth == 0 =>
+                    {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        cur_ins = Some((
+                            base + ev_start,
+                            para_xml[ev_start..ev_end].to_string(),
+                            Vec::new(),
+                        ));
+                    }
+                    b"w:r"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && del_depth == 0
+                            && math_depth == 0
+                            && sdt_depth == 0
+                            && fld_simple_depth == 0
+                            && drawing_depth == 0 =>
+                    {
+                        active_run = Some(ActiveRun {
+                            abs_start: base + ev_start,
+                            rpr_start: None,
+                            rpr_xml: None,
+                            text: String::new(),
+                            has_wt: false,
+                            wt_count: 0,
+                            has_barrier: false,
+                            fld_begin: false,
+                            fld_end: false,
+                        });
+                    }
+                    b"w:rPr" => {
+                        if let Some(r) = active_run.as_mut() {
+                            r.rpr_start = Some(ev_start);
+                        }
+                    }
+                    b"w:t" => {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_wt = true;
+                            r.wt_count += 1;
+                            in_wt = true;
+                        }
+                    }
+                    b"w:fldChar" => {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == b"w:fldCharType" {
+                                    match a.value.as_ref() {
+                                        b"begin" => r.fld_begin = true,
+                                        b"end" => r.fld_end = true,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b"w:instrText" | b"w:tab" | b"w:br" | b"w:cr" | b"w:commentReference"
+                    | b"w:footnoteReference" | b"w:endnoteReference" => {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                if p_depth == 1 && ppr_depth == 0 {
+                    match qn.as_ref() {
+                        b"w:rPr" => {
+                            if let Some(r) = active_run.as_mut() {
+                                r.rpr_xml = Some(para_xml[ev_start..ev_end].to_string());
+                            }
+                        }
+                        b"w:t" => {
+                            if let Some(r) = active_run.as_mut() {
+                                r.has_wt = true;
+                                r.wt_count += 1;
+                            }
+                        }
+                        b"w:fldChar" => {
+                            if let Some(r) = active_run.as_mut() {
+                                r.has_barrier = true;
+                                for a in e.attributes().flatten() {
+                                    if a.key.as_ref() == b"w:fldCharType" {
+                                        match a.value.as_ref() {
+                                            b"begin" => r.fld_begin = true,
+                                            b"end" => r.fld_end = true,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        b"w:tab" | b"w:br" | b"w:cr" | b"w:commentReference"
+                        | b"w:footnoteReference" | b"w:endnoteReference" => {
+                            if let Some(r) = active_run.as_mut() {
+                                r.has_barrier = true;
+                            } else {
+                                flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                            }
+                        }
+                        b"w:fldSimple" | b"w:drawing" | b"w:del" | b"m:oMath" => {
+                            flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::Text(ref e) if in_wt => {
+                if let Some(r) = active_run.as_mut() {
+                    if let Ok(t) = e.unescape() {
+                        r.text.push_str(&t);
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                match qn.as_ref() {
+                    b"w:p" => {
+                        if p_depth == 1 {
+                            flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        }
+                        p_depth = p_depth.saturating_sub(1);
+                    }
+                    b"w:pPr" if p_depth == 1 => {
+                        ppr_depth = ppr_depth.saturating_sub(1);
+                    }
+                    b"w:del" if p_depth == 1 && ppr_depth == 0 => {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
+                    b"m:oMath" | b"m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
+                        math_depth = math_depth.saturating_sub(1);
+                    }
+                    b"w:sdt" if p_depth == 1 && ppr_depth == 0 => {
+                        sdt_depth = sdt_depth.saturating_sub(1);
+                    }
+                    b"w:fldSimple" if p_depth == 1 && ppr_depth == 0 => {
+                        fld_simple_depth = fld_simple_depth.saturating_sub(1);
+                    }
+                    b"w:drawing" if p_depth == 1 && ppr_depth == 0 => {
+                        drawing_depth = drawing_depth.saturating_sub(1);
+                    }
+                    b"w:t" => in_wt = false,
+                    b"w:rPr" => {
+                        if let Some(r) = active_run.as_mut() {
+                            if let Some(rs) = r.rpr_start.take() {
+                                r.rpr_xml = Some(para_xml[rs..ev_end].to_string());
+                            }
+                        }
+                    }
+                    b"w:r" => {
+                        if let Some(r) = active_run.take() {
+                            if r.fld_begin {
+                                flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                                complex_field_depth += 1;
+                            } else if r.fld_end {
+                                flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                                complex_field_depth = complex_field_depth.saturating_sub(1);
+                            } else if complex_field_depth == 0
+                                && !r.has_barrier
+                                && r.has_wt
+                                && r.wt_count == 1
+                            {
+                                cur_runs.push(EditableRun {
+                                    run_span: ByteSpan {
+                                        start: r.abs_start,
+                                        end: base + ev_end,
+                                    },
+                                    text: r.text,
+                                    rpr_xml: r.rpr_xml,
+                                    ins_wrapper: None,
+                                });
+                            } else {
+                                flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                            }
+                        }
+                    }
+                    b"w:ins" if p_depth == 1 && ppr_depth == 0 && del_depth == 0 => {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        if let Some((abs_start, open_tag, indices)) = cur_ins.take() {
+                            let full_ins = ByteSpan {
+                                start: abs_start,
+                                end: base + ev_end,
+                            };
+                            for idx in indices {
+                                let info = InsWrapperInfo {
+                                    ins_span: full_ins,
+                                    open_tag: open_tag.clone(),
+                                };
+                                for run in &mut clusters[idx].runs {
+                                    run.ins_wrapper = Some(info.clone());
+                                }
+                                clusters[idx].ins_wrapper = Some(info);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+    Ok(clusters)
+}

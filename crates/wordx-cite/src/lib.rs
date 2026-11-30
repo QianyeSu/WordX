@@ -1,0 +1,121 @@
+pub mod backend;
+pub mod bib_file;
+pub mod custom_props;
+pub mod detect;
+pub mod unlink;
+pub mod validate;
+pub mod zotero_db;
+
+use thiserror::Error;
+
+pub use backend::{
+    BibEntry, CitationBackend, CitationInsertMode, EndnoteTempBuilder, ZoteroLiveBuilder,
+    ZoteroPlaceholderBackend, generate_citation_id,
+};
+pub use bib_file::{BibFileBackend, parse_bibtex, parse_ris};
+pub use custom_props::{
+    chunk_zotero_pref, default_zotero_pref_xml, ensure_custom_props_in_content_types,
+    ensure_custom_props_in_root_rels, ensure_zotero_prefs,
+};
+pub use detect::{
+    CitationKind, DetectedCitation, classify_instr, detect_citations, extract_zotero_metadata,
+};
+pub use unlink::{UnlinkReport, UnlinkScope, unlink_citations};
+pub use validate::{CitationErrorItem, CitationValidationReport, validate_citations};
+pub use zotero_db::{
+    ZoteroDbDiscovery, ZoteroDbInfo, ZoteroSqliteBackend, discover_zotero_db,
+    discover_zotero_db_with_roots, open_zotero_readonly, parse_profiles_ini,
+    parse_zotero_data_dir_from_prefs, resolve_db_candidate,
+};
+
+#[derive(Debug, Error)]
+pub enum CiteError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("span patch error: {0}")]
+    Span(#[from] wordx_span::SpanError),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("bibliography parse error: {0}")]
+    BibParse(String),
+    #[error("Zotero database not found (searched: {0})")]
+    ZoteroDbNotFound(String),
+    #[error("Zotero item key not found: {0}")]
+    ItemKeyNotFound(String),
+    #[error("unbalanced Word field at index {0}")]
+    UnbalancedField(usize),
+    #[error("cannot build citation field with zero entries")]
+    EmptyEntries,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wordx_span::DocumentIndex;
+
+    fn wrap_body(body: &str) -> String {
+        format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{body}</w:document>"#
+        )
+    }
+
+    #[test]
+    fn validates_good_zotero_live_builder_and_catches_corrupted_escape() {
+        let entry = BibEntry {
+            key: "ABCD1234".to_string(),
+            uri: "http://zotero.org/users/12345678/items/ABCD1234".to_string(),
+            title: "Test paper".to_string(),
+            first_author: "Frierson".to_string(),
+            year: "2013".to_string(),
+            csl_json: json!({"id": 109, "type": "article-journal", "title": "Test paper"}),
+        };
+
+        let field_xml = ZoteroLiveBuilder::build_field_xml("vFAQagDP", &[entry], "1", true).unwrap();
+        let doc = wrap_body(&format!("<w:body><w:p>{field_xml}</w:p></w:body>"));
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let rep = validate_citations(&doc, &idx);
+        assert!(rep.is_ok());
+        assert_eq!(rep.zotero_items, 1);
+
+        // Corrupt \\super into \super (invalid JSON escape)
+        let corrupted = doc.replace(r"\\super", r"\super");
+        let idx_bad = DocumentIndex::parse(&corrupted).unwrap();
+        let rep_bad = validate_citations(&corrupted, &idx_bad);
+        assert!(!rep_bad.is_ok());
+        assert_eq!(rep_bad.errors.len(), 1);
+    }
+
+    #[test]
+    fn unlinks_zotero_and_endnote_preserving_display_runs() {
+        let entry = BibEntry {
+            key: "ABCD1234".to_string(),
+            uri: "http://zotero.org/users/12345678/items/ABCD1234".to_string(),
+            title: "Test".to_string(),
+            first_author: "Frierson".to_string(),
+            year: "2013".to_string(),
+            csl_json: json!({"id": 109, "type": "article-journal"}),
+        };
+        let z_xml = ZoteroLiveBuilder::build_field_xml("cid1", &[entry], "1", true).unwrap();
+        let en_xml = concat!(
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Smith&lt;/Author&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>(Smith, 2020)</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#
+        );
+        let doc = wrap_body(&format!(
+            "<w:body><w:p><w:r><w:t>Text</w:t></w:r>{z_xml}<w:r><w:t xml:space=\"preserve\"> and </w:t></w:r>{en_xml}<w:r><w:t>.</w:t></w:r></w:p></w:body>"
+        ));
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        assert_eq!(validate_citations(&doc, &idx).endnote_cites, 1);
+
+        let (unlinked, rep) = unlink_citations(&doc, &idx, UnlinkScope::All).unwrap();
+        assert_eq!(rep.fields_unlinked, 2);
+        let idx2 = DocumentIndex::parse(&unlinked).unwrap();
+        assert_eq!(idx2.fields.len(), 0);
+        assert_eq!(idx2.paragraphs[0].plain_text, "Text1 and (Smith, 2020).");
+    }
+}

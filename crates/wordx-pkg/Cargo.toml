@@ -1,0 +1,11 @@
+[package]
+name = "wordx-pkg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "ZIP raw-copy OOXML container, single rolling session backup, and atomic writer for wordx"
+
+[dependencies]
+thiserror.workspace = true
+zip.workspace = true

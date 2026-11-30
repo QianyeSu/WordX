@@ -1,0 +1,1704 @@
+use std::collections::BTreeMap;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
+use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr};
+
+use crate::edit::{ParaSelector, resolve_paragraph};
+use crate::ReviewError;
+
+/// Parses a font size in points (`12`, `10.5`, `12pt`) or standard Chinese
+/// typographic names (`初号`..`小六`) into Word half-points (`sz` = `pt * 2`).
+pub fn parse_font_size_pt(raw: &str) -> Result<f32, ReviewError> {
+    let s = raw.trim();
+    match s {
+        "初号" => return Ok(42.0),
+        "小初" => return Ok(36.0),
+        "一号" => return Ok(26.0),
+        "小一" => return Ok(24.0),
+        "二号" => return Ok(22.0),
+        "小二" => return Ok(18.0),
+        "三号" => return Ok(16.0),
+        "小三" => return Ok(15.0),
+        "四号" => return Ok(14.0),
+        "小四" => return Ok(12.0),
+        "五号" => return Ok(10.5),
+        "小五" => return Ok(9.0),
+        "六号" => return Ok(7.5),
+        "小六" => return Ok(6.5),
+        _ => {}
+    }
+    let num_str = s
+        .strip_suffix("pt")
+        .or_else(|| s.strip_suffix("PT"))
+        .unwrap_or(s)
+        .trim();
+    let pt = num_str
+        .parse::<f32>()
+        .map_err(|_| ReviewError::Edit(format!("invalid font size '{raw}'")))?;
+    if pt <= 0.0 || pt > 1638.0 {
+        return Err(ReviewError::Edit(format!(
+            "font size '{raw}' out of range (0..1638 pt)"
+        )));
+    }
+    Ok(pt)
+}
+
+pub fn pt_to_half_pt(pt: f32) -> u16 {
+    (pt * 2.0).round().max(1.0) as u16
+}
+
+/// Parses a length (`0.6in`, `2.54cm`, `25.4mm`, `12pt`, `864twips`, `0`) into twips (1/20 pt).
+pub fn parse_length_twips(raw: &str) -> Result<u32, ReviewError> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "0" {
+        return Ok(0);
+    }
+    if let Some(v) = s.strip_suffix("twips") {
+        return v
+            .trim()
+            .parse::<f32>()
+            .map(|n| n.round().max(0.0) as u32)
+            .map_err(|_| ReviewError::Edit(format!("invalid twips length '{raw}'")));
+    }
+    if let Some(v) = s.strip_suffix("in") {
+        return v
+            .trim()
+            .parse::<f32>()
+            .map(|n| (n * 1440.0).round().max(0.0) as u32)
+            .map_err(|_| ReviewError::Edit(format!("invalid inch length '{raw}'")));
+    }
+    if let Some(v) = s.strip_suffix("cm") {
+        return v
+            .trim()
+            .parse::<f32>()
+            .map(|n| (n * 566.9291).round().max(0.0) as u32)
+            .map_err(|_| ReviewError::Edit(format!("invalid cm length '{raw}'")));
+    }
+    if let Some(v) = s.strip_suffix("mm") {
+        return v
+            .trim()
+            .parse::<f32>()
+            .map(|n| (n * 56.6929).round().max(0.0) as u32)
+            .map_err(|_| ReviewError::Edit(format!("invalid mm length '{raw}'")));
+    }
+    if let Some(v) = s.strip_suffix("pt") {
+        return v
+            .trim()
+            .parse::<f32>()
+            .map(|n| (n * 20.0).round().max(0.0) as u32)
+            .map_err(|_| ReviewError::Edit(format!("invalid pt length '{raw}'")));
+    }
+    Err(ReviewError::Edit(format!(
+        "invalid length '{raw}': expected suffix in, cm, mm, pt, or twips"
+    )))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndentSpec {
+    Twips(u32),
+    Chars(f32),
+}
+
+impl IndentSpec {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        let s = raw.trim().to_ascii_lowercase();
+        if let Some(v) = s.strip_suffix("ch") {
+            let ch = v
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| ReviewError::Edit(format!("invalid character indent '{raw}'")))?;
+            if ch < 0.0 {
+                return Err(ReviewError::Edit(format!(
+                    "indent '{raw}' cannot be negative"
+                )));
+            }
+            return Ok(Self::Chars(ch));
+        }
+        Ok(Self::Twips(parse_length_twips(raw)?))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineSpacingSpec {
+    Multiple(f32),
+    ExactPt(f32),
+    AtLeastPt(f32),
+}
+
+impl LineSpacingSpec {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        let s = raw.trim().to_ascii_lowercase();
+        if let Some(v) = s.strip_prefix(">=") {
+            let pt_str = v.trim().strip_suffix("pt").unwrap_or(v.trim()).trim();
+            let pt = pt_str
+                .parse::<f32>()
+                .map_err(|_| ReviewError::Edit(format!("invalid at-least line spacing '{raw}'")))?;
+            return Ok(Self::AtLeastPt(pt));
+        }
+        if let Some(v) = s.strip_suffix("pt") {
+            let pt = v
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| ReviewError::Edit(format!("invalid exact line spacing '{raw}'")))?;
+            return Ok(Self::ExactPt(pt));
+        }
+        let mult = s
+            .parse::<f32>()
+            .map_err(|_| ReviewError::Edit(format!("invalid line spacing '{raw}'")))?;
+        if mult <= 0.0 {
+            return Err(ReviewError::Edit(format!(
+                "line spacing multiplier '{raw}' must be positive"
+            )));
+        }
+        Ok(Self::Multiple(mult))
+    }
+
+    fn to_w_attrs(self) -> (u32, &'static str) {
+        match self {
+            Self::Multiple(m) => ((m * 240.0).round().max(1.0) as u32, "auto"),
+            Self::ExactPt(pt) => ((pt * 20.0).round().max(1.0) as u32, "exact"),
+            Self::AtLeastPt(pt) => ((pt * 20.0).round().max(1.0) as u32, "atLeast"),
+        }
+    }
+}
+
+pub fn normalize_color(raw: &str) -> Result<String, ReviewError> {
+    let s = raw.trim();
+    match s.to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto".to_string()),
+        "black" => Ok("000000".to_string()),
+        "white" => Ok("FFFFFF".to_string()),
+        "red" => Ok("FF0000".to_string()),
+        "blue" => Ok("0000FF".to_string()),
+        "green" => Ok("008000".to_string()),
+        "gray" | "grey" => Ok("808080".to_string()),
+        other => {
+            let hex = other.strip_prefix('#').unwrap_or(other);
+            if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                Ok(hex.to_ascii_uppercase())
+            } else {
+                Err(ReviewError::Edit(format!(
+                    "invalid color '{raw}': expected auto, named color, or 6-digit hex"
+                )))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignKind {
+    Left,
+    Center,
+    Right,
+    Both,
+}
+
+impl AlignKind {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "start" => Ok(Self::Left),
+            "center" => Ok(Self::Center),
+            "right" | "end" => Ok(Self::Right),
+            "justify" | "both" => Ok(Self::Both),
+            _ => Err(ReviewError::Edit(format!(
+                "invalid alignment '{raw}': expected left|center|right|justify"
+            ))),
+        }
+    }
+
+    fn as_w_val(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+            Self::Both => "both",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaperKind {
+    A4,
+    Letter,
+}
+
+impl PaperKind {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "a4" => Ok(Self::A4),
+            "letter" => Ok(Self::Letter),
+            _ => Err(ReviewError::Edit(format!(
+                "invalid paper '{raw}': expected a4|letter"
+            ))),
+        }
+    }
+
+    fn dimensions_twips(self) -> (u32, u32) {
+        match self {
+            Self::A4 => (11906, 16838),
+            Self::Letter => (12240, 15840),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrientationKind {
+    Portrait,
+    Landscape,
+}
+
+impl OrientationKind {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "portrait" => Ok(Self::Portrait),
+            "landscape" => Ok(Self::Landscape),
+            _ => Err(ReviewError::Edit(format!(
+                "invalid orientation '{raw}': expected portrait|landscape"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineNumberMode {
+    Continuous,
+    Page,
+    Section,
+    None,
+}
+
+impl LineNumberMode {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "continuous" => Ok(Self::Continuous),
+            "page" => Ok(Self::Page),
+            "section" => Ok(Self::Section),
+            "none" | "off" => Ok(Self::None),
+            _ => Err(ReviewError::Edit(format!(
+                "invalid line-numbers '{raw}': expected continuous|page|section|none"
+            ))),
+        }
+    }
+}
+
+/// Target paragraph selection scope for formatting operations.
+#[derive(Debug, Clone)]
+pub enum ParaScope {
+    All { include_tables: bool },
+    Range(usize, usize),
+    Single(ParaSelector),
+    Style(String),
+}
+
+pub fn resolve_scope(index: &DocumentIndex, scope: &ParaScope) -> Result<Vec<usize>, ReviewError> {
+    match scope {
+        ParaScope::All { include_tables } => Ok(index
+            .paragraphs
+            .iter()
+            .filter(|p| *include_tables || !p.in_table)
+            .map(|p| p.index)
+            .collect()),
+        ParaScope::Range(start, end_excl) => {
+            let s = (*start).min(index.paragraphs.len());
+            let e = (*end_excl).min(index.paragraphs.len());
+            Ok((s..e).collect())
+        }
+        ParaScope::Single(sel) => Ok(vec![resolve_paragraph(index, sel)?.index]),
+        ParaScope::Style(st) => {
+            let ids: Vec<usize> = index
+                .paragraphs
+                .iter()
+                .filter(|p| p.style.as_deref() == Some(st.as_str()))
+                .map(|p| p.index)
+                .collect();
+            if ids.is_empty() {
+                return Err(ReviewError::Edit(format!(
+                    "no paragraphs matched style '{st}'"
+                )));
+            }
+            Ok(ids)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TextFormatSpec {
+    pub font: Option<String>,
+    pub east_asia: Option<String>,
+    pub size_pt: Option<f32>,
+    pub color: Option<String>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<Option<String>>,
+    pub highlight: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParaFormatSpec {
+    pub align: Option<AlignKind>,
+    pub line_spacing: Option<LineSpacingSpec>,
+    pub space_before_pt: Option<f32>,
+    pub space_after_pt: Option<f32>,
+    pub first_line: Option<IndentSpec>,
+    pub hanging: Option<IndentSpec>,
+    pub left_indent: Option<IndentSpec>,
+    pub right_indent: Option<IndentSpec>,
+    pub set_style: Option<String>,
+    pub keep_next: Option<bool>,
+    pub keep_lines: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PageLayoutSpec {
+    pub paper: Option<PaperKind>,
+    pub orientation: Option<OrientationKind>,
+    pub margin_top: Option<u32>,
+    pub margin_bottom: Option<u32>,
+    pub margin_left: Option<u32>,
+    pub margin_right: Option<u32>,
+    pub line_numbers: Option<LineNumberMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FormatPreset {
+    NatureManuscript,
+    NatureCoverLetter,
+    CnThesis,
+}
+
+impl FormatPreset {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "nature-manuscript" => Ok(Self::NatureManuscript),
+            "nature-cover-letter" => Ok(Self::NatureCoverLetter),
+            "cn-thesis" => Ok(Self::CnThesis),
+            _ => Err(ReviewError::Edit(format!(
+                "unknown format preset '{raw}': expected nature-manuscript|nature-cover-letter|cn-thesis"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageLayoutSummary {
+    pub width_twips: Option<u32>,
+    pub height_twips: Option<u32>,
+    pub orientation: String,
+    pub margin_top_twips: Option<u32>,
+    pub margin_bottom_twips: Option<u32>,
+    pub margin_left_twips: Option<u32>,
+    pub margin_right_twips: Option<u32>,
+    pub line_numbers: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParaFormatSummary {
+    pub index: usize,
+    pub style: Option<String>,
+    pub align: Option<String>,
+    pub line: Option<String>,
+    pub line_rule: Option<String>,
+    pub first_line: Option<String>,
+    pub fonts: Vec<String>,
+    pub sizes_pt: Vec<f32>,
+    pub colors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormatInspectReport {
+    pub page_layout: Option<PageLayoutSummary>,
+    pub font_counts: BTreeMap<String, usize>,
+    pub size_pt_counts: BTreeMap<String, usize>,
+    pub color_counts: BTreeMap<String, usize>,
+    pub paragraphs: Vec<ParaFormatSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FormatReport {
+    pub action: String,
+    pub items_updated: usize,
+}
+
+#[derive(Debug, Clone)]
+struct XmlChildElem {
+    name: String,
+    attrs: Vec<(String, String)>,
+    raw_xml: String,
+}
+
+fn parse_direct_children(container_xml: &str, outer_tag: &str) -> Result<Vec<XmlChildElem>, ReviewError> {
+    let mut reader = Reader::from_str(container_xml);
+    reader.config_mut().trim_text(false);
+    let mut children = Vec::new();
+    let mut depth = 0usize;
+    let mut cur_start = 0usize;
+    let mut cur_name = String::new();
+    let mut cur_attrs = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if depth == 0 && qn == outer_tag {
+                    depth = 1;
+                    continue;
+                }
+                if depth == 1 {
+                    cur_start = ev_start;
+                    cur_name = qn;
+                    cur_attrs = e
+                        .attributes()
+                        .flatten()
+                        .map(|a| {
+                            (
+                                String::from_utf8_lossy(a.key.as_ref()).into_owned(),
+                                String::from_utf8_lossy(&a.value).into_owned(),
+                            )
+                        })
+                        .collect();
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 1 {
+                    let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let attrs = e
+                        .attributes()
+                        .flatten()
+                        .map(|a| {
+                            (
+                                String::from_utf8_lossy(a.key.as_ref()).into_owned(),
+                                String::from_utf8_lossy(&a.value).into_owned(),
+                            )
+                        })
+                        .collect();
+                    children.push(XmlChildElem {
+                        name: qn,
+                        attrs,
+                        raw_xml: container_xml[ev_start..ev_end].to_string(),
+                    });
+                }
+            }
+            Event::End(_) => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 1 {
+                        children.push(XmlChildElem {
+                            name: std::mem::take(&mut cur_name),
+                            attrs: std::mem::take(&mut cur_attrs),
+                            raw_xml: container_xml[cur_start..ev_end].to_string(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(children)
+}
+
+fn upsert_attr(attrs: &mut Vec<(String, String)>, key: &str, val: &str) {
+    if let Some((_, existing)) = attrs.iter_mut().find(|(k, _)| k == key) {
+        *existing = val.to_string();
+    } else {
+        attrs.push((key.to_string(), val.to_string()));
+    }
+}
+
+fn render_empty_tag(name: &str, attrs: &[(String, String)]) -> String {
+    let mut s = format!("<{name}");
+    for (k, v) in attrs {
+        s.push(' ');
+        s.push_str(k);
+        s.push_str(r#"=""#);
+        s.push_str(&escape_xml_attr(v));
+        s.push('"');
+    }
+    s.push_str("/>");
+    s
+}
+
+fn rpr_rank(name: &str) -> u8 {
+    match name {
+        "w:rStyle" => 1,
+        "w:rFonts" => 2,
+        "w:b" => 3,
+        "w:bCs" => 4,
+        "w:i" => 5,
+        "w:iCs" => 6,
+        "w:caps" => 7,
+        "w:smallCaps" => 8,
+        "w:strike" => 9,
+        "w:dstrike" => 10,
+        "w:color" => 14,
+        "w:spacing" => 15,
+        "w:w" => 16,
+        "w:kern" => 17,
+        "w:position" => 18,
+        "w:sz" => 19,
+        "w:szCs" => 20,
+        "w:highlight" => 21,
+        "w:u" => 22,
+        "w:vertAlign" => 30,
+        "w:lang" => 40,
+        _ => 50,
+    }
+}
+
+fn upsert_rpr_child(children: &mut Vec<XmlChildElem>, name: &str, attrs: Vec<(String, String)>) {
+    let raw_xml = render_empty_tag(name, &attrs);
+    if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
+        existing.attrs = attrs;
+        existing.raw_xml = raw_xml;
+    } else {
+        let rank = rpr_rank(name);
+        let pos = children
+            .iter()
+            .position(|c| rpr_rank(&c.name) > rank)
+            .unwrap_or(children.len());
+        children.insert(
+            pos,
+            XmlChildElem {
+                name: name.to_string(),
+                attrs,
+                raw_xml,
+            },
+        );
+    }
+}
+
+fn ppr_rank(name: &str) -> u8 {
+    match name {
+        "w:pStyle" => 1,
+        "w:keepNext" => 2,
+        "w:keepLines" => 3,
+        "w:pageBreakBefore" => 4,
+        "w:numPr" => 9,
+        "w:pBdr" => 11,
+        "w:shd" => 12,
+        "w:tabs" => 13,
+        "w:autoSpaceDE" => 18,
+        "w:autoSpaceDN" => 19,
+        "w:adjustRightInd" => 22,
+        "w:snapToGrid" => 23,
+        "w:spacing" => 24,
+        "w:ind" => 25,
+        "w:contextualSpacing" => 26,
+        "w:jc" => 28,
+        "w:textDirection" => 29,
+        "w:textAlignment" => 30,
+        "w:outlineLvl" => 32,
+        "w:rPr" => 40,
+        "w:sectPr" => 45,
+        _ => 35,
+    }
+}
+
+fn upsert_ppr_child(children: &mut Vec<XmlChildElem>, name: &str, attrs: Vec<(String, String)>) {
+    let raw_xml = render_empty_tag(name, &attrs);
+    if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
+        existing.attrs = attrs;
+        existing.raw_xml = raw_xml;
+    } else {
+        let rank = ppr_rank(name);
+        let pos = children
+            .iter()
+            .position(|c| ppr_rank(&c.name) > rank)
+            .unwrap_or(children.len());
+        children.insert(
+            pos,
+            XmlChildElem {
+                name: name.to_string(),
+                attrs,
+                raw_xml,
+            },
+        );
+    }
+}
+
+fn sect_rank(name: &str) -> u8 {
+    match name {
+        "w:headerReference" => 1,
+        "w:footerReference" => 2,
+        "w:footnotePr" => 3,
+        "w:endnotePr" => 4,
+        "w:type" => 5,
+        "w:pgSz" => 6,
+        "w:pgMar" => 7,
+        "w:paperSrc" => 8,
+        "w:pgBorders" => 9,
+        "w:lnNumType" => 10,
+        "w:pgNumType" => 11,
+        "w:cols" => 12,
+        "w:docGrid" => 25,
+        "w:sectPrChange" => 30,
+        _ => 18,
+    }
+}
+
+fn upsert_sect_child(children: &mut Vec<XmlChildElem>, name: &str, attrs: Vec<(String, String)>) {
+    let raw_xml = render_empty_tag(name, &attrs);
+    if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
+        existing.attrs = attrs;
+        existing.raw_xml = raw_xml;
+    } else {
+        let rank = sect_rank(name);
+        let pos = children
+            .iter()
+            .position(|c| sect_rank(&c.name) > rank)
+            .unwrap_or(children.len());
+        children.insert(
+            pos,
+            XmlChildElem {
+                name: name.to_string(),
+                attrs,
+                raw_xml,
+            },
+        );
+    }
+}
+
+/// Inspects page layout, font/size/color distribution, and per-paragraph typography.
+pub fn inspect_formatting(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    range: Option<(usize, usize)>,
+) -> Result<FormatInspectReport, ReviewError> {
+    let mut font_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut size_pt_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut color_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut paragraphs = Vec::new();
+
+    let (start_p, end_p) = range.unwrap_or((0, index.paragraphs.len()));
+    let end_p = end_p.min(index.paragraphs.len());
+
+    for p in &index.paragraphs {
+        let p_xml = p.span.slice(doc_xml);
+        let in_range = p.index >= start_p && p.index < end_p;
+        let info = scan_para_formatting(p_xml)?;
+        for f in &info.all_fonts {
+            *font_counts.entry(f.clone()).or_insert(0) += 1;
+        }
+        for s in &info.all_sizes {
+            *size_pt_counts.entry(s.clone()).or_insert(0) += 1;
+        }
+        for c in &info.all_colors {
+            *color_counts.entry(c.clone()).or_insert(0) += 1;
+        }
+        if in_range {
+            paragraphs.push(ParaFormatSummary {
+                index: p.index,
+                style: p.style.clone(),
+                align: info.align,
+                line: info.line,
+                line_rule: info.line_rule,
+                first_line: info.first_line,
+                fonts: info.unique_fonts,
+                sizes_pt: info.unique_sizes_pt,
+                colors: info.unique_colors,
+            });
+        }
+    }
+
+    let page_layout = extract_last_sect_summary(doc_xml)?;
+    Ok(FormatInspectReport {
+        page_layout,
+        font_counts,
+        size_pt_counts,
+        color_counts,
+        paragraphs,
+    })
+}
+
+struct ScannedParaFmt {
+    align: Option<String>,
+    line: Option<String>,
+    line_rule: Option<String>,
+    first_line: Option<String>,
+    unique_fonts: Vec<String>,
+    unique_sizes_pt: Vec<f32>,
+    unique_colors: Vec<String>,
+    all_fonts: Vec<String>,
+    all_sizes: Vec<String>,
+    all_colors: Vec<String>,
+}
+
+fn push_uniq<T: PartialEq>(v: &mut Vec<T>, item: T) {
+    if !v.contains(&item) {
+        v.push(item);
+    }
+}
+
+fn scan_para_formatting(para_xml: &str) -> Result<ScannedParaFmt, ReviewError> {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut out = ScannedParaFmt {
+        align: None,
+        line: None,
+        line_rule: None,
+        first_line: None,
+        unique_fonts: Vec::new(),
+        unique_sizes_pt: Vec::new(),
+        unique_colors: Vec::new(),
+        all_fonts: Vec::new(),
+        all_sizes: Vec::new(),
+        all_colors: Vec::new(),
+    };
+
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut in_run = false;
+    let mut in_rpr = false;
+    let mut run_has_wt = false;
+    let mut run_font: Option<String> = None;
+    let mut run_sz: Option<f32> = None;
+    let mut run_color: Option<String> = None;
+
+    loop {
+        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => match e.name().as_ref() {
+                b"w:p" => p_depth += 1,
+                b"w:pPr" if p_depth == 1 => ppr_depth += 1,
+                b"m:oMath" | b"m:oMathPara" => math_depth += 1,
+                b"w:del" if ppr_depth == 0 => del_depth += 1,
+                b"w:r" if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
+                    in_run = true;
+                    in_rpr = false;
+                    run_has_wt = false;
+                    run_font = None;
+                    run_sz = None;
+                    run_color = None;
+                }
+                b"w:rPr" if in_run => in_rpr = true,
+                b"w:t" if in_run => run_has_wt = true,
+                _ => {}
+            },
+            Event::Empty(ref e) => {
+                if p_depth == 1 && ppr_depth == 1 {
+                    match e.name().as_ref() {
+                        b"w:jc" => {
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == b"w:val" {
+                                    out.align = Some(String::from_utf8_lossy(&a.value).into_owned());
+                                }
+                            }
+                        }
+                        b"w:spacing" => {
+                            for a in e.attributes().flatten() {
+                                match a.key.as_ref() {
+                                    b"w:line" => {
+                                        out.line = Some(String::from_utf8_lossy(&a.value).into_owned())
+                                    }
+                                    b"w:lineRule" => {
+                                        out.line_rule =
+                                            Some(String::from_utf8_lossy(&a.value).into_owned())
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        b"w:ind" => {
+                            for a in e.attributes().flatten() {
+                                if matches!(a.key.as_ref(), b"w:firstLine" | b"w:firstLineChars") {
+                                    let k = String::from_utf8_lossy(a.key.as_ref());
+                                    let v = String::from_utf8_lossy(&a.value);
+                                    out.first_line = Some(format!("{k}={v}"));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if in_run && in_rpr {
+                    match e.name().as_ref() {
+                        b"w:rFonts" => {
+                            for a in e.attributes().flatten() {
+                                if matches!(a.key.as_ref(), b"w:ascii" | b"w:hAnsi") {
+                                    run_font = Some(String::from_utf8_lossy(&a.value).into_owned());
+                                }
+                            }
+                        }
+                        b"w:sz" => {
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == b"w:val" {
+                                    if let Ok(hp) = String::from_utf8_lossy(&a.value).parse::<f32>() {
+                                        run_sz = Some(hp / 2.0);
+                                    }
+                                }
+                            }
+                        }
+                        b"w:color" => {
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == b"w:val" {
+                                    run_color = Some(String::from_utf8_lossy(&a.value).into_owned());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if in_run && e.name().as_ref() == b"w:t" {
+                    run_has_wt = true;
+                }
+            }
+            Event::End(ref e) => match e.name().as_ref() {
+                b"w:p" => p_depth = p_depth.saturating_sub(1),
+                b"w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
+                b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                b"w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                b"w:rPr" if in_run => in_rpr = false,
+                b"w:r" if in_run => {
+                    in_run = false;
+                    if run_has_wt {
+                        if let Some(f) = run_font.take() {
+                            out.all_fonts.push(f.clone());
+                            push_uniq(&mut out.unique_fonts, f);
+                        }
+                        if let Some(sz) = run_sz.take() {
+                            out.all_sizes.push(format!("{sz}"));
+                            push_uniq(&mut out.unique_sizes_pt, sz);
+                        }
+                        if let Some(c) = run_color.take() {
+                            out.all_colors.push(c.clone());
+                            push_uniq(&mut out.unique_colors, c);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    Ok(out)
+}
+
+fn find_sect_pr_spans(doc_xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
+    let mut reader = Reader::from_str(doc_xml);
+    reader.config_mut().trim_text(false);
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if e.name().as_ref() == b"w:sectPr" => {
+                if depth == 0 {
+                    start = ev_start;
+                }
+                depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == b"w:sectPr" => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        spans.push(ByteSpan { start, end: ev_end });
+                    }
+                }
+            }
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == b"w:sectPr" => {
+                spans.push(ByteSpan {
+                    start: ev_start,
+                    end: ev_end,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(spans)
+}
+
+fn extract_last_sect_summary(doc_xml: &str) -> Result<Option<PageLayoutSummary>, ReviewError> {
+    let spans = find_sect_pr_spans(doc_xml)?;
+    let Some(last) = spans.last() else {
+        return Ok(None);
+    };
+    let children = parse_direct_children(last.slice(doc_xml), "w:sectPr")?;
+    let mut summary = PageLayoutSummary {
+        width_twips: None,
+        height_twips: None,
+        orientation: "portrait".to_string(),
+        margin_top_twips: None,
+        margin_bottom_twips: None,
+        margin_left_twips: None,
+        margin_right_twips: None,
+        line_numbers: None,
+    };
+
+    for ch in children {
+        match ch.name.as_str() {
+            "w:pgSz" => {
+                for (k, v) in ch.attrs {
+                    match k.as_str() {
+                        "w:w" => summary.width_twips = v.parse().ok(),
+                        "w:h" => summary.height_twips = v.parse().ok(),
+                        "w:orient" => summary.orientation = v,
+                        _ => {}
+                    }
+                }
+            }
+            "w:pgMar" => {
+                for (k, v) in ch.attrs {
+                    match k.as_str() {
+                        "w:top" => summary.margin_top_twips = v.parse().ok(),
+                        "w:bottom" => summary.margin_bottom_twips = v.parse().ok(),
+                        "w:left" => summary.margin_left_twips = v.parse().ok(),
+                        "w:right" => summary.margin_right_twips = v.parse().ok(),
+                        _ => {}
+                    }
+                }
+            }
+            "w:lnNumType" => {
+                summary.line_numbers = ch
+                    .attrs
+                    .into_iter()
+                    .find(|(k, _)| k == "w:restart")
+                    .map(|(_, v)| v)
+                    .or_else(|| Some("page".to_string()));
+            }
+            _ => {}
+        }
+    }
+    Ok(Some(summary))
+}
+
+/// Surgically updates character-level formatting (`<w:rPr>`) on normal text runs
+/// inside the selected paragraph scope while strictly skipping `<m:oMath>`,
+/// Zotero/EndNote `fldChar`/`instrText`, and `<w:del>`, and preserving superscripts.
+pub fn format_text(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &TextFormatSpec,
+) -> Result<(String, FormatReport), ReviewError> {
+    let target_indices = resolve_scope(index, scope)?;
+    let mut patches = PatchSet::new();
+    let mut updated_runs = 0usize;
+
+    for p_idx in target_indices {
+        let p = &index.paragraphs[p_idx];
+        let base = p.span.start;
+        let para_xml = p.span.slice(doc_xml);
+        let mut reader = Reader::from_str(para_xml);
+        reader.config_mut().trim_text(false);
+
+        let mut p_depth = 0usize;
+        let mut ppr_depth = 0usize;
+        let mut math_depth = 0usize;
+        let mut del_depth = 0usize;
+        let mut complex_field_depth = 0usize;
+        let mut after_separate = false;
+
+        struct RunScan {
+            open_tag_end: usize,
+            rpr_span: Option<ByteSpan>,
+            rpr_start: Option<usize>,
+            has_wt: bool,
+            has_fld_or_instr: bool,
+            fld_begin: bool,
+            fld_sep: bool,
+            fld_end: bool,
+        }
+        let mut cur_run: Option<RunScan> = None;
+
+        loop {
+            let ev_start = reader.buffer_position() as usize;
+            let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+            let ev_end = reader.buffer_position() as usize;
+
+            match ev {
+                Event::Eof => break,
+                Event::Start(ref e) => match e.name().as_ref() {
+                    b"w:p" => p_depth += 1,
+                    b"w:pPr" if p_depth == 1 => ppr_depth += 1,
+                    b"m:oMath" | b"m:oMathPara" => math_depth += 1,
+                    b"w:del" if p_depth == 1 && ppr_depth == 0 => del_depth += 1,
+                    b"w:r" if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
+                        cur_run = Some(RunScan {
+                            open_tag_end: base + ev_end,
+                            rpr_span: None,
+                            rpr_start: None,
+                            has_wt: false,
+                            has_fld_or_instr: false,
+                            fld_begin: false,
+                            fld_sep: false,
+                            fld_end: false,
+                        });
+                    }
+                    b"w:rPr" => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.rpr_start = Some(base + ev_start);
+                        }
+                    }
+                    b"w:t" => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.has_wt = true;
+                        }
+                    }
+                    b"w:fldChar" => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.has_fld_or_instr = true;
+                            for a in e.attributes().flatten() {
+                                if a.key.as_ref() == b"w:fldCharType" {
+                                    match a.value.as_ref() {
+                                        b"begin" => r.fld_begin = true,
+                                        b"separate" => r.fld_sep = true,
+                                        b"end" => r.fld_end = true,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b"w:instrText" | b"w:drawing" => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.has_fld_or_instr = true;
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Empty(ref e) => {
+                    if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 {
+                        match e.name().as_ref() {
+                            b"w:rPr" => {
+                                if let Some(r) = cur_run.as_mut() {
+                                    r.rpr_span = Some(ByteSpan {
+                                        start: base + ev_start,
+                                        end: base + ev_end,
+                                    });
+                                }
+                            }
+                            b"w:t" => {
+                                if let Some(r) = cur_run.as_mut() {
+                                    r.has_wt = true;
+                                }
+                            }
+                            b"w:fldChar" => {
+                                if let Some(r) = cur_run.as_mut() {
+                                    r.has_fld_or_instr = true;
+                                    for a in e.attributes().flatten() {
+                                        if a.key.as_ref() == b"w:fldCharType" {
+                                            match a.value.as_ref() {
+                                                b"begin" => r.fld_begin = true,
+                                                b"separate" => r.fld_sep = true,
+                                                b"end" => r.fld_end = true,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            b"w:drawing" => {
+                                if let Some(r) = cur_run.as_mut() {
+                                    r.has_fld_or_instr = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Event::End(ref e) => match e.name().as_ref() {
+                    b"w:p" => p_depth = p_depth.saturating_sub(1),
+                    b"w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
+                    b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    b"w:del" if p_depth == 1 && ppr_depth == 0 => {
+                        del_depth = del_depth.saturating_sub(1)
+                    }
+                    b"w:rPr" => {
+                        if let Some(r) = cur_run.as_mut() {
+                            if let Some(rs) = r.rpr_start.take() {
+                                r.rpr_span = Some(ByteSpan {
+                                    start: rs,
+                                    end: base + ev_end,
+                                });
+                            }
+                        }
+                    }
+                    b"w:r" => {
+                        if let Some(r) = cur_run.take() {
+                            if r.fld_begin {
+                                complex_field_depth += 1;
+                                after_separate = false;
+                            } else if r.fld_sep && complex_field_depth == 1 {
+                                after_separate = true;
+                            } else if r.fld_end {
+                                complex_field_depth = complex_field_depth.saturating_sub(1);
+                                if complex_field_depth == 0 {
+                                    after_separate = false;
+                                }
+                            } else if !r.has_fld_or_instr
+                                && r.has_wt
+                                && (complex_field_depth == 0 || after_separate)
+                            {
+                                let existing_rpr = r
+                                    .rpr_span
+                                    .map(|sp| sp.slice(doc_xml))
+                                    .unwrap_or("<w:rPr/>");
+                                let new_rpr = patch_rpr_xml(existing_rpr, spec)?;
+                                if new_rpr != existing_rpr || r.rpr_span.is_none() {
+                                    if let Some(sp) = r.rpr_span {
+                                        patches.replace(sp, new_rpr);
+                                    } else {
+                                        patches.insert_at(r.open_tag_end, new_rpr);
+                                    }
+                                    updated_runs += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    let updated = if patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        patches.apply(doc_xml)?
+    };
+    Ok((
+        updated,
+        FormatReport {
+            action: "format_text".to_string(),
+            items_updated: updated_runs,
+        },
+    ))
+}
+
+fn patch_rpr_xml(existing_rpr: &str, spec: &TextFormatSpec) -> Result<String, ReviewError> {
+    let mut children = parse_direct_children(existing_rpr, "w:rPr")?;
+    let is_super = children.iter().any(|c| {
+        c.name == "w:vertAlign"
+            && c.attrs
+                .iter()
+                .any(|(k, v)| k == "w:val" && (v == "superscript" || v == "subscript"))
+    });
+
+    if spec.font.is_some() || spec.east_asia.is_some() {
+        let mut attrs = children
+            .iter()
+            .find(|c| c.name == "w:rFonts")
+            .map(|c| c.attrs.clone())
+            .unwrap_or_default();
+        if let Some(ref f) = spec.font {
+            upsert_attr(&mut attrs, "w:ascii", f);
+            upsert_attr(&mut attrs, "w:hAnsi", f);
+            upsert_attr(&mut attrs, "w:cs", f);
+        }
+        if let Some(ref ea) = spec.east_asia {
+            // Never attach w:eastAsia onto superscript/subscript runs (avoids s^-1 glyph mismatch).
+            if !is_super {
+                upsert_attr(&mut attrs, "w:eastAsia", ea);
+            }
+        }
+        upsert_rpr_child(&mut children, "w:rFonts", attrs);
+    }
+
+    if let Some(pt) = spec.size_pt {
+        let hp = pt_to_half_pt(pt).to_string();
+        upsert_rpr_child(&mut children, "w:sz", vec![("w:val".to_string(), hp.clone())]);
+        upsert_rpr_child(&mut children, "w:szCs", vec![("w:val".to_string(), hp)]);
+    }
+
+    if let Some(ref color) = spec.color {
+        upsert_rpr_child(
+            &mut children,
+            "w:color",
+            vec![("w:val".to_string(), color.clone())],
+        );
+    }
+
+    if let Some(b) = spec.bold {
+        if b {
+            upsert_rpr_child(&mut children, "w:b", Vec::new());
+            upsert_rpr_child(&mut children, "w:bCs", Vec::new());
+        } else {
+            children.retain(|c| c.name != "w:b" && c.name != "w:bCs");
+        }
+    }
+
+    if let Some(i) = spec.italic {
+        if i {
+            upsert_rpr_child(&mut children, "w:i", Vec::new());
+            upsert_rpr_child(&mut children, "w:iCs", Vec::new());
+        } else {
+            children.retain(|c| c.name != "w:i" && c.name != "w:iCs");
+        }
+    }
+
+    if let Some(ref u) = spec.underline {
+        match u {
+            Some(val) => {
+                upsert_rpr_child(
+                    &mut children,
+                    "w:u",
+                    vec![("w:val".to_string(), val.clone())],
+                );
+            }
+            None => children.retain(|c| c.name != "w:u"),
+        }
+    }
+
+    if let Some(ref hl) = spec.highlight {
+        match hl {
+            Some(val) => {
+                upsert_rpr_child(
+                    &mut children,
+                    "w:highlight",
+                    vec![("w:val".to_string(), val.clone())],
+                );
+            }
+            None => children.retain(|c| c.name != "w:highlight"),
+        }
+    }
+
+    let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+    Ok(format!("<w:rPr>{inner}</w:rPr>"))
+}
+
+/// Surgically updates paragraph-level properties (`<w:pPr>`) across `scope`,
+/// merging `<w:spacing>` / `<w:ind>` attributes and preserving unrelated tags.
+pub fn format_para(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    scope: &ParaScope,
+    spec: &ParaFormatSpec,
+) -> Result<(String, FormatReport), ReviewError> {
+    let target_indices = resolve_scope(index, scope)?;
+    let mut patches = PatchSet::new();
+    let mut updated_paras = 0usize;
+
+    for p_idx in target_indices {
+        let p = &index.paragraphs[p_idx];
+        let para_xml = p.span.slice(doc_xml);
+        let open_end = para_xml
+            .find('>')
+            .map(|i| p.span.start + i + 1)
+            .ok_or_else(|| ReviewError::Edit(format!("malformed <w:p> at p{p_idx}")))?;
+
+        let (ppr_span, existing_ppr) = if let Some(ppr_end) = p.p_pr_end {
+            if let Some(rel_start) = para_xml.find("<w:pPr") {
+                let sp = ByteSpan {
+                    start: p.span.start + rel_start,
+                    end: ppr_end,
+                };
+                (Some(sp), sp.slice(doc_xml).to_string())
+            } else {
+                (None, "<w:pPr/>".to_string())
+            }
+        } else {
+            (None, "<w:pPr/>".to_string())
+        };
+
+        let new_ppr = patch_ppr_xml(&existing_ppr, spec)?;
+        if new_ppr != existing_ppr || ppr_span.is_none() {
+            if let Some(sp) = ppr_span {
+                patches.replace(sp, new_ppr);
+            } else if para_xml.ends_with("/>") {
+                // Convert self-closing <w:p/> into <w:p>{new_ppr}</w:p>
+                patches.replace(p.span, format!("<w:p>{new_ppr}</w:p>"));
+            } else {
+                patches.insert_at(open_end, new_ppr);
+            }
+            updated_paras += 1;
+        }
+    }
+
+    let updated = if patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        patches.apply(doc_xml)?
+    };
+    Ok((
+        updated,
+        FormatReport {
+            action: "format_para".to_string(),
+            items_updated: updated_paras,
+        },
+    ))
+}
+
+fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, ReviewError> {
+    let mut children = parse_direct_children(existing_ppr, "w:pPr")?;
+
+    if let Some(ref st) = spec.set_style {
+        upsert_ppr_child(
+            &mut children,
+            "w:pStyle",
+            vec![("w:val".to_string(), st.clone())],
+        );
+    }
+
+    if let Some(kn) = spec.keep_next {
+        if kn {
+            upsert_ppr_child(&mut children, "w:keepNext", Vec::new());
+        } else {
+            children.retain(|c| c.name != "w:keepNext");
+        }
+    }
+
+    if let Some(kl) = spec.keep_lines {
+        if kl {
+            upsert_ppr_child(&mut children, "w:keepLines", Vec::new());
+        } else {
+            children.retain(|c| c.name != "w:keepLines");
+        }
+    }
+
+    if spec.line_spacing.is_some() || spec.space_before_pt.is_some() || spec.space_after_pt.is_some()
+    {
+        let mut attrs = children
+            .iter()
+            .find(|c| c.name == "w:spacing")
+            .map(|c| c.attrs.clone())
+            .unwrap_or_default();
+        if let Some(ls) = spec.line_spacing {
+            let (line_val, rule) = ls.to_w_attrs();
+            upsert_attr(&mut attrs, "w:line", &line_val.to_string());
+            upsert_attr(&mut attrs, "w:lineRule", rule);
+        }
+        if let Some(sb) = spec.space_before_pt {
+            let twips = (sb * 20.0).round().max(0.0) as u32;
+            upsert_attr(&mut attrs, "w:before", &twips.to_string());
+        }
+        if let Some(sa) = spec.space_after_pt {
+            let twips = (sa * 20.0).round().max(0.0) as u32;
+            upsert_attr(&mut attrs, "w:after", &twips.to_string());
+        }
+        upsert_ppr_child(&mut children, "w:spacing", attrs);
+    }
+
+    if spec.first_line.is_some()
+        || spec.hanging.is_some()
+        || spec.left_indent.is_some()
+        || spec.right_indent.is_some()
+    {
+        let mut attrs = children
+            .iter()
+            .find(|c| c.name == "w:ind")
+            .map(|c| c.attrs.clone())
+            .unwrap_or_default();
+
+        if let Some(fl) = spec.first_line {
+            attrs.retain(|(k, _)| k != "w:hanging" && k != "w:hangingChars");
+            match fl {
+                IndentSpec::Twips(t) => {
+                    attrs.retain(|(k, _)| k != "w:firstLineChars");
+                    upsert_attr(&mut attrs, "w:firstLine", &t.to_string());
+                }
+                IndentSpec::Chars(ch) => {
+                    let ch_units = (ch * 100.0).round() as u32;
+                    let twips = (ch * 240.0).round() as u32;
+                    upsert_attr(&mut attrs, "w:firstLineChars", &ch_units.to_string());
+                    upsert_attr(&mut attrs, "w:firstLine", &twips.to_string());
+                }
+            }
+        }
+        if let Some(hg) = spec.hanging {
+            attrs.retain(|(k, _)| k != "w:firstLine" && k != "w:firstLineChars");
+            match hg {
+                IndentSpec::Twips(t) => {
+                    attrs.retain(|(k, _)| k != "w:hangingChars");
+                    upsert_attr(&mut attrs, "w:hanging", &t.to_string());
+                }
+                IndentSpec::Chars(ch) => {
+                    let ch_units = (ch * 100.0).round() as u32;
+                    let twips = (ch * 240.0).round() as u32;
+                    upsert_attr(&mut attrs, "w:hangingChars", &ch_units.to_string());
+                    upsert_attr(&mut attrs, "w:hanging", &twips.to_string());
+                }
+            }
+        }
+        if let Some(li) = spec.left_indent {
+            match li {
+                IndentSpec::Twips(t) => upsert_attr(&mut attrs, "w:left", &t.to_string()),
+                IndentSpec::Chars(ch) => {
+                    let ch_units = (ch * 100.0).round() as u32;
+                    let twips = (ch * 240.0).round() as u32;
+                    upsert_attr(&mut attrs, "w:leftChars", &ch_units.to_string());
+                    upsert_attr(&mut attrs, "w:left", &twips.to_string());
+                }
+            }
+        }
+        if let Some(ri) = spec.right_indent {
+            match ri {
+                IndentSpec::Twips(t) => upsert_attr(&mut attrs, "w:right", &t.to_string()),
+                IndentSpec::Chars(ch) => {
+                    let ch_units = (ch * 100.0).round() as u32;
+                    let twips = (ch * 240.0).round() as u32;
+                    upsert_attr(&mut attrs, "w:rightChars", &ch_units.to_string());
+                    upsert_attr(&mut attrs, "w:right", &twips.to_string());
+                }
+            }
+        }
+        upsert_ppr_child(&mut children, "w:ind", attrs);
+    }
+
+    if let Some(al) = spec.align {
+        upsert_ppr_child(
+            &mut children,
+            "w:jc",
+            vec![("w:val".to_string(), al.as_w_val().to_string())],
+        );
+    }
+
+    let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+    Ok(format!("<w:pPr>{inner}</w:pPr>"))
+}
+
+/// Surgically updates `<w:sectPr>` page size, orientation, margins, and line numbering.
+pub fn format_page(doc_xml: &str, spec: &PageLayoutSpec) -> Result<(String, FormatReport), ReviewError> {
+    let spans = find_sect_pr_spans(doc_xml)?;
+    if spans.is_empty() {
+        return Err(ReviewError::Edit(
+            "no <w:sectPr> section properties found in word/document.xml".to_string(),
+        ));
+    }
+
+    let mut patches = PatchSet::new();
+    for sp in &spans {
+        let existing = sp.slice(doc_xml);
+        let new_sect = patch_sect_pr_xml(existing, spec)?;
+        patches.replace(*sp, new_sect);
+    }
+
+    let updated = patches.apply(doc_xml)?;
+    Ok((
+        updated,
+        FormatReport {
+            action: "format_page".to_string(),
+            items_updated: spans.len(),
+        },
+    ))
+}
+
+fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> Result<String, ReviewError> {
+    let open_tag = existing_sect
+        .find('>')
+        .map(|i| existing_sect[..=i].to_string())
+        .unwrap_or_else(|| "<w:sectPr>".to_string());
+    let mut children = parse_direct_children(existing_sect, "w:sectPr")?;
+
+    if spec.paper.is_some() || spec.orientation.is_some() {
+        let mut attrs = children
+            .iter()
+            .find(|c| c.name == "w:pgSz")
+            .map(|c| c.attrs.clone())
+            .unwrap_or_default();
+
+        let (mut w, mut h) = if let Some(paper) = spec.paper {
+            paper.dimensions_twips()
+        } else {
+            let cur_w = attrs
+                .iter()
+                .find(|(k, _)| k == "w:w")
+                .and_then(|(_, v)| v.parse::<u32>().ok())
+                .unwrap_or(11906);
+            let cur_h = attrs
+                .iter()
+                .find(|(k, _)| k == "w:h")
+                .and_then(|(_, v)| v.parse::<u32>().ok())
+                .unwrap_or(16838);
+            (cur_w.min(cur_h), cur_w.max(cur_h))
+        };
+
+        let target_orient = spec.orientation.unwrap_or_else(|| {
+            if attrs
+                .iter()
+                .any(|(k, v)| k == "w:orient" && v == "landscape")
+            {
+                OrientationKind::Landscape
+            } else {
+                OrientationKind::Portrait
+            }
+        });
+
+        match target_orient {
+            OrientationKind::Landscape => {
+                if w < h {
+                    std::mem::swap(&mut w, &mut h);
+                }
+                upsert_attr(&mut attrs, "w:orient", "landscape");
+            }
+            OrientationKind::Portrait => {
+                if w > h {
+                    std::mem::swap(&mut w, &mut h);
+                }
+                attrs.retain(|(k, _)| k != "w:orient");
+            }
+        }
+        upsert_attr(&mut attrs, "w:w", &w.to_string());
+        upsert_attr(&mut attrs, "w:h", &h.to_string());
+        upsert_sect_child(&mut children, "w:pgSz", attrs);
+    }
+
+    if spec.margin_top.is_some()
+        || spec.margin_bottom.is_some()
+        || spec.margin_left.is_some()
+        || spec.margin_right.is_some()
+    {
+        let mut attrs = children
+            .iter()
+            .find(|c| c.name == "w:pgMar")
+            .map(|c| c.attrs.clone())
+            .unwrap_or_default();
+        if let Some(t) = spec.margin_top {
+            upsert_attr(&mut attrs, "w:top", &t.to_string());
+        }
+        if let Some(b) = spec.margin_bottom {
+            upsert_attr(&mut attrs, "w:bottom", &b.to_string());
+        }
+        if let Some(l) = spec.margin_left {
+            upsert_attr(&mut attrs, "w:left", &l.to_string());
+        }
+        if let Some(r) = spec.margin_right {
+            upsert_attr(&mut attrs, "w:right", &r.to_string());
+        }
+        upsert_sect_child(&mut children, "w:pgMar", attrs);
+    }
+
+    if let Some(ln) = spec.line_numbers {
+        match ln {
+            LineNumberMode::None => children.retain(|c| c.name != "w:lnNumType"),
+            LineNumberMode::Continuous | LineNumberMode::Page | LineNumberMode::Section => {
+                let restart = match ln {
+                    LineNumberMode::Continuous => "continuous",
+                    LineNumberMode::Page => "newPage",
+                    LineNumberMode::Section => "newSection",
+                    LineNumberMode::None => unreachable!(),
+                };
+                let mut attrs = children
+                    .iter()
+                    .find(|c| c.name == "w:lnNumType")
+                    .map(|c| c.attrs.clone())
+                    .unwrap_or_default();
+                upsert_attr(&mut attrs, "w:countBy", "1");
+                upsert_attr(&mut attrs, "w:restart", restart);
+                upsert_sect_child(&mut children, "w:lnNumType", attrs);
+            }
+        }
+    }
+
+    let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+    if open_tag.ends_with("/>") {
+        let base_open = format!("{}>", open_tag.trim_end_matches("/>"));
+        Ok(format!("{base_open}{inner}</w:sectPr>"))
+    } else {
+        Ok(format!("{open_tag}{inner}</w:sectPr>"))
+    }
+}
+
+/// Applies an opinionated, lossless academic typography preset.
+pub fn format_preset(doc_xml: &str, preset: FormatPreset) -> Result<(String, FormatReport), ReviewError> {
+    let (text_spec, para_spec, page_spec) = match preset {
+        FormatPreset::NatureManuscript => (
+            TextFormatSpec {
+                font: Some("Times New Roman".to_string()),
+                east_asia: Some("宋体".to_string()),
+                size_pt: Some(12.0),
+                color: Some("000000".to_string()),
+                ..Default::default()
+            },
+            ParaFormatSpec {
+                line_spacing: Some(LineSpacingSpec::Multiple(2.0)),
+                first_line: Some(IndentSpec::Chars(2.0)),
+                ..Default::default()
+            },
+            PageLayoutSpec {
+                paper: Some(PaperKind::A4),
+                margin_top: Some(1440),
+                margin_bottom: Some(1440),
+                margin_left: Some(1440),
+                margin_right: Some(1440),
+                line_numbers: Some(LineNumberMode::Continuous),
+                ..Default::default()
+            },
+        ),
+        FormatPreset::NatureCoverLetter => (
+            TextFormatSpec {
+                font: Some("Times New Roman".to_string()),
+                east_asia: Some("宋体".to_string()),
+                size_pt: Some(10.5),
+                color: Some("000000".to_string()),
+                ..Default::default()
+            },
+            ParaFormatSpec {
+                line_spacing: Some(LineSpacingSpec::Multiple(1.0)),
+                space_after_pt: Some(4.0),
+                ..Default::default()
+            },
+            PageLayoutSpec {
+                paper: Some(PaperKind::A4),
+                margin_top: Some(864),
+                margin_bottom: Some(864),
+                margin_left: Some(864),
+                margin_right: Some(864),
+                line_numbers: Some(LineNumberMode::None),
+                ..Default::default()
+            },
+        ),
+        FormatPreset::CnThesis => (
+            TextFormatSpec {
+                font: Some("Times New Roman".to_string()),
+                east_asia: Some("宋体".to_string()),
+                size_pt: Some(12.0),
+                color: Some("000000".to_string()),
+                ..Default::default()
+            },
+            ParaFormatSpec {
+                align: Some(AlignKind::Both),
+                line_spacing: Some(LineSpacingSpec::ExactPt(20.0)),
+                first_line: Some(IndentSpec::Chars(2.0)),
+                ..Default::default()
+            },
+            PageLayoutSpec {
+                paper: Some(PaperKind::A4),
+                margin_top: Some(1440),
+                margin_bottom: Some(1440),
+                margin_left: Some(1440),
+                margin_right: Some(1440),
+                ..Default::default()
+            },
+        ),
+    };
+
+    let idx1 = DocumentIndex::parse(doc_xml)?;
+    let scope = ParaScope::All {
+        include_tables: false,
+    };
+    let (d1, r1) = format_text(doc_xml, &idx1, &scope, &text_spec)?;
+    let idx2 = DocumentIndex::parse(&d1)?;
+    let (d2, r2) = format_para(&d1, &idx2, &scope, &para_spec)?;
+    let (d3, r3) = format_page(&d2, &page_spec)?;
+
+    Ok((
+        d3,
+        FormatReport {
+            action: "format_preset".to_string(),
+            items_updated: r1.items_updated + r2.items_updated + r3.items_updated,
+        },
+    ))
+}

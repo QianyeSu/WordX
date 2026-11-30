@@ -1,0 +1,171 @@
+pub mod index;
+pub mod patch;
+pub mod runs;
+pub mod segments;
+pub mod settings;
+pub mod style;
+pub mod table;
+
+use thiserror::Error;
+
+pub use index::{
+    ByteSpan, CommentRef, DocumentIndex, FieldSpan, MathSpan, ParagraphSpan, RevisionStats,
+    TableSpan,
+};
+pub use patch::{PatchOp, PatchSet, verify_well_formed_xml};
+pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};
+pub use segments::{EditableCluster, EditableRun, InsWrapperInfo, extract_editable_clusters};
+pub use settings::ensure_track_revisions;
+pub use style::{
+    ParaStyleTemplate, RunStyle, extract_para_style_template, inject_ppr_revision_marker,
+};
+pub use table::{TableCellSpan, TableRowSpan, parse_table_structure};
+
+#[derive(Debug, Error)]
+pub enum SpanError {
+    #[error("XML parse error at byte offset {offset}: {detail}")]
+    XmlParse { offset: usize, detail: String },
+    #[error("invalid byte span [{start}..{end}) for document length {len}")]
+    InvalidSpan {
+        start: usize,
+        end: usize,
+        len: usize,
+    },
+    #[error(
+        "overlapping patch spans [{a_start}..{a_end}) and [{b_start}..{b_end}) are not allowed"
+    )]
+    OverlappingPatches {
+        a_start: usize,
+        a_end: usize,
+        b_start: usize,
+        b_end: usize,
+    },
+    #[error("root <w:document> opening tag was unexpectedly mutated")]
+    RootTagMutated,
+    #[error("mc:Ignorable references undeclared XML namespace prefixes: {0}")]
+    IgnorableNamespacesMissing(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_DOC: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" mc:Ignorable="w14 w15"><w:body><w:p><w:pPr><w:pStyle w:val="BodyText"/></w:pPr><w:r><w:t>Hello </w:t></w:r><w:ins w:id="10" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:r><w:t>world</w:t></w:r></w:ins></w:p><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"a":1} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:body></w:document>"#;
+
+    #[test]
+    fn parses_namespaces_paragraphs_and_fields_accurately() {
+        let idx = DocumentIndex::parse(SAMPLE_DOC).unwrap();
+        assert!(idx.ignorable_ok);
+        assert_eq!(idx.mc_ignorable, vec!["w14", "w15"]);
+        assert_eq!(idx.paragraphs.len(), 2);
+        assert_eq!(idx.paragraphs[0].style.as_deref(), Some("BodyText"));
+        assert_eq!(idx.paragraphs[0].plain_text, "Hello world");
+        assert_eq!(idx.paragraphs[0].original_text, "Hello ");
+        assert_eq!(idx.paragraphs[0].final_text, "Hello world");
+        assert_eq!(idx.revision_stats.ins_count, 1);
+        assert_eq!(idx.revision_stats.max_id, 10);
+        assert_eq!(idx.fields.len(), 1);
+        assert!(idx.fields[0].balanced);
+        assert_eq!(idx.fields[0].display_text, "1");
+        assert!(idx.fields[0].instr_text.contains("ADDIN ZOTERO_ITEM"));
+    }
+
+    #[test]
+    fn descending_patch_preserves_root_tag_and_untouched_bytes() {
+        let idx = DocumentIndex::parse(SAMPLE_DOC).unwrap();
+        let orig_root = idx.root_open_tag_span.slice(SAMPLE_DOC);
+        let p0_orig = idx.paragraphs[0].span.slice(SAMPLE_DOC);
+
+        let mut patches = PatchSet::new();
+        let sep = idx.fields[0].separate_run_span.unwrap();
+        let end = idx.fields[0].end_run_span.unwrap();
+        patches.delete(ByteSpan {
+            start: idx.fields[0].begin_run_span.start,
+            end: sep.end,
+        });
+        patches.delete(end);
+
+        let patched = patches.apply(SAMPLE_DOC).unwrap();
+        let idx2 = DocumentIndex::parse(&patched).unwrap();
+        assert_eq!(idx2.root_open_tag_span.slice(&patched), orig_root);
+        assert_eq!(idx2.paragraphs[0].span.slice(&patched), p0_orig);
+        assert_eq!(idx2.fields.len(), 0);
+        assert_eq!(idx2.paragraphs[1].plain_text, "1");
+    }
+
+    #[test]
+    fn rejects_overlapping_patches() {
+        let mut patches = PatchSet::new();
+        patches.delete(ByteSpan { start: 10, end: 20 });
+        patches.delete(ByteSpan { start: 15, end: 25 });
+        let err = patches.apply("012345678901234567890123456789").unwrap_err();
+        assert!(matches!(err, SpanError::OverlappingPatches { .. }));
+    }
+
+    #[test]
+    fn run_builder_attaches_space_preserve_and_isolates_superscript_minus() {
+        let r = RunBuilder::new(" in ").bold(true).build_xml();
+        assert!(r.contains(r#"xml:space="preserve""#));
+        assert!(r.contains("<w:b/><w:bCs/>"));
+
+        let sup = RunBuilder::new("−1").superscript(true).build_xml();
+        assert!(!sup.contains("eastAsia"));
+        assert!(sup.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+    }
+
+    #[test]
+    fn extracts_style_template_cleaning_ppr_revisions() {
+        let p = r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:rPr><w:ins w:id="99" w:author="Old" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:color w:val="1F4E79"/><w:sz w:val="22"/></w:rPr><w:t>Hello</w:t></w:r></w:p>"#;
+        let tpl = extract_para_style_template(p);
+        assert!(!tpl.p_pr_xml.contains("<w:ins"));
+        assert!(tpl.p_pr_xml.contains(r#"w:val="Normal""#));
+        assert_eq!(tpl.run_style.font, "Arial");
+        assert_eq!(tpl.run_style.size_half_pt, 22);
+        assert_eq!(tpl.run_style.color.as_deref(), Some("1F4E79"));
+    }
+
+    #[test]
+    fn parses_table_structure_with_nested_table_isolation() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcW w:w="2000"/></w:tcPr><w:p><w:r><w:t>A1</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>B1</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Nested</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let rows = parse_table_structure(doc, idx.tables[0].span).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells.len(), 2);
+        assert_eq!(rows[0].cells[0].text, "A1");
+        assert!(rows[0].cells[0].tc_pr_end.is_some());
+        assert_eq!(rows[0].cells[1].text, "B1");
+    }
+
+    #[test]
+    fn editable_clusters_keep_zotero_fields_as_hard_barriers() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:r><w:t>Alpha </w:t></w:r><w:r><w:t>beta</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN ZOTERO_ITEM </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:ins w:id="5" w:author="Bob" w:date="2026-01-01T00:00:00Z"><w:r><w:t> gamma</w:t></w:r></w:ins>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let clusters = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].combined_text, "Alpha beta");
+        assert_eq!(clusters[0].runs.len(), 2);
+        assert!(clusters[0].ins_wrapper.is_none());
+        assert_eq!(clusters[1].combined_text, " gamma");
+        assert!(clusters[1].ins_wrapper.is_some());
+    }
+
+    #[test]
+    fn ensures_track_revisions_in_settings() {
+        let s = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:zoom w:percent="100"/></w:settings>"#;
+        let out = ensure_track_revisions(s).unwrap().unwrap();
+        assert!(out.contains("<w:trackRevisions/>"));
+        assert!(ensure_track_revisions(&out).unwrap().is_none());
+    }
+}

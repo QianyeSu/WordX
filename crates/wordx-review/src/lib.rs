@@ -1,0 +1,307 @@
+pub mod accept;
+pub mod comments;
+pub mod edit;
+pub mod figure;
+pub mod format;
+pub mod lint;
+pub mod rich;
+pub mod table_edit;
+pub mod track;
+
+use thiserror::Error;
+
+pub use accept::{
+    AcceptHazard, AcceptReport, accept_all_revisions, strip_comment_entries_from_content_types,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml,
+};
+pub use comments::{CommentItem, parse_comments};
+pub use edit::{
+    EditOptions, EditReport, ParaSelector, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text, resolve_paragraph,
+};
+pub use figure::{
+    ExtentSpan, FigureEntry, ImageFormat, ImageInfo, RenumberChange, RenumberReport, RenumberRule,
+    append_image_relationship, build_inline_drawing_xml, compute_target_emu,
+    ensure_image_content_type, insert_figure_paragraph, list_figures, next_doc_pr_id,
+    next_media_paths, parse_image_rels, patch_drawing_dimensions, read_image_info,
+    renumber_figures,
+};
+pub use format::{
+    AlignKind, FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode,
+    LineSpacingSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope,
+    TextFormatSpec, format_page, format_para, format_preset, format_text, inspect_formatting,
+    normalize_color, parse_font_size_pt, parse_length_twips,
+};
+pub use lint::{LintIssue, LintProfile, LintSeverity, lint_document};
+pub use rich::{RichMode, compile_inline_xml};
+pub use table_edit::{table_append_row, table_set_cell, toggle_checkbox};
+pub use track::TrackChangeBuilder;
+
+#[derive(Debug, Error)]
+pub enum ReviewError {
+    #[error("XML parse error: {0}")]
+    Xml(String),
+    #[error("span patch error: {0}")]
+    Span(#[from] wordx_span::SpanError),
+    #[error("cannot wrap <m:oMath> directly inside <w:ins> or <w:del>")]
+    IllegalMathInRevision,
+    #[error("{0}")]
+    Edit(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordx_cite::validate_citations;
+    use wordx_span::DocumentIndex;
+
+    #[test]
+    fn parses_comments_xml() {
+        let xml = r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="42" w:author="Reviewer" w:date="2026-10-01T00:00:00Z" w:initials="R"><w:p><w:r><w:t>Please clarify.</w:t></w:r></w:p></w:comment></w:comments>"#;
+        let items = parse_comments(xml).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "42");
+        assert_eq!(items[0].text, "Please clarify.");
+    }
+
+    #[test]
+    fn track_builder_rejects_omath_wrapping() {
+        let mut tb = TrackChangeBuilder::new("Author", "2026-11-30T00:00:00Z", 10);
+        let ok = tb.wrap_insertion("<w:r><w:t>hi</w:t></w:r>").unwrap();
+        assert!(ok.contains(r#"w:id="11""#));
+        assert!(tb.wrap_insertion("<m:oMath/>").is_err());
+    }
+
+    #[test]
+    fn linter_flags_spacing_emdash_hyphen_uppercase_p_and_slash_math() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t> leading</w:t></w:r><w:r><w:t xml:space="preserve"> during 1970-2020 — slope -1.2 (P &lt; 0.01).</w:t></w:r><m:oMath><m:r><m:t>a/b</m:t></m:r></m:oMath></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document(doc, &idx, LintProfile::Nature);
+        let codes: Vec<&str> = issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes.contains(&"W001"));
+        assert!(codes.contains(&"W003"));
+        assert!(codes.contains(&"W004"));
+        assert!(codes.contains(&"W005"));
+        assert!(codes.contains(&"W006"));
+    }
+
+    #[test]
+    fn cross_run_tracked_replace_keeps_omath_outside_ins_and_preserves_zotero() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p>"#,
+            r#"<w:pPr><w:pStyle w:val="Normal"/></w:pPr>"#,
+            r#"<w:r><w:t xml:space="preserve">The old </w:t></w:r><w:r><w:t>flux value</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[{"id":1}]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let opts = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-11-30T00:00:00Z".to_string()),
+            mode: RichMode::Markup,
+            allow_citation_delete: false,
+        };
+        let (updated, rep) = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "old flux",
+            "eddy $u'v'$ (*p* < 0.01)",
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements, 1);
+
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(idx2.paragraphs[0].final_text, "The eddy  (p < 0.01) value1");
+        assert!(idx2.math_spans.iter().all(|m| !m.wrapped_in_revision));
+        assert!(validate_citations(&updated, &idx2).is_ok());
+    }
+
+    #[test]
+    fn tracked_replace_inside_existing_ins_splits_cleanly() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:ins w:id="5" w:author="A" w:date="2026-11-01T00:00:00Z"><w:r><w:t>alpha beta gamma</w:t></w:r></w:ins>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let opts = EditOptions {
+            track_changes: true,
+            author: "B".to_string(),
+            date_iso: Some("2026-11-30T00:00:00Z".to_string()),
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+        };
+        let (updated, _) = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "beta",
+            "BETA",
+            false,
+            &opts,
+        )
+        .unwrap();
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(idx2.paragraphs[0].final_text, "alpha BETA gamma");
+        assert!(updated.contains("<w:del "));
+        assert!(updated.contains("BETA"));
+    }
+
+    #[test]
+    fn insert_paragraph_clones_style_and_table_checkbox_works() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="BodyText"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t>First para</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcW w:w="1000"/></w:tcPr><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>□OptionA  □OptionB</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let opts = EditOptions {
+            track_changes: false,
+            author: "wordx".to_string(),
+            date_iso: None,
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+        };
+        let (d1, _) = edit_insert_paragraph(
+            doc,
+            &idx,
+            &ParaSelector::Anchor("First para".to_string()),
+            false,
+            "Second para",
+            &opts,
+        )
+        .unwrap();
+        let idx1 = DocumentIndex::parse(&d1).unwrap();
+        assert_eq!(idx1.paragraphs.len(), 4);
+        assert_eq!(idx1.paragraphs[1].style.as_deref(), Some("BodyText"));
+
+        let (d2, _) = table_set_cell(&d1, &idx1, 0, 0, 0, "Mouse", &opts).unwrap();
+        let idx2 = DocumentIndex::parse(&d2).unwrap();
+        let (d3, _) = table_append_row(&d2, &idx2, 0, &["Stand".into(), "□OptionA".into()], &opts).unwrap();
+        let idx3 = DocumentIndex::parse(&d3).unwrap();
+        assert_eq!(idx3.tables[0].rows, 2);
+
+        let (d4, _) = toggle_checkbox(&d1, &idx1, "OptionB", true, &opts).unwrap();
+        let idx4 = DocumentIndex::parse(&d4).unwrap();
+        assert!(idx4.paragraphs[3].final_text.contains("□OptionA  ☑OptionB"));
+    }
+
+    #[test]
+    fn accept_all_detects_orphan_math_and_strips_comments() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:commentRangeStart w:id="1"/><w:del w:id="2" w:author="A" w:date="2026-11-01T00:00:00Z"><w:r><w:delText>Deleted sentence </w:delText></w:r></w:del><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:p><w:ins w:id="3" w:author="A" w:date="2026-11-01T00:00:00Z"><w:r><w:t>Kept  double.</w:t></w:r></w:ins></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (accepted, rep) = accept_all_revisions(doc, &idx).unwrap();
+        assert_eq!(rep.del_removed, 1);
+        assert_eq!(rep.ins_unwrapped, 1);
+        let codes: Vec<&str> = rep.hazards.iter().map(|h| h.code.as_str()).collect();
+        assert!(codes.contains(&"H001"));
+        assert!(codes.contains(&"H002"));
+
+        let (stripped, c_cnt) = strip_comments_from_document_xml(&accepted).unwrap();
+        assert_eq!(c_cnt, 3);
+        let idx2 = DocumentIndex::parse(&stripped).unwrap();
+        assert!(idx2.comment_refs.is_empty());
+        assert_eq!(idx2.revision_stats.ins_count, 0);
+        assert_eq!(idx2.revision_stats.del_count, 0);
+    }
+
+    #[test]
+    fn format_text_preserves_superscript_omath_and_zotero_fields() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p>"#,
+            r#"<w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>Hello </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−1</w:t></w:r>"#,
+            r#"<m:oMath><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>Q</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[{"id":1}]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="851" w:footer="992" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+        );
+        assert_eq!(parse_font_size_pt("小四").unwrap(), 12.0);
+        assert_eq!(parse_font_size_pt("五号").unwrap(), 10.5);
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (d1, rep) = format_text(
+            doc,
+            &idx,
+            &ParaScope::All { include_tables: true },
+            &TextFormatSpec {
+                font: Some("Times New Roman".to_string()),
+                east_asia: Some("宋体".to_string()),
+                size_pt: Some(parse_font_size_pt("小四").unwrap()),
+                color: Some(normalize_color("black").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 3);
+        assert!(d1.contains(r#"<w:rFonts w:ascii="Cambria Math""#));
+        assert!(d1.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert!(!d1.contains("FF0000"));
+        assert!(d1.contains("000000"));
+        // Superscript −1 run must not get w:eastAsia="宋体"
+        assert!(!d1.contains(r#"w:eastAsia="宋体" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:color w:val="000000"/><w:sz w:val="24"/><w:szCs w:val="24"/><w:vertAlign w:val="superscript"/>"#));
+        let idx2 = DocumentIndex::parse(&d1).unwrap();
+        assert!(validate_citations(&d1, &idx2).is_ok());
+    }
+
+    #[test]
+    fn format_para_page_and_presets_preserve_existing_attrs_and_validate() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="afc"/><w:spacing w:before="120" w:line="240" w:lineRule="auto"/><w:rPr><w:ins w:id="7" w:author="A" w:date="2026-01-01T00:00:00Z"/></w:rPr><w:pPrChange w:id="8" w:author="A" w:date="2026-01-01T00:00:00Z"><w:pPr><w:pStyle w:val="OldStyle"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Body text.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="851" w:footer="992" w:gutter="0"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (d1, _) = format_para(
+            doc,
+            &idx,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                line_spacing: Some(LineSpacingSpec::parse("2.0").unwrap()),
+                first_line: Some(IndentSpec::parse("2ch").unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(d1.contains(r#"w:before="120""#));
+        assert!(d1.contains(r#"w:line="480""#));
+        assert!(d1.contains(r#"w:firstLineChars="200""#));
+        assert!(d1.contains(r#"<w:ins w:id="7""#));
+
+        let (d2, _) = format_page(
+            &d1,
+            &PageLayoutSpec {
+                paper: Some(PaperKind::Letter),
+                orientation: Some(OrientationKind::Landscape),
+                margin_top: Some(parse_length_twips("0.6in").unwrap()),
+                line_numbers: Some(LineNumberMode::Continuous),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(d2.contains(r#"w:w="15840""#));
+        assert!(d2.contains(r#"w:orient="landscape""#));
+        assert!(d2.contains(r#"w:top="864""#));
+        assert!(d2.contains(r#"w:header="851""#));
+        assert!(d2.contains(r#"<w:lnNumType w:countBy="1" w:restart="continuous"/>"#));
+
+        let (d3, _) = format_preset(doc, FormatPreset::NatureCoverLetter).unwrap();
+        assert!(d3.contains(r#"w:val="21""#));
+        assert!(d3.contains(r#"w:top="864""#));
+        assert!(DocumentIndex::parse(&d3).is_ok());
+    }
+}

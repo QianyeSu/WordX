@@ -1,0 +1,1660 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use wordx_cite::{ZoteroSqliteBackend, detect_citations, unlink_citations};
+use wordx_omml::{compile_latex_to_omml, lint_omml};
+use wordx_pkg::DocxPackage;
+use wordx_review::{
+    AlignKind, EditOptions, FormatPreset, IndentSpec, LineNumberMode, LineSpacingSpec,
+    LintProfile, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector,
+    RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text, format_page, format_para, format_preset, format_text, inspect_formatting,
+    lint_document, list_figures, normalize_color, parse_comments, parse_font_size_pt,
+    parse_length_twips, table_append_row, table_set_cell, toggle_checkbox,
+};
+use wordx_span::{DocumentIndex, parse_table_structure};
+
+use crate::batch::{BatchOp, BatchScript, execute_batch_script};
+use crate::cite_cmds::{apply_cite_inject, parse_citation_mode, search_citations_data};
+use crate::commands::{
+    CommitOptions, ReadView, build_inspect_report, build_validate_report, commit_package,
+    parse_range, parse_unlink_scope, render_paragraph_compact, strip_comments_from_package,
+};
+use crate::config::WordxConfig;
+use crate::figure_cmds::{
+    apply_figure_insert, apply_figure_renumber, apply_figure_replace, parse_renumber_rule,
+};
+use crate::format_cmds::build_para_scope;
+
+/// Path sandbox and read-only policy enforced on every MCP tool invocation.
+#[derive(Debug, Clone)]
+pub struct McpSandbox {
+    allowed_roots: Vec<PathBuf>,
+    read_only: bool,
+}
+
+impl McpSandbox {
+    pub fn new(allow_dirs: &[PathBuf], read_only: bool) -> Result<Self, String> {
+        let roots_raw: Vec<PathBuf> = if allow_dirs.is_empty() {
+            vec![
+                std::env::current_dir()
+                    .map_err(|e| format!("failed resolving current directory for MCP sandbox: {e}"))?,
+            ]
+        } else {
+            allow_dirs.to_vec()
+        };
+
+        let mut allowed_roots = Vec::with_capacity(roots_raw.len());
+        for raw in roots_raw {
+            let canon = fs::canonicalize(&raw).map_err(|e| {
+                format!(
+                    "invalid --allow-dir '{}': {e}",
+                    raw.display()
+                )
+            })?;
+            allowed_roots.push(canon);
+        }
+
+        Ok(Self {
+            allowed_roots,
+            read_only,
+        })
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn check_read_path(&self, raw: &Path) -> Result<PathBuf, String> {
+        let canon = fs::canonicalize(raw)
+            .map_err(|e| format!("cannot access '{}': {e}", raw.display()))?;
+        if self.allowed_roots.iter().any(|root| canon.starts_with(root)) {
+            Ok(canon)
+        } else {
+            Err(format!(
+                "access denied: '{}' is outside allowed MCP sandbox directory",
+                raw.display()
+            ))
+        }
+    }
+
+    pub fn check_write_path(&self, raw: &Path) -> Result<PathBuf, String> {
+        if self.read_only {
+            return Err(
+                "MCP server is running in --read-only mode; write tools are disabled".to_string(),
+            );
+        }
+        if raw.exists() {
+            return self.check_read_path(raw);
+        }
+        if raw
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(format!(
+                "access denied: parent '..' traversal not allowed for new target '{}'",
+                raw.display()
+            ));
+        }
+        let file_name = raw
+            .file_name()
+            .ok_or_else(|| format!("invalid output path '{}'", raw.display()))?;
+        let parent = raw.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let canon_parent = fs::canonicalize(parent).map_err(|e| {
+            format!(
+                "cannot resolve parent directory of '{}': {e}",
+                raw.display()
+            )
+        })?;
+        let candidate = canon_parent.join(file_name);
+        if self.allowed_roots.iter().any(|root| candidate.starts_with(root)) {
+            Ok(candidate)
+        } else {
+            Err(format!(
+                "access denied: '{}' is outside allowed MCP sandbox directory",
+                raw.display()
+            ))
+        }
+    }
+}
+
+pub fn cmd_mcp(allow_dirs: &[PathBuf], read_only: bool, cfg: &WordxConfig) -> Result<(), String> {
+    let sandbox = McpSandbox::new(allow_dirs, read_only)?;
+    eprintln!(
+        "[wordx mcp] ready (read_only={}, roots={})",
+        sandbox.is_read_only(),
+        sandbox
+            .allowed_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let reader = BufReader::new(stdin.lock());
+    let writer = stdout.lock();
+    run_mcp_server(reader, writer, &sandbox, cfg)
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcReq {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+/// Executes the synchronous JSON-RPC 2.0 MCP server loop over arbitrary buffered streams.
+/// Supports standard newline-delimited JSON messages and Content-Length framed messages.
+pub fn run_mcp_server<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    sandbox: &McpSandbox,
+    cfg: &WordxConfig,
+) -> Result<(), String> {
+    loop {
+        let Some(raw_msg) = read_next_mcp_message(&mut reader)? else {
+            break;
+        };
+
+        let req: JsonRpcReq = match serde_json::from_str(&raw_msg) {
+            Ok(r) => r,
+            Err(e) => {
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("parse error: {e}") }
+                    }),
+                )?;
+                continue;
+            }
+        };
+
+        // Notifications omit `id` and expect no reply per JSON-RPC 2.0 / MCP spec.
+        let Some(id) = req.id.clone() else {
+            continue;
+        };
+
+        let response = match req.method.as_str() {
+            "initialize" => {
+                let proto = req
+                    .params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2024-11-05");
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": {
+                            "tools": { "listChanged": false }
+                        },
+                        "serverInfo": {
+                            "name": "wordx",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                })
+            }
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": tool_definitions()
+                }
+            }),
+            "tools/call" => {
+                let name = req
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let args = req
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+
+                match dispatch_tool(name, &args, sandbox, cfg) {
+                    Ok(val) => {
+                        let text = serde_json::to_string_pretty(&val)
+                            .unwrap_or_else(|_| val.to_string());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": text }],
+                                "isError": false
+                            }
+                        })
+                    }
+                    Err(err_msg) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": err_msg }],
+                            "isError": true
+                        }
+                    }),
+                }
+            }
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("method not found: {other}") }
+            }),
+        };
+
+        write_json_line(&mut writer, &response)?;
+    }
+    Ok(())
+}
+
+fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("MCP stdin read error: {e}"))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(len_val) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
+            let content_len = len_val
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid Content-Length header: {trimmed}"))?;
+            // Drain remaining headers until blank line
+            loop {
+                line.clear();
+                let hn = reader
+                    .read_line(&mut line)
+                    .map_err(|e| format!("MCP header read error: {e}"))?;
+                if hn == 0 || line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut buf = vec![0u8; content_len];
+            reader
+                .read_exact(&mut buf)
+                .map_err(|e| format!("MCP body read error: {e}"))?;
+            let msg = String::from_utf8(buf)
+                .map_err(|e| format!("MCP UTF-8 body error: {e}"))?;
+            return Ok(Some(msg));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+}
+
+fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), String> {
+    serde_json::to_writer(&mut *writer, value).map_err(|e| format!("MCP JSON write error: {e}"))?;
+    writer
+        .write_all(b"\n")
+        .map_err(|e| format!("MCP stdout write error: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("MCP stdout flush error: {e}"))?;
+    Ok(())
+}
+
+fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, String> {
+    args.get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("missing required string argument '{field}'"))
+}
+
+fn opt_str<'a>(args: &'a Value, field: &str) -> Option<&'a str> {
+    args.get(field).and_then(|v| v.as_str())
+}
+
+fn opt_bool(args: &Value, field: &str, default: bool) -> bool {
+    args.get(field).and_then(|v| v.as_bool()).unwrap_or(default)
+}
+
+fn opt_usize(args: &Value, field: &str) -> Option<usize> {
+    args.get(field)
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+}
+
+fn parse_view(raw: Option<&str>) -> Result<ReadView, String> {
+    match raw.unwrap_or("final").to_ascii_lowercase().as_str() {
+        "final" => Ok(ReadView::Final),
+        "original" => Ok(ReadView::Original),
+        "markup" => Ok(ReadView::Markup),
+        other => Err(format!("unknown view '{other}' (expected final|original|markup)")),
+    }
+}
+
+fn dispatch_tool(
+    name: &str,
+    args: &Value,
+    sandbox: &McpSandbox,
+    cfg: &WordxConfig,
+) -> Result<Value, String> {
+    match name {
+        "wordx_inspect" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let rep = build_inspect_report(&file)?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "wordx_read" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let view = parse_view(opt_str(args, "view"))?;
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let (start_p, end_p) = parse_range(opt_str(args, "range"), idx.paragraphs.len())?;
+
+            #[derive(Serialize)]
+            struct ParaOut {
+                index: usize,
+                style: Option<String>,
+                in_table: bool,
+                text: String,
+            }
+            let items: Vec<ParaOut> = idx
+                .paragraphs
+                .iter()
+                .skip(start_p)
+                .take(end_p.saturating_sub(start_p))
+                .map(|p| ParaOut {
+                    index: p.index,
+                    style: p.style.clone(),
+                    in_table: p.in_table,
+                    text: render_paragraph_compact(p.span.slice(&doc_xml), view),
+                })
+                .collect();
+            serde_json::to_value(items).map_err(|e| e.to_string())
+        }
+        "wordx_search" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let pattern = req_str(args, "pattern")?;
+            let use_regex = opt_bool(args, "regex", false);
+            let view = parse_view(opt_str(args, "view"))?;
+            let re = if use_regex {
+                Some(Regex::new(pattern).map_err(|e| format!("invalid regex: {e}"))?)
+            } else {
+                None
+            };
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            #[derive(Serialize)]
+            struct Hit {
+                para_idx: usize,
+                in_table: bool,
+                style: Option<String>,
+                text: String,
+            }
+            let mut hits = Vec::new();
+            for p in &idx.paragraphs {
+                let text = render_paragraph_compact(p.span.slice(&doc_xml), view);
+                let matched = match &re {
+                    Some(r) => r.is_match(&text),
+                    None => text.contains(pattern),
+                };
+                if matched {
+                    hits.push(Hit {
+                        para_idx: p.index,
+                        in_table: p.in_table,
+                        style: p.style.clone(),
+                        text,
+                    });
+                }
+            }
+            serde_json::to_value(hits).map_err(|e| e.to_string())
+        }
+        "wordx_validate" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let rep = build_validate_report(&file)?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "wordx_lint" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let profile = match opt_str(args, "profile") {
+                Some("general") => LintProfile::General,
+                Some("academic") => LintProfile::Academic,
+                Some("nature") => LintProfile::Nature,
+                Some(other) => return Err(format!("unknown lint profile '{other}'")),
+                None => cfg.default_profile,
+            };
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let issues = lint_document(&doc_xml, &idx, profile);
+            serde_json::to_value(issues).map_err(|e| e.to_string())
+        }
+        "wordx_comments_list" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let comments = if pkg.has_part("word/comments.xml") {
+                let cxml = pkg
+                    .read_part_string("word/comments.xml")
+                    .map_err(|e| e.to_string())?;
+                parse_comments(&cxml).map_err(|e| e.to_string())?
+            } else {
+                Vec::new()
+            };
+            serde_json::to_value(comments).map_err(|e| e.to_string())
+        }
+        "wordx_table_read" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            if let Some(t_idx) = opt_usize(args, "table") {
+                let tbl = idx
+                    .tables
+                    .get(t_idx)
+                    .ok_or_else(|| format!("table index {t_idx} out of range"))?;
+                let rows = parse_table_structure(&doc_xml, tbl.span).map_err(|e| e.to_string())?;
+                serde_json::to_value(rows).map_err(|e| e.to_string())
+            } else {
+                #[derive(Serialize)]
+                struct TblMeta {
+                    index: usize,
+                    rows: usize,
+                    cols: usize,
+                }
+                let list: Vec<TblMeta> = idx
+                    .tables
+                    .iter()
+                    .map(|t| TblMeta {
+                        index: t.index,
+                        rows: t.rows,
+                        cols: t.cols,
+                    })
+                    .collect();
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+        }
+        "wordx_cite_list" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let cites = detect_citations(&doc_xml, &idx);
+            serde_json::to_value(cites).map_err(|e| e.to_string())
+        }
+        "wordx_cite_db_info" => {
+            let explicit_db = match opt_str(args, "db") {
+                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                None => None,
+            };
+            let backend = ZoteroSqliteBackend::discover_and_open(
+                explicit_db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            let info = backend.db_info().map_err(|e| e.to_string())?;
+            serde_json::to_value(info).map_err(|e| e.to_string())
+        }
+        "wordx_cite_search" => {
+            let query = req_str(args, "query")?;
+            let limit = opt_usize(args, "limit").unwrap_or(10);
+            let explicit_db = match opt_str(args, "db") {
+                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                None => None,
+            };
+            let bib_file = match opt_str(args, "bib") {
+                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                None => None,
+            };
+            let (source, hits) = search_citations_data(
+                query,
+                limit,
+                explicit_db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                bib_file.as_deref(),
+            )?;
+            Ok(json!({ "source": source, "hits": hits }))
+        }
+        "wordx_figure_list" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
+            let figs = list_figures(&doc_xml, rels_xml.as_deref()).map_err(|e| e.to_string())?;
+            serde_json::to_value(figs).map_err(|e| e.to_string())
+        }
+        "wordx_format_inspect" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let range_tuple = match opt_str(args, "range") {
+                Some(r) => Some(parse_range(Some(r), idx.paragraphs.len())?),
+                None => None,
+            };
+            let rep = inspect_formatting(&doc_xml, &idx, range_tuple).map_err(|e| e.to_string())?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "wordx_math_render" => {
+            let latex = req_str(args, "latex")?;
+            let display = opt_bool(args, "display", false);
+            let omml = compile_latex_to_omml(latex, display).map_err(|e| e.to_string())?;
+            let issues = lint_omml(&omml);
+            if !issues.is_empty() {
+                return Err(format!("generated OMML failed lint: {}", issues[0].message));
+            }
+            Ok(json!({ "omml": omml, "display": display }))
+        }
+        "wordx_edit_replace_text" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let track = opt_bool(args, "track", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
+            let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
+                .map_err(|e| e.to_string())?;
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let opts = EditOptions {
+                track_changes: track,
+                author: author.to_string(),
+                date_iso: None,
+                mode: if opt_bool(args, "plain", false) {
+                    RichMode::Plain
+                } else {
+                    RichMode::Markup
+                },
+                allow_citation_delete: false,
+            };
+            let (updated, rep) = edit_replace_text(
+                &doc_xml,
+                &idx,
+                &selector,
+                req_str(args, "old")?,
+                req_str(args, "new")?,
+                opt_bool(args, "all", false),
+                &opts,
+            )
+            .map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/document.xml", &updated);
+            let save_rep = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                track,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": save_rep.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_edit_insert_paragraph" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let track = opt_bool(args, "track", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
+            let before = match opt_str(args, "position").unwrap_or("after") {
+                "before" => true,
+                "after" => false,
+                other => return Err(format!("unknown position '{other}' (expected after|before)")),
+            };
+            let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
+                .map_err(|e| e.to_string())?;
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let opts = EditOptions {
+                track_changes: track,
+                author: author.to_string(),
+                date_iso: None,
+                mode: if opt_bool(args, "plain", false) {
+                    RichMode::Plain
+                } else {
+                    RichMode::Markup
+                },
+                allow_citation_delete: false,
+            };
+            let (updated, rep) = edit_insert_paragraph(
+                &doc_xml,
+                &idx,
+                &selector,
+                before,
+                req_str(args, "text")?,
+                &opts,
+            )
+            .map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/document.xml", &updated);
+            let save_rep = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                track,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": save_rep.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_edit_delete_paragraph" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let track = opt_bool(args, "track", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
+            let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
+                .map_err(|e| e.to_string())?;
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let opts = EditOptions {
+                track_changes: track,
+                author: author.to_string(),
+                date_iso: None,
+                mode: RichMode::Plain,
+                allow_citation_delete: opt_bool(args, "allow_citation_delete", false),
+            };
+            let (updated, rep) =
+                edit_delete_paragraph(&doc_xml, &idx, &selector, &opts).map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/document.xml", &updated);
+            let save_rep = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                track,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": save_rep.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_table_edit" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let track = opt_bool(args, "track", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
+            let action = req_str(args, "action")?;
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let opts = EditOptions {
+                track_changes: track,
+                author: author.to_string(),
+                date_iso: None,
+                mode: if opt_bool(args, "markup", false) {
+                    RichMode::Markup
+                } else {
+                    RichMode::Plain
+                },
+                allow_citation_delete: false,
+            };
+
+            let (updated, rep) = match action {
+                "set_cell" => {
+                    let table = opt_usize(args, "table")
+                        .ok_or_else(|| "missing 'table' for set_cell".to_string())?;
+                    let row = opt_usize(args, "row")
+                        .ok_or_else(|| "missing 'row' for set_cell".to_string())?;
+                    let col = opt_usize(args, "col")
+                        .ok_or_else(|| "missing 'col' for set_cell".to_string())?;
+                    let text = req_str(args, "text")?;
+                    table_set_cell(&doc_xml, &idx, table, row, col, text, &opts)
+                        .map_err(|e| e.to_string())?
+                }
+                "append_row" => {
+                    let table = opt_usize(args, "table")
+                        .ok_or_else(|| "missing 'table' for append_row".to_string())?;
+                    let cells_arr = args
+                        .get("cells")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| "missing string array 'cells' for append_row".to_string())?;
+                    let cells: Vec<String> = cells_arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    table_append_row(&doc_xml, &idx, table, &cells, &opts)
+                        .map_err(|e| e.to_string())?
+                }
+                "checkbox" => {
+                    let label = req_str(args, "label")?;
+                    let checked = args
+                        .get("checked")
+                        .and_then(|v| v.as_bool())
+                        .ok_or_else(|| "missing boolean 'checked' for checkbox".to_string())?;
+                    toggle_checkbox(&doc_xml, &idx, label, checked, &opts)
+                        .map_err(|e| e.to_string())?
+                }
+                other => return Err(format!("unknown table_edit action '{other}'")),
+            };
+            pkg.set_part_string("word/document.xml", &updated);
+            let save_rep = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                track,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": save_rep.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_cite_inject" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let track = opt_bool(args, "track", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
+
+            let explicit_db = match opt_str(args, "db") {
+                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                None => None,
+            };
+            let bib_file = match opt_str(args, "bib") {
+                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                None => None,
+            };
+            let keys: Vec<String> = args
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing string array 'keys'".to_string())?
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let mode = match opt_str(args, "mode") {
+                Some(m) => parse_citation_mode(m)?,
+                None => cfg.citation_mode,
+            };
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let mut rep = apply_cite_inject(
+                &mut pkg,
+                opt_str(args, "para"),
+                opt_str(args, "anchor"),
+                opt_str(args, "after"),
+                &keys,
+                opt_str(args, "label"),
+                mode,
+                explicit_db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                bib_file.as_deref(),
+                opt_str(args, "style"),
+                opt_bool(args, "superscript", true),
+                track,
+                author,
+            )?;
+            let save_rep = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                track,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            rep.dry_run = dry_run;
+            rep.destination = save_rep.map(|r| r.destination.display().to_string());
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "wordx_cite_unlink" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let scope = parse_unlink_scope(opt_str(args, "kinds").unwrap_or("all"))?;
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let (updated, rep) = unlink_citations(&doc_xml, &idx, scope).map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/document.xml", &updated);
+            let save_rep = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "fields_unlinked": rep.fields_unlinked,
+                "sdt_unlinked": rep.sdt_unlinked,
+                "dry_run": dry_run,
+                "destination": save_rep.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_figure_edit" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let action = req_str(args, "action")?;
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+
+            let width_cm = args.get("width_cm").and_then(|v| v.as_f64());
+            let height_cm = args.get("height_cm").and_then(|v| v.as_f64());
+
+            match action {
+                "replace" => {
+                    let fig_idx = opt_usize(args, "figure")
+                        .ok_or_else(|| "missing 'figure' index for replace".to_string())?;
+                    let img = sandbox.check_read_path(Path::new(req_str(args, "image")?))?;
+                    let mut rep = apply_figure_replace(&mut pkg, fig_idx, &img, width_cm, height_cm)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    rep.dry_run = dry_run;
+                    rep.destination = sr.map(|r| r.destination.display().to_string());
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "insert" => {
+                    let img = sandbox.check_read_path(Path::new(req_str(args, "image")?))?;
+                    let mut rep = apply_figure_insert(
+                        &mut pkg,
+                        &img,
+                        opt_str(args, "para"),
+                        opt_str(args, "anchor"),
+                        width_cm,
+                        height_cm,
+                        opt_str(args, "caption"),
+                        opt_str(args, "descr"),
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    rep.dry_run = dry_run;
+                    rep.destination = sr.map(|r| r.destination.display().to_string());
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "renumber" => {
+                    let track = opt_bool(args, "track", false);
+                    let author = opt_str(args, "author").unwrap_or(&cfg.author);
+                    let from = opt_usize(args, "from");
+                    let delta = args.get("delta").and_then(|v| v.as_i64()).map(|d| d as isize);
+                    let rule = parse_renumber_rule(from, delta, opt_str(args, "map"))?;
+                    let rep = apply_figure_renumber(&mut pkg, &rule, track, author)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!("unknown figure_edit action '{other}'")),
+            }
+        }
+        "wordx_format_apply" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let target = req_str(args, "target")?;
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+
+            let (updated, rep) = match target {
+                "text" => {
+                    let scope = build_para_scope(
+                        idx.paragraphs.len(),
+                        opt_bool(args, "all", false),
+                        opt_bool(args, "include_tables", false),
+                        opt_str(args, "range"),
+                        opt_str(args, "para"),
+                        opt_str(args, "anchor"),
+                        opt_str(args, "style"),
+                    )?;
+                    let spec = TextFormatSpec {
+                        font: opt_str(args, "font").map(str::to_string),
+                        east_asia: opt_str(args, "east_asia").map(str::to_string),
+                        size_pt: opt_str(args, "size")
+                            .map(parse_font_size_pt)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        color: opt_str(args, "color")
+                            .map(normalize_color)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        bold: args.get("bold").and_then(|v| v.as_bool()),
+                        italic: args.get("italic").and_then(|v| v.as_bool()),
+                        underline: opt_str(args, "underline").map(|u| {
+                            let low = u.trim().to_ascii_lowercase();
+                            if low == "none" || low == "off" {
+                                None
+                            } else {
+                                Some(u.to_string())
+                            }
+                        }),
+                        highlight: opt_str(args, "highlight").map(|h| {
+                            let low = h.trim().to_ascii_lowercase();
+                            if low == "none" || low == "off" {
+                                None
+                            } else {
+                                Some(h.to_string())
+                            }
+                        }),
+                    };
+                    format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?
+                }
+                "para" => {
+                    let scope = build_para_scope(
+                        idx.paragraphs.len(),
+                        opt_bool(args, "all", false),
+                        opt_bool(args, "include_tables", false),
+                        opt_str(args, "range"),
+                        opt_str(args, "para"),
+                        opt_str(args, "anchor"),
+                        opt_str(args, "style"),
+                    )?;
+                    let spec = ParaFormatSpec {
+                        align: opt_str(args, "align")
+                            .map(AlignKind::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        line_spacing: opt_str(args, "line_spacing")
+                            .map(LineSpacingSpec::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        space_before_pt: args
+                            .get("space_before")
+                            .and_then(|v| v.as_f64())
+                            .map(|pt| pt as f32),
+                        space_after_pt: args
+                            .get("space_after")
+                            .and_then(|v| v.as_f64())
+                            .map(|pt| pt as f32),
+                        first_line: opt_str(args, "first_line")
+                            .map(IndentSpec::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        hanging: opt_str(args, "hanging")
+                            .map(IndentSpec::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        left_indent: opt_str(args, "left_indent")
+                            .map(IndentSpec::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        right_indent: opt_str(args, "right_indent")
+                            .map(IndentSpec::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        set_style: opt_str(args, "set_style").map(str::to_string),
+                        keep_next: args.get("keep_next").and_then(|v| v.as_bool()),
+                        keep_lines: args.get("keep_lines").and_then(|v| v.as_bool()),
+                    };
+                    format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?
+                }
+                "page" => {
+                    let m = opt_str(args, "margin")
+                        .map(parse_length_twips)
+                        .transpose()
+                        .map_err(|e| e.to_string())?;
+                    let spec = PageLayoutSpec {
+                        paper: opt_str(args, "paper")
+                            .map(PaperKind::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        orientation: opt_str(args, "orientation")
+                            .map(OrientationKind::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        margin_top: opt_str(args, "margin_top")
+                            .map(parse_length_twips)
+                            .transpose()
+                            .map_err(|e| e.to_string())?
+                            .or(m),
+                        margin_bottom: opt_str(args, "margin_bottom")
+                            .map(parse_length_twips)
+                            .transpose()
+                            .map_err(|e| e.to_string())?
+                            .or(m),
+                        margin_left: opt_str(args, "margin_left")
+                            .map(parse_length_twips)
+                            .transpose()
+                            .map_err(|e| e.to_string())?
+                            .or(m),
+                        margin_right: opt_str(args, "margin_right")
+                            .map(parse_length_twips)
+                            .transpose()
+                            .map_err(|e| e.to_string())?
+                            .or(m),
+                        line_numbers: opt_str(args, "line_numbers")
+                            .map(LineNumberMode::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                    };
+                    format_page(&doc_xml, &spec).map_err(|e| e.to_string())?
+                }
+                "preset" => {
+                    let preset = FormatPreset::parse(req_str(args, "preset")?)
+                        .map_err(|e| e.to_string())?;
+                    format_preset(&doc_xml, preset).map_err(|e| e.to_string())?
+                }
+                other => return Err(format!("unknown format_apply target '{other}'")),
+            };
+
+            pkg.set_part_string("word/document.xml", &updated);
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_review_accept_all" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let strip_comments = opt_bool(args, "strip_comments", false);
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let (accepted_xml, mut rep) =
+                accept_all_revisions(&doc_xml, &idx).map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/document.xml", &accepted_xml);
+            if strip_comments {
+                rep.comments_stripped = strip_comments_from_package(&mut pkg)?;
+            }
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_batch" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let ops_val = args
+                .get("ops")
+                .cloned()
+                .ok_or_else(|| "missing array argument 'ops'".to_string())?;
+            let mut ops: Vec<BatchOp> = serde_json::from_value(ops_val)
+                .map_err(|e| format!("invalid 'ops' batch array: {e}"))?;
+
+            // Validate nested read paths inside batch ops against the MCP sandbox.
+            for op in &mut ops {
+                match op {
+                    BatchOp::CiteInject { db, bib, .. } => {
+                        if let Some(p) = db {
+                            *p = sandbox.check_read_path(p)?;
+                        }
+                        if let Some(p) = bib {
+                            *p = sandbox.check_read_path(p)?;
+                        }
+                    }
+                    BatchOp::FigureReplace { image, .. }
+                    | BatchOp::FigureInsert { image, .. } => {
+                        *image = sandbox.check_read_path(image)?;
+                    }
+                    _ => {}
+                }
+            }
+
+            let script = BatchScript {
+                track_changes: args.get("track_changes").and_then(|v| v.as_bool()),
+                author: opt_str(args, "author").map(str::to_string),
+                ops,
+            };
+            let summary = execute_batch_script(
+                &input,
+                Some(&dest),
+                script,
+                None,
+                &cfg.author,
+                cfg.zotero_db_path.as_deref(),
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            serde_json::to_value(summary).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unknown wordx MCP tool '{other}'")),
+    }
+}
+
+fn tool_def(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+        }
+    })
+}
+
+pub fn tool_definitions() -> Vec<Value> {
+    vec![
+        tool_def(
+            "wordx_inspect",
+            "Inspect .docx package parts, namespaces, mc:Ignorable integrity, math, citations, and Track Changes stats.",
+            json!({ "file": { "type": "string" } }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_read",
+            "Read .docx paragraphs in compact JSON format with view=final|original|markup.",
+            json!({
+                "file": { "type": "string" },
+                "range": { "type": "string", "description": "Optional range like p0..p40" },
+                "view": { "type": "string", "enum": ["final", "original", "markup"] }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_search",
+            "Search paragraphs in a .docx file by literal substring or regex.",
+            json!({
+                "file": { "type": "string" },
+                "pattern": { "type": "string" },
+                "regex": { "type": "boolean" },
+                "view": { "type": "string", "enum": ["final", "original", "markup"] }
+            }),
+            &["file", "pattern"],
+        ),
+        tool_def(
+            "wordx_validate",
+            "Validate OOXML well-formedness, mc:Ignorable namespaces, and all Zotero/EndNote/Mendeley/NoteExpress fields.",
+            json!({ "file": { "type": "string" } }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_lint",
+            "Run general, academic, or nature-style manuscript linter.",
+            json!({
+                "file": { "type": "string" },
+                "profile": { "type": "string", "enum": ["general", "academic", "nature"] }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_comments_list",
+            "List review comments from word/comments.xml.",
+            json!({ "file": { "type": "string" } }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_table_read",
+            "List tables in a .docx file or read cell matrix of a specific table index.",
+            json!({
+                "file": { "type": "string" },
+                "table": { "type": "integer", "minimum": 0 }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_cite_list",
+            "List detected citation and bibliography fields across Zotero, EndNote, Mendeley, and NoteExpress.",
+            json!({ "file": { "type": "string" } }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_cite_db_info",
+            "Inspect local Zotero SQLite database discovery path, userID, and item counts (read-only).",
+            json!({ "db": { "type": "string" } }),
+            &[],
+        ),
+        tool_def(
+            "wordx_cite_search",
+            "Search local Zotero SQLite or an external .bib/.ris file (read-only).",
+            json!({
+                "query": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1 },
+                "db": { "type": "string" },
+                "bib": { "type": "string" }
+            }),
+            &["query"],
+        ),
+        tool_def(
+            "wordx_figure_list",
+            "List DrawingML figures with paragraph index, rId, media target, and dimensions.",
+            json!({ "file": { "type": "string" } }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_format_inspect",
+            "Inspect page layout, fonts, sizes, colors, alignment, and line spacing.",
+            json!({
+                "file": { "type": "string" },
+                "range": { "type": "string" }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_math_render",
+            "Compile LaTeX-subset expression into native Word OMML (<m:oMath> / <m:oMathPara>).",
+            json!({
+                "latex": { "type": "string" },
+                "display": { "type": "boolean" }
+            }),
+            &["latex"],
+        ),
+        tool_def(
+            "wordx_edit_replace_text",
+            "Surgically replace text inside a target paragraph (supports Track Changes and inline LaTeX math).",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "old": { "type": "string" },
+                "new": { "type": "string" },
+                "all": { "type": "boolean" },
+                "plain": { "type": "boolean" },
+                "track": { "type": "boolean" },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "old", "new"],
+        ),
+        tool_def(
+            "wordx_edit_insert_paragraph",
+            "Insert a new style-matched paragraph before or after an anchor paragraph.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "text": { "type": "string" },
+                "position": { "type": "string", "enum": ["after", "before"] },
+                "plain": { "type": "boolean" },
+                "track": { "type": "boolean" },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "text", "position"],
+        ),
+        tool_def(
+            "wordx_edit_delete_paragraph",
+            "Delete a paragraph (with Track Changes support and citation guard).",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "allow_citation_delete": { "type": "boolean" },
+                "track": { "type": "boolean" },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_table_edit",
+            "Modify table cells, append rows, or toggle checkboxes cleanly.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["set_cell", "append_row", "checkbox"] },
+                "table": { "type": "integer" },
+                "row": { "type": "integer" },
+                "col": { "type": "integer" },
+                "text": { "type": "string" },
+                "cells": { "type": "array", "items": { "type": "string" } },
+                "label": { "type": "string" },
+                "checked": { "type": "boolean" },
+                "markup": { "type": "boolean" },
+                "track": { "type": "boolean" },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
+        tool_def(
+            "wordx_cite_inject",
+            "Inject a live Zotero CSL field, yellow placeholder, or EndNote CWYW temporary citation.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "after": { "type": "string" },
+                "keys": { "type": "array", "items": { "type": "string" } },
+                "label": { "type": "string" },
+                "mode": { "type": "string", "enum": ["live", "placeholder", "endnote"] },
+                "db": { "type": "string" },
+                "bib": { "type": "string" },
+                "style": { "type": "string" },
+                "superscript": { "type": "boolean" },
+                "track": { "type": "boolean" },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "keys"],
+        ),
+        tool_def(
+            "wordx_cite_unlink",
+            "Unlink dynamic citation fields into plain static text for journal submission.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "kinds": { "type": "string", "enum": ["all", "zotero", "endnote", "mendeley", "noteexpress"] },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "output"],
+        ),
+        tool_def(
+            "wordx_figure_edit",
+            "Replace figure media, insert new DrawingML figure, or perform collision-free renumbering.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["replace", "insert", "renumber"] },
+                "figure": { "type": "integer" },
+                "image": { "type": "string" },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "width_cm": { "type": "number" },
+                "height_cm": { "type": "number" },
+                "caption": { "type": "string" },
+                "descr": { "type": "string" },
+                "from": { "type": "integer" },
+                "delta": { "type": "integer" },
+                "map": { "type": "string" },
+                "track": { "type": "boolean" },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
+        tool_def(
+            "wordx_format_apply",
+            "Apply text font/size/color, paragraph alignment/spacing/indent, page layout, or typography preset.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "target": { "type": "string", "enum": ["text", "para", "page", "preset"] },
+                "all": { "type": "boolean" },
+                "include_tables": { "type": "boolean" },
+                "range": { "type": "string" },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "style": { "type": "string" },
+                "font": { "type": "string" },
+                "east_asia": { "type": "string" },
+                "size": { "type": "string" },
+                "color": { "type": "string" },
+                "bold": { "type": "boolean" },
+                "italic": { "type": "boolean" },
+                "underline": { "type": "string" },
+                "highlight": { "type": "string" },
+                "align": { "type": "string" },
+                "line_spacing": { "type": "string" },
+                "space_before": { "type": "number" },
+                "space_after": { "type": "number" },
+                "first_line": { "type": "string" },
+                "left_indent": { "type": "string" },
+                "right_indent": { "type": "string" },
+                "set_style": { "type": "string" },
+                "paper": { "type": "string" },
+                "orientation": { "type": "string" },
+                "margin": { "type": "string" },
+                "margin_top": { "type": "string" },
+                "margin_bottom": { "type": "string" },
+                "margin_left": { "type": "string" },
+                "margin_right": { "type": "string" },
+                "line_numbers": { "type": "string" },
+                "preset": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "target"],
+        ),
+        tool_def(
+            "wordx_review_accept_all",
+            "Accept all Track Changes revisions (and optionally strip comments) with hazard detection.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "strip_comments": { "type": "boolean" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_batch",
+            "Execute a multi-step sequence of surgical edits as a single validated atomic transaction.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "ops": { "type": "array" },
+                "track_changes": { "type": "boolean" },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "ops"],
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn sandbox_blocks_outside_paths_and_readonly_writes() {
+        let dir = std::env::temp_dir().join("wordx_mcp_sandbox_test");
+        fs::create_dir_all(&dir).unwrap();
+        let inside = dir.join("ok.docx");
+        fs::write(&inside, b"stub").unwrap();
+
+        let ro = McpSandbox::new(&[dir.clone()], true).unwrap();
+        assert!(ro.check_read_path(&inside).is_ok());
+        assert!(ro.check_write_path(&inside).is_err());
+        assert!(ro.check_read_path(Path::new("/etc/hosts")).is_err());
+
+        let rw = McpSandbox::new(&[dir.clone()], false).unwrap();
+        assert!(rw.check_write_path(&dir.join("new_out.docx")).is_ok());
+        assert!(rw.check_write_path(&dir.join("../escape.docx")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_stdio_session_handles_initialize_list_and_calls() {
+        let dir = std::env::temp_dir().join("wordx_mcp_session_test");
+        fs::create_dir_all(&dir).unwrap();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        let input_lines = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#, "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_math_render","arguments":{"latex":"\\psi^{KE}"}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wordx_inspect","arguments":{"file":"/etc/hosts"}}}"#, "\n"
+        );
+
+        let mut output = Vec::new();
+        run_mcp_server(Cursor::new(input_lines.as_bytes()), &mut output, &sandbox, &cfg).unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        // Notification produced no response, so 4 responses expected
+        assert_eq!(lines.len(), 4);
+
+        let init: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "wordx");
+
+        let list: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 23);
+
+        let math: Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(math["result"]["isError"], false);
+        assert!(
+            math["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<m:oMath")
+        );
+
+        let blocked: Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(
+            blocked["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("outside allowed MCP sandbox")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

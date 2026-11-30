@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.backup_session.docx
+*.tmp
+*.tmp.docx
+/demo_showcase/
+.DS_Store

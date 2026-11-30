@@ -1,0 +1,784 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use wordx_cite::unlink_citations;
+use wordx_pkg::DocxPackage;
+use wordx_review::{
+    AlignKind, EditOptions, FormatPreset, IndentSpec, LineNumberMode, LineSpacingSpec,
+    OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode,
+    TextFormatSpec, accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text, format_page, format_para, format_preset, format_text, normalize_color,
+    parse_font_size_pt, parse_length_twips, table_append_row, table_set_cell, toggle_checkbox,
+};
+use wordx_span::DocumentIndex;
+
+use crate::cite_cmds::{apply_cite_inject, parse_citation_mode};
+use crate::commands::{
+    CommitOptions, commit_package, parse_unlink_scope, strip_comments_from_package,
+};
+use crate::figure_cmds::{
+    apply_figure_insert, apply_figure_renumber, apply_figure_replace, parse_renumber_rule,
+};
+use crate::format_cmds::build_para_scope;
+
+#[derive(Debug, Deserialize)]
+pub struct BatchScript {
+    #[serde(default)]
+    pub track_changes: Option<bool>,
+    #[serde(default)]
+    pub author: Option<String>,
+    pub ops: Vec<BatchOp>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BatchOp {
+    ReplaceText {
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        old: String,
+        new: String,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        plain: bool,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    InsertAfter {
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        text: String,
+        #[serde(default)]
+        plain: bool,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    InsertBefore {
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        text: String,
+        #[serde(default)]
+        plain: bool,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    DeletePara {
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default)]
+        allow_citation_delete: bool,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    TableSetCell {
+        table: usize,
+        row: usize,
+        col: usize,
+        text: String,
+        #[serde(default)]
+        markup: bool,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    TableAppendRow {
+        table: usize,
+        cells: Vec<String>,
+        #[serde(default)]
+        markup: bool,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    Checkbox {
+        label: String,
+        checked: bool,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    AcceptAll {
+        #[serde(default)]
+        strip_comments: bool,
+    },
+    StripComments,
+    UnlinkCitations {
+        #[serde(default = "default_all_kinds")]
+        kinds: String,
+    },
+    FormatText {
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        include_tables: bool,
+        #[serde(default)]
+        range: Option<String>,
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default)]
+        style: Option<String>,
+        #[serde(default)]
+        font: Option<String>,
+        #[serde(default)]
+        east_asia: Option<String>,
+        #[serde(default)]
+        size: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        bold: Option<bool>,
+        #[serde(default)]
+        italic: Option<bool>,
+    },
+    FormatPara {
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        include_tables: bool,
+        #[serde(default)]
+        range: Option<String>,
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default)]
+        style: Option<String>,
+        #[serde(default)]
+        align: Option<String>,
+        #[serde(default)]
+        line_spacing: Option<String>,
+        #[serde(default)]
+        space_before: Option<f32>,
+        #[serde(default)]
+        space_after: Option<f32>,
+        #[serde(default)]
+        first_line: Option<String>,
+        #[serde(default)]
+        set_style: Option<String>,
+    },
+    FormatPage {
+        #[serde(default)]
+        paper: Option<String>,
+        #[serde(default)]
+        orientation: Option<String>,
+        #[serde(default)]
+        margin: Option<String>,
+        #[serde(default)]
+        line_numbers: Option<String>,
+    },
+    FormatPreset {
+        preset: String,
+    },
+    CiteInject {
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default)]
+        after: Option<String>,
+        keys: Vec<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        db: Option<PathBuf>,
+        #[serde(default)]
+        bib: Option<PathBuf>,
+        #[serde(default)]
+        style: Option<String>,
+        #[serde(default = "default_true")]
+        superscript: bool,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    FigureReplace {
+        figure: usize,
+        image: PathBuf,
+        #[serde(default)]
+        width_cm: Option<f64>,
+        #[serde(default)]
+        height_cm: Option<f64>,
+    },
+    FigureInsert {
+        image: PathBuf,
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default)]
+        width_cm: Option<f64>,
+        #[serde(default)]
+        height_cm: Option<f64>,
+        #[serde(default)]
+        caption: Option<String>,
+        #[serde(default)]
+        descr: Option<String>,
+    },
+    FigureRenumber {
+        #[serde(default)]
+        from: Option<usize>,
+        #[serde(default)]
+        delta: Option<isize>,
+        #[serde(default)]
+        map: Option<String>,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_all_kinds() -> String {
+    "all".to_string()
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchSummary {
+    pub ops_executed: usize,
+    pub track_changes_enabled: bool,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+    pub raw_copied_entries: Option<usize>,
+    pub rewritten_entries: Option<usize>,
+    pub details: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_batch(
+    input: &Path,
+    output: Option<&Path>,
+    script_path: &Path,
+    cli_track: Option<bool>,
+    cli_author: &str,
+    config_zotero_db: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let raw_script = if script_path == Path::new("-") {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| format!("failed reading batch JSON from stdin: {e}"))?;
+        s
+    } else {
+        std::fs::read_to_string(script_path)
+            .map_err(|e| format!("failed reading {}: {e}", script_path.display()))?
+    };
+
+    let script: BatchScript =
+        serde_json::from_str(&raw_script).map_err(|e| format!("invalid batch JSON: {e}"))?;
+
+    let summary = execute_batch_script(
+        input,
+        output,
+        script,
+        cli_track,
+        cli_author,
+        config_zotero_db,
+        commit,
+    )?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if summary.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Executed {} batch op(s) (track_used={}): {}",
+            summary.ops_executed,
+            summary.track_changes_enabled,
+            summary.details.join("; ")
+        );
+        if let Some(ref dest_str) = summary.destination {
+            println!(
+                "  -> Written atomically to {dest_str} (raw-copied {}, rewrote {})",
+                summary.raw_copied_entries.unwrap_or(0),
+                summary.rewritten_entries.unwrap_or(0)
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_batch_script(
+    input: &Path,
+    output: Option<&Path>,
+    script: BatchScript,
+    cli_track: Option<bool>,
+    cli_author: &str,
+    config_zotero_db: Option<&Path>,
+    commit: CommitOptions,
+) -> Result<BatchSummary, String> {
+
+    let default_track = cli_track.or(script.track_changes).unwrap_or(false);
+    let author = script.author.unwrap_or_else(|| cli_author.to_string());
+    let dest = output.unwrap_or(input);
+
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut track_used = false;
+    let mut details = Vec::with_capacity(script.ops.len());
+
+    for (step_idx, op) in script.ops.into_iter().enumerate() {
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+
+        match op {
+            BatchOp::ReplaceText {
+                para,
+                anchor,
+                old,
+                new,
+                all,
+                plain,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
+                    .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
+                let opts = EditOptions {
+                    track_changes: use_track,
+                    author: author.clone(),
+                    date_iso: None,
+                    mode: if plain { RichMode::Plain } else { RichMode::Markup },
+                    allow_citation_delete: false,
+                };
+                let (updated, rep) =
+                    edit_replace_text(&doc_xml, &idx, &selector, &old, &new, all, &opts)
+                        .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!(
+                    "replace_text p{}: {} replacement(s)",
+                    rep.para_idx, rep.replacements
+                ));
+            }
+            BatchOp::InsertAfter {
+                para,
+                anchor,
+                text,
+                plain,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
+                    .map_err(|e| format!("op[{step_idx}] insert_after: {e}"))?;
+                let opts = EditOptions {
+                    track_changes: use_track,
+                    author: author.clone(),
+                    date_iso: None,
+                    mode: if plain { RichMode::Plain } else { RichMode::Markup },
+                    allow_citation_delete: false,
+                };
+                let (updated, rep) =
+                    edit_insert_paragraph(&doc_xml, &idx, &selector, false, &text, &opts)
+                        .map_err(|e| format!("op[{step_idx}] insert_after: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("insert_after p{}", rep.para_idx));
+            }
+            BatchOp::InsertBefore {
+                para,
+                anchor,
+                text,
+                plain,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
+                    .map_err(|e| format!("op[{step_idx}] insert_before: {e}"))?;
+                let opts = EditOptions {
+                    track_changes: use_track,
+                    author: author.clone(),
+                    date_iso: None,
+                    mode: if plain { RichMode::Plain } else { RichMode::Markup },
+                    allow_citation_delete: false,
+                };
+                let (updated, rep) =
+                    edit_insert_paragraph(&doc_xml, &idx, &selector, true, &text, &opts)
+                        .map_err(|e| format!("op[{step_idx}] insert_before: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("insert_before p{}", rep.para_idx));
+            }
+            BatchOp::DeletePara {
+                para,
+                anchor,
+                allow_citation_delete,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
+                    .map_err(|e| format!("op[{step_idx}] delete_para: {e}"))?;
+                let opts = EditOptions {
+                    track_changes: use_track,
+                    author: author.clone(),
+                    date_iso: None,
+                    mode: RichMode::Plain,
+                    allow_citation_delete,
+                };
+                let (updated, rep) = edit_delete_paragraph(&doc_xml, &idx, &selector, &opts)
+                    .map_err(|e| format!("op[{step_idx}] delete_para: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("delete_para p{}", rep.para_idx));
+            }
+            BatchOp::TableSetCell {
+                table,
+                row,
+                col,
+                text,
+                markup,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let opts = EditOptions {
+                    track_changes: use_track,
+                    author: author.clone(),
+                    date_iso: None,
+                    mode: if markup { RichMode::Markup } else { RichMode::Plain },
+                    allow_citation_delete: false,
+                };
+                let (updated, _) =
+                    table_set_cell(&doc_xml, &idx, table, row, col, &text, &opts)
+                        .map_err(|e| format!("op[{step_idx}] table_set_cell: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("table_set_cell t{table} ({row},{col})"));
+            }
+            BatchOp::TableAppendRow {
+                table,
+                cells,
+                markup,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let opts = EditOptions {
+                    track_changes: use_track,
+                    author: author.clone(),
+                    date_iso: None,
+                    mode: if markup { RichMode::Markup } else { RichMode::Plain },
+                    allow_citation_delete: false,
+                };
+                let (updated, _) = table_append_row(&doc_xml, &idx, table, &cells, &opts)
+                    .map_err(|e| format!("op[{step_idx}] table_append_row: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("table_append_row t{table} ({} cells)", cells.len()));
+            }
+            BatchOp::Checkbox {
+                label,
+                checked,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let opts = EditOptions {
+                    track_changes: use_track,
+                    author: author.clone(),
+                    date_iso: None,
+                    mode: RichMode::Plain,
+                    allow_citation_delete: false,
+                };
+                let (updated, rep) = toggle_checkbox(&doc_xml, &idx, &label, checked, &opts)
+                    .map_err(|e| format!("op[{step_idx}] checkbox: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("checkbox '{label}'={checked} (p{})", rep.para_idx));
+            }
+            BatchOp::AcceptAll { strip_comments } => {
+                let (updated, rep) = accept_all_revisions(&doc_xml, &idx)
+                    .map_err(|e| format!("op[{step_idx}] accept_all: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                let mut c_cnt = 0usize;
+                if strip_comments {
+                    c_cnt = strip_comments_from_package(&mut pkg)?;
+                }
+                details.push(format!(
+                    "accept_all (ins={}, del={}, comments={})",
+                    rep.ins_unwrapped, rep.del_removed, c_cnt
+                ));
+            }
+            BatchOp::StripComments => {
+                let c_cnt = strip_comments_from_package(&mut pkg)?;
+                details.push(format!("strip_comments ({c_cnt} markers)"));
+            }
+            BatchOp::UnlinkCitations { kinds } => {
+                let scope = parse_unlink_scope(&kinds)?;
+                let (updated, rep) = unlink_citations(&doc_xml, &idx, scope)
+                    .map_err(|e| format!("op[{step_idx}] unlink_citations: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!(
+                    "unlink_citations (fields={}, sdt={})",
+                    rep.fields_unlinked, rep.sdt_unlinked
+                ));
+            }
+            BatchOp::FormatText {
+                all,
+                include_tables,
+                range,
+                para,
+                anchor,
+                style,
+                font,
+                east_asia,
+                size,
+                color,
+                bold,
+                italic,
+            } => {
+                let scope = build_para_scope(
+                    idx.paragraphs.len(),
+                    all,
+                    include_tables,
+                    range.as_deref(),
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    style.as_deref(),
+                )
+                .map_err(|e| format!("op[{step_idx}] format_text: {e}"))?;
+                let spec = TextFormatSpec {
+                    font,
+                    east_asia,
+                    size_pt: size
+                        .as_deref()
+                        .map(parse_font_size_pt)
+                        .transpose()
+                        .map_err(|e| format!("op[{step_idx}] format_text: {e}"))?,
+                    color: color
+                        .as_deref()
+                        .map(normalize_color)
+                        .transpose()
+                        .map_err(|e| format!("op[{step_idx}] format_text: {e}"))?,
+                    bold,
+                    italic,
+                    ..Default::default()
+                };
+                let (updated, rep) = format_text(&doc_xml, &idx, &scope, &spec)
+                    .map_err(|e| format!("op[{step_idx}] format_text: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("format_text ({} runs)", rep.items_updated));
+            }
+            BatchOp::FormatPara {
+                all,
+                include_tables,
+                range,
+                para,
+                anchor,
+                style,
+                align,
+                line_spacing,
+                space_before,
+                space_after,
+                first_line,
+                set_style,
+            } => {
+                let scope = build_para_scope(
+                    idx.paragraphs.len(),
+                    all,
+                    include_tables,
+                    range.as_deref(),
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    style.as_deref(),
+                )
+                .map_err(|e| format!("op[{step_idx}] format_para: {e}"))?;
+                let spec = ParaFormatSpec {
+                    align: align
+                        .as_deref()
+                        .map(AlignKind::parse)
+                        .transpose()
+                        .map_err(|e| format!("op[{step_idx}] format_para: {e}"))?,
+                    line_spacing: line_spacing
+                        .as_deref()
+                        .map(LineSpacingSpec::parse)
+                        .transpose()
+                        .map_err(|e| format!("op[{step_idx}] format_para: {e}"))?,
+                    space_before_pt: space_before,
+                    space_after_pt: space_after,
+                    first_line: first_line
+                        .as_deref()
+                        .map(IndentSpec::parse)
+                        .transpose()
+                        .map_err(|e| format!("op[{step_idx}] format_para: {e}"))?,
+                    set_style,
+                    ..Default::default()
+                };
+                let (updated, rep) = format_para(&doc_xml, &idx, &scope, &spec)
+                    .map_err(|e| format!("op[{step_idx}] format_para: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("format_para ({} paras)", rep.items_updated));
+            }
+            BatchOp::FormatPage {
+                paper,
+                orientation,
+                margin,
+                line_numbers,
+            } => {
+                let m = margin
+                    .as_deref()
+                    .map(parse_length_twips)
+                    .transpose()
+                    .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?;
+                let spec = PageLayoutSpec {
+                    paper: paper
+                        .as_deref()
+                        .map(PaperKind::parse)
+                        .transpose()
+                        .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?,
+                    orientation: orientation
+                        .as_deref()
+                        .map(OrientationKind::parse)
+                        .transpose()
+                        .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?,
+                    margin_top: m,
+                    margin_bottom: m,
+                    margin_left: m,
+                    margin_right: m,
+                    line_numbers: line_numbers
+                        .as_deref()
+                        .map(LineNumberMode::parse)
+                        .transpose()
+                        .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?,
+                };
+                let (updated, rep) = format_page(&doc_xml, &spec)
+                    .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("format_page ({} sections)", rep.items_updated));
+            }
+            BatchOp::FormatPreset { preset } => {
+                let p = FormatPreset::parse(&preset)
+                    .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
+                let (updated, rep) = format_preset(&doc_xml, p)
+                    .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
+                pkg.set_part_string("word/document.xml", &updated);
+                details.push(format!("format_preset {preset} ({} updates)", rep.items_updated));
+            }
+            BatchOp::CiteInject {
+                para,
+                anchor,
+                after,
+                keys,
+                label,
+                mode,
+                db,
+                bib,
+                style,
+                superscript,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let parsed_mode = match mode.as_deref() {
+                    Some(m) => parse_citation_mode(m)
+                        .map_err(|e| format!("op[{step_idx}] cite_inject: {e}"))?,
+                    None => wordx_cite::CitationInsertMode::Live,
+                };
+                let rep = apply_cite_inject(
+                    &mut pkg,
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    after.as_deref(),
+                    &keys,
+                    label.as_deref(),
+                    parsed_mode,
+                    db.as_deref(),
+                    config_zotero_db,
+                    bib.as_deref(),
+                    style.as_deref(),
+                    superscript,
+                    use_track,
+                    &author,
+                )
+                .map_err(|e| format!("op[{step_idx}] cite_inject: {e}"))?;
+                details.push(format!(
+                    "cite_inject p{}: [{}]",
+                    rep.para_index,
+                    rep.keys.join(",")
+                ));
+            }
+            BatchOp::FigureReplace {
+                figure,
+                image,
+                width_cm,
+                height_cm,
+            } => {
+                let rep = apply_figure_replace(&mut pkg, figure, &image, width_cm, height_cm)
+                    .map_err(|e| format!("op[{step_idx}] figure_replace: {e}"))?;
+                details.push(format!(
+                    "figure_replace fig{} -> {}",
+                    rep.figure_index, rep.media_path
+                ));
+            }
+            BatchOp::FigureInsert {
+                image,
+                para,
+                anchor,
+                width_cm,
+                height_cm,
+                caption,
+                descr,
+            } => {
+                let rep = apply_figure_insert(
+                    &mut pkg,
+                    &image,
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    width_cm,
+                    height_cm,
+                    caption.as_deref(),
+                    descr.as_deref(),
+                )
+                .map_err(|e| format!("op[{step_idx}] figure_insert: {e}"))?;
+                details.push(format!(
+                    "figure_insert p{} -> {}",
+                    rep.para_index, rep.media_path
+                ));
+            }
+            BatchOp::FigureRenumber {
+                from,
+                delta,
+                map,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let rule = parse_renumber_rule(from, delta, map.as_deref())
+                    .map_err(|e| format!("op[{step_idx}] figure_renumber: {e}"))?;
+                let rep = apply_figure_renumber(&mut pkg, &rule, use_track, &author)
+                    .map_err(|e| format!("op[{step_idx}] figure_renumber: {e}"))?;
+                details.push(format!(
+                    "figure_renumber ({} replacements)",
+                    rep.replacements
+                ));
+            }
+        }
+    }
+
+    let save_rep = commit_package(&mut pkg, input, dest, track_used, commit)?;
+    Ok(BatchSummary {
+        ops_executed: details.len(),
+        track_changes_enabled: track_used,
+        dry_run: commit.dry_run,
+        destination: save_rep.as_ref().map(|r| r.destination.display().to_string()),
+        raw_copied_entries: save_rep.as_ref().map(|r| r.raw_copied_entries),
+        rewritten_entries: save_rep.as_ref().map(|r| r.rewritten_entries),
+        details,
+    })
+}

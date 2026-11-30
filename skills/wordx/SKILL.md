@@ -1,0 +1,34 @@
+---
+name: wordx
+description: Surgical OOXML (.docx) workflow for inspecting, reading, editing with Track Changes, formatting typography/layout, managing Zotero/EndNote/Mendeley/NoteExpress citations, compiling OMML math, and embedding DrawingML figures without corrupting mc:Ignorable namespaces or existing dynamic fields.
+---
+
+# wordx Agent Skill
+
+Use `wordx` (CLI or `wordx mcp` stdio server) whenever reading, editing, formatting, reviewing, validating, or preparing Microsoft Word (`.docx`) documents or academic manuscripts.
+
+## Core Invariants
+
+1. **Always inspect before mutating**: Run `wordx inspect <file> --json` (or `wordx_inspect`) first to check paragraph count, `mc:Ignorable` status, citation managers in use (`zotero`, `endnote`, `mendeley`, `noteexpress`), math count, and Track Changes stats.
+2. **Preserve untouched XML & media**: Never unzip and re-serialize `word/document.xml` through a generic DOM parser; rely on `wordx` byte-span patching and pre-write gates.
+3. **Never write to `zotero.sqlite`**: Search Zotero read-only (`wordx cite search`) or use `.bib` / `.ris` files (`--bib refs.bib`).
+4. **Keep `<m:oMath>` outside `<w:ins>`/`<w:del>`**: `wordx edit` and `wordx batch` automatically split Track Changes wrappers around compiled math.
+
+## Standard Workflow
+
+1. **Reconnaissance**:
+   - CLI: `wordx inspect paper.docx --json`, `wordx read paper.docx --range p0..p40 --view final`, `wordx search paper.docx "keyword"`
+   - MCP: `wordx_inspect`, `wordx_read`, `wordx_search`, `wordx_table_read`, `wordx_figure_list`, `wordx_format_inspect`
+2. **Surgical Edits & Formatting**:
+   - Text edits (supports inline `**bold**`, `*italic*`, `^sup^`, `$latex$`, `--track`): `wordx edit replace-text | insert-after | insert-before | delete-para`
+   - Multi-step atomic transaction: `wordx batch paper.docx --script ops.json` (or `wordx_batch`)
+   - Tables & checkboxes: `wordx table set-cell | append-row | checkbox`
+   - Typography & page layout: `wordx format text | para | page | preset` (supports Chinese sizes like `小四`/`五号`)
+   - Figures: `wordx figure replace | insert | renumber` (use `--from` + `--delta` or `--map` for collision-free renumbering)
+3. **Citations**:
+   - Zotero SQLite (read-only): `wordx cite db-info`, `wordx cite search "Author Year"`, `wordx cite inject ... --keys KEY1`
+   - EndNote / `.bib` / `.ris`: `wordx cite search "Author" --bib refs.ris`, `wordx cite inject ... --bib refs.ris --keys 42 --mode endnote`
+   - Journal submission: `wordx cite unlink clean.docx -o submit.docx`
+4. **Mandatory Verification**:
+   - Run `wordx validate <file> --json` (or `wordx_validate`) after every mutation to confirm well-formed XML, intact `mc:Ignorable` namespaces, and valid citation payloads.
+   - Run `wordx lint <file> --profile academic --json` (or `nature`) for dash, spacing, OMML, and *p*-value checks.
