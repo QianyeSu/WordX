@@ -1278,6 +1278,9 @@ fn dispatch_tool(
                     index: usize,
                     rows: usize,
                     cols: usize,
+                    nesting_depth: usize,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    parent_table_idx: Option<usize>,
                 }
                 let list: Vec<TblMeta> = cached
                     .doc_index
@@ -1287,6 +1290,8 @@ fn dispatch_tool(
                         index: t.index,
                         rows: t.rows,
                         cols: t.cols,
+                        nesting_depth: t.nesting_depth,
+                        parent_table_idx: t.parent_table_idx,
                     })
                     .collect();
                 serde_json::to_value(list).map_err(|e| e.to_string())
@@ -7019,6 +7024,110 @@ mod tests {
 
         let val: Value =
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_nested_table_read_and_outer_edit_preserves_inner_table() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_nested_tbl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("nested.docx");
+        apply_new(&docx_path, "blank", "a4", Some("Nested Doc"), None, true).unwrap();
+
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:tbl><w:tr>"#,
+                r#"<w:tc><w:p><w:r><w:t>Outer Before</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>InnerCell0</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>InnerCell1</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:p><w:r><w:t>Outer After</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>OuterRight</w:t></w:r></w:p></w:tc>"#,
+                r#"</w:tr></w:tbl><w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p_s = docx_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_table_read", "arguments": { "file": &p_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p_s, "action": "set_cell", "table": 0, "row": 0, "col": 0, "text": "Outer Edited" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_table_read", "arguments": { "file": &p_s, "table": 0 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_table_read", "arguments": { "file": &p_s, "table": 1 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p_s } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+        for resp in &resps {
+            assert_eq!(resp["result"]["isError"], false, "unexpected error: {resp}");
+        }
+
+        let metas: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let meta_arr = metas.as_array().unwrap();
+        assert_eq!(meta_arr.len(), 2);
+        assert_eq!(meta_arr[0]["nesting_depth"], 0);
+        assert!(meta_arr[0].get("parent_table_idx").is_none());
+        assert_eq!(meta_arr[1]["nesting_depth"], 1);
+        assert_eq!(meta_arr[1]["parent_table_idx"], 0);
+
+        let outer_rows: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(outer_rows[0]["cells"][0]["has_nested_table"], true);
+        assert_eq!(outer_rows[0]["cells"][0]["text"], "Outer Edited\nOuter After");
+
+        let inner_rows: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(inner_rows[0]["cells"][0]["text"], "InnerCell0");
+        assert_eq!(inner_rows[0]["cells"][1]["text"], "InnerCell1");
+
+        let val: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
 

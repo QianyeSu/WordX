@@ -55,6 +55,10 @@ pub struct TableSpan {
     pub span: ByteSpan,
     pub rows: usize,
     pub cols: usize,
+    #[serde(default)]
+    pub nesting_depth: usize,
+    #[serde(default)]
+    pub parent_table_idx: Option<usize>,
 }
 
 /// Unmatched or duplicate `<w:fldChar>` encountered while pairing complex fields.
@@ -243,6 +247,8 @@ struct ActiveTable {
     rows: usize,
     current_row_cols: usize,
     max_cols: usize,
+    nesting_depth: usize,
+    parent_table_idx: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -972,12 +978,16 @@ impl DocumentIndex {
                         b"w:tbl" => {
                             let idx = next_table_idx;
                             next_table_idx += 1;
+                            let nesting_depth = tbl_stack.len();
+                            let parent_table_idx = tbl_stack.last().map(|t| t.index);
                             tbl_stack.push(ActiveTable {
                                 index: idx,
                                 start: ev_start,
                                 rows: 0,
                                 current_row_cols: 0,
                                 max_cols: 0,
+                                nesting_depth,
+                                parent_table_idx,
                             });
                         }
                         b"w:tr" => {
@@ -1963,6 +1973,8 @@ impl DocumentIndex {
                                     },
                                     rows: t.rows,
                                     cols: t.max_cols,
+                                    nesting_depth: t.nesting_depth,
+                                    parent_table_idx: t.parent_table_idx,
                                 });
                             }
                         }
@@ -2127,5 +2139,38 @@ mod tests {
         assert_eq!(idx.paragraphs[0].final_text, "");
         assert_eq!(idx.paragraphs[1].original_text, "");
         assert_eq!(idx.paragraphs[1].final_text, "Moved source.");
+    }
+
+    #[test]
+    fn indexes_nested_tables_with_depth_parent_and_accurate_outer_cols() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Outer Before</w:t></w:r></w:p>"#,
+            r#"<w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Inner A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Inner B</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Inner C</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Inner D</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Inner E</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Inner F</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl>"#,
+            r#"<w:p><w:r><w:t>Outer After</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Outer Right</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Row2 Left</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Row2 Right</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.tables.len(), 2);
+
+        let outer = &idx.tables[0];
+        assert_eq!(outer.index, 0);
+        assert_eq!(outer.nesting_depth, 0);
+        assert_eq!(outer.parent_table_idx, None);
+        assert_eq!(outer.rows, 2);
+        assert_eq!(outer.cols, 2);
+
+        let inner = &idx.tables[1];
+        assert_eq!(inner.index, 1);
+        assert_eq!(inner.nesting_depth, 1);
+        assert_eq!(inner.parent_table_idx, Some(0));
+        assert_eq!(inner.rows, 2);
+        assert_eq!(inner.cols, 3);
     }
 }
