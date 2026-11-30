@@ -110,6 +110,7 @@ pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<
     fs::create_dir_all(&tmp_dir)?;
     let _guard = TempDirGuard(tmp_dir.clone());
 
+    #[allow(unused_mut)]
     let mut candidates = vec!["soffice", "libreoffice"];
     #[cfg(target_os = "macos")]
     candidates.push("/Applications/LibreOffice.app/Contents/MacOS/soffice");
