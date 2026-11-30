@@ -473,23 +473,14 @@ pub fn cmd_link_check(path: &Path, json_out: bool) -> Result<(), String> {
 }
 
 pub fn inspect_package_metadata(pkg: &DocxPackage) -> Result<MetadataReport, String> {
-    let core_xml = if pkg.has_part("docProps/core.xml") {
-        Some(
-            pkg.read_part_string("docProps/core.xml")
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
-    let app_xml = if pkg.has_part("docProps/app.xml") {
-        Some(
-            pkg.read_part_string("docProps/app.xml")
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
-    inspect_metadata(core_xml.as_deref(), app_xml.as_deref()).map_err(|e| e.to_string())
+    let batch = pkg
+        .read_parts_batch_strings(&["docProps/core.xml", "docProps/app.xml"])
+        .map_err(|e| e.to_string())?;
+    inspect_metadata(
+        batch.get("docProps/core.xml").map(String::as_str),
+        batch.get("docProps/app.xml").map(String::as_str),
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn author_xml_parts(pkg: &DocxPackage) -> Vec<String> {
@@ -526,51 +517,58 @@ fn rsid_xml_parts(pkg: &DocxPackage) -> Vec<String> {
 }
 
 pub fn collect_docpr_candidate_parts(pkg: &DocxPackage) -> Result<Vec<(String, String)>, String> {
-    let mut parts = Vec::new();
-    for part in pkg.part_names() {
-        let is_docpr_part = part == "word/document.xml"
-            || ((part.starts_with("word/header") || part.starts_with("word/footer"))
-                && part.ends_with(".xml"))
-            || matches!(
-                part.as_str(),
-                "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
-            );
-        if is_docpr_part {
-            let xml = pkg.read_part_string(&part).map_err(|e| e.to_string())?;
-            parts.push((part, xml));
-        }
-    }
-    Ok(parts)
+    let targets: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|part| {
+            part == "word/document.xml"
+                || ((part.starts_with("word/header") || part.starts_with("word/footer"))
+                    && part.ends_with(".xml"))
+                || matches!(
+                    part.as_str(),
+                    "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
+                )
+        })
+        .collect();
+    let refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+    let batch = pkg
+        .read_parts_batch_strings(&refs)
+        .map_err(|e| e.to_string())?;
+    Ok(batch.into_iter().collect())
 }
 
 pub fn audit_package_media(pkg: &DocxPackage) -> Result<MediaAuditReport, String> {
-    let sizes = pkg.part_sizes().map_err(|e| e.to_string())?;
-    let media_parts: Vec<(String, u64)> = sizes
-        .into_iter()
-        .filter(|(name, _)| name.starts_with("word/media/"))
+    let part_names = pkg.part_names();
+    let media_parts: Vec<(String, u64)> = if part_names.iter().any(|p| p.starts_with("word/media/")) {
+        pkg.part_sizes()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("word/media/"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let targets: Vec<&str> = part_names
+        .iter()
+        .filter(|name| {
+            name.ends_with(".rels") || (name.ends_with(".xml") && *name != "[Content_Types].xml")
+        })
+        .map(String::as_str)
         .collect();
+    let batch = pkg
+        .read_parts_batch_strings(&targets)
+        .map_err(|e| e.to_string())?;
 
-    let mut xml_owned: Vec<(String, String)> = Vec::new();
-    let mut rels_owned: Vec<(String, String)> = Vec::new();
-
-    for name in pkg.part_names() {
+    let mut xml_refs: Vec<(&str, &str)> = Vec::new();
+    let mut rels_refs: Vec<(&str, &str)> = Vec::new();
+    for (name, xml) in &batch {
         if name.ends_with(".rels") {
-            let xml = pkg.read_part_string(&name).map_err(|e| e.to_string())?;
-            rels_owned.push((name, xml));
-        } else if name.ends_with(".xml") && name != "[Content_Types].xml" {
-            let xml = pkg.read_part_string(&name).map_err(|e| e.to_string())?;
-            xml_owned.push((name, xml));
+            rels_refs.push((name.as_str(), xml.as_str()));
+        } else {
+            xml_refs.push((name.as_str(), xml.as_str()));
         }
     }
-
-    let xml_refs: Vec<(&str, &str)> = xml_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let rels_refs: Vec<(&str, &str)> = rels_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
 
     audit_media_references(&media_parts, &xml_refs, &rels_refs).map_err(|e| e.to_string())
 }
@@ -591,27 +589,24 @@ pub struct SanitizeInspectReport {
 
 pub fn audit_package_security_in_pkg(pkg: &DocxPackage) -> Result<SecurityAuditReport, String> {
     let part_names = pkg.part_names();
-    let mut xml_owned: Vec<(String, String)> = Vec::new();
-    let mut rels_owned: Vec<(String, String)> = Vec::new();
+    let targets: Vec<&str> = part_names
+        .iter()
+        .filter(|name| name.ends_with(".rels") || name.ends_with(".xml"))
+        .map(String::as_str)
+        .collect();
+    let batch = pkg
+        .read_parts_batch_strings(&targets)
+        .map_err(|e| e.to_string())?;
 
-    for name in &part_names {
+    let mut xml_refs: Vec<(&str, &str)> = Vec::new();
+    let mut rels_refs: Vec<(&str, &str)> = Vec::new();
+    for (name, xml) in &batch {
         if name.ends_with(".rels") {
-            let xml = pkg.read_part_string(name).map_err(|e| e.to_string())?;
-            rels_owned.push((name.clone(), xml));
-        } else if name.ends_with(".xml") {
-            let xml = pkg.read_part_string(name).map_err(|e| e.to_string())?;
-            xml_owned.push((name.clone(), xml));
+            rels_refs.push((name.as_str(), xml.as_str()));
+        } else {
+            xml_refs.push((name.as_str(), xml.as_str()));
         }
     }
-
-    let xml_refs: Vec<(&str, &str)> = xml_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let rels_refs: Vec<(&str, &str)> = rels_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
 
     audit_package_security(&part_names, &xml_refs, &rels_refs).map_err(|e| e.to_string())
 }
