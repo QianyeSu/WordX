@@ -52,6 +52,8 @@ pub struct SanitizeReport {
     pub tracking_links_stripped: usize,
     #[serde(default)]
     pub dangerous_rels_stripped: usize,
+    #[serde(default)]
+    pub hidden_runs_stripped: usize,
 }
 
 /// Category of an active security threat detected by [`audit_package_security`].
@@ -508,6 +510,251 @@ pub fn strip_rsids_in_xml(xml: &str) -> Result<(String, usize), ReviewError> {
     }
     let updated = patches.apply(xml)?;
     Ok((updated, count))
+}
+
+fn is_vanish_tag(local: &[u8]) -> bool {
+    local == b"vanish" || local == b"webHidden"
+}
+
+fn is_on_off_tag_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.local_name().as_ref() == b"val" {
+            let v = String::from_utf8_lossy(&attr.value);
+            return !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
+        }
+    }
+    true
+}
+
+/// Strips active hidden-text runs (`<w:r>` with enabled `<w:vanish/>` or `<w:webHidden/>`
+/// inside `<w:rPr>`) and paragraph-mark vanish tags (`<w:pPr><w:rPr><w:vanish/>`) cleanly
+/// via `PatchSet`. Runs inside `<mc:Fallback>`, `<m:oMath>`, or `*PrChange` are preserved,
+/// and runs holding protected elements (`<w:fldChar>`, `<w:instrText>`, `<w:drawing>`,
+/// `<w:pict>`, `<w:object>`, reference markers) have only their vanish tag removed.
+pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewError> {
+    struct ActiveRunState {
+        start: usize,
+        depth: usize,
+        rpr_depth: usize,
+        vanish_spans: Vec<ByteSpan>,
+        has_protected_child: bool,
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut stripped = 0usize;
+
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut pr_change_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut ppr_rpr_depth = 0usize;
+    let mut run_stack: Vec<ActiveRunState> = Vec::new();
+    // (start_byte, target_depth, attached_to_run_idx_or_none_for_ppr)
+    let mut pending_vanish: Option<(usize, usize, Option<usize>)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                depth += 1;
+                let qname = e.name();
+                let local = e.local_name();
+                let local_bytes = local.as_ref();
+
+                if qname.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                } else if matches!(qname.as_ref(), b"m:oMath" | b"m:oMathPara") {
+                    math_depth += 1;
+                    for run in &mut run_stack {
+                        run.has_protected_child = true;
+                    }
+                } else if std::str::from_utf8(local_bytes)
+                    .map(|s| s.ends_with("PrChange"))
+                    .unwrap_or(false)
+                {
+                    pr_change_depth += 1;
+                }
+
+                if qname.as_ref() == b"w:pPr" {
+                    ppr_depth += 1;
+                } else if qname.as_ref() == b"w:r" {
+                    run_stack.push(ActiveRunState {
+                        start: ev_start,
+                        depth,
+                        rpr_depth: 0,
+                        vanish_spans: Vec::new(),
+                        has_protected_child: false,
+                    });
+                } else if qname.as_ref() == b"w:rPr" {
+                    if let Some(top_run) = run_stack.last_mut() {
+                        if depth == top_run.depth + 1 && top_run.rpr_depth == 0 {
+                            top_run.rpr_depth = depth;
+                        }
+                    }
+                    if ppr_depth > 0 && ppr_rpr_depth == 0 {
+                        // Direct or nested inside <w:pPr>; track innermost <w:pPr><w:rPr>
+                        ppr_rpr_depth = depth;
+                    }
+                } else if matches!(
+                    qname.as_ref(),
+                    b"w:fldChar"
+                        | b"w:instrText"
+                        | b"w:delInstrText"
+                        | b"w:drawing"
+                        | b"w:pict"
+                        | b"w:object"
+                        | b"w:commentReference"
+                        | b"w:footnoteReference"
+                        | b"w:endnoteReference"
+                ) {
+                    for run in &mut run_stack {
+                        run.has_protected_child = true;
+                    }
+                } else if is_vanish_tag(local_bytes)
+                    && fallback_depth == 0
+                    && math_depth == 0
+                    && pr_change_depth == 0
+                    && is_on_off_tag_enabled(e)
+                {
+                    if let Some((idx, top_run)) = run_stack
+                        .iter()
+                        .enumerate()
+                        .last()
+                        .filter(|(_, r)| r.rpr_depth > 0 && depth > r.rpr_depth)
+                    {
+                        let _ = top_run;
+                        pending_vanish = Some((ev_start, depth, Some(idx)));
+                    } else if ppr_rpr_depth > 0 && depth > ppr_rpr_depth {
+                        pending_vanish = Some((ev_start, depth, None));
+                    }
+                }
+            }
+            Event::Empty(ref e) => {
+                let qname = e.name();
+                let local = e.local_name();
+                let local_bytes = local.as_ref();
+
+                if matches!(
+                    qname.as_ref(),
+                    b"w:fldChar"
+                        | b"w:instrText"
+                        | b"w:delInstrText"
+                        | b"w:drawing"
+                        | b"w:pict"
+                        | b"w:object"
+                        | b"w:commentReference"
+                        | b"w:footnoteReference"
+                        | b"w:endnoteReference"
+                ) {
+                    for run in &mut run_stack {
+                        run.has_protected_child = true;
+                    }
+                } else if is_vanish_tag(local_bytes)
+                    && fallback_depth == 0
+                    && math_depth == 0
+                    && pr_change_depth == 0
+                    && is_on_off_tag_enabled(e)
+                {
+                    let span = ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    };
+                    if let Some(top_run) = run_stack.last_mut().filter(|r| r.rpr_depth > 0) {
+                        top_run.vanish_spans.push(span);
+                    } else if ppr_rpr_depth > 0 {
+                        patches.delete(span);
+                        stripped += 1;
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qname = e.name();
+                let local = e.local_name();
+
+                if let Some((v_start, v_depth, target_run)) = pending_vanish {
+                    if depth == v_depth && is_vanish_tag(local.as_ref()) {
+                        let span = ByteSpan {
+                            start: v_start,
+                            end: ev_end,
+                        };
+                        if let Some(run_idx) = target_run {
+                            if let Some(run) = run_stack.get_mut(run_idx) {
+                                run.vanish_spans.push(span);
+                            }
+                        } else {
+                            patches.delete(span);
+                            stripped += 1;
+                        }
+                        pending_vanish = None;
+                    }
+                }
+
+                if let Some(top_run) = run_stack.last_mut() {
+                    if top_run.rpr_depth == depth && qname.as_ref() == b"w:rPr" {
+                        top_run.rpr_depth = 0;
+                    }
+                }
+                if ppr_rpr_depth == depth && qname.as_ref() == b"w:rPr" {
+                    ppr_rpr_depth = 0;
+                }
+                if qname.as_ref() == b"w:pPr" && ppr_depth > 0 {
+                    ppr_depth -= 1;
+                }
+
+                if run_stack.last().is_some_and(|r| r.depth == depth) && qname.as_ref() == b"w:r" {
+                    let run = run_stack.pop().unwrap();
+                    if !run.vanish_spans.is_empty() {
+                        if !run.has_protected_child
+                            && fallback_depth == 0
+                            && math_depth == 0
+                            && pr_change_depth == 0
+                        {
+                            patches.delete(ByteSpan {
+                                start: run.start,
+                                end: ev_end,
+                            });
+                            stripped += 1;
+                        } else {
+                            for sp in run.vanish_spans {
+                                patches.delete(sp);
+                                stripped += 1;
+                            }
+                        }
+                    }
+                }
+
+                if qname.as_ref() == b"mc:Fallback" && fallback_depth > 0 {
+                    fallback_depth -= 1;
+                } else if matches!(qname.as_ref(), b"m:oMath" | b"m:oMathPara") && math_depth > 0 {
+                    math_depth -= 1;
+                } else if std::str::from_utf8(local.as_ref())
+                    .map(|s| s.ends_with("PrChange"))
+                    .unwrap_or(false)
+                    && pr_change_depth > 0
+                {
+                    pr_change_depth -= 1;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    if patches.is_empty() {
+        return Ok((xml.to_string(), 0));
+    }
+    let updated = patches.apply(xml)?;
+    wordx_span::verify_well_formed_xml(&updated)?;
+    Ok((updated, stripped))
 }
 
 fn strip_tags_by_local_name_matching<F>(
@@ -1979,5 +2226,33 @@ mod tests {
         assert!(!clean_ct.contains("macroEnabled"));
         assert!(!clean_ct.contains("vbaProject"));
         assert!(clean_ct.contains("wordprocessingml.document.main+xml"));
+    }
+
+    #[test]
+    fn strip_hidden_text_removes_vanish_and_web_hidden_runs_while_preserving_protected_elements() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>"#,
+            r#"<w:r><w:t>Visible </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>SecretNote</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:webHidden/></w:rPr><w:t>WebSecret</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>KeptVisible</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vanish/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"</w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        let (cleaned, stripped) = strip_hidden_text_in_xml(doc).unwrap();
+        assert_eq!(stripped, 4);
+        assert!(cleaned.contains("Visible "));
+        assert!(cleaned.contains("KeptVisible"));
+        assert!(!cleaned.contains("SecretNote"));
+        assert!(!cleaned.contains("WebSecret"));
+        assert!(cleaned.contains(r#"<w:fldChar w:fldCharType="begin"/>"#));
+        let idx = wordx_span::DocumentIndex::parse(&cleaned).unwrap();
+        assert!(idx.paragraphs.iter().all(|p| !p.has_hidden_text));
     }
 }

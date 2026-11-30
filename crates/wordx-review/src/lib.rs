@@ -81,8 +81,8 @@ pub use sanitize::{
     fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part,
     normalize_macro_enabled_content_types, prune_content_type_overrides_for_parts,
     prune_unused_media_rels_in_xml, resolve_rel_target, sanitize_app_xml, sanitize_core_xml,
-    source_part_for_rels, strip_external_template_in_settings, strip_rsids_in_xml,
-    strip_security_refs_in_xml, strip_security_rels_in_xml,
+    source_part_for_rels, strip_external_template_in_settings, strip_hidden_text_in_xml,
+    strip_rsids_in_xml, strip_security_refs_in_xml, strip_security_rels_in_xml,
 };
 pub use sdt::{
     SdtDetail, SdtInfo, SdtKind, SdtSelector, SdtSetReport, sdt_get, sdt_list, sdt_set,
@@ -118,7 +118,7 @@ pub use format::{
 pub use wordx_omml::{MathFormatOptions, MathFormatReport};
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
-    lint_document, lint_document_with_styles,
+    lint_document, lint_document_with_styles, lint_submission_package_parts,
 };
 pub use merge::{
     MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite, MergeReport,

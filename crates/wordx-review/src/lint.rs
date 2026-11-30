@@ -15,6 +15,7 @@ pub enum LintProfile {
     General,
     Academic,
     Nature,
+    Submission,
 }
 
 /// Severity of a lint finding.
@@ -511,12 +512,26 @@ pub fn lint_document_with_styles(
         }
     }
 
-    if matches!(profile, LintProfile::Academic | LintProfile::Nature) {
+    if matches!(
+        profile,
+        LintProfile::Academic | LintProfile::Nature | LintProfile::Submission
+    ) {
         let re_year_hyphen = year_hyphen_regex();
         let re_ascii_neg = ascii_neg_regex();
         let re_upper_p = upper_p_regex();
 
         for p in &index.paragraphs {
+            // SUB001: Hidden text (<w:vanish/> / <w:webHidden/>) leak check.
+            if p.has_hidden_text {
+                issues.push(LintIssue {
+                    code: "SUB001".to_string(),
+                    severity: LintSeverity::Error,
+                    para_idx: Some(p.index),
+                    message: "hidden text (<w:vanish/> or <w:webHidden/>) found; run `wordx sanitize --strip-hidden` before submission".to_string(),
+                    snippet: p.final_text.trim().chars().take(100).collect(),
+                });
+            }
+
             let text = p.final_text.trim();
             if text.is_empty() {
                 continue;
@@ -609,6 +624,59 @@ pub fn lint_document_with_styles(
                 });
             }
         }
+
+        // SUB002: Unaccepted Track Changes leak gate.
+        let rev = &index.revision_stats;
+        let has_revs = rev.ins_count > 0
+            || rev.del_count > 0
+            || rev.move_from_count > 0
+            || rev.move_to_count > 0
+            || rev.tbl_grid_change_count > 0
+            || index.paragraphs.iter().any(|p| p.has_revisions);
+        if has_revs {
+            let first_rev_p = index.paragraphs.iter().find(|p| p.has_revisions);
+            issues.push(LintIssue {
+                code: "SUB002".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: first_rev_p.map(|p| p.index),
+                message: format!(
+                    "unaccepted revisions present (ins: {}, del: {}, moveFrom: {}, moveTo: {}, tblGridChange: {}); accept or reject before submission",
+                    rev.ins_count,
+                    rev.del_count,
+                    rev.move_from_count,
+                    rev.move_to_count,
+                    rev.tbl_grid_change_count
+                ),
+                snippet: first_rev_p
+                    .map(|p| p.original_text.chars().take(100).collect())
+                    .unwrap_or_default(),
+            });
+        }
+
+        // SUB003: Remaining comment anchors leak gate.
+        if !index.comment_refs.is_empty() || index.paragraphs.iter().any(|p| p.has_comments) {
+            let first_para = index
+                .comment_refs
+                .iter()
+                .find_map(|c| c.para_idx)
+                .or_else(|| {
+                    index
+                        .paragraphs
+                        .iter()
+                        .find(|p| p.has_comments)
+                        .map(|p| p.index)
+                });
+            issues.push(LintIssue {
+                code: "SUB003".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: first_para,
+                message: format!(
+                    "{} comment anchor(s) remain in document; strip comments before submission",
+                    index.comment_refs.len()
+                ),
+                snippet: format!("comment_refs={}", index.comment_refs.len()),
+            });
+        }
     }
 
     // Cross-platform font drift check (using accumulated document + styles fonts).
@@ -617,6 +685,74 @@ pub fn lint_document_with_styles(
 
     // PAG001 / PAG002: Heading keepNext and widow/orphan control checks resolving styles.xml basedOn chains.
     check_pagination_rules(xml, styles_xml, index, &mut issues);
+
+    issues
+}
+
+/// Inspects package-level parts (`docProps/core.xml`, `docProps/app.xml`, `word/comments.xml`,
+/// `word/commentsExtended.xml`) for pre-submission privacy and review leak hazards (`SUB003`, `SUB004`).
+pub fn lint_submission_package_parts(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    core_xml: Option<&str>,
+    app_xml: Option<&str>,
+    comments_xml: Option<&str>,
+    comments_ext_xml: Option<&str>,
+) -> Vec<LintIssue> {
+    let mut issues = Vec::new();
+
+    // SUB003: Check word/comments.xml when document.xml didn't already surface comment anchors.
+    if let Some(cxml) = comments_xml {
+        if index.comment_refs.is_empty() && !index.paragraphs.iter().any(|p| p.has_comments) {
+            if let Ok(items) = crate::comments::parse_comments_full(cxml, doc_xml, comments_ext_xml) {
+                if !items.is_empty() {
+                    let unresolved = items.iter().filter(|c| !c.resolved).count();
+                    issues.push(LintIssue {
+                        code: "SUB003".to_string(),
+                        severity: LintSeverity::Error,
+                        para_idx: items.iter().find_map(|c| c.para_idx),
+                        message: format!(
+                            "word/comments.xml contains {} comment(s) ({} unresolved); strip comments before submission",
+                            items.len(),
+                            unresolved
+                        ),
+                        snippet: items
+                            .first()
+                            .map(|c| format!("{}: {}", c.author, c.text).chars().take(100).collect())
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    }
+
+    // SUB004: Author / Company / LastModifiedBy PII metadata in core.xml / app.xml.
+    if let Ok(meta) = crate::sanitize::inspect_metadata(core_xml, app_xml) {
+        let pii_fields: Vec<String> = [
+            ("creator", &meta.creator),
+            ("lastModifiedBy", &meta.last_modified_by),
+            ("Company", &meta.company),
+            ("Manager", &meta.manager),
+            ("keywords", &meta.keywords),
+            ("HyperlinkBase", &meta.hyperlink_base),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| v.as_ref().map(|val| format!("{k}={val}")))
+        .collect();
+
+        if !pii_fields.is_empty() {
+            issues.push(LintIssue {
+                code: "SUB004".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: None,
+                message: format!(
+                    "identifying metadata (PII) present in docProps ({}); run `wordx sanitize` before submission",
+                    pii_fields.join(", ")
+                ),
+                snippet: pii_fields.join("; ").chars().take(100).collect(),
+            });
+        }
+    }
 
     issues
 }
@@ -1064,5 +1200,60 @@ mod tests {
         let issues = lint_document(doc, &idx, LintProfile::Academic);
         assert!(issues.iter().any(|i| i.code == "OMML002" && i.para_idx == Some(0)));
         assert!(issues.iter().any(|i| i.code == "OMML003" && i.para_idx == Some(0)));
+    }
+
+    #[test]
+    fn submission_profile_detects_sub001_to_sub004_leak_hazards() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>TODO secret note</w:t></w:r></w:p>"#,
+            r#"<w:p><w:ins w:id="1" w:author="Reviewer" w:date="2026-01-01T00:00:00Z"><w:r><w:t>Draft edit.</w:t></w:r></w:ins></w:p>"#,
+            r#"<w:p><w:commentRangeStart w:id="0"/><w:r><w:t>Anchored claim.</w:t></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let core_xml = concat!(
+            r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">"#,
+            r#"<dc:creator>Alice Researcher</dc:creator><cp:lastModifiedBy>Bob Lab</cp:lastModifiedBy>"#,
+            r#"</cp:coreProperties>"#,
+        );
+        let app_xml = concat!(
+            r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">"#,
+            r#"<Company>Ocean Institute</Company>"#,
+            r#"</Properties>"#,
+        );
+        let comments_xml = concat!(
+            r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:comment w:id="0" w:author="Reviewer" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>Check stat</w:t></w:r></w:p></w:comment>"#,
+            r#"</w:comments>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let mut issues = lint_document(doc, &idx, LintProfile::Submission);
+        issues.extend(lint_submission_package_parts(
+            doc,
+            &idx,
+            Some(core_xml),
+            Some(app_xml),
+            Some(comments_xml),
+            None,
+        ));
+
+        for code in ["SUB001", "SUB002", "SUB003", "SUB004"] {
+            assert!(
+                issues.iter().any(|i| i.code == code && i.severity == LintSeverity::Error),
+                "expected error {code}, got {issues:?}"
+            );
+        }
+        // SUB003 should not be duplicated across document anchors + comments.xml.
+        assert_eq!(issues.iter().filter(|i| i.code == "SUB003").count(), 1);
+    }
+
+    #[test]
+    fn academic_profile_does_not_emit_sub004_when_only_docprops_exist() {
+        let clean_doc = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Clean manuscript text.</w:t></w:r></w:p></w:body></w:document>"#;
+        let idx = DocumentIndex::parse(clean_doc).unwrap();
+        let academic_issues = lint_document(clean_doc, &idx, LintProfile::Academic);
+        assert!(academic_issues.is_empty(), "unexpected issues: {academic_issues:?}");
     }
 }
