@@ -988,7 +988,7 @@ fn apply_run_style(expr: Expr, new_style: MathRunStyle) -> Expr {
             col_aligns,
         },
         Expr::EqArr { lines } => Expr::EqArr {
-            lines
+            lines: lines
                 .into_iter()
                 .map(|l| apply_run_style(l, new_style))
                 .collect(),
