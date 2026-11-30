@@ -23,8 +23,8 @@ use commands::{
     CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadView,
     classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
     cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new, cmd_outline, cmd_read,
-    cmd_stats, cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_validate,
-    cmd_validate_with_opts,
+    cmd_stats, cmd_template_fill, cmd_template_inspect, cmd_textbox_list, cmd_textbox_read,
+    cmd_textbox_replace_text, cmd_validate, cmd_validate_with_opts,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -399,6 +399,11 @@ enum Commands {
     Bookmark {
         #[command(subcommand)]
         action: BookmarkCmd,
+    },
+    /// Inspect or fill {{key}} template placeholders across body, tables, headers, footers, and notes
+    Template {
+        #[command(subcommand)]
+        action: TemplateCmd,
     },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
@@ -2351,6 +2356,44 @@ enum BookmarkCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum TemplateCmd {
+    /// Scan body, tables, headers, footers, and notes for {{key}} placeholders and syntax warnings
+    Inspect {
+        file: PathBuf,
+        #[arg(long)]
+        include_sdt: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Substitute {{key}} scalar and {{#array}}...{{/array}} table-row placeholders from a JSON file
+    Fill {
+        file: PathBuf,
+        #[arg(long)]
+        data: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        rich: bool,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        include_sdt: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn make_commit(
     dry_run: bool,
     word_sync: bool,
@@ -4279,6 +4322,38 @@ fn main() -> ExitCode {
                 output.as_deref(),
                 name.as_deref(),
                 id.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+        },
+        Commands::Template { action } => match action {
+            TemplateCmd::Inspect {
+                file,
+                include_sdt,
+                json,
+            } => cmd_template_inspect(&file, include_sdt, json),
+            TemplateCmd::Fill {
+                file,
+                data,
+                output,
+                strict,
+                rich,
+                track,
+                author,
+                include_sdt,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_template_fill(
+                &file,
+                output.as_deref(),
+                &data,
+                strict,
+                rich,
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
+                include_sdt,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

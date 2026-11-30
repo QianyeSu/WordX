@@ -18,6 +18,7 @@ pub mod sdt;
 pub mod stats;
 pub mod styles;
 pub mod table_edit;
+pub mod template;
 pub mod textbox;
 pub mod track;
 pub mod xref;
@@ -135,6 +136,11 @@ pub use table_edit::{
     table_delete_row_with_opts, table_insert_row, table_merge_cells, table_set_cell,
     table_set_col_widths, table_set_props, table_split_cell, table_style_three_line,
     table_style_three_line_with_opts, toggle_checkbox,
+};
+pub use template::{
+    TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TemplateOccurrence,
+    TemplateVarInfo, TemplateVarKind, TemplateWarning, fill_templates_in_parts,
+    inspect_templates_in_parts, inspect_templates_in_parts_with_opts,
 };
 pub use textbox::{
     TextboxDetail, TextboxInfo, TextboxReplaceReport, TextboxSelector, list_textboxes,

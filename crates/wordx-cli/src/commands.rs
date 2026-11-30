@@ -21,13 +21,15 @@ use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
     LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
     MergeReport, ReviewError, RichMode, SecurityAuditReport, StatsOptions, StatsView,
-    TextboxReplaceReport, TextboxSelector, audit_media_references, audit_package_security,
-    compute_document_stats, extract_inline_outline_lvl, find_duplicate_docpr_ids,
-    infer_heading_level_from_name, lint_document_with_styles, lint_submission_package_parts,
-    list_textboxes, merge_packages, parse_comments, parse_comments_full,
-    parse_styles_heading_levels, read_textbox, replace_textbox_text,
-    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
+    TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TextboxReplaceReport,
+    TextboxSelector, audit_media_references, audit_package_security, compute_document_stats,
+    extract_inline_outline_lvl, fill_templates_in_parts, find_duplicate_docpr_ids,
+    infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
+    lint_document_with_styles, lint_submission_package_parts, list_textboxes, merge_packages,
+    parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
+    replace_textbox_text, strip_comment_entries_from_content_types,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml, sync_app_xml_stats,
+    validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, scan_paragraphs_streaming,
@@ -2097,6 +2099,168 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
     Ok(issues)
 }
 
+pub fn template_xml_parts(pkg: &DocxPackage) -> Vec<String> {
+    let mut parts = Vec::new();
+    let names = pkg.part_names();
+    if names.iter().any(|p| p == "word/document.xml") {
+        parts.push("word/document.xml".to_string());
+    }
+    let mut extras: Vec<String> = names
+        .into_iter()
+        .filter(|p| {
+            matches!(p.as_str(), "word/footnotes.xml" | "word/endnotes.xml")
+                || ((p.starts_with("word/header") || p.starts_with("word/footer"))
+                    && p.ends_with(".xml"))
+        })
+        .collect();
+    extras.sort();
+    parts.extend(extras);
+    parts
+}
+
+pub fn apply_template_inspect(
+    pkg: &DocxPackage,
+    include_sdt: bool,
+) -> Result<TemplateInspectReport, String> {
+    let part_names = template_xml_parts(pkg);
+    let name_refs: Vec<&str> = part_names.iter().map(String::as_str).collect();
+    let loaded = pkg
+        .read_parts_batch_strings(&name_refs)
+        .map_err(|e| e.to_string())?;
+    let part_pairs: Vec<(&str, &str)> = part_names
+        .iter()
+        .filter_map(|p| loaded.get(p).map(|xml| (p.as_str(), xml.as_str())))
+        .collect();
+    inspect_templates_in_parts_with_opts(&part_pairs, include_sdt).map_err(|e| e.to_string())
+}
+
+pub fn apply_template_fill(
+    pkg: &mut DocxPackage,
+    data: &serde_json::Value,
+    opts: &TemplateFillOptions,
+) -> Result<TemplateFillReport, String> {
+    let part_names = template_xml_parts(pkg);
+    let name_refs: Vec<&str> = part_names.iter().map(String::as_str).collect();
+    let loaded = pkg
+        .read_parts_batch_strings(&name_refs)
+        .map_err(|e| e.to_string())?;
+    let part_pairs: Vec<(&str, &str)> = part_names
+        .iter()
+        .filter_map(|p| loaded.get(p).map(|xml| (p.as_str(), xml.as_str())))
+        .collect();
+    let (modified, rep) =
+        fill_templates_in_parts(&part_pairs, data, opts).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in modified {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
+    Ok(rep)
+}
+
+#[derive(Debug, Serialize)]
+pub struct TemplateFillCliReport {
+    #[serde(flatten)]
+    pub report: TemplateFillReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn cmd_template_inspect(
+    path: &Path,
+    include_sdt: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_template_inspect(&pkg, include_sdt)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Scanned {} part(s): {} unique variable(s), {} occurrence(s), {} warning(s)",
+            rep.parts_scanned.len(),
+            rep.variables.len(),
+            rep.total_placeholders,
+            rep.warnings.len()
+        );
+        for v in &rep.variables {
+            println!(
+                "  - {{{{{}}}}} [{:?}, count={}, parts={}]",
+                v.name,
+                v.kind,
+                v.count,
+                v.parts.join(", ")
+            );
+        }
+        for w in &rep.warnings {
+            println!("  [WARN] {} (p{}, {}): {}", w.part, w.para_idx, w.kind, w.message);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_template_fill(
+    input: &Path,
+    output: Option<&Path>,
+    data_path: &Path,
+    strict: bool,
+    rich: bool,
+    track: bool,
+    author: &str,
+    include_sdt: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let raw_data = std::fs::read_to_string(data_path)
+        .map_err(|e| format!("failed to read template data '{}': {e}", data_path.display()))?;
+    let data: serde_json::Value = serde_json::from_str(&raw_data)
+        .map_err(|e| format!("invalid template JSON '{}': {e}", data_path.display()))?;
+
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let opts = TemplateFillOptions {
+        strict,
+        rich,
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        include_sdt,
+    };
+    let rep = apply_template_fill(&mut pkg, &data, &opts)?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    let out = TemplateFillCliReport {
+        report: rep,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Filled {} placeholder(s) (cloned_rows={}, removed_rows={}, parts={:?}, missing={:?}){}",
+            out.report.placeholders_replaced,
+            out.report.rows_cloned,
+            out.report.rows_removed,
+            out.report.parts_modified,
+            out.report.missing_keys,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 pub fn lint_exceeds_threshold(issues: &[LintIssue], fail_on: FailOn) -> bool {
     match fail_on {
         FailOn::None => false,
@@ -4024,6 +4188,74 @@ mod tests {
         assert_eq!(deep_err.total_files, 2);
         assert_eq!(deep_err.passed_files, 2);
         assert_eq!(deep_err.failed_files, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_inspect_and_fill_across_body_header_and_table_rows() {
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_tpl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tpl.docx");
+        let data_path = dir.join("vars.json");
+
+        apply_new(&path, "blank", "a4", Some("Template"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Hello {{</w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:rPr><w:b/></w:rPr><w:t>recipient</w:t></w:r><w:r><w:t>}}</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Val</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>{{#rows}}{{k}}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>{{v}}{{/rows}}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:sectPr/></w:body></w:document>"#
+        );
+        pkg.set_part_string("word/document.xml", doc);
+        pkg.set_part_string(
+            "word/header1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Ref: {{doc_code}}</w:t></w:r></w:p></w:hdr>"#,
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let opened = DocxPackage::open(&path).unwrap();
+        let insp = apply_template_inspect(&opened, false).unwrap();
+        assert!(insp.variables.iter().any(|v| v.name == "recipient"));
+        assert!(insp.variables.iter().any(|v| v.name == "doc_code"));
+        assert!(insp.variables.iter().any(|v| v.name == "rows"));
+
+        std::fs::write(
+            &data_path,
+            r#"{"recipient":"Dr. Chen","doc_code":"WX-72","rows":[{"k":"A","v":"1"},{"k":"B","v":"2"}]}"#,
+        )
+        .unwrap();
+        cmd_template_fill(
+            &path,
+            None,
+            &data_path,
+            true,
+            false,
+            false,
+            "Tester",
+            false,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let filled_pkg = DocxPackage::open(&path).unwrap();
+        let val = build_validate_report(&path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+        let filled_doc = filled_pkg.read_part_string("word/document.xml").unwrap();
+        let filled_hdr = filled_pkg.read_part_string("word/header1.xml").unwrap();
+        assert!(filled_doc.contains("Hello Dr. Chen"));
+        assert!(filled_doc.contains("<w:b/>"));
+        assert!(filled_hdr.contains("Ref: WX-72"));
+        let idx = DocumentIndex::parse(&filled_doc).unwrap();
+        let rows = wordx_span::parse_table_structure(&filled_doc, idx.tables[0].span).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].cells[0].text, "A");
+        assert_eq!(rows[2].cells[1].text, "2");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

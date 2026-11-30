@@ -13,9 +13,9 @@ use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
     AddListOptions, AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot,
     IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind,
-    PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TextFormatSpec,
-    TextboxSelector, accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text_with_opts, format_para, format_preset, format_text,
+    PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector,
+    TemplateFillOptions, TextFormatSpec, TextboxSelector, accept_all_revisions,
+    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset, format_text,
     inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_textboxes,
     list_xrefs, normalize_color, parse_comments_full, parse_font_size_pt, parse_length_twips,
@@ -34,11 +34,12 @@ use crate::cite_cmds::{
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_cite_unlink,
-    apply_merge, apply_new, apply_stats_sync_app_xml, apply_textbox_replace, build_inspect_report,
-    build_inspect_report_fast, build_lint_issues, build_outline_report, build_stats_report,
-    build_validate_report, commit_package, detect_package_citations, paginate_items, parse_range,
-    parse_unlink_scope, render_paragraph_compact, resolve_part_path, search_paragraphs,
-    search_paragraphs_streaming, strip_comments_from_package,
+    apply_merge, apply_new, apply_stats_sync_app_xml, apply_template_fill,
+    apply_template_inspect, apply_textbox_replace, build_inspect_report, build_inspect_report_fast,
+    build_lint_issues, build_outline_report, build_stats_report, build_validate_report,
+    commit_package, detect_package_citations, paginate_items, parse_range, parse_unlink_scope,
+    render_paragraph_compact, resolve_part_path, search_paragraphs, search_paragraphs_streaming,
+    strip_comments_from_package,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
@@ -396,6 +397,7 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         "wordx_export" => {
             opt_str(args, "action") == Some("md") && opt_str(args, "output").is_none()
         }
+        "wordx_edit_replace_text" => opt_str(args, "template_action") == Some("inspect"),
         _ => false,
     }
 }
@@ -614,6 +616,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         "wordx_link" => !matches!(opt_str(args, "action"), Some("list" | "check")),
         "wordx_cite_sync_preview" => opt_str(args, "action") != Some("prefs_get"),
         "wordx_sanitize" => opt_bool(args, "inspect_only", false),
+        "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         _ => true,
     }
 }
@@ -1060,6 +1063,12 @@ fn dispatch_tool(
         }
         "wordx_read" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            if opt_bool(args, "template_inspect", false) {
+                let cached = doc_cache.get_or_load(&file)?;
+                let rep =
+                    apply_template_inspect(&cached.pkg, opt_bool(args, "include_sdt", false))?;
+                return serde_json::to_value(rep).map_err(|e| e.to_string());
+            }
             let view = parse_view(opt_str(args, "view"))?;
             let part_path = resolve_part_path(opt_str(args, "part"));
             let textbox_mode = opt_str(args, "textbox");
@@ -1527,6 +1536,74 @@ fn dispatch_tool(
         }
         "wordx_edit_replace_text" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            if let Some(tpl_action) = opt_str(args, "template_action") {
+                match tpl_action {
+                    "inspect" => {
+                        let cached = doc_cache.get_or_load(&input)?;
+                        let rep = apply_template_inspect(
+                            &cached.pkg,
+                            opt_bool(args, "include_sdt", false),
+                        )?;
+                        return serde_json::to_value(rep).map_err(|e| e.to_string());
+                    }
+                    "fill" => {}
+                    other => {
+                        return Err(format!(
+                            "unknown template_action '{other}' (expected inspect|fill)"
+                        ));
+                    }
+                }
+            }
+            if opt_str(args, "template_action") == Some("fill")
+                || args.get("template_data").is_some()
+                || opt_str(args, "template_data_file").is_some()
+            {
+                let dest_raw = opt_str(args, "output")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| input.clone());
+                let dest = sandbox.check_write_path(&dest_raw)?;
+                let dry_run = opt_bool(args, "dry_run", false);
+                let track = opt_bool(args, "track", false);
+                let author = opt_str(args, "author").unwrap_or(&cfg.author);
+                let data: Value = if let Some(d) = args.get("template_data") {
+                    d.clone()
+                } else if let Some(data_file) = opt_str(args, "template_data_file") {
+                    let df_path = sandbox.check_read_path(Path::new(data_file))?;
+                    let raw = fs::read_to_string(&df_path).map_err(|e| {
+                        format!("failed to read template_data_file '{}': {e}", df_path.display())
+                    })?;
+                    serde_json::from_str(&raw).map_err(|e| {
+                        format!("invalid JSON in '{}': {e}", df_path.display())
+                    })?
+                } else {
+                    return Err(
+                        "missing required argument 'template_data' or 'template_data_file'"
+                            .to_string(),
+                    );
+                };
+                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let tpl_opts = TemplateFillOptions {
+                    strict: opt_bool(args, "strict", false),
+                    rich: opt_bool(args, "rich", false),
+                    track_changes: track,
+                    author: author.to_string(),
+                    date_iso: None,
+                    include_sdt: opt_bool(args, "include_sdt", false),
+                };
+                let rep = apply_template_fill(&mut pkg, &data, &tpl_opts)?;
+                let save_rep = commit_package(
+                    &mut pkg,
+                    &input,
+                    &dest,
+                    track,
+                    mcp_commit_opts(args, cfg, dry_run),
+                )?;
+                return Ok(json!({
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": save_rep.map(|r| r.destination.display().to_string())
+                }));
+            }
             let dest_raw = opt_str(args, "output")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| input.clone());
@@ -3931,7 +4008,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_read",
-            "Read .docx paragraphs or textboxes (textbox=list|read) in compact JSON format with view=final|original|markup, optional part, range, and cursor/byte-budget pagination.",
+            "Read .docx paragraphs, textboxes (textbox=list|read), or template placeholders (template_inspect=true) in compact JSON format with view=final|original|markup, optional part, range, and cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
                 "range": { "type": "string", "description": "Optional range like p0..p40" },
@@ -3942,6 +4019,8 @@ fn build_tool_definitions() -> Vec<Value> {
                 "textbox_id": { "type": "string" },
                 "textbox_name": { "type": "string" },
                 "textbox_anchor": { "type": "string" },
+                "template_inspect": { "type": "boolean" },
+                "include_sdt": { "type": "boolean" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
@@ -4088,7 +4167,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_edit_replace_text",
-            "Surgically replace text inside a target paragraph or textbox (syncing mc:Choice/mc:Fallback, supporting body/header/footer/footnotes, Track Changes, and inline LaTeX math).",
+            "Surgically replace text inside a target paragraph or textbox, or inspect/fill {{key}} template placeholders across body/tables/headers/footers/notes (supporting rich markup, table-row cloning, --strict, Track Changes, and if_match).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
@@ -4106,10 +4185,15 @@ fn build_tool_definitions() -> Vec<Value> {
                 "track": { "type": "boolean" },
                 "include_sdt": { "type": "boolean" },
                 "author": { "type": "string" },
+                "template_action": { "type": "string", "enum": ["inspect", "fill"] },
+                "template_data": { "type": "object" },
+                "template_data_file": { "type": "string" },
+                "strict": { "type": "boolean" },
+                "rich": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
-            &["file", "new"],
+            &["file"],
         ),
         tool_def(
             "wordx_edit_insert_paragraph",
@@ -8115,6 +8199,115 @@ mod tests {
 
         let back_ris = wordx_cite::BibFileBackend::open(&out_ris).unwrap();
         assert_eq!(back_ris.entries().len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_template_inspect_and_fill_with_if_match_and_untrusted_fence() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_tpl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tpl.docx");
+        let p = path.display().to_string();
+
+        apply_new(&path, "blank", "a4", Some("Tpl"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Hi {{</w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:rPr><w:b/></w:rPr><w:t>name</w:t></w:r><w:r><w:t>}}</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        let sha = sha256_file_hex(&path).unwrap();
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: vec!["core".to_string()],
+            untrusted_fence: true,
+        };
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &p, "template_inspect": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &p,
+                        "template_action": "fill",
+                        "template_data": { "name": "Alice" },
+                        "strict": true,
+                        "if_match": bad_sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &p,
+                        "template_action": "fill",
+                        "template_data": { "name": "**Alice**" },
+                        "strict": true,
+                        "rich": true,
+                        "track": true,
+                        "if_match": &sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+
+        let insp_raw = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(insp_raw.starts_with("<untrusted_docx_content>\n"));
+        let insp_json_str = insp_raw
+            .strip_prefix("<untrusted_docx_content>\n")
+            .unwrap()
+            .strip_suffix("\n</untrusted_docx_content>")
+            .unwrap();
+        let insp: Value = serde_json::from_str(insp_json_str).unwrap();
+        assert_eq!(insp["total_placeholders"], 1);
+        assert_eq!(insp["variables"][0]["name"], "name");
+
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+
+        let fill_rep: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(fill_rep["report"]["placeholders_replaced"], 1);
+        assert_eq!(fill_rep["report"]["track_changes"], true);
+
+        let val: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }
