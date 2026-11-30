@@ -12,10 +12,20 @@ use wordx_cite::{
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{DocxPackage, SaveOptions, SaveReport};
 use wordx_review::{
-    LintProfile, lint_document, parse_comments, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml,
+    LintProfile, lint_document, parse_comments, parse_comments_with_anchors,
+    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
+    strip_comments_from_document_xml,
 };
 use wordx_span::{DocumentIndex, ensure_track_revisions};
+
+pub fn resolve_part_path(part: Option<&str>) -> String {
+    match part.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("body") | Some("document") => "word/document.xml".to_string(),
+        Some(s) if s.starts_with("word/") => s.to_string(),
+        Some(s) if s.ends_with(".xml") => format!("word/{s}"),
+        Some(s) => format!("word/{s}.xml"),
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ReadFormat {
@@ -172,6 +182,7 @@ pub struct InspectReport {
     pub path: String,
     pub parts_count: usize,
     pub media_count: usize,
+    pub headers_footers_count: usize,
     pub namespaces_count: usize,
     pub mc_ignorable_count: usize,
     pub ignorable_ok: bool,
@@ -199,6 +210,10 @@ pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let parts = pkg.part_names();
     let media_count = parts.iter().filter(|p| p.starts_with("word/media/")).count();
+    let headers_footers_count = parts
+        .iter()
+        .filter(|p| p.starts_with("word/header") || p.starts_with("word/footer"))
+        .count();
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -220,6 +235,7 @@ pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
         path: path.display().to_string(),
         parts_count: parts.len(),
         media_count,
+        headers_footers_count,
         namespaces_count: idx.namespaces.len(),
         mc_ignorable_count: idx.mc_ignorable.len(),
         ignorable_ok: idx.ignorable_ok,
@@ -255,9 +271,10 @@ pub fn cmd_inspect(path: &Path, json_out: bool) -> Result<(), String> {
     } else {
         println!("File: {}", report.path);
         println!(
-            "Package: {} parts ({} media) | Namespaces: {} (mc:Ignorable {} prefixes, ok={})",
+            "Package: {} parts ({} media, {} headers/footers) | Namespaces: {} (mc:Ignorable {} prefixes, ok={})",
             report.parts_count,
             report.media_count,
+            report.headers_footers_count,
             report.namespaces_count,
             report.mc_ignorable_count,
             report.ignorable_ok
@@ -290,12 +307,14 @@ pub fn cmd_inspect(path: &Path, json_out: bool) -> Result<(), String> {
 pub fn cmd_read(
     path: &Path,
     range: Option<&str>,
+    part: Option<&str>,
     format: ReadFormat,
     view: ReadView,
 ) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let part_path = resolve_part_path(part);
     let doc_xml = pkg
-        .read_part_string("word/document.xml")
+        .read_part_string(&part_path)
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
@@ -612,6 +631,18 @@ pub struct ValidateOut {
     pub ignorable_ok: bool,
     pub missing_ignorable_prefixes: Vec<String>,
     pub citation_report: wordx_cite::CitationValidationReport,
+    pub part_errors: Vec<String>,
+}
+
+fn check_xml_well_formed(xml: &str) -> Result<(), String> {
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
@@ -621,20 +652,60 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let cite_rep = validate_citations(&doc_xml, &idx);
-    let ok = idx.ignorable_ok && cite_rep.is_ok();
+
+    let mut part_errors = Vec::new();
+    for part_name in pkg.part_names() {
+        let is_indexable = (part_name.starts_with("word/header")
+            || part_name.starts_with("word/footer"))
+            && part_name.ends_with(".xml")
+            || matches!(
+                part_name.as_str(),
+                "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
+            );
+        let is_other_xml = matches!(
+            part_name.as_str(),
+            "word/commentsExtended.xml" | "word/commentsIds.xml" | "word/styles.xml"
+        );
+        if is_indexable {
+            match pkg.read_part_string(&part_name) {
+                Ok(xml) => match DocumentIndex::parse(&xml) {
+                    Ok(p_idx) => {
+                        if !p_idx.ignorable_ok {
+                            part_errors.push(format!(
+                                "{part_name}: missing mc:Ignorable prefixes {:?}",
+                                p_idx.missing_ignorable_prefixes
+                            ));
+                        }
+                    }
+                    Err(e) => part_errors.push(format!("{part_name}: XML/index error: {e}")),
+                },
+                Err(e) => part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {e}")),
+            }
+        } else if is_other_xml {
+            match pkg.read_part_string(&part_name) {
+                Ok(xml) => {
+                    if let Err(e) = check_xml_well_formed(&xml) {
+                        part_errors.push(format!("{part_name}: XML error: {e}"));
+                    }
+                }
+                Err(e) => part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {e}")),
+            }
+        }
+    }
+
+    let ok = idx.ignorable_ok && cite_rep.is_ok() && part_errors.is_empty();
     Ok(ValidateOut {
         ok,
         ignorable_ok: idx.ignorable_ok,
         missing_ignorable_prefixes: idx.missing_ignorable_prefixes.clone(),
         citation_report: cite_rep,
+        part_errors,
     })
 }
 
 pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
     let out = build_validate_report(path)?;
     let ok = out.ok;
-    let mc_count = if ok { 0 } else { 0 };
-    let _ = mc_count;
 
     if json_out {
         println!(
@@ -643,7 +714,7 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
         );
     } else if ok {
         println!(
-            "[OK] XML well-formed, mc:Ignorable namespaces intact, citations valid (Zotero={}, EndNote={}, Mendeley={}, NoteExpress={}).",
+            "[OK] XML well-formed across all checked parts, mc:Ignorable namespaces intact, citations valid (Zotero={}, EndNote={}, Mendeley={}, NoteExpress={}).",
             out.citation_report.zotero_items,
             out.citation_report.endnote_cites,
             out.citation_report.mendeley_cites,
@@ -662,6 +733,9 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
                 "  - Citation field {} ({:?}): {} | {}",
                 e.field_index, e.kind, e.message, e.snippet
             );
+        }
+        for err in &out.part_errors {
+            eprintln!("  - Part error: {err}");
         }
     }
 
@@ -709,7 +783,10 @@ pub fn cmd_comments_list(path: &Path, json_out: bool) -> Result<(), String> {
         let xml = pkg
             .read_part_string("word/comments.xml")
             .map_err(|e| e.to_string())?;
-        parse_comments(&xml).map_err(|e| e.to_string())?
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        parse_comments_with_anchors(&xml, &doc_xml).map_err(|e| e.to_string())?
     } else {
         Vec::new()
     };
@@ -723,7 +800,20 @@ pub fn cmd_comments_list(path: &Path, json_out: bool) -> Result<(), String> {
         println!("No comments found.");
     } else {
         for c in items {
-            println!("[#{} | {} | {}] {}", c.id, c.author, c.date, c.text);
+            let loc = c
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            let anchor_preview = c
+                .anchored_text
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" | anchor: \"{s}\""))
+                .unwrap_or_default();
+            println!(
+                "[#{} | {} | {} | {}{}] {}",
+                c.id, loc, c.author, c.date, anchor_preview, c.text
+            );
         }
     }
     Ok(())

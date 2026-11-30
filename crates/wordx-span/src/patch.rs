@@ -148,7 +148,17 @@ fn extract_root_open_tag(xml: &str) -> Option<&str> {
     loop {
         let start = reader.buffer_position() as usize;
         match reader.read_event() {
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"w:document" => {
+            Ok(Event::Start(ref e))
+                if matches!(
+                    e.name().as_ref(),
+                    b"w:document"
+                        | b"w:hdr"
+                        | b"w:ftr"
+                        | b"w:footnotes"
+                        | b"w:endnotes"
+                        | b"w:comments"
+                ) =>
+            {
                 let end = reader.buffer_position() as usize;
                 return Some(&xml[start..end]);
             }

@@ -4,15 +4,16 @@ use regex::Regex;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    EditOptions, ParaSelector, RichMode, accept_all_revisions, edit_delete_paragraph,
-    edit_insert_paragraph, edit_replace_text, parse_comments, table_append_row, table_set_cell,
-    toggle_checkbox,
+    EditOptions, ParaSelector, RichMode, accept_all_revisions, add_comment,
+    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text,
+    ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments, table_append_row,
+    table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::commands::{
     CommitOptions, ReadFormat, ReadView, commit_package, render_paragraph_compact,
-    strip_comments_from_package,
+    resolve_part_path, strip_comments_from_package,
 };
 
 #[derive(Debug, Serialize)]
@@ -26,6 +27,7 @@ struct SearchHit {
 pub fn cmd_search(
     path: &Path,
     pattern: &str,
+    part: Option<&str>,
     use_regex: bool,
     view: ReadView,
     json_out: bool,
@@ -37,8 +39,9 @@ pub fn cmd_search(
     };
 
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let part_path = resolve_part_path(part);
     let doc_xml = pkg
-        .read_part_string("word/document.xml")
+        .read_part_string(&part_path)
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
@@ -81,6 +84,7 @@ pub fn cmd_search(
 pub fn cmd_edit_replace(
     input: &Path,
     output: Option<&Path>,
+    part: Option<&str>,
     para: Option<&str>,
     anchor: Option<&str>,
     old: &str,
@@ -95,8 +99,9 @@ pub fn cmd_edit_replace(
     let dest = output.unwrap_or(input);
     let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let part_path = resolve_part_path(part);
     let doc_xml = pkg
-        .read_part_string("word/document.xml")
+        .read_part_string(&part_path)
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
@@ -110,7 +115,16 @@ pub fn cmd_edit_replace(
 
     let (updated, rep) =
         edit_replace_text(&doc_xml, &idx, &selector, old, new, all, &opts).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
+    if part_path != "word/document.xml" {
+        let updated_idx = DocumentIndex::parse(&updated).map_err(|e| e.to_string())?;
+        if !updated_idx.ignorable_ok {
+            return Err(format!(
+                "{part_path} failed mc:Ignorable check after edit: {:?}",
+                updated_idx.missing_ignorable_prefixes
+            ));
+        }
+    }
+    pkg.set_part_string(&part_path, &updated);
 
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
     if json_out {
@@ -547,6 +561,163 @@ pub fn cmd_comments_strip(
         );
     } else {
         println!("[DRY-RUN] Would strip {stripped} comment marker(s).");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommentAddCliReport {
+    pub comment_id: u64,
+    pub para_idx: usize,
+    pub para_id_hex: String,
+    pub anchored_text: String,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_comments_add(
+    pkg: &mut DocxPackage,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    target_text: Option<&str>,
+    text: &str,
+    author: &str,
+    initials: Option<&str>,
+    reply_to: Option<&str>,
+) -> Result<wordx_review::AddCommentResult, String> {
+    let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let existing_comments = if pkg.has_part("word/comments.xml") {
+        Some(
+            pkg.read_part_string("word/comments.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let existing_ext = if pkg.has_part("word/commentsExtended.xml") {
+        Some(
+            pkg.read_part_string("word/commentsExtended.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let existing_ids = if pkg.has_part("word/commentsIds.xml") {
+        Some(
+            pkg.read_part_string("word/commentsIds.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let res = add_comment(
+        &doc_xml,
+        existing_comments.as_deref(),
+        existing_ext.as_deref(),
+        existing_ids.as_deref(),
+        &selector,
+        target_text,
+        text,
+        author,
+        initials,
+        reply_to,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string("word/comments.xml", &res.updated_comments_xml);
+    if let Some(ref ext_xml) = res.updated_comments_ext_xml {
+        pkg.set_part_string("word/commentsExtended.xml", ext_xml);
+    }
+    if let Some(ref ids_xml) = res.updated_comments_ids_xml {
+        pkg.set_part_string("word/commentsIds.xml", ids_xml);
+    }
+
+    if pkg.has_part("[Content_Types].xml") {
+        let ct = pkg
+            .read_part_string("[Content_Types].xml")
+            .map_err(|e| e.to_string())?;
+        let (ct2, changed) =
+            ensure_comments_in_content_types(&ct).map_err(|e| e.to_string())?;
+        if changed {
+            pkg.set_part_string("[Content_Types].xml", &ct2);
+        }
+    }
+    if pkg.has_part("word/_rels/document.xml.rels") {
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?;
+        let (rels2, changed) = ensure_comments_in_rels(&rels).map_err(|e| e.to_string())?;
+        if changed {
+            pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
+        }
+    }
+
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_comments_add(
+    input: &Path,
+    output: Option<&Path>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    target_text: Option<&str>,
+    text: &str,
+    author: &str,
+    initials: Option<&str>,
+    reply_to: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_comments_add(
+        &mut pkg,
+        para,
+        anchor,
+        target_text,
+        text,
+        author,
+        initials,
+        reply_to,
+    )?;
+
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let out_rep = CommentAddCliReport {
+        comment_id: res.comment_id,
+        para_idx: res.para_idx,
+        para_id_hex: res.para_id_hex.clone(),
+        anchored_text: res.anchored_text.clone(),
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Added comment #{} on p{} (paraId={}, anchor=\"{}\"){}",
+            out_rep.comment_id,
+            out_rep.para_idx,
+            out_rep.para_id_hex,
+            out_rep.anchored_text,
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
     }
     Ok(())
 }

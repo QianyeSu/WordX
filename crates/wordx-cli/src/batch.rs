@@ -15,10 +15,13 @@ use wordx_span::DocumentIndex;
 
 use crate::cite_cmds::{apply_cite_inject, parse_citation_mode};
 use crate::commands::{
-    CommitOptions, commit_package, parse_unlink_scope, strip_comments_from_package,
+    CommitOptions, commit_package, parse_unlink_scope, resolve_part_path,
+    strip_comments_from_package,
 };
+use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
-    apply_figure_insert, apply_figure_renumber, apply_figure_replace, parse_renumber_rule,
+    apply_figure_insert, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
+    apply_figure_sync, parse_renumber_rule,
 };
 use crate::format_cmds::build_para_scope;
 
@@ -35,6 +38,8 @@ pub struct BatchScript {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BatchOp {
     ReplaceText {
+        #[serde(default)]
+        part: Option<String>,
         #[serde(default)]
         para: Option<String>,
         #[serde(default)]
@@ -234,6 +239,35 @@ pub enum BatchOp {
         #[serde(default)]
         track: Option<bool>,
     },
+    FigureSync {
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    FigureReorder {
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        order: Option<String>,
+        #[serde(default)]
+        delete: Option<String>,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    CommentsAdd {
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default)]
+        target_text: Option<String>,
+        text: String,
+        #[serde(default)]
+        initials: Option<String>,
+        #[serde(default)]
+        reply_to: Option<String>,
+    },
 }
 
 fn default_true() -> bool {
@@ -342,6 +376,7 @@ pub fn execute_batch_script(
 
         match op {
             BatchOp::ReplaceText {
+                part,
                 para,
                 anchor,
                 old,
@@ -352,6 +387,17 @@ pub fn execute_batch_script(
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
+                let part_path = resolve_part_path(part.as_deref());
+                let (part_xml, part_idx) = if part_path == "word/document.xml" {
+                    (doc_xml.clone(), idx.clone())
+                } else {
+                    let px = pkg
+                        .read_part_string(&part_path)
+                        .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
+                    let pidx = DocumentIndex::parse(&px)
+                        .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
+                    (px, pidx)
+                };
                 let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
                     .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
                 let opts = EditOptions {
@@ -362,11 +408,20 @@ pub fn execute_batch_script(
                     allow_citation_delete: false,
                 };
                 let (updated, rep) =
-                    edit_replace_text(&doc_xml, &idx, &selector, &old, &new, all, &opts)
+                    edit_replace_text(&part_xml, &part_idx, &selector, &old, &new, all, &opts)
                         .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
-                pkg.set_part_string("word/document.xml", &updated);
+                if part_path != "word/document.xml" {
+                    let updated_idx = DocumentIndex::parse(&updated)
+                        .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
+                    if !updated_idx.ignorable_ok {
+                        return Err(format!(
+                            "op[{step_idx}] replace_text: {part_path} failed mc:Ignorable check"
+                        ));
+                    }
+                }
+                pkg.set_part_string(&part_path, &updated);
                 details.push(format!(
-                    "replace_text p{}: {} replacement(s)",
+                    "replace_text ({part_path}) p{}: {} replacement(s)",
                     rep.para_idx, rep.replacements
                 ));
             }
@@ -766,6 +821,69 @@ pub fn execute_batch_script(
                 details.push(format!(
                     "figure_renumber ({} replacements)",
                     rep.replacements
+                ));
+            }
+            BatchOp::FigureSync { scope, track } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let rep = apply_figure_sync(
+                    &mut pkg,
+                    scope.as_deref().unwrap_or("main"),
+                    use_track,
+                    &author,
+                )
+                .map_err(|e| format!("op[{step_idx}] figure_sync: {e}"))?;
+                details.push(format!(
+                    "figure_sync ({} figures, {} replacements, {} dangling)",
+                    rep.figures_detected,
+                    rep.replacements,
+                    rep.dangling_refs.len()
+                ));
+            }
+            BatchOp::FigureReorder {
+                scope,
+                order,
+                delete,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let rep = apply_figure_reorder(
+                    &mut pkg,
+                    scope.as_deref().unwrap_or("main"),
+                    order.as_deref(),
+                    delete.as_deref(),
+                    use_track,
+                    &author,
+                )
+                .map_err(|e| format!("op[{step_idx}] figure_reorder: {e}"))?;
+                details.push(format!(
+                    "figure_reorder (deleted={:?}, remaining={}, sync={})",
+                    rep.deleted, rep.sync.figures_detected, rep.sync.replacements
+                ));
+            }
+            BatchOp::CommentsAdd {
+                para,
+                anchor,
+                target_text,
+                text,
+                initials,
+                reply_to,
+            } => {
+                let rep = apply_comments_add(
+                    &mut pkg,
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    target_text.as_deref(),
+                    &text,
+                    &author,
+                    initials.as_deref(),
+                    reply_to.as_deref(),
+                )
+                .map_err(|e| format!("op[{step_idx}] comments_add: {e}"))?;
+                details.push(format!(
+                    "comments_add #{} on p{}",
+                    rep.comment_id, rep.para_idx
                 ));
             }
         }

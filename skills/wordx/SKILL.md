@@ -17,14 +17,16 @@ Use `wordx` (CLI or `wordx mcp` stdio server) whenever reading, editing, formatt
 ## Standard Workflow
 
 1. **Reconnaissance**:
-   - CLI: `wordx inspect paper.docx --json`, `wordx read paper.docx --range p0..p40 --view final`, `wordx search paper.docx "keyword"`
-   - MCP: `wordx_inspect`, `wordx_read`, `wordx_search`, `wordx_table_read`, `wordx_figure_list`, `wordx_format_inspect`
-2. **Surgical Edits & Formatting**:
-   - Text edits (supports inline `**bold**`, `*italic*`, `^sup^`, `$latex$`, `--track`): `wordx edit replace-text | insert-after | insert-before | delete-para`
+   - CLI: `wordx inspect paper.docx --json`, `wordx read paper.docx --range p0..p40 --view final` (use `--part header1|footer1|footnotes|endnotes` for non-body parts), `wordx search paper.docx "keyword"`, `wordx comments list paper.docx --json`, `wordx xref list paper.docx --json`
+   - MCP: `wordx_inspect`, `wordx_read`, `wordx_search`, `wordx_comments_list`, `wordx_table_read`, `wordx_figure_list`, `wordx_format_inspect`, `wordx_xref_sync`
+2. **Surgical Edits, Comments & Formatting**:
+   - Stable locators: target paragraphs by index (`--para p18`), `w14:paraId` (`--para id:1A2B3C4D`), bookmark (`--para bm:SecMethods`), or `--anchor "unique text"`
+   - Text edits (supports inline `**bold**`, `*italic*`, `^sup^`, `$latex$`, `--track`, `--part ...`): `wordx edit replace-text | insert-after | insert-before | delete-para`
+   - Reviewer comments & replies: `wordx comments add paper.docx --para p18 --target-text "phrase" --text "note" [--reply-to 1]` (or `wordx_comments_add`)
    - Multi-step atomic transaction: `wordx batch paper.docx --script ops.json` (or `wordx_batch`)
-   - Tables & checkboxes: `wordx table set-cell | append-row | checkbox`
+   - Tables & checkboxes: `wordx table set-cell | append-row | checkbox` (supports `<w14:checkbox>` SDTs and Unicode checkboxes)
    - Typography & page layout: `wordx format text | para | page | preset` (supports Chinese sizes like `小四`/`五号`)
-   - Figures: `wordx figure replace | insert | renumber` (use `--from` + `--delta` or `--map` for collision-free renumbering)
+   - Figures & Auto Cross-Refs: `wordx figure replace | insert | renumber | sync | reorder | link` (use `reorder --delete 4 --order 1,7,2,...` to physically delete/reorder and auto-renumber captions, single refs, compound ranges, and Extended/Supplementary figures; `link` / `wordx xref sync` manages native bookmarks + `SEQ`/`REF \h` fields)
 3. **Citations**:
    - Zotero SQLite (read-only): `wordx cite db-info`, `wordx cite search "Author Year"`, `wordx cite inject ... --keys KEY1`
    - EndNote / `.bib` / `.ris`: `wordx cite search "Author" --bib refs.ris`, `wordx cite inject ... --bib refs.ris --keys 42 --mode endnote`

@@ -32,9 +32,11 @@ pub struct ParagraphSpan {
     pub span: ByteSpan,
     pub p_pr_end: Option<usize>,
     pub in_table: bool,
+    pub in_textbox: bool,
     pub table_idx: Option<usize>,
     pub row_idx: Option<usize>,
     pub col_idx: Option<usize>,
+    pub para_id: Option<String>,
     pub style: Option<String>,
     pub plain_text: String,
     pub final_text: String,
@@ -98,7 +100,17 @@ pub struct CommentRef {
     pub para_idx: Option<usize>,
 }
 
-/// Complete byte-span index over `word/document.xml`.
+/// Bookmark range (`<w:bookmarkStart>` .. `<w:bookmarkEnd>`) inside an XML part.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BookmarkSpan {
+    pub id: String,
+    pub name: String,
+    pub para_idx: Option<usize>,
+    pub start_span: ByteSpan,
+    pub end_span: Option<ByteSpan>,
+}
+
+/// Complete byte-span index over `word/document.xml` (or header/footer/note parts).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentIndex {
     pub root_open_tag_span: ByteSpan,
@@ -114,6 +126,7 @@ pub struct DocumentIndex {
     pub math_spans: Vec<MathSpan>,
     pub revision_stats: RevisionStats,
     pub comment_refs: Vec<CommentRef>,
+    pub bookmarks: Vec<BookmarkSpan>,
     pub drawing_count: usize,
 }
 
@@ -124,9 +137,11 @@ struct ActivePara {
     ppr_depth: usize,
     p_pr_end: Option<usize>,
     in_table: bool,
+    in_textbox: bool,
     table_idx: Option<usize>,
     row_idx: Option<usize>,
     col_idx: Option<usize>,
+    para_id: Option<String>,
     style: Option<String>,
     plain_text: String,
     final_text: String,
@@ -213,6 +228,7 @@ impl DocumentIndex {
         let mut math_spans = Vec::new();
         let mut revision_stats = RevisionStats::default();
         let mut comment_refs = Vec::new();
+        let mut bookmarks: Vec<BookmarkSpan> = Vec::new();
         let mut drawing_count = 0usize;
 
         let mut p_stack: Vec<ActivePara> = Vec::new();
@@ -228,6 +244,8 @@ impl DocumentIndex {
         let mut current_run: Option<ActiveRun> = None;
         let mut ins_depth = 0usize;
         let mut del_depth = 0usize;
+        let mut txbx_depth = 0usize;
+        let mut fallback_depth = 0usize;
         let mut in_text = false;
         let mut in_del_text = false;
         let mut in_instr_text = false;
@@ -247,7 +265,25 @@ impl DocumentIndex {
                     let qname_bytes = e.name().as_ref().to_vec();
                     let qname = String::from_utf8_lossy(&qname_bytes);
 
-                    if !found_root && qname.as_ref() == "w:document" {
+                    if qname.as_ref() == "mc:Fallback" {
+                        fallback_depth += 1;
+                        continue;
+                    }
+                    if fallback_depth > 0 {
+                        continue;
+                    }
+
+                    if !found_root
+                        && matches!(
+                            qname.as_ref(),
+                            "w:document"
+                                | "w:hdr"
+                                | "w:ftr"
+                                | "w:footnotes"
+                                | "w:endnotes"
+                                | "w:comments"
+                        )
+                    {
                         found_root = true;
                         root_open_tag_span = ByteSpan {
                             start: ev_start,
@@ -268,6 +304,9 @@ impl DocumentIndex {
                     }
 
                     match qname.as_ref() {
+                        "w:txbxContent" => {
+                            txbx_depth += 1;
+                        }
                         "w:tbl" => {
                             let idx = next_table_idx;
                             next_table_idx += 1;
@@ -295,6 +334,15 @@ impl DocumentIndex {
                         }
                         "w:p" => {
                             let in_table = !tbl_stack.is_empty();
+                            let in_textbox = txbx_depth > 0;
+                            let mut para_id = None;
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == b"w14:paraId"
+                                    || attr.key.local_name().as_ref() == b"paraId"
+                                {
+                                    para_id = Some(attr_str(&attr));
+                                }
+                            }
                             let (table_idx, row_idx, col_idx) = if let Some(t) = tbl_stack.last() {
                                 (
                                     Some(t.index),
@@ -312,9 +360,11 @@ impl DocumentIndex {
                                 ppr_depth: 0,
                                 p_pr_end: None,
                                 in_table,
+                                in_textbox,
                                 table_idx,
                                 row_idx,
                                 col_idx,
+                                para_id,
                                 style: None,
                                 plain_text: String::new(),
                                 final_text: String::new(),
@@ -458,16 +508,68 @@ impl DocumentIndex {
                                 p.has_drawings = true;
                             }
                         }
+                        "w:bookmarkStart" => {
+                            let mut bm_id = None;
+                            let mut bm_name = None;
+                            for attr in e.attributes().flatten() {
+                                match attr.key.as_ref() {
+                                    b"w:id" => bm_id = Some(attr_str(&attr)),
+                                    b"w:name" => bm_name = Some(attr_str(&attr)),
+                                    _ => {}
+                                }
+                            }
+                            if let (Some(id), Some(name)) = (bm_id, bm_name) {
+                                bookmarks.push(BookmarkSpan {
+                                    id,
+                                    name,
+                                    para_idx: p_stack.last().map(|p| p.index),
+                                    start_span: ByteSpan {
+                                        start: ev_start,
+                                        end: ev_end,
+                                    },
+                                    end_span: None,
+                                });
+                            }
+                        }
+                        "w:bookmarkEnd" => {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == b"w:id" {
+                                    let id = attr_str(&attr);
+                                    if let Some(bm) = bookmarks
+                                        .iter_mut()
+                                        .rev()
+                                        .find(|b| b.id == id && b.end_span.is_none())
+                                    {
+                                        bm.end_span = Some(ByteSpan {
+                                            start: ev_start,
+                                            end: ev_end,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
                 Event::Empty(ref e) => {
+                    if fallback_depth > 0 {
+                        continue;
+                    }
                     let qname_bytes = e.name().as_ref().to_vec();
                     let qname = String::from_utf8_lossy(&qname_bytes);
 
                     match qname.as_ref() {
                         "w:p" => {
                             let in_table = !tbl_stack.is_empty();
+                            let in_textbox = txbx_depth > 0;
+                            let mut para_id = None;
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == b"w14:paraId"
+                                    || attr.key.local_name().as_ref() == b"paraId"
+                                {
+                                    para_id = Some(attr_str(&attr));
+                                }
+                            }
                             let (table_idx, row_idx, col_idx) = if let Some(t) = tbl_stack.last() {
                                 (
                                     Some(t.index),
@@ -487,9 +589,11 @@ impl DocumentIndex {
                                 },
                                 p_pr_end: None,
                                 in_table,
+                                in_textbox,
                                 table_idx,
                                 row_idx,
                                 col_idx,
+                                para_id,
                                 style: None,
                                 plain_text: String::new(),
                                 final_text: String::new(),
@@ -598,10 +702,53 @@ impl DocumentIndex {
                                 }
                             }
                         }
+                        "w:bookmarkStart" => {
+                            let mut bm_id = None;
+                            let mut bm_name = None;
+                            for attr in e.attributes().flatten() {
+                                match attr.key.as_ref() {
+                                    b"w:id" => bm_id = Some(attr_str(&attr)),
+                                    b"w:name" => bm_name = Some(attr_str(&attr)),
+                                    _ => {}
+                                }
+                            }
+                            if let (Some(id), Some(name)) = (bm_id, bm_name) {
+                                bookmarks.push(BookmarkSpan {
+                                    id,
+                                    name,
+                                    para_idx: p_stack.last().map(|p| p.index),
+                                    start_span: ByteSpan {
+                                        start: ev_start,
+                                        end: ev_end,
+                                    },
+                                    end_span: None,
+                                });
+                            }
+                        }
+                        "w:bookmarkEnd" => {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == b"w:id" {
+                                    let id = attr_str(&attr);
+                                    if let Some(bm) = bookmarks
+                                        .iter_mut()
+                                        .rev()
+                                        .find(|b| b.id == id && b.end_span.is_none())
+                                    {
+                                        bm.end_span = Some(ByteSpan {
+                                            start: ev_start,
+                                            end: ev_end,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
                 Event::Text(ref e) => {
+                    if fallback_depth > 0 {
+                        continue;
+                    }
                     let decoded = e.unescape().map_err(|err| SpanError::XmlParse {
                         offset: ev_start,
                         detail: err.to_string(),
@@ -642,8 +789,18 @@ impl DocumentIndex {
                 Event::End(ref e) => {
                     let qname_bytes = e.name().as_ref().to_vec();
                     let qname = String::from_utf8_lossy(&qname_bytes);
+                    if qname.as_ref() == "mc:Fallback" {
+                        fallback_depth = fallback_depth.saturating_sub(1);
+                        continue;
+                    }
+                    if fallback_depth > 0 {
+                        continue;
+                    }
 
                     match qname.as_ref() {
+                        "w:txbxContent" => {
+                            txbx_depth = txbx_depth.saturating_sub(1);
+                        }
                         "w:t" => in_text = false,
                         "w:delText" => in_del_text = false,
                         "w:instrText" => in_instr_text = false,
@@ -766,9 +923,11 @@ impl DocumentIndex {
                                     },
                                     p_pr_end: p.p_pr_end,
                                     in_table: p.in_table,
+                                    in_textbox: p.in_textbox,
                                     table_idx: p.table_idx,
                                     row_idx: p.row_idx,
                                     col_idx: p.col_idx,
+                                    para_id: p.para_id,
                                     style: p.style,
                                     plain_text: p.plain_text,
                                     final_text: p.final_text,
@@ -851,6 +1010,7 @@ impl DocumentIndex {
             math_spans,
             revision_stats,
             comment_refs,
+            bookmarks,
             drawing_count,
         })
     }

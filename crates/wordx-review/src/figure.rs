@@ -457,28 +457,37 @@ pub fn next_media_paths(existing_entries: &[String], ext: &str) -> (String, Stri
     )
 }
 
-/// Computes the next unused `<wp:docPr id="...">` integer inside `document.xml`.
-pub fn next_doc_pr_id(doc_xml: &str) -> u64 {
-    let mut reader = Reader::from_str(doc_xml);
+/// Computes the next unused `<wp:docPr id="...">` integer across one or more XML parts
+/// (such as `word/document.xml`, headers, and footers) to prevent cross-part ID collisions.
+pub fn next_doc_pr_id_across_parts(xml_parts: &[&str]) -> u64 {
     let mut max_id = 0u64;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"docPr" {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"id" {
-                            if let Ok(id) = String::from_utf8_lossy(&attr.value).parse::<u64>() {
-                                max_id = max_id.max(id);
+    for part_xml in xml_parts {
+        let mut reader = Reader::from_str(part_xml);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                    if e.local_name().as_ref() == b"docPr" {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"id" {
+                                if let Ok(id) = String::from_utf8_lossy(&attr.value).parse::<u64>()
+                                {
+                                    max_id = max_id.max(id);
+                                }
                             }
                         }
                     }
                 }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
             }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
         }
     }
     max_id + 1
+}
+
+/// Computes the next unused `<wp:docPr id="...">` integer inside `document.xml`.
+pub fn next_doc_pr_id(doc_xml: &str) -> u64 {
+    next_doc_pr_id_across_parts(&[doc_xml])
 }
 
 /// Builds a self-contained `<w:drawing ...>` XML block with in-place namespace declarations

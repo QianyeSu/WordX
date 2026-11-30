@@ -5,13 +5,15 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    EditOptions, ParaSelector, RenumberReport, RenumberRule, RichMode,
+    EditOptions, FigureReorderReport, FigureScope, FigureSyncReport, LinkXrefReport,
+    ParaSelector, RenumberReport, RenumberRule, RichMode, XrefSyncReport,
     append_image_relationship, build_inline_drawing_xml, compute_target_emu,
-    ensure_image_content_type, insert_figure_paragraph, list_figures, next_doc_pr_id,
-    next_media_paths, patch_drawing_dimensions, read_image_info, renumber_figures,
-    resolve_paragraph,
+    ensure_image_content_type, insert_figure_paragraph, link_figure_xrefs, list_figures,
+    list_xrefs, next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions,
+    read_image_info, renumber_figures, reorder_figures, resolve_paragraph, sync_figures_auto,
+    sync_native_xrefs,
 };
-use wordx_span::{DocumentIndex, PatchSet, escape_xml_attr};
+use wordx_span::{DocumentIndex, PatchSet, ensure_update_fields, escape_xml_attr};
 
 use crate::commands::{CommitOptions, commit_package};
 
@@ -266,7 +268,21 @@ pub fn apply_figure_insert(
         append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
 
-    let doc_pr_id = next_doc_pr_id(&doc_xml);
+    let mut extra_parts = Vec::new();
+    for part_name in &names {
+        if (part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
+            && part_name.ends_with(".xml")
+            && let Ok(xml) = pkg.read_part_string(part_name)
+        {
+            extra_parts.push(xml);
+        }
+    }
+    let mut part_refs = Vec::with_capacity(1 + extra_parts.len());
+    part_refs.push(doc_xml.as_str());
+    for s in &extra_parts {
+        part_refs.push(s.as_str());
+    }
+    let doc_pr_id = next_doc_pr_id_across_parts(&part_refs);
     let fig_name = image_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -475,6 +491,294 @@ pub fn cmd_figure_renumber(
         );
         for c in &rep.changes {
             println!("  p{}: '{}' -> '{}'", c.para_index, c.before, c.after);
+        }
+    }
+    Ok(())
+}
+
+fn enable_update_fields_in_settings(pkg: &mut DocxPackage) -> Result<(), String> {
+    if pkg.has_part("word/settings.xml") {
+        let settings_xml = pkg
+            .read_part_string("word/settings.xml")
+            .map_err(|e| e.to_string())?;
+        if let Some(updated) = ensure_update_fields(&settings_xml).map_err(|e| e.to_string())? {
+            pkg.set_part_string("word/settings.xml", &updated);
+        }
+    }
+    Ok(())
+}
+
+fn parse_usize_list(spec: Option<&str>, flag: &str) -> Result<Vec<usize>, String> {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let n = item
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| format!("invalid integer '{item}' in {flag}"))?;
+        out.push(n);
+    }
+    Ok(out)
+}
+
+pub fn apply_figure_sync(
+    pkg: &mut DocxPackage,
+    scope: &str,
+    track: bool,
+    author: &str,
+) -> Result<FigureSyncReport, String> {
+    let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: RichMode::Markup,
+        allow_citation_delete: false,
+    };
+    let (updated, rep) =
+        sync_figures_auto(&doc_xml, parsed_scope, &opts).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    if rep.native_xrefs_updated > 0 {
+        enable_update_fields_in_settings(pkg)?;
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_sync(
+    input: &Path,
+    output: Option<&Path>,
+    scope: &str,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_figure_sync(&mut pkg, scope, track, author)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Synced {:?} scope: {} figure(s), {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
+            rep.scope,
+            rep.figures_detected,
+            rep.replacements,
+            rep.paragraphs_modified,
+            rep.native_xrefs_updated,
+            rep.dangling_refs.len()
+        );
+        for (old_n, new_n) in &rep.number_mapping {
+            println!("  mapping: {old_n} -> {new_n}");
+        }
+        for d in &rep.dangling_refs {
+            println!(
+                "  [DANGLING] p{}: ref '{}' ({})",
+                d.para_index, d.text, d.reason
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_figure_reorder(
+    pkg: &mut DocxPackage,
+    scope: &str,
+    order_spec: Option<&str>,
+    delete_spec: Option<&str>,
+    track: bool,
+    author: &str,
+) -> Result<FigureReorderReport, String> {
+    let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+    let order_vec = parse_usize_list(order_spec, "--order")?;
+    let delete_vec = parse_usize_list(delete_spec, "--delete")?;
+    if order_vec.is_empty() && delete_vec.is_empty() {
+        return Err("specify at least one of --order <comma-list> or --delete <comma-list>".to_string());
+    }
+    let new_order = if order_vec.is_empty() {
+        None
+    } else {
+        Some(order_vec.as_slice())
+    };
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: RichMode::Markup,
+        allow_citation_delete: false,
+    };
+    let (updated, rep) =
+        reorder_figures(&doc_xml, parsed_scope, new_order, &delete_vec, &opts)
+            .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    if rep.sync.native_xrefs_updated > 0 {
+        enable_update_fields_in_settings(pkg)?;
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_reorder(
+    input: &Path,
+    output: Option<&Path>,
+    scope: &str,
+    order_spec: Option<&str>,
+    delete_spec: Option<&str>,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_figure_reorder(&mut pkg, scope, order_spec, delete_spec, track, author)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Reordered figures (deleted={:?}, remaining={}, sync replacements={})",
+            rep.deleted, rep.sync.figures_detected, rep.sync.replacements
+        );
+        for d in &rep.sync.dangling_refs {
+            println!(
+                "  [DANGLING] p{}: ref '{}' ({})",
+                d.para_index, d.text, d.reason
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_figure_link(pkg: &mut DocxPackage, scope: &str) -> Result<LinkXrefReport, String> {
+    let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = link_figure_xrefs(&doc_xml, parsed_scope).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    enable_update_fields_in_settings(pkg)?;
+    Ok(rep)
+}
+
+pub fn cmd_figure_link(
+    input: &Path,
+    output: Option<&Path>,
+    scope: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_figure_link(&mut pkg, scope)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Linked {} caption SEQ field(s) and {} prose REF field(s) (updateFields=true)",
+            rep.captions_linked, rep.prose_refs_linked
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_xref_list(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let entries = list_xrefs(&idx);
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?
+        );
+    } else if entries.is_empty() {
+        println!("No native Word SEQ/REF cross-reference fields found.");
+    } else {
+        println!("Found {} native cross-reference field(s):", entries.len());
+        for e in entries {
+            let p_str = e
+                .para_index
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            let broken_tag = if e.broken { " [BROKEN]" } else { "" };
+            println!(
+                "  [{p_str} | {} | target={}{} ] display='{}'",
+                e.kind, e.target, broken_tag, e.display_text
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_xref_sync(pkg: &mut DocxPackage) -> Result<XrefSyncReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = sync_native_xrefs(&doc_xml).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    enable_update_fields_in_settings(pkg)?;
+    Ok(rep)
+}
+
+pub fn cmd_xref_sync(
+    input: &Path,
+    output: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_xref_sync(&mut pkg)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated {} SEQ field(s) and {} REF field(s) ({} broken ref(s))",
+            rep.seq_updated,
+            rep.ref_updated,
+            rep.broken_refs.len()
+        );
+        for d in &rep.broken_refs {
+            println!(
+                "  [BROKEN] p{}: '{}' ({})",
+                d.para_index, d.text, d.reason
+            );
         }
     }
     Ok(())

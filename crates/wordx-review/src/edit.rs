@@ -10,10 +10,13 @@ use wordx_span::{
 use crate::rich::{RichMode, compile_inline_xml};
 use crate::{ReviewError, TrackChangeBuilder};
 
-/// Selects a target paragraph by index (`p12` or `12`) or unique anchor substring.
+/// Selects a target paragraph by index (`p12` or `12`), stable `w14:paraId` (`id:HEX`),
+/// Word bookmark name (`bm:NAME`), or unique anchor substring.
 #[derive(Debug, Clone)]
 pub enum ParaSelector {
     Index(usize),
+    ParaId(String),
+    Bookmark(String),
     Anchor(String),
 }
 
@@ -21,11 +24,25 @@ impl ParaSelector {
     pub fn from_args(para: Option<&str>, anchor: Option<&str>) -> Result<Self, ReviewError> {
         match (para, anchor) {
             (Some(p), None) => {
-                let idx = p
-                    .trim()
+                let t = p.trim();
+                if let Some(id_hex) = t.strip_prefix("id:") {
+                    let clean = id_hex.trim();
+                    if clean.is_empty() {
+                        return Err(ReviewError::Edit("empty w14:paraId after 'id:'".into()));
+                    }
+                    return Ok(Self::ParaId(clean.to_string()));
+                }
+                if let Some(bm_name) = t.strip_prefix("bm:") {
+                    let clean = bm_name.trim();
+                    if clean.is_empty() {
+                        return Err(ReviewError::Edit("empty bookmark name after 'bm:'".into()));
+                    }
+                    return Ok(Self::Bookmark(clean.to_string()));
+                }
+                let idx = t
                     .trim_start_matches('p')
                     .parse::<usize>()
-                    .map_err(|_| ReviewError::Edit(format!("invalid paragraph index '{p}'")))?;
+                    .map_err(|_| ReviewError::Edit(format!("invalid paragraph selector '{p}' (expected pN, id:HEX, or bm:NAME)")))?;
                 Ok(Self::Index(idx))
             }
             (None, Some(a)) => {
@@ -81,6 +98,29 @@ pub fn resolve_paragraph<'a>(
             .paragraphs
             .get(*i)
             .ok_or_else(|| ReviewError::Edit(format!("paragraph index p{i} out of range (0..{})", index.paragraphs.len()))),
+        ParaSelector::ParaId(hex) => index
+            .paragraphs
+            .iter()
+            .find(|p| {
+                p.para_id
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(hex))
+            })
+            .ok_or_else(|| ReviewError::Edit(format!("no paragraph found with w14:paraId '{hex}'"))),
+        ParaSelector::Bookmark(name) => {
+            let bm = index
+                .bookmarks
+                .iter()
+                .find(|b| b.name == *name)
+                .ok_or_else(|| ReviewError::Edit(format!("bookmark '{name}' not found")))?;
+            let pidx = bm.para_idx.ok_or_else(|| {
+                ReviewError::Edit(format!("bookmark '{name}' is not inside a paragraph"))
+            })?;
+            index
+                .paragraphs
+                .get(pidx)
+                .ok_or_else(|| ReviewError::Edit(format!("bookmark '{name}' paragraph index out of range")))
+        }
         ParaSelector::Anchor(needle) => {
             let matches: Vec<&ParagraphSpan> = index
                 .paragraphs
@@ -672,4 +712,24 @@ pub fn edit_delete_paragraph(
             track_changes: true,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_para_by_w14_para_id_and_bookmark_name() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>"#,
+            r#"<w:p w14:paraId="AA11BB22"><w:r><w:t>First</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="CC33DD44"><w:bookmarkStart w:id="1" w:name="TargetSec"/><w:r><w:t>Second</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let sel_id = ParaSelector::from_args(Some("id:aa11bb22"), None).unwrap();
+        assert_eq!(resolve_paragraph(&idx, &sel_id).unwrap().index, 0);
+        let sel_bm = ParaSelector::from_args(Some("bm:TargetSec"), None).unwrap();
+        assert_eq!(resolve_paragraph(&idx, &sel_bm).unwrap().index, 1);
+    }
 }

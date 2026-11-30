@@ -6,7 +6,25 @@ use crate::{PatchSet, SpanError};
 /// Surgically ensures `<w:trackRevisions/>` is present inside `word/settings.xml`.
 /// Returns `Ok(None)` if already enabled, or `Ok(Some(updated_xml))` if inserted.
 pub fn ensure_track_revisions(settings_xml: &str) -> Result<Option<String>, SpanError> {
-    if settings_xml.contains("<w:trackRevisions") {
+    ensure_setting_element(settings_xml, "<w:trackRevisions", "<w:trackRevisions/>")
+}
+
+/// Surgically ensures `<w:updateFields w:val="true"/>` is present inside `word/settings.xml`.
+/// Returns `Ok(None)` if already present, or `Ok(Some(updated_xml))` if inserted.
+pub fn ensure_update_fields(settings_xml: &str) -> Result<Option<String>, SpanError> {
+    ensure_setting_element(
+        settings_xml,
+        "<w:updateFields",
+        r#"<w:updateFields w:val="true"/>"#,
+    )
+}
+
+fn ensure_setting_element(
+    settings_xml: &str,
+    marker: &str,
+    element_xml: &str,
+) -> Result<Option<String>, SpanError> {
+    if settings_xml.contains(marker) {
         return Ok(None);
     }
 
@@ -39,7 +57,7 @@ pub fn ensure_track_revisions(settings_xml: &str) -> Result<Option<String>, Span
     };
 
     let mut patches = PatchSet::new();
-    patches.insert_at(offset, "<w:trackRevisions/>");
+    patches.insert_at(offset, element_xml);
     let updated = patches.apply(settings_xml)?;
     Ok(Some(updated))
 }

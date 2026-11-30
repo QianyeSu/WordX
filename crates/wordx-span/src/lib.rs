@@ -9,13 +9,13 @@ pub mod table;
 use thiserror::Error;
 
 pub use index::{
-    ByteSpan, CommentRef, DocumentIndex, FieldSpan, MathSpan, ParagraphSpan, RevisionStats,
-    TableSpan,
+    BookmarkSpan, ByteSpan, CommentRef, DocumentIndex, FieldSpan, MathSpan, ParagraphSpan,
+    RevisionStats, TableSpan,
 };
 pub use patch::{PatchOp, PatchSet, verify_well_formed_xml};
 pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};
 pub use segments::{EditableCluster, EditableRun, InsWrapperInfo, extract_editable_clusters};
-pub use settings::ensure_track_revisions;
+pub use settings::{ensure_track_revisions, ensure_update_fields};
 pub use style::{
     ParaStyleTemplate, RunStyle, extract_para_style_template, inject_ppr_revision_marker,
 };
@@ -167,5 +167,32 @@ mod tests {
         let out = ensure_track_revisions(s).unwrap().unwrap();
         assert!(out.contains("<w:trackRevisions/>"));
         assert!(ensure_track_revisions(&out).unwrap().is_none());
+        let out2 = ensure_update_fields(&out).unwrap().unwrap();
+        assert!(out2.contains(r#"<w:updateFields w:val="true"/>"#));
+        assert!(ensure_update_fields(&out2).unwrap().is_none());
+    }
+
+    #[test]
+    fn indexes_headers_textboxes_bookmarks_para_id_and_skips_mc_fallback() {
+        let hdr = concat!(
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14">"#,
+            r#"<w:p w14:paraId="1A2B3C4D"><w:bookmarkStart w:id="0" w:name="HdrMark"/><w:r><w:t>Running Header</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="wps"><w:p><w:r><w:drawing><w:txbxContent><w:p><w:r><w:t>Box Text</w:t></w:r></w:p></w:txbxContent></w:drawing></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback Duplicate</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent>"#,
+            r#"</w:hdr>"#
+        );
+        let idx = DocumentIndex::parse(hdr).unwrap();
+        assert!(idx.ignorable_ok);
+        assert_eq!(idx.paragraphs.len(), 3);
+        assert_eq!(idx.paragraphs[0].para_id.as_deref(), Some("1A2B3C4D"));
+        assert!(idx.paragraphs[2].in_textbox);
+        assert_eq!(idx.paragraphs[2].final_text, "Box Text");
+        assert!(!hdr[..].is_empty() && idx.paragraphs.iter().all(|p| p.final_text != "Fallback Duplicate"));
+        assert_eq!(idx.bookmarks.len(), 1);
+        assert_eq!(idx.bookmarks[0].name, "HdrMark");
+
+        let mut patches = PatchSet::new();
+        patches.replace(idx.paragraphs[0].span, r#"<w:p w14:paraId="1A2B3C4D"><w:r><w:t>Updated Header</w:t></w:r></w:p>"#);
+        let updated = patches.apply(hdr).unwrap();
+        assert!(updated.contains("Updated Header"));
     }
 }

@@ -7,6 +7,7 @@ pub mod lint;
 pub mod rich;
 pub mod table_edit;
 pub mod track;
+pub mod xref;
 
 use thiserror::Error;
 
@@ -14,7 +15,10 @@ pub use accept::{
     AcceptHazard, AcceptReport, accept_all_revisions, strip_comment_entries_from_content_types,
     strip_comment_entries_from_rels, strip_comments_from_document_xml,
 };
-pub use comments::{CommentItem, parse_comments};
+pub use comments::{
+    AddCommentResult, CommentItem, add_comment, ensure_comments_in_content_types,
+    ensure_comments_in_rels, parse_comments, parse_comments_with_anchors,
+};
 pub use edit::{
     EditOptions, EditReport, ParaSelector, edit_delete_paragraph, edit_insert_paragraph,
     edit_replace_text, resolve_paragraph,
@@ -23,8 +27,13 @@ pub use figure::{
     ExtentSpan, FigureEntry, ImageFormat, ImageInfo, RenumberChange, RenumberReport, RenumberRule,
     append_image_relationship, build_inline_drawing_xml, compute_target_emu,
     ensure_image_content_type, insert_figure_paragraph, list_figures, next_doc_pr_id,
-    next_media_paths, parse_image_rels, patch_drawing_dimensions, read_image_info,
-    renumber_figures,
+    next_doc_pr_id_across_parts, next_media_paths, parse_image_rels, patch_drawing_dimensions,
+    read_image_info, renumber_figures,
+};
+pub use xref::{
+    DanglingRef, FigureBlock, FigureReorderReport, FigureScope, FigureSyncReport, LinkXrefReport,
+    RenumberEdit, XrefEntry, XrefSyncReport, detect_figure_blocks, link_figure_xrefs, list_xrefs,
+    reorder_figures, sync_figures_auto, sync_native_xrefs,
 };
 pub use format::{
     AlignKind, FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode,

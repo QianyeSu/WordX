@@ -17,11 +17,14 @@ use commands::{
 };
 use config::WordxConfig;
 use edit_cmds::{
-    cmd_comments_strip, cmd_edit_delete, cmd_edit_insert, cmd_edit_replace,
+    cmd_comments_add, cmd_comments_strip, cmd_edit_delete, cmd_edit_insert, cmd_edit_replace,
     cmd_review_accept_all, cmd_review_stats, cmd_search, cmd_table_append_row, cmd_table_checkbox,
     cmd_table_list, cmd_table_read, cmd_table_set_cell,
 };
-use figure_cmds::{cmd_figure_insert, cmd_figure_list, cmd_figure_renumber, cmd_figure_replace};
+use figure_cmds::{
+    cmd_figure_insert, cmd_figure_link, cmd_figure_list, cmd_figure_renumber, cmd_figure_reorder,
+    cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
+};
 use format_cmds::{
     cmd_format_inspect, cmd_format_page, cmd_format_para, cmd_format_preset, cmd_format_text,
 };
@@ -53,6 +56,8 @@ enum Commands {
         file: PathBuf,
         #[arg(long)]
         range: Option<String>,
+        #[arg(long)]
+        part: Option<String>,
         #[arg(long, value_enum, default_value_t = ReadFormat::Md)]
         format: ReadFormat,
         #[arg(long, value_enum, default_value_t = ReadView::Final)]
@@ -62,6 +67,8 @@ enum Commands {
     Search {
         file: PathBuf,
         pattern: String,
+        #[arg(long)]
+        part: Option<String>,
         #[arg(long)]
         regex: bool,
         #[arg(long, value_enum, default_value_t = ReadView::Final)]
@@ -146,10 +153,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// DrawingML figure inspection, replacement, insertion, and safe renumbering
+    /// DrawingML figure inspection, replacement, insertion, and auto cross-ref management
     Figure {
         #[command(subcommand)]
         action: FigureCmd,
+    },
+    /// List or synchronize native Word SEQ/REF cross-reference fields
+    Xref {
+        #[command(subcommand)]
+        action: XrefCmd,
     },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
@@ -165,6 +177,8 @@ enum EditCmd {
     /// Surgically replace text inside a paragraph (keeps Zotero fields & math untouched)
     ReplaceText {
         file: PathBuf,
+        #[arg(long)]
+        part: Option<String>,
         #[arg(long)]
         para: Option<String>,
         #[arg(long)]
@@ -370,9 +384,35 @@ enum ReviewCmd {
 
 #[derive(Subcommand)]
 enum CommentsCmd {
-    /// List comments from word/comments.xml
+    /// List comments from word/comments.xml (with paragraph index & anchored text)
     List {
         file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a comment (or reply) anchored to a paragraph or target substring
+    Add {
+        file: PathBuf,
+        #[arg(long)]
+        para: Option<String>,
+        #[arg(long)]
+        anchor: Option<String>,
+        #[arg(long)]
+        target_text: Option<String>,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        initials: Option<String>,
+        #[arg(long)]
+        reply_to: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
         #[arg(long)]
         json: bool,
     },
@@ -547,6 +587,82 @@ enum FigureCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Auto-sync figure numbers 1..N from current figure order across captions, ranges, lists, and REF/SEQ fields
+    Sync {
+        file: PathBuf,
+        #[arg(long, default_value = "main")]
+        scope: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Physically delete/reorder figure+caption blocks and auto-sync all cross-references 1..K
+    Reorder {
+        file: PathBuf,
+        #[arg(long, default_value = "main")]
+        scope: String,
+        #[arg(long)]
+        order: Option<String>,
+        #[arg(long)]
+        delete: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Upgrade plain-text figure captions & prose mentions into Word native bookmarks + SEQ/REF fields
+    Link {
+        file: PathBuf,
+        #[arg(long, default_value = "main")]
+        scope: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum XrefCmd {
+    /// List native Word SEQ and REF cross-reference fields
+    List {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recompute native Word SEQ/REF cross-reference display text and enable updateFields
+    Sync {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -707,16 +823,18 @@ fn main() {
         Commands::Read {
             file,
             range,
+            part,
             format,
             view,
-        } => cmd_read(&file, range.as_deref(), format, view),
+        } => cmd_read(&file, range.as_deref(), part.as_deref(), format, view),
         Commands::Search {
             file,
             pattern,
+            part,
             regex,
             view,
             json,
-        } => cmd_search(&file, &pattern, regex, view, json),
+        } => cmd_search(&file, &pattern, part.as_deref(), regex, view, json),
         Commands::Validate { file, json } => cmd_validate(&file, json),
         Commands::Lint {
             file,
@@ -729,6 +847,7 @@ fn main() {
         Commands::Edit { action } => match action {
             EditCmd::ReplaceText {
                 file,
+                part,
                 para,
                 anchor,
                 old,
@@ -744,6 +863,7 @@ fn main() {
             } => cmd_edit_replace(
                 &file,
                 output.as_deref(),
+                part.as_deref(),
                 para.as_deref(),
                 anchor.as_deref(),
                 &old,
@@ -1123,6 +1243,36 @@ fn main() {
         },
         Commands::Comments { action } => match action {
             CommentsCmd::List { file, json } => cmd_comments_list(&file, json),
+            CommentsCmd::Add {
+                file,
+                para,
+                anchor,
+                target_text,
+                text,
+                author,
+                initials,
+                reply_to,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_comments_add(
+                &file,
+                output.as_deref(),
+                para.as_deref(),
+                anchor.as_deref(),
+                target_text.as_deref(),
+                &text,
+                author.as_deref().unwrap_or(&cfg.author),
+                initials.as_deref(),
+                reply_to.as_deref(),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
             CommentsCmd::Strip {
                 file,
                 output,
@@ -1309,6 +1459,91 @@ fn main() {
                 map.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            FigureCmd::Sync {
+                file,
+                scope,
+                output,
+                track,
+                author,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_figure_sync(
+                &file,
+                output.as_deref(),
+                &scope,
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            FigureCmd::Reorder {
+                file,
+                scope,
+                order,
+                delete,
+                output,
+                track,
+                author,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_figure_reorder(
+                &file,
+                output.as_deref(),
+                &scope,
+                order.as_deref(),
+                delete.as_deref(),
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            FigureCmd::Link {
+                file,
+                scope,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_figure_link(
+                &file,
+                output.as_deref(),
+                &scope,
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+        },
+        Commands::Xref { action } => match action {
+            XrefCmd::List { file, json } => cmd_xref_list(&file, json),
+            XrefCmd::Sync {
+                file,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_xref_sync(
+                &file,
+                output.as_deref(),
                 CommitOptions {
                     dry_run,
                     word_sync,

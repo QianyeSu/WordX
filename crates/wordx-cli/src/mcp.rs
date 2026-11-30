@@ -13,8 +13,8 @@ use wordx_review::{
     LintProfile, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector,
     RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
     edit_replace_text, format_page, format_para, format_preset, format_text, inspect_formatting,
-    lint_document, list_figures, normalize_color, parse_comments, parse_font_size_pt,
-    parse_length_twips, table_append_row, table_set_cell, toggle_checkbox,
+    lint_document, list_figures, list_xrefs, normalize_color, parse_comments_with_anchors,
+    parse_font_size_pt, parse_length_twips, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -22,11 +22,14 @@ use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{apply_cite_inject, parse_citation_mode, search_citations_data};
 use crate::commands::{
     CommitOptions, ReadView, build_inspect_report, build_validate_report, commit_package,
-    parse_range, parse_unlink_scope, render_paragraph_compact, strip_comments_from_package,
+    parse_range, parse_unlink_scope, render_paragraph_compact, resolve_part_path,
+    strip_comments_from_package,
 };
 use crate::config::WordxConfig;
+use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
-    apply_figure_insert, apply_figure_renumber, apply_figure_replace, parse_renumber_rule,
+    apply_figure_insert, apply_figure_link, apply_figure_renumber, apply_figure_reorder,
+    apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
 };
 use crate::format_cmds::build_para_scope;
 
@@ -365,9 +368,10 @@ fn dispatch_tool(
         "wordx_read" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let view = parse_view(opt_str(args, "view"))?;
+            let part_path = resolve_part_path(opt_str(args, "part"));
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let doc_xml = pkg
-                .read_part_string("word/document.xml")
+                .read_part_string(&part_path)
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
             let (start_p, end_p) = parse_range(opt_str(args, "range"), idx.paragraphs.len())?;
@@ -398,6 +402,7 @@ fn dispatch_tool(
             let pattern = req_str(args, "pattern")?;
             let use_regex = opt_bool(args, "regex", false);
             let view = parse_view(opt_str(args, "view"))?;
+            let part_path = resolve_part_path(opt_str(args, "part"));
             let re = if use_regex {
                 Some(Regex::new(pattern).map_err(|e| format!("invalid regex: {e}"))?)
             } else {
@@ -405,7 +410,7 @@ fn dispatch_tool(
             };
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let doc_xml = pkg
-                .read_part_string("word/document.xml")
+                .read_part_string(&part_path)
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
             #[derive(Serialize)]
@@ -462,7 +467,10 @@ fn dispatch_tool(
                 let cxml = pkg
                     .read_part_string("word/comments.xml")
                     .map_err(|e| e.to_string())?;
-                parse_comments(&cxml).map_err(|e| e.to_string())?
+                let doc_xml = pkg
+                    .read_part_string("word/document.xml")
+                    .map_err(|e| e.to_string())?;
+                parse_comments_with_anchors(&cxml, &doc_xml).map_err(|e| e.to_string())?
             } else {
                 Vec::new()
             };
@@ -587,12 +595,13 @@ fn dispatch_tool(
             let dry_run = opt_bool(args, "dry_run", false);
             let track = opt_bool(args, "track", false);
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
+            let part_path = resolve_part_path(opt_str(args, "part"));
             let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
                 .map_err(|e| e.to_string())?;
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let doc_xml = pkg
-                .read_part_string("word/document.xml")
+                .read_part_string(&part_path)
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
             let opts = EditOptions {
@@ -616,7 +625,16 @@ fn dispatch_tool(
                 &opts,
             )
             .map_err(|e| e.to_string())?;
-            pkg.set_part_string("word/document.xml", &updated);
+            if part_path != "word/document.xml" {
+                let updated_idx = DocumentIndex::parse(&updated).map_err(|e| e.to_string())?;
+                if !updated_idx.ignorable_ok {
+                    return Err(format!(
+                        "{part_path} failed mc:Ignorable check after edit: {:?}",
+                        updated_idx.missing_ignorable_prefixes
+                    ));
+                }
+            }
+            pkg.set_part_string(&part_path, &updated);
             let save_rep = commit_package(
                 &mut pkg,
                 &input,
@@ -999,6 +1017,77 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
                 }
+                "sync" => {
+                    let track = opt_bool(args, "track", false);
+                    let author = opt_str(args, "author").unwrap_or(&cfg.author);
+                    let scope = opt_str(args, "scope").unwrap_or("main");
+                    let rep = apply_figure_sync(&mut pkg, scope, track, author)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "reorder" => {
+                    let track = opt_bool(args, "track", false);
+                    let author = opt_str(args, "author").unwrap_or(&cfg.author);
+                    let scope = opt_str(args, "scope").unwrap_or("main");
+                    let rep = apply_figure_reorder(
+                        &mut pkg,
+                        scope,
+                        opt_str(args, "order"),
+                        opt_str(args, "delete"),
+                        track,
+                        author,
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        track,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "link" => {
+                    let scope = opt_str(args, "scope").unwrap_or("main");
+                    let rep = apply_figure_link(&mut pkg, scope)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
                 other => Err(format!("unknown figure_edit action '{other}'")),
             }
         }
@@ -1213,6 +1302,89 @@ fn dispatch_tool(
                 "destination": sr.map(|r| r.destination.display().to_string())
             }))
         }
+        "wordx_comments_add" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let res = apply_comments_add(
+                &mut pkg,
+                opt_str(args, "para"),
+                opt_str(args, "anchor"),
+                opt_str(args, "target_text"),
+                req_str(args, "text")?,
+                author,
+                opt_str(args, "initials"),
+                opt_str(args, "reply_to"),
+            )?;
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "comment_id": res.comment_id,
+                "para_idx": res.para_idx,
+                "para_id_hex": res.para_id_hex,
+                "anchored_text": res.anchored_text,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_xref_sync" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = opt_str(args, "action").unwrap_or("sync");
+            match action {
+                "list" => {
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let doc_xml = pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| e.to_string())?;
+                    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+                    let entries = list_xrefs(&idx);
+                    serde_json::to_value(entries).map_err(|e| e.to_string())
+                }
+                "sync" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_xref_sync(&mut pkg)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_xref_sync action '{other}' (expected list|sync)"
+                )),
+            }
+        }
         "wordx_batch" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let dest_raw = opt_str(args, "output")
@@ -1292,20 +1464,22 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_read",
-            "Read .docx paragraphs in compact JSON format with view=final|original|markup.",
+            "Read .docx paragraphs in compact JSON format with view=final|original|markup and optional part=body|header1|footer1|footnotes|endnotes.",
             json!({
                 "file": { "type": "string" },
                 "range": { "type": "string", "description": "Optional range like p0..p40" },
+                "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] }
             }),
             &["file"],
         ),
         tool_def(
             "wordx_search",
-            "Search paragraphs in a .docx file by literal substring or regex.",
+            "Search paragraphs in a .docx part by literal substring or regex.",
             json!({
                 "file": { "type": "string" },
                 "pattern": { "type": "string" },
+                "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
                 "regex": { "type": "boolean" },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] }
             }),
@@ -1390,10 +1564,11 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_edit_replace_text",
-            "Surgically replace text inside a target paragraph (supports Track Changes and inline LaTeX math).",
+            "Surgically replace text inside a target paragraph (supports body/header/footer/footnotes, Track Changes, and inline LaTeX math).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
+                "part": { "type": "string" },
                 "para": { "type": "string" },
                 "anchor": { "type": "string" },
                 "old": { "type": "string" },
@@ -1494,11 +1669,11 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_figure_edit",
-            "Replace figure media, insert new DrawingML figure, or perform collision-free renumbering.",
+            "Replace figure media, insert DrawingML figure, renumber, sync auto, physically reorder/delete, or link native SEQ/REF xrefs.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["replace", "insert", "renumber"] },
+                "action": { "type": "string", "enum": ["replace", "insert", "renumber", "sync", "reorder", "link"] },
                 "figure": { "type": "integer" },
                 "image": { "type": "string" },
                 "para": { "type": "string" },
@@ -1510,11 +1685,42 @@ pub fn tool_definitions() -> Vec<Value> {
                 "from": { "type": "integer" },
                 "delta": { "type": "integer" },
                 "map": { "type": "string" },
+                "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
+                "order": { "type": "string" },
+                "delete": { "type": "string" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "action"],
+        ),
+        tool_def(
+            "wordx_comments_add",
+            "Add a reviewer comment (or threaded reply) anchored to a paragraph or target substring.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "target_text": { "type": "string" },
+                "text": { "type": "string" },
+                "author": { "type": "string" },
+                "initials": { "type": "string" },
+                "reply_to": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "text"],
+        ),
+        tool_def(
+            "wordx_xref_sync",
+            "List native Word SEQ/REF cross-reference fields or sync display text and enable updateFields.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "sync"] },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file"],
         ),
         tool_def(
             "wordx_format_apply",
@@ -1635,7 +1841,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "wordx");
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 23);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
 
         let math: Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(math["result"]["isError"], false);
