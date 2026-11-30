@@ -168,11 +168,15 @@ fn rejects_zip_slip_traversal_and_unsafe_paths() {
         );
     }
 
-    for rel_escape in ["../../../etc/shadow", "../escape.xml", r"..\..\evil.xml"] {
+    for rel_escape in ["../../../etc/shadow", "../../escape.xml", r"..\..\evil.xml"] {
         let err = resolve_rel_target_checked("word/_rels/document.xml.rels", rel_escape)
             .unwrap_err();
         assert!(matches!(err, PkgError::InvalidPartName(_)));
     }
+    assert!(matches!(
+        resolve_rel_target_checked("_rels/.rels", "../escape.xml"),
+        Err(PkgError::InvalidPartName(_))
+    ));
 }
 
 #[test]
@@ -206,7 +210,6 @@ fn detects_unbalanced_word_fields_without_panic() {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
         r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationItems":[]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Smith, 2024)</w:t></w:r></w:p>"#,
-        r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
         r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
     );
     let idx = DocumentIndex::parse(doc_xml).unwrap();

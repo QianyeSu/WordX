@@ -312,6 +312,189 @@ fn eq_arr_has_numbering_marker(e_lines: &[&Node]) -> bool {
     })
 }
 
+#[inline(never)]
+fn render_delim(node: &Node, children: &[Node], out: &mut String) {
+    let dpr = find_child(node, "m:dPr");
+    let beg = dpr
+        .and_then(|p| find_child(p, "m:begChr"))
+        .and_then(|c| attr_val(c, "m:val"))
+        .unwrap_or("(");
+    let end = dpr
+        .and_then(|p| find_child(p, "m:endChr"))
+        .and_then(|c| attr_val(c, "m:val"))
+        .unwrap_or(")");
+
+    let e_children: Vec<&Node> = children
+        .iter()
+        .filter(|c| matches!(c, Node::Elem { name, .. } if name == "m:e"))
+        .collect();
+    if e_children.len() == 1 {
+        if let Node::Elem {
+            children: inner_nodes,
+            ..
+        } = e_children[0]
+        {
+            let non_empty: Vec<&Node> = inner_nodes
+                .iter()
+                .filter(|n| !matches!(n, Node::Text(t) if t.is_empty()))
+                .collect();
+            if non_empty.len() == 1 {
+                if matches!(non_empty[0], Node::Elem { name, .. } if name == "m:m") {
+                    let env = match (beg, end) {
+                        ("(", ")") => Some("pmatrix"),
+                        ("[", "]") => Some("bmatrix"),
+                        ("{", "}") => Some("Bmatrix"),
+                        ("|", "|") => Some("vmatrix"),
+                        ("‖", "‖") => Some("Vmatrix"),
+                        ("{", "") => Some("cases"),
+                        _ => None,
+                    };
+                    if let Some(env_name) = env {
+                        out.push_str(r"\begin{");
+                        out.push_str(env_name);
+                        out.push_str("} ");
+                        render_matrix_rows_into(non_empty[0], out);
+                        out.push_str(r" \end{");
+                        out.push_str(env_name);
+                        out.push('}');
+                        return;
+                    }
+                } else if beg == "(" && end == ")" && is_nobar_frac(non_empty[0]) {
+                    out.push_str(r"\binom{");
+                    if let Some(num) = find_child(non_empty[0], "m:num") {
+                        render_into(num, out);
+                    }
+                    out.push_str("}{");
+                    if let Some(den) = find_child(non_empty[0], "m:den") {
+                        render_into(den, out);
+                    }
+                    out.push('}');
+                    return;
+                }
+            }
+        }
+    }
+
+    let beg_disp = if beg.is_empty() { "." } else { beg };
+    let end_disp = if end.is_empty() { "." } else { end };
+    out.push_str(r"\left");
+    out.push_str(beg_disp);
+    for (i, ec) in e_children.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        render_into(ec, out);
+    }
+    out.push_str(r"\right");
+    out.push_str(end_disp);
+}
+
+#[inline(never)]
+fn render_nary(node: &Node, out: &mut String) {
+    let npr = find_child(node, "m:naryPr");
+    let chr = npr
+        .and_then(|p| find_child(p, "m:chr"))
+        .and_then(|c| attr_val(c, "m:val"))
+        .unwrap_or("∫");
+    let cmd = match chr {
+        "∑" => r"\sum",
+        "∏" => r"\prod",
+        "∫" => r"\int",
+        "∬" => r"\iint",
+        "∭" => r"\iiint",
+        "∮" => r"\oint",
+        "⋃" => r"\bigcup",
+        "⋂" => r"\bigcap",
+        other => other,
+    };
+    let sub_hidden = npr
+        .and_then(|p| find_child(p, "m:subHide"))
+        .and_then(|c| attr_val(c, "m:val"))
+        == Some("1");
+    let sup_hidden = npr
+        .and_then(|p| find_child(p, "m:supHide"))
+        .and_then(|c| attr_val(c, "m:val"))
+        == Some("1");
+    let sub = if sub_hidden {
+        String::new()
+    } else {
+        find_child(node, "m:sub").map(render_node).unwrap_or_default()
+    };
+    let sup = if sup_hidden {
+        String::new()
+    } else {
+        find_child(node, "m:sup").map(render_node).unwrap_or_default()
+    };
+    out.push_str(cmd);
+    if !sub.is_empty() {
+        out.push('_');
+        push_wrapped(&sub, out);
+    }
+    if !sup.is_empty() {
+        out.push('^');
+        push_wrapped(&sup, out);
+    }
+    if let Some(body_node) = find_child(node, "m:e") {
+        out.push(' ');
+        let body_start = out.len();
+        render_into(body_node, out);
+        if out.len() == body_start {
+            out.pop();
+        }
+    }
+}
+
+#[inline(never)]
+fn render_rad(node: &Node, out: &mut String) {
+    let deg_hide = find_child(node, "m:radPr")
+        .and_then(|p| find_child(p, "m:degHide"))
+        .and_then(|c| attr_val(c, "m:val"))
+        == Some("1");
+    let deg = if deg_hide {
+        String::new()
+    } else {
+        find_child(node, "m:deg")
+            .map(render_node)
+            .unwrap_or_default()
+    };
+    out.push_str(r"\sqrt");
+    if !deg.trim().is_empty() {
+        out.push('[');
+        out.push_str(&deg);
+        out.push(']');
+    }
+    out.push('{');
+    if let Some(base) = find_child(node, "m:e") {
+        render_into(base, out);
+    }
+    out.push('}');
+}
+
+#[inline(never)]
+fn render_eq_arr(children: &[Node], out: &mut String) {
+    let e_lines: Vec<&Node> = children
+        .iter()
+        .filter(|c| matches!(c, Node::Elem { name, .. } if name == "m:e"))
+        .collect();
+    if e_lines.len() >= 2 && !eq_arr_has_numbering_marker(&e_lines) {
+        out.push_str(r"\begin{aligned} ");
+        for (i, c) in e_lines.iter().enumerate() {
+            if i > 0 {
+                out.push_str(r" \\ ");
+            }
+            render_into(c, out);
+        }
+        out.push_str(r" \end{aligned}");
+    } else {
+        for (i, c) in e_lines.iter().enumerate() {
+            if i > 0 {
+                out.push_str(" ; ");
+            }
+            render_into(c, out);
+        }
+    }
+}
+
 fn render_node(node: &Node) -> String {
     let mut out = String::new();
     render_into(node, &mut out);
@@ -391,139 +574,13 @@ fn render_into(node: &Node, out: &mut String) {
                 out.push('^');
                 push_wrapped(&sup, out);
             }
-            "m:d" => {
-                let dpr = find_child(node, "m:dPr");
-                let beg = dpr
-                    .and_then(|p| find_child(p, "m:begChr"))
-                    .and_then(|c| attr_val(c, "m:val"))
-                    .unwrap_or("(");
-                let end = dpr
-                    .and_then(|p| find_child(p, "m:endChr"))
-                    .and_then(|c| attr_val(c, "m:val"))
-                    .unwrap_or(")");
-
-                let e_children: Vec<&Node> = children
-                    .iter()
-                    .filter(|c| matches!(c, Node::Elem { name, .. } if name == "m:e"))
-                    .collect();
-                if e_children.len() == 1 {
-                    if let Node::Elem {
-                        children: inner_nodes,
-                        ..
-                    } = e_children[0]
-                    {
-                        let non_empty: Vec<&Node> = inner_nodes
-                            .iter()
-                            .filter(|n| !matches!(n, Node::Text(t) if t.is_empty()))
-                            .collect();
-                        if non_empty.len() == 1 {
-                            if matches!(non_empty[0], Node::Elem { name, .. } if name == "m:m") {
-                                let env = match (beg, end) {
-                                    ("(", ")") => Some("pmatrix"),
-                                    ("[", "]") => Some("bmatrix"),
-                                    ("{", "}") => Some("Bmatrix"),
-                                    ("|", "|") => Some("vmatrix"),
-                                    ("‖", "‖") => Some("Vmatrix"),
-                                    ("{", "") => Some("cases"),
-                                    _ => None,
-                                };
-                                if let Some(env_name) = env {
-                                    out.push_str(r"\begin{");
-                                    out.push_str(env_name);
-                                    out.push_str("} ");
-                                    render_matrix_rows_into(non_empty[0], out);
-                                    out.push_str(r" \end{");
-                                    out.push_str(env_name);
-                                    out.push('}');
-                                    return;
-                                }
-                            } else if beg == "(" && end == ")" && is_nobar_frac(non_empty[0]) {
-                                out.push_str(r"\binom{");
-                                if let Some(num) = find_child(non_empty[0], "m:num") {
-                                    render_into(num, out);
-                                }
-                                out.push_str("}{");
-                                if let Some(den) = find_child(non_empty[0], "m:den") {
-                                    render_into(den, out);
-                                }
-                                out.push('}');
-                                return;
-                            }
-                        }
-                    }
-                }
-
-                let beg_disp = if beg.is_empty() { "." } else { beg };
-                let end_disp = if end.is_empty() { "." } else { end };
-                out.push_str(r"\left");
-                out.push_str(beg_disp);
-                for (i, ec) in e_children.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    render_into(ec, out);
-                }
-                out.push_str(r"\right");
-                out.push_str(end_disp);
-            }
+            "m:d" => render_delim(node, children, out),
             "m:m" => {
                 out.push_str(r"\begin{matrix} ");
                 render_matrix_rows_into(node, out);
                 out.push_str(r" \end{matrix}");
             }
-            "m:nary" => {
-                let npr = find_child(node, "m:naryPr");
-                let chr = npr
-                    .and_then(|p| find_child(p, "m:chr"))
-                    .and_then(|c| attr_val(c, "m:val"))
-                    .unwrap_or("∫");
-                let cmd = match chr {
-                    "∑" => r"\sum",
-                    "∏" => r"\prod",
-                    "∫" => r"\int",
-                    "∬" => r"\iint",
-                    "∭" => r"\iiint",
-                    "∮" => r"\oint",
-                    "⋃" => r"\bigcup",
-                    "⋂" => r"\bigcap",
-                    other => other,
-                };
-                let sub_hidden = npr
-                    .and_then(|p| find_child(p, "m:subHide"))
-                    .and_then(|c| attr_val(c, "m:val"))
-                    == Some("1");
-                let sup_hidden = npr
-                    .and_then(|p| find_child(p, "m:supHide"))
-                    .and_then(|c| attr_val(c, "m:val"))
-                    == Some("1");
-                let sub = if sub_hidden {
-                    String::new()
-                } else {
-                    find_child(node, "m:sub").map(render_node).unwrap_or_default()
-                };
-                let sup = if sup_hidden {
-                    String::new()
-                } else {
-                    find_child(node, "m:sup").map(render_node).unwrap_or_default()
-                };
-                out.push_str(cmd);
-                if !sub.is_empty() {
-                    out.push('_');
-                    push_wrapped(&sub, out);
-                }
-                if !sup.is_empty() {
-                    out.push('^');
-                    push_wrapped(&sup, out);
-                }
-                if let Some(body_node) = find_child(node, "m:e") {
-                    out.push(' ');
-                    let body_start = out.len();
-                    render_into(body_node, out);
-                    if out.len() == body_start {
-                        out.pop();
-                    }
-                }
-            }
+            "m:nary" => render_nary(node, out),
             "m:limLow" => {
                 let base = find_child(node, "m:e").map(render_node).unwrap_or_default();
                 let lim = find_child(node, "m:lim")
@@ -572,30 +629,7 @@ fn render_into(node: &Node, out: &mut String) {
                 }
                 out.push('}');
             }
-            "m:rad" => {
-                let deg_hide = find_child(node, "m:radPr")
-                    .and_then(|p| find_child(p, "m:degHide"))
-                    .and_then(|c| attr_val(c, "m:val"))
-                    == Some("1");
-                let deg = if deg_hide {
-                    String::new()
-                } else {
-                    find_child(node, "m:deg")
-                        .map(render_node)
-                        .unwrap_or_default()
-                };
-                out.push_str(r"\sqrt");
-                if !deg.trim().is_empty() {
-                    out.push('[');
-                    out.push_str(&deg);
-                    out.push(']');
-                }
-                out.push('{');
-                if let Some(base) = find_child(node, "m:e") {
-                    render_into(base, out);
-                }
-                out.push('}');
-            }
+            "m:rad" => render_rad(node, out),
             "m:groupChr" => {
                 let gpr = find_child(node, "m:groupChrPr");
                 let chr = gpr
@@ -617,29 +651,7 @@ fn render_into(node: &Node, out: &mut String) {
                 }
                 out.push('}');
             }
-            "m:eqArr" => {
-                let e_lines: Vec<&Node> = children
-                    .iter()
-                    .filter(|c| matches!(c, Node::Elem { name, .. } if name == "m:e"))
-                    .collect();
-                if e_lines.len() >= 2 && !eq_arr_has_numbering_marker(&e_lines) {
-                    out.push_str(r"\begin{aligned} ");
-                    for (i, c) in e_lines.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(r" \\ ");
-                        }
-                        render_into(c, out);
-                    }
-                    out.push_str(r" \end{aligned}");
-                } else {
-                    for (i, c) in e_lines.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(" ; ");
-                        }
-                        render_into(c, out);
-                    }
-                }
-            }
+            "m:eqArr" => render_eq_arr(children, out),
             "m:rPr" | "m:sSupPr" | "m:sSubPr" | "m:sSubSupPr" | "m:fPr" | "m:dPr"
             | "m:eqArrPr" | "m:ctrlPr" | "w:rPr" | "m:oMathParaPr" | "m:naryPr"
             | "m:limLowPr" | "m:limUppPr" | "m:mPr" | "m:accPr" | "m:barPr"
