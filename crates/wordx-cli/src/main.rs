@@ -234,7 +234,7 @@ enum Commands {
         #[command(subcommand)]
         action: FootnoteCmd,
     },
-    /// Inspect or strip identifying metadata, anonymize authors, and strip rsid attributes
+    /// Inspect or strip identifying metadata, anonymize authors, strip rsid attributes, prune media, or fix docPr IDs
     Sanitize {
         file: PathBuf,
         #[arg(short, long)]
@@ -245,6 +245,10 @@ enum Commands {
         anonymize_authors: Option<String>,
         #[arg(long)]
         strip_rsids: bool,
+        #[arg(long)]
+        prune_unused_media: bool,
+        #[arg(long)]
+        fix_docpr_ids: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -3063,6 +3067,8 @@ fn main() {
             inspect_only,
             anonymize_authors,
             strip_rsids,
+            prune_unused_media,
+            fix_docpr_ids,
             dry_run,
             word_sync,
             if_match,
@@ -3073,6 +3079,8 @@ fn main() {
             inspect_only,
             anonymize_authors.as_deref(),
             strip_rsids,
+            prune_unused_media,
+            fix_docpr_ids,
             make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),

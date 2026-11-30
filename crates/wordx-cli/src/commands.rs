@@ -15,11 +15,14 @@ use wordx_cite::{
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{DocxPackage, SaveOptions, SaveReport};
 use wordx_review::{
-    BrokenHyperlink, LintIssue, LintProfile, LintSeverity, lint_document_with_styles,
-    parse_comments, parse_comments_with_anchors, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml, validate_hyperlinks,
+    BrokenHyperlink, DocPrDuplicate, LintIssue, LintProfile, LintSeverity, find_duplicate_docpr_ids,
+    lint_document_with_styles, parse_comments, parse_comments_with_anchors,
+    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
+    strip_comments_from_document_xml, validate_hyperlinks,
 };
 use wordx_span::{DocumentIndex, ensure_track_revisions};
+
+use crate::doc_cmds::{audit_package_media, collect_docpr_candidate_parts};
 
 pub fn resolve_part_path(part: Option<&str>) -> String {
     match part.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1169,6 +1172,16 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
     out
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ValidateWarning {
+    pub kind: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ValidateOut {
     pub ok: bool,
@@ -1178,6 +1191,12 @@ pub struct ValidateOut {
     pub zotero_track_changes_hazards: Vec<ZoteroTrackChangeHazard>,
     pub broken_hyperlinks: Vec<BrokenHyperlink>,
     pub part_errors: Vec<String>,
+    pub duplicate_zip_entries: Vec<String>,
+    pub duplicate_docpr_ids: Vec<DocPrDuplicate>,
+    pub unused_media_count: usize,
+    pub unused_media_bytes: u64,
+    pub unused_media_parts: Vec<String>,
+    pub warnings: Vec<ValidateWarning>,
 }
 
 fn check_xml_well_formed(xml: &str) -> Result<(), String> {
@@ -1492,6 +1511,57 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         }
     }
 
+    let mut duplicate_zip_entries = Vec::new();
+    for (dup_name, count) in pkg.duplicate_zip_entries() {
+        duplicate_zip_entries.push(dup_name.clone());
+        part_errors.push(format!(
+            "duplicate ZIP entry '{dup_name}' ({count} occurrences)"
+        ));
+    }
+
+    let duplicate_docpr_ids = match collect_docpr_candidate_parts(&pkg) {
+        Ok(owned) => {
+            let refs: Vec<(&str, &str)> = owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            match find_duplicate_docpr_ids(&refs) {
+                Ok(dups) => {
+                    for d in &dups {
+                        part_errors.push(format!(
+                            "duplicate wp:docPr id='{}' ({} occurrences in {:?})",
+                            d.id, d.count, d.parts
+                        ));
+                    }
+                    dups
+                }
+                Err(_) => Vec::new(),
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+
+    let mut warnings = Vec::new();
+    let (unused_media_parts, unused_media_bytes) = match audit_package_media(&pkg) {
+        Ok(audit) => {
+            if !audit.unused_media_parts.is_empty() {
+                warnings.push(ValidateWarning {
+                    kind: "unused_media".to_string(),
+                    message: format!(
+                        "{} unreferenced word/media/* file(s) ({} bytes); run `wordx sanitize --prune-unused-media` to remove",
+                        audit.unused_media_parts.len(),
+                        audit.unused_media_bytes
+                    ),
+                    parts: audit.unused_media_parts.clone(),
+                    bytes: Some(audit.unused_media_bytes),
+                });
+            }
+            (audit.unused_media_parts, audit.unused_media_bytes)
+        }
+        Err(_) => (Vec::new(), 0),
+    };
+    let unused_media_count = unused_media_parts.len();
+
     let ok = idx.ignorable_ok
         && cite_rep.is_ok()
         && broken_hyperlinks.is_empty()
@@ -1504,6 +1574,12 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         zotero_track_changes_hazards,
         broken_hyperlinks,
         part_errors,
+        duplicate_zip_entries,
+        duplicate_docpr_ids,
+        unused_media_count,
+        unused_media_bytes,
+        unused_media_parts,
+        warnings,
     })
 }
 
@@ -1533,6 +1609,9 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
                 "  [WARNING] Zotero Track Changes hazard at field {} ({loc}, cid={:?}): {} | {}",
                 w.field_index, w.citation_id, w.reason, w.snippet
             );
+        }
+        for w in &out.warnings {
+            println!("  [WARNING] {}", w.message);
         }
     } else {
         eprintln!("[FAILED] Validation failed:");
@@ -1570,6 +1649,9 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
                 "  - [WARNING] Zotero Track Changes hazard at field {} ({loc}, cid={:?}): {} | {}",
                 w.field_index, w.citation_id, w.reason, w.snippet
             );
+        }
+        for w in &out.warnings {
+            eprintln!("  - [WARNING] {}", w.message);
         }
     }
 
@@ -1984,5 +2066,93 @@ mod tests {
         assert_eq!(tight.items, vec!["beta"]);
         assert!(tight.has_more);
         assert_eq!(tight.next_offset, Some(2));
+    }
+
+    #[test]
+    fn validate_detects_duplicate_zip_entries_duplicate_docpr_and_unused_media_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_validate_issue19_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+
+        // 1. Unused media alone stays ok=true and emits unused_media warning.
+        let warn_path = dir.join("unused_media.docx");
+        let mut pkg = DocxPackage::from_bytes(empty_zip.clone()).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/live.png"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Live"/><a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.set_part_bytes("word/media/live.png", vec![1u8; 50]);
+        pkg.set_part_bytes("word/media/orphan.png", vec![2u8; 200]);
+        pkg.save_atomic(
+            &warn_path,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let warn_rep = build_validate_report(&warn_path).unwrap();
+        assert!(warn_rep.ok, "unused media alone should remain ok=true: {:?}", warn_rep.part_errors);
+        assert_eq!(warn_rep.unused_media_count, 1);
+        assert_eq!(warn_rep.unused_media_bytes, 200);
+        assert_eq!(warn_rep.unused_media_parts, vec!["word/media/orphan.png".to_string()]);
+        assert_eq!(warn_rep.warnings.len(), 1);
+        assert_eq!(warn_rep.warnings[0].kind, "unused_media");
+
+        // 2. Duplicate wp:docPr id + duplicate ZIP entry cause ok=false.
+        let bad_path = dir.join("dup_docpr_and_zip.docx");
+        let mut pkg2 = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg2.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Types>"#,
+        );
+        pkg2.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/dup.png"/></Relationships>"#,
+        );
+        pkg2.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="7" name="Fig 1"/><a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg2.set_part_string(
+            "word/header1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:p><w:r><w:drawing><wp:inline><wp:docPr id="7" name="Hdr"/></wp:inline></w:drawing></w:r></w:p></w:hdr>"#,
+        );
+        pkg2.set_part_bytes("word/media/dup.png", vec![1u8; 32]);
+        pkg2.set_part_bytes("word/media/duq.png", vec![2u8; 32]);
+        let (mut raw_bytes, _, _) = pkg2.save_to_bytes().unwrap();
+        let needle = b"word/media/duq.png";
+        let repl = b"word/media/dup.png";
+        for i in 0..=raw_bytes.len() - needle.len() {
+            if &raw_bytes[i..i + needle.len()] == needle {
+                raw_bytes[i..i + needle.len()].copy_from_slice(repl);
+            }
+        }
+        std::fs::write(&bad_path, &raw_bytes).unwrap();
+
+        let bad_rep = build_validate_report(&bad_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!bad_rep.ok);
+        assert_eq!(bad_rep.duplicate_zip_entries, vec!["word/media/dup.png".to_string()]);
+        assert_eq!(bad_rep.duplicate_docpr_ids.len(), 1);
+        assert_eq!(bad_rep.duplicate_docpr_ids[0].id, "7");
+        let joined = bad_rep.part_errors.join("\n");
+        assert!(joined.contains("duplicate ZIP entry 'word/media/dup.png'"), "{joined}");
+        assert!(joined.contains("duplicate wp:docPr id='7'"), "{joined}");
     }
 }

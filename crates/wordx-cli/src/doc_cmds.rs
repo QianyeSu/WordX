@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,10 +7,12 @@ use serde::Serialize;
 use wordx_bridge::{render_pdf_pages, select_bridge};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AddHyperlinkResult, AddNoteResult, BrokenHyperlink, ListItemInput, ListKind, MetadataReport,
-    NoteKind, ParaSelector, SanitizeReport, add_hyperlink, add_list_items, add_note,
-    anonymize_authors_in_xml, delete_note, ensure_notes_in_content_types, ensure_notes_in_rels,
-    inspect_metadata, list_hyperlinks, list_notes, list_numbered_paragraphs, sanitize_app_xml,
+    AddHyperlinkResult, AddNoteResult, BrokenHyperlink, ListItemInput, ListKind, MediaAuditReport,
+    MetadataReport, NoteKind, ParaSelector, SanitizeReport, add_hyperlink, add_list_items,
+    add_note, anonymize_authors_in_xml, audit_media_references, delete_note,
+    ensure_notes_in_content_types, ensure_notes_in_rels, fix_duplicate_docpr_ids_in_parts,
+    inspect_metadata, list_hyperlinks, list_notes, list_numbered_paragraphs,
+    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, sanitize_app_xml,
     sanitize_core_xml, strip_rsids_in_xml,
 };
 
@@ -513,10 +516,70 @@ fn rsid_xml_parts(pkg: &DocxPackage) -> Vec<String> {
         .collect()
 }
 
+pub fn collect_docpr_candidate_parts(pkg: &DocxPackage) -> Result<Vec<(String, String)>, String> {
+    let mut parts = Vec::new();
+    for part in pkg.part_names() {
+        let is_docpr_part = part == "word/document.xml"
+            || ((part.starts_with("word/header") || part.starts_with("word/footer"))
+                && part.ends_with(".xml"))
+            || matches!(
+                part.as_str(),
+                "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
+            );
+        if is_docpr_part {
+            let xml = pkg.read_part_string(&part).map_err(|e| e.to_string())?;
+            parts.push((part, xml));
+        }
+    }
+    Ok(parts)
+}
+
+pub fn audit_package_media(pkg: &DocxPackage) -> Result<MediaAuditReport, String> {
+    let sizes = pkg.part_sizes().map_err(|e| e.to_string())?;
+    let media_parts: Vec<(String, u64)> = sizes
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("word/media/"))
+        .collect();
+
+    let mut xml_owned: Vec<(String, String)> = Vec::new();
+    let mut rels_owned: Vec<(String, String)> = Vec::new();
+
+    for name in pkg.part_names() {
+        if name.ends_with(".rels") {
+            let xml = pkg.read_part_string(&name).map_err(|e| e.to_string())?;
+            rels_owned.push((name, xml));
+        } else if name.ends_with(".xml") && name != "[Content_Types].xml" {
+            let xml = pkg.read_part_string(&name).map_err(|e| e.to_string())?;
+            xml_owned.push((name, xml));
+        }
+    }
+
+    let xml_refs: Vec<(&str, &str)> = xml_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let rels_refs: Vec<(&str, &str)> = rels_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    audit_media_references(&media_parts, &xml_refs, &rels_refs).map_err(|e| e.to_string())
+}
+
 pub fn apply_sanitize(
     pkg: &mut DocxPackage,
     anonymize_authors: Option<&str>,
     strip_rsids: bool,
+) -> Result<SanitizeReport, String> {
+    apply_sanitize_with_opts(pkg, anonymize_authors, strip_rsids, false, false)
+}
+
+pub fn apply_sanitize_with_opts(
+    pkg: &mut DocxPackage,
+    anonymize_authors: Option<&str>,
+    strip_rsids: bool,
+    prune_unused_media: bool,
+    fix_docpr_ids: bool,
 ) -> Result<SanitizeReport, String> {
     let mut rep = SanitizeReport::default();
 
@@ -565,6 +628,57 @@ pub fn apply_sanitize(
         }
     }
 
+    if prune_unused_media {
+        let audit = audit_package_media(pkg)?;
+        for unused_part in &audit.unused_media_parts {
+            pkg.remove_part(unused_part);
+        }
+        rep.pruned_media_parts = audit.unused_media_parts.clone();
+        rep.pruned_media_bytes = audit.unused_media_bytes;
+
+        let mut orphan_by_rels: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (rels_part, rel_id, _) in audit.orphaned_media_rels {
+            orphan_by_rels.entry(rels_part).or_default().insert(rel_id);
+        }
+        for (rels_part, orphan_ids) in orphan_by_rels {
+            let rels_xml = pkg
+                .read_part_string(&rels_part)
+                .map_err(|e| e.to_string())?;
+            let (updated_rels, removed) =
+                prune_unused_media_rels_in_xml(&rels_xml, &orphan_ids).map_err(|e| e.to_string())?;
+            if removed > 0 {
+                pkg.set_part_string(&rels_part, &updated_rels);
+                rep.pruned_rels += removed;
+            }
+        }
+
+        if !rep.pruned_media_parts.is_empty() && pkg.has_part("[Content_Types].xml") {
+            let removed_set: BTreeSet<String> = rep.pruned_media_parts.iter().cloned().collect();
+            let ct_xml = pkg
+                .read_part_string("[Content_Types].xml")
+                .map_err(|e| e.to_string())?;
+            let (updated_ct, removed_ct) =
+                prune_content_type_overrides_for_parts(&ct_xml, &removed_set)
+                    .map_err(|e| e.to_string())?;
+            if removed_ct > 0 {
+                pkg.set_part_string("[Content_Types].xml", &updated_ct);
+            }
+        }
+    }
+
+    if fix_docpr_ids {
+        let owned = collect_docpr_candidate_parts(pkg)?;
+        let part_refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let fixed = fix_duplicate_docpr_ids_in_parts(&part_refs).map_err(|e| e.to_string())?;
+        for (part_name, updated_xml) in fixed.updated_parts {
+            pkg.set_part_string(&part_name, &updated_xml);
+        }
+        rep.docpr_ids_reassigned = fixed.reassigned_count;
+    }
+
     Ok(rep)
 }
 
@@ -574,6 +688,10 @@ pub struct SanitizeCliReport {
     pub app_fields_cleared: Vec<String>,
     pub authors_anonymized: usize,
     pub rsids_removed: usize,
+    pub pruned_media_parts: Vec<String>,
+    pub pruned_media_bytes: u64,
+    pub pruned_rels: usize,
+    pub docpr_ids_reassigned: usize,
     pub dry_run: bool,
     pub destination: Option<String>,
 }
@@ -585,6 +703,8 @@ pub fn cmd_sanitize(
     inspect_only: bool,
     anonymize_authors: Option<&str>,
     strip_rsids: bool,
+    prune_unused_media: bool,
+    fix_docpr_ids: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -613,7 +733,13 @@ pub fn cmd_sanitize(
 
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_sanitize(&mut pkg, anonymize_authors, strip_rsids)?;
+    let rep = apply_sanitize_with_opts(
+        &mut pkg,
+        anonymize_authors,
+        strip_rsids,
+        prune_unused_media,
+        fix_docpr_ids,
+    )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     let out_rep = SanitizeCliReport {
@@ -621,6 +747,10 @@ pub fn cmd_sanitize(
         app_fields_cleared: rep.app_fields_cleared,
         authors_anonymized: rep.authors_anonymized,
         rsids_removed: rep.rsids_removed,
+        pruned_media_parts: rep.pruned_media_parts,
+        pruned_media_bytes: rep.pruned_media_bytes,
+        pruned_rels: rep.pruned_rels,
+        docpr_ids_reassigned: rep.docpr_ids_reassigned,
         dry_run: save_rep.is_none(),
         destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
     };
@@ -633,11 +763,15 @@ pub fn cmd_sanitize(
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Sanitized metadata (core_cleared={:?}, app_cleared={:?}, authors_anonymized={}, rsids_removed={}){}",
+            "{prefix} Sanitized package (core_cleared={:?}, app_cleared={:?}, authors_anonymized={}, rsids_removed={}, pruned_media={}, pruned_media_bytes={}, pruned_rels={}, docpr_ids_reassigned={}){}",
             out_rep.core_fields_cleared,
             out_rep.app_fields_cleared,
             out_rep.authors_anonymized,
             out_rep.rsids_removed,
+            out_rep.pruned_media_parts.len(),
+            out_rep.pruned_media_bytes,
+            out_rep.pruned_rels,
+            out_rep.docpr_ids_reassigned,
             out_rep
                 .destination
                 .as_deref()
@@ -950,4 +1084,86 @@ pub fn cmd_list_add(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_prunes_unused_media_rels_and_fixes_duplicate_docpr_ids() {
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/media/unused.png" ContentType="image/png"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig 1"/><a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig 2"/><a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Logo"/></wp:inline></w:drawing></w:r></w:p></w:hdr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/live.png"/>"#,
+                r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/unused.png"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_bytes("word/media/live.png", vec![1u8; 64]);
+        pkg.set_part_bytes("word/media/unused.png", vec![2u8; 256]);
+        pkg.set_part_bytes("word/media/unlinked.png", vec![3u8; 128]);
+
+        let (initial_bytes, _, _) = pkg.save_to_bytes().unwrap();
+        let mut reopened = DocxPackage::from_bytes(initial_bytes).unwrap();
+
+        let rep = apply_sanitize_with_opts(&mut reopened, None, false, true, true).unwrap();
+        assert_eq!(
+            rep.pruned_media_parts,
+            vec![
+                "word/media/unlinked.png".to_string(),
+                "word/media/unused.png".to_string(),
+            ]
+        );
+        assert_eq!(rep.pruned_media_bytes, 384);
+        assert_eq!(rep.pruned_rels, 1);
+        assert_eq!(rep.docpr_ids_reassigned, 2);
+
+        let (final_bytes, _, _) = reopened.save_to_bytes().unwrap();
+        let after = DocxPackage::from_bytes(final_bytes).unwrap();
+        assert!(after.has_part("word/media/live.png"));
+        assert!(!after.has_part("word/media/unused.png"));
+        assert!(!after.has_part("word/media/unlinked.png"));
+
+        let rels_after = after
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        assert!(rels_after.contains(r#"Id="rId1""#));
+        assert!(!rels_after.contains(r#"Id="rId2""#));
+
+        let ct_after = after.read_part_string("[Content_Types].xml").unwrap();
+        assert!(!ct_after.contains("/word/media/unused.png"));
+
+        let docpr_parts = collect_docpr_candidate_parts(&after).unwrap();
+        let refs: Vec<(&str, &str)> = docpr_parts
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert!(wordx_review::find_duplicate_docpr_ids(&refs).unwrap().is_empty());
+    }
 }

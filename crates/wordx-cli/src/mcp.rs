@@ -34,7 +34,7 @@ use crate::commands::{
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
     apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_delete,
-    apply_link_add, apply_list_add, apply_sanitize, build_link_check_report,
+    apply_link_add, apply_list_add, apply_sanitize_with_opts, build_link_check_report,
     inspect_package_metadata, parse_list_items_input,
 };
 use crate::edit_cmds::apply_comments_add;
@@ -2273,10 +2273,12 @@ fn dispatch_tool(
             let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_sanitize(
+            let rep = apply_sanitize_with_opts(
                 &mut pkg,
                 opt_str(args, "anonymize_authors"),
                 opt_bool(args, "strip_rsids", false),
+                opt_bool(args, "prune_unused_media", false),
+                opt_bool(args, "fix_docpr_ids", false),
             )?;
             let sr = commit_package(
                 &mut pkg,
@@ -2673,7 +2675,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_validate",
-            "Validate OOXML well-formedness, mc:Ignorable namespaces, and all Zotero/EndNote/Mendeley/NoteExpress fields.",
+            "Validate OOXML well-formedness, mc:Ignorable namespaces, duplicate ZIP entries/docPr IDs, unused media bloat, and all Zotero/EndNote/Mendeley/NoteExpress fields.",
             json!({ "file": { "type": "string" } }),
             &["file"],
         ),
@@ -3153,13 +3155,15 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_sanitize",
-            "Inspect or strip identifying core.xml/app.xml metadata, anonymize authors, and strip rsid attributes.",
+            "Inspect or strip identifying core.xml/app.xml metadata, anonymize authors, strip rsid attributes, prune unreferenced media/rels, or fix duplicate wp:docPr IDs.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "inspect_only": { "type": "boolean" },
                 "anonymize_authors": { "type": "string" },
                 "strip_rsids": { "type": "boolean" },
+                "prune_unused_media": { "type": "boolean" },
+                "fix_docpr_ids": { "type": "boolean" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file"],
