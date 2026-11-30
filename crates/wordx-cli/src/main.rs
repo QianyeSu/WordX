@@ -25,13 +25,13 @@ use config::WordxConfig;
 use doc_cmds::{
     cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_export_pages, cmd_export_pdf,
     cmd_footnote_add, cmd_footnote_delete, cmd_footnote_list, cmd_link_add, cmd_link_check,
-    cmd_link_list, cmd_list_add, cmd_list_ls, cmd_sanitize, cmd_sdt_get, cmd_sdt_list,
-    cmd_sdt_set,
+    cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_sanitize, cmd_sdt_get,
+    cmd_sdt_list, cmd_sdt_set,
 };
 use edit_cmds::{
-    cmd_comments_add, cmd_comments_strip, cmd_edit_delete, cmd_edit_insert, cmd_edit_replace,
-    cmd_review_accept_all, cmd_review_stats, cmd_search, cmd_table_append_row, cmd_table_checkbox,
-    cmd_table_list, cmd_table_read, cmd_table_set_cell,
+    cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_delete, cmd_edit_insert,
+    cmd_edit_replace, cmd_review_accept_all, cmd_review_stats, cmd_search, cmd_table_append_row,
+    cmd_table_checkbox, cmd_table_list, cmd_table_read, cmd_table_set_cell,
 };
 use figure_cmds::{
     cmd_figure_insert, cmd_figure_link, cmd_figure_list, cmd_figure_renumber, cmd_figure_reorder,
@@ -828,17 +828,21 @@ enum ReviewCmd {
 
 #[derive(Subcommand)]
 enum CommentsCmd {
-    /// List comments from word/comments.xml (with paragraph index & anchored text)
+    /// List comments from word/comments.xml (with paragraph index, anchored text, resolved & parentId)
     List {
         file: PathBuf,
         #[arg(long)]
+        unresolved_only: bool,
+        #[arg(long)]
         json: bool,
     },
-    /// Add a comment (or reply) anchored to a paragraph or target substring
+    /// Add a comment (or reply) anchored to a paragraph, multi-paragraph range, or target substring
     Add {
         file: PathBuf,
         #[arg(long)]
         para: Option<String>,
+        #[arg(long)]
+        end_para: Option<String>,
         #[arg(long)]
         anchor: Option<String>,
         #[arg(long)]
@@ -869,6 +873,24 @@ enum CommentsCmd {
         id: String,
         #[arg(long)]
         reopen: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Selectively delete a comment by ID (optionally cascading to descendant replies)
+    Delete {
+        file: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        cascade: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1696,7 +1718,7 @@ enum ListCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Insert native Word numbering.xml list items (supports level:text items)
+    /// Insert native Word numbering.xml list items (supports level:text items, --num-id continuation, and --restart)
     Add {
         file: PathBuf,
         #[arg(long, default_value = "bullet")]
@@ -1707,6 +1729,30 @@ enum ListCmd {
         items: Vec<String>,
         #[arg(long, default_value = "|")]
         delimiter: String,
+        #[arg(long)]
+        num_id: Option<u64>,
+        #[arg(long)]
+        restart: bool,
+        #[arg(long)]
+        start: Option<u64>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rebind a range of numbered paragraphs onto a fresh <w:num> with <w:startOverride>
+    Restart {
+        file: PathBuf,
+        #[arg(long)]
+        range: String,
+        #[arg(long, default_value_t = 1)]
+        start: u64,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2716,10 +2762,15 @@ fn main() {
             ),
         },
         Commands::Comments { action } => match action {
-            CommentsCmd::List { file, json } => cmd_comments_list(&file, json),
+            CommentsCmd::List {
+                file,
+                unresolved_only,
+                json,
+            } => cmd_comments_list(&file, unresolved_only, json),
             CommentsCmd::Add {
                 file,
                 para,
+                end_para,
                 anchor,
                 target_text,
                 text,
@@ -2735,6 +2786,7 @@ fn main() {
                 &file,
                 output.as_deref(),
                 para.as_deref(),
+                end_para.as_deref(),
                 anchor.as_deref(),
                 target_text.as_deref(),
                 &text,
@@ -2758,6 +2810,23 @@ fn main() {
                 output.as_deref(),
                 &id,
                 reopen,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            CommentsCmd::Delete {
+                file,
+                id,
+                cascade,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_comments_delete(
+                &file,
+                output.as_deref(),
+                &id,
+                cascade,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -3252,6 +3321,9 @@ fn main() {
                 after,
                 items,
                 delimiter,
+                num_id,
+                restart,
+                start,
                 output,
                 dry_run,
                 word_sync,
@@ -3264,6 +3336,26 @@ fn main() {
                 after.as_deref(),
                 &items,
                 &delimiter,
+                num_id,
+                restart,
+                start,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            ListCmd::Restart {
+                file,
+                range,
+                start,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_list_restart(
+                &file,
+                output.as_deref(),
+                &range,
+                start,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

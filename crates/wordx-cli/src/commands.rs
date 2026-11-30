@@ -17,7 +17,7 @@ use wordx_pkg::{DocxPackage, SaveOptions, SaveReport};
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, LintIssue, LintProfile, LintSeverity,
     find_duplicate_docpr_ids, lint_document_with_styles, parse_comments,
-    parse_comments_with_anchors, strip_comment_entries_from_content_types,
+    parse_comments_full, strip_comment_entries_from_content_types,
     strip_comment_entries_from_rels, strip_comments_from_document_xml, validate_bookmarks,
     validate_hyperlinks,
 };
@@ -1738,19 +1738,35 @@ pub fn cmd_lint(path: &Path, profile: LintProfile, json_out: bool) -> Result<(),
     Ok(())
 }
 
-pub fn cmd_comments_list(path: &Path, json_out: bool) -> Result<(), String> {
+pub fn cmd_comments_list(
+    path: &Path,
+    unresolved_only: bool,
+    json_out: bool,
+) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let items = if pkg.has_part("word/comments.xml") {
+    let mut items = if pkg.has_part("word/comments.xml") {
         let xml = pkg
             .read_part_string("word/comments.xml")
             .map_err(|e| e.to_string())?;
         let doc_xml = pkg
             .read_part_string("word/document.xml")
             .map_err(|e| e.to_string())?;
-        parse_comments_with_anchors(&xml, &doc_xml).map_err(|e| e.to_string())?
+        let ext_xml = if pkg.has_part("word/commentsExtended.xml") {
+            Some(
+                pkg.read_part_string("word/commentsExtended.xml")
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        parse_comments_full(&xml, &doc_xml, ext_xml.as_deref()).map_err(|e| e.to_string())?
     } else {
         Vec::new()
     };
+
+    if unresolved_only {
+        items.retain(|c| !c.resolved);
+    }
 
     if json_out {
         println!(
@@ -1765,6 +1781,12 @@ pub fn cmd_comments_list(path: &Path, json_out: bool) -> Result<(), String> {
                 .para_idx
                 .map(|p| format!("p{p}"))
                 .unwrap_or_else(|| "doc".to_string());
+            let status = if c.resolved { "resolved" } else { "open" };
+            let parent_note = c
+                .parent_id
+                .as_deref()
+                .map(|pid| format!(" -> reply_to:#{pid}"))
+                .unwrap_or_default();
             let anchor_preview = c
                 .anchored_text
                 .as_deref()
@@ -1772,7 +1794,7 @@ pub fn cmd_comments_list(path: &Path, json_out: bool) -> Result<(), String> {
                 .map(|s| format!(" | anchor: \"{s}\""))
                 .unwrap_or_default();
             println!(
-                "[#{} | {} | {} | {}{}] {}",
+                "[#{} ({status}{parent_note}) | {} | {} | {}{}] {}",
                 c.id, loc, c.author, c.date, anchor_preview, c.text
             );
         }
