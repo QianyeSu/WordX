@@ -5,15 +5,15 @@ use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     AlignKind, DocGridKind, FormatPreset, HeaderFooterKind, HeaderFooterListReport,
-    HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, OrientationKind, PageLayoutSpec,
-    PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, SectionBreakKind,
-    SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec, TextFormatSpec, TocKind,
-    UnlinkHeaderFooterResult, apply_paragraph_style, clear_direct_formatting,
-    create_or_update_style, format_para, format_preset, format_text, insert_section_break,
-    insert_toc_field, inspect_formatting, list_headers_footers, list_sections, list_styles,
-    normalize_color, parse_font_size_pt, parse_length_twips, resolve_style_id, set_header_footer,
-    set_section_page_numbers, unlink_header_footer, update_section_layout,
-    wrap_range_as_landscape_section,
+    HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, MathFormatOptions,
+    MathFormatReport, OrientationKind, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec,
+    ParaScope, ParaSelector, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef,
+    StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult, apply_paragraph_style,
+    clear_direct_formatting, create_or_update_style, format_math, format_para, format_preset,
+    format_text, insert_section_break, insert_toc_field, inspect_formatting, list_headers_footers,
+    list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
+    resolve_style_id, set_header_footer, set_section_page_numbers, unlink_header_footer,
+    update_section_layout, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 
@@ -1267,6 +1267,77 @@ pub fn cmd_header_footer_unlink(
             out.kind,
             out.new_part_path,
             out.new_r_id,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_format_math(
+    pkg: &mut DocxPackage,
+    font: &str,
+    fix_minus: bool,
+    normalize_sty: bool,
+) -> Result<MathFormatReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = MathFormatOptions {
+        font: font.to_string(),
+        fix_minus,
+        normalize_sty,
+    };
+    let (updated, rep) = format_math(&doc_xml, &opts).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_math(
+    input: &Path,
+    output: Option<&Path>,
+    font: &str,
+    fix_minus: bool,
+    normalize_sty: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let report = apply_format_math(&mut pkg, font, fix_minus, normalize_sty)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct MathCliReport {
+        report: MathFormatReport,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = MathCliReport {
+        report,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Normalized math ({} block(s), {} run(s)): font='{}' (updated={}, inserted={}), sty={}, minus_fixed={}{}",
+            out.report.math_blocks_scanned,
+            out.report.runs_scanned,
+            out.report.font,
+            out.report.fonts_updated,
+            out.report.fonts_inserted,
+            out.report.sty_normalized,
+            out.report.minus_fixed,
             out.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
+use wordx_omml::{MathFormatOptions, MathFormatReport, normalize_omml_xml};
 use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr};
 
 use crate::edit::{ParaSelector, resolve_paragraph};
@@ -2032,6 +2033,15 @@ pub fn format_preset(doc_xml: &str, preset: FormatPreset) -> Result<(String, For
             items_updated: r1.items_updated + r2.items_updated + r3.items_updated,
         },
     ))
+}
+
+/// Normalizes OMML math runs and `<m:ctrlPr>` fonts (default `"Cambria Math"`),
+/// `<m:sty>`, and optional ASCII `-` -> Unicode `−` (U+2212) via `PatchSet`.
+pub fn format_math(
+    doc_xml: &str,
+    opts: &MathFormatOptions,
+) -> Result<(String, MathFormatReport), ReviewError> {
+    Ok(normalize_omml_xml(doc_xml, opts)?)
 }
 
 #[cfg(test)]

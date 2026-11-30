@@ -108,9 +108,10 @@ pub use xref::{
 pub use format::{
     AlignKind, DocGridKind, FormatInspectReport, FormatPreset, FormatReport, IndentSpec,
     LineNumberMode, LineSpacingSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
-    ParaScope, TextFormatSpec, format_page, format_para, format_preset, format_text,
+    ParaScope, TextFormatSpec, format_math, format_page, format_para, format_preset, format_text,
     inspect_formatting, normalize_color, parse_font_size_pt, parse_length_twips,
 };
+pub use wordx_omml::{MathFormatOptions, MathFormatReport};
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
     lint_document, lint_document_with_styles,
