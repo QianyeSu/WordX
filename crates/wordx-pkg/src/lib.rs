@@ -216,6 +216,91 @@ impl DocxPackage {
         self.removed_parts.insert(norm);
     }
 
+    /// Returns normalized ZIP entry names that appear more than once in the underlying archive
+    /// (excluding entries marked for removal), paired with their occurrence counts.
+    pub fn duplicate_zip_entries(&self) -> Vec<(String, usize)> {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for name in &self.original_order {
+            if !self.removed_parts.contains(name) {
+                *counts.entry(name.as_str()).or_insert(0) += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .filter_map(|(name, count)| (count > 1).then(|| (name.to_string(), count)))
+            .collect()
+    }
+
+    /// Returns the uncompressed byte size of `name` without decompressing its payload.
+    pub fn part_size(&self, name: &str) -> Result<u64, PkgError> {
+        let norm = normalize_part_name(name);
+        if self.removed_parts.contains(&norm) {
+            return Err(PkgError::MissingPart(norm));
+        }
+        if let Some(bytes) = self.modified_parts.get(&norm) {
+            return Ok(bytes.len() as u64);
+        }
+        let Some(&idx) = self.entry_index.get(&norm) else {
+            return Err(PkgError::MissingPart(norm));
+        };
+        match &self.source {
+            PackageSource::File(path) => {
+                let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
+                let file = archive.by_index(idx)?;
+                Ok(file.size())
+            }
+            PackageSource::Bytes(bytes) => {
+                let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+                let file = archive.by_index(idx)?;
+                Ok(file.size())
+            }
+        }
+    }
+
+    /// Returns a map of every active part name to its uncompressed byte size in one archive pass.
+    pub fn part_sizes(&self) -> Result<BTreeMap<String, u64>, PkgError> {
+        let mut sizes = BTreeMap::new();
+        let needs_archive = self
+            .entry_index
+            .keys()
+            .any(|k| !self.removed_parts.contains(k) && !self.modified_parts.contains_key(k));
+
+        if needs_archive {
+            match &self.source {
+                PackageSource::File(path) => {
+                    let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
+                    for (name, &idx) in &self.entry_index {
+                        if !self.removed_parts.contains(name)
+                            && !self.modified_parts.contains_key(name)
+                        {
+                            let file = archive.by_index(idx)?;
+                            sizes.insert(name.clone(), file.size());
+                        }
+                    }
+                }
+                PackageSource::Bytes(bytes) => {
+                    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+                    for (name, &idx) in &self.entry_index {
+                        if !self.removed_parts.contains(name)
+                            && !self.modified_parts.contains_key(name)
+                        {
+                            let file = archive.by_index(idx)?;
+                            sizes.insert(name.clone(), file.size());
+                        }
+                    }
+                }
+            }
+        }
+
+        for (name, bytes) in &self.modified_parts {
+            if !self.removed_parts.contains(name) {
+                sizes.insert(name.clone(), bytes.len() as u64);
+            }
+        }
+
+        Ok(sizes)
+    }
+
     fn write_archive_entries<R: Read + Seek, W: Write + Seek>(
         &self,
         archive: &mut ZipArchive<R>,
@@ -650,5 +735,47 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn detects_duplicate_zip_entries_and_reports_part_sizes() {
+        let mut raw_bytes = build_sample_docx_bytes(&[
+            ("word/media/dup.png", b"abc", CompressionMethod::Stored),
+            ("word/media/duq.png", b"defg", CompressionMethod::Stored),
+            ("word/media/slash.png", b"12345", CompressionMethod::Deflated),
+            ("word\\media\\slash.png", b"67890", CompressionMethod::Deflated),
+        ]);
+
+        // Replace identical-length filename "word/media/duq.png" -> "word/media/dup.png"
+        // in both local header and central directory to synthesize an exact duplicate ZIP entry.
+        let needle = b"word/media/duq.png";
+        let repl = b"word/media/dup.png";
+        for i in 0..=raw_bytes.len() - needle.len() {
+            if &raw_bytes[i..i + needle.len()] == needle {
+                raw_bytes[i..i + needle.len()].copy_from_slice(repl);
+            }
+        }
+
+        let mut pkg = DocxPackage::from_bytes(raw_bytes).unwrap();
+        let dups = pkg.duplicate_zip_entries();
+        assert_eq!(
+            dups,
+            vec![
+                ("word/media/dup.png".to_string(), 2),
+                ("word/media/slash.png".to_string(), 2),
+            ]
+        );
+
+        assert_eq!(pkg.part_size("word/media/dup.png").unwrap(), 3);
+        pkg.set_part_bytes("word/media/new.bin", vec![9u8; 11]);
+        let sizes = pkg.part_sizes().unwrap();
+        assert_eq!(sizes.get("word/media/dup.png").copied(), Some(3));
+        assert_eq!(sizes.get("word/media/new.bin").copied(), Some(11));
+
+        pkg.remove_part("word/media/dup.png");
+        assert_eq!(
+            pkg.duplicate_zip_entries(),
+            vec![("word/media/slash.png".to_string(), 2)]
+        );
     }
 }

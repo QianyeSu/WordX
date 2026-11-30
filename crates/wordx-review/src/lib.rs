@@ -60,8 +60,11 @@ pub use numbering::{
     ensure_numbering_in_content_types, ensure_numbering_in_rels, list_numbered_paragraphs,
 };
 pub use sanitize::{
-    MetadataReport, SanitizeReport, anonymize_authors_in_xml, inspect_metadata, sanitize_app_xml,
-    sanitize_core_xml, strip_rsids_in_xml,
+    DocPrDuplicate, DocPrFixReport, MediaAuditReport, MetadataReport, SanitizeReport,
+    anonymize_authors_in_xml, audit_media_references, collect_part_rel_ids,
+    find_duplicate_docpr_ids, fix_duplicate_docpr_ids_in_parts, inspect_metadata,
+    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, resolve_rel_target,
+    sanitize_app_xml, sanitize_core_xml, source_part_for_rels, strip_rsids_in_xml,
 };
 pub use styles::{
     StyleDef, StyleSpec, TocKind, apply_paragraph_style, clear_direct_formatting,
