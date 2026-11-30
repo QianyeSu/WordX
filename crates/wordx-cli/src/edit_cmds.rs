@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use regex::Regex;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
@@ -12,17 +11,9 @@ use wordx_review::{
 use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::commands::{
-    CommitOptions, ReadFormat, ReadView, commit_package, render_paragraph_compact,
-    resolve_part_path, strip_comments_from_package,
+    CommitOptions, PaginatedResult, ReadFormat, ReadView, SearchHitItem, commit_package,
+    resolve_part_path, search_paragraphs, strip_comments_from_package,
 };
-
-#[derive(Debug, Serialize)]
-struct SearchHit {
-    para_idx: usize,
-    in_table: bool,
-    style: Option<String>,
-    text: String,
-}
 
 pub fn cmd_search(
     path: &Path,
@@ -31,13 +22,10 @@ pub fn cmd_search(
     use_regex: bool,
     view: ReadView,
     json_out: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
 ) -> Result<(), String> {
-    let re = if use_regex {
-        Some(Regex::new(pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?)
-    } else {
-        None
-    };
-
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let part_path = resolve_part_path(part);
     let doc_xml = pkg
@@ -45,36 +33,88 @@ pub fn cmd_search(
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
-    let mut hits = Vec::new();
-    for p in &idx.paragraphs {
-        let p_xml = p.span.slice(&doc_xml);
-        let rendered = render_paragraph_compact(p_xml, view);
-        let matched = match &re {
-            Some(r) => r.is_match(&rendered),
-            None => rendered.contains(pattern),
-        };
-        if matched {
-            hits.push(SearchHit {
-                para_idx: p.index,
-                in_table: p.in_table,
-                style: p.style.clone(),
-                text: rendered,
-            });
+    let all_hits = search_paragraphs(&doc_xml, &idx, pattern, use_regex, view)?;
+    let paginated = limit.is_some() || offset.is_some() || max_chars.is_some();
+
+    if !paginated {
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&all_hits).map_err(|e| e.to_string())?
+            );
+        } else if all_hits.is_empty() {
+            println!("No matches for '{pattern}'.");
+        } else {
+            println!("Found {} matching paragraph(s):", all_hits.len());
+            for h in all_hits {
+                let tbl = if h.in_table { " [tbl]" } else { "" };
+                println!("[p{}{tbl}] {}", h.para_idx, h.text);
+            }
         }
+        return Ok(());
+    }
+
+    let total = all_hits.len();
+    let eff_offset = offset.unwrap_or(0);
+    let eff_limit = limit.unwrap_or(usize::MAX);
+    let eff_max_chars = max_chars.unwrap_or(usize::MAX);
+
+    let mut hits: Vec<SearchHitItem> = Vec::new();
+    let mut chars_used = 0usize;
+    let mut has_more = false;
+    for h in all_hits.into_iter().skip(eff_offset) {
+        let item_chars = h.text.chars().count();
+        if !hits.is_empty() && (hits.len() >= eff_limit || chars_used + item_chars > eff_max_chars)
+        {
+            has_more = true;
+            break;
+        }
+        chars_used += item_chars;
+        hits.push(h);
+    }
+    if !has_more && eff_offset + hits.len() < total {
+        has_more = true;
     }
 
     if json_out {
+        let next_offset = if has_more {
+            Some(eff_offset + hits.len())
+        } else {
+            None
+        };
+        let resp = PaginatedResult {
+            total,
+            returned: hits.len(),
+            offset: eff_offset,
+            limit: limit.unwrap_or(total),
+            max_bytes: max_chars.unwrap_or(0),
+            truncated: has_more,
+            has_more,
+            next_offset,
+            next_range: None,
+            items: hits,
+        };
         println!(
             "{}",
-            serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
         );
-    } else if hits.is_empty() {
+    } else if total == 0 {
         println!("No matches for '{pattern}'.");
     } else {
-        println!("Found {} matching paragraph(s):", hits.len());
-        for h in hits {
+        println!(
+            "Found {total} matching paragraph(s) (showing {} from offset {eff_offset}):",
+            hits.len()
+        );
+        for h in &hits {
             let tbl = if h.in_table { " [tbl]" } else { "" };
             println!("[p{}{tbl}] {}", h.para_idx, h.text);
+        }
+        if has_more {
+            println!(
+                "... truncated ({} of {total} shown; next --offset {})",
+                hits.len(),
+                eff_offset + hits.len()
+            );
         }
     }
     Ok(())

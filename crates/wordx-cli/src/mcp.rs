@@ -3,7 +3,6 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordx_cite::{ZoteroSqliteBackend, detect_citations, unlink_citations};
@@ -27,8 +26,9 @@ use crate::cite_cmds::{
     parse_citation_mode, parse_preview_cite_style, search_citations_data,
 };
 use crate::commands::{
-    CommitOptions, ReadView, build_inspect_report, build_lint_issues, build_validate_report,
-    commit_package, parse_range, parse_unlink_scope, render_paragraph_compact, resolve_part_path,
+    CommitOptions, PaginatedResult, ParaView, ReadView, build_inspect_report, build_lint_issues,
+    build_outline_report, build_validate_report, commit_package, paginate_items, parse_range,
+    parse_unlink_scope, render_paragraph_compact, resolve_part_path, search_paragraphs,
     strip_comments_from_package,
 };
 use crate::config::WordxConfig;
@@ -403,16 +403,19 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
 
                 match res {
                     Ok(val) => {
-                        let pretty = serde_json::to_string_pretty(&val)
-                            .unwrap_or_else(|_| val.to_string());
+                        let compact =
+                            serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
                         let text = if opts.untrusted_fence
                             && matches!(
                                 name,
-                                "wordx_read" | "wordx_search" | "wordx_comments_list"
+                                "wordx_read"
+                                    | "wordx_search"
+                                    | "wordx_comments_list"
+                                    | "wordx_outline"
                             ) {
-                            format!("<untrusted_docx_content>\n{pretty}\n</untrusted_docx_content>")
+                            format!("<untrusted_docx_content>\n{compact}\n</untrusted_docx_content>")
                         } else {
-                            pretty
+                            compact
                         };
                         json!({
                             "jsonrpc": "2.0",
@@ -520,6 +523,23 @@ fn opt_usize(args: &Value, field: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
+const DEFAULT_MCP_LIMIT: usize = 200;
+const DEFAULT_MCP_MAX_BYTES: usize = 48_000;
+
+fn parse_pagination_args(args: &Value) -> (usize, usize, usize) {
+    let offset = opt_usize(args, "offset")
+        .or_else(|| {
+            opt_str(args, "cursor").and_then(|s| s.trim().parse::<usize>().ok())
+        })
+        .or_else(|| opt_usize(args, "cursor"))
+        .unwrap_or(0);
+    let limit = opt_usize(args, "limit").unwrap_or(DEFAULT_MCP_LIMIT).max(1);
+    let max_bytes = opt_usize(args, "max_bytes")
+        .unwrap_or(DEFAULT_MCP_MAX_BYTES)
+        .max(256);
+    (offset, limit, max_bytes)
+}
+
 fn parse_view(raw: Option<&str>) -> Result<ReadView, String> {
     match raw.unwrap_or("final").to_ascii_lowercase().as_str() {
         "final" => Ok(ReadView::Final),
@@ -541,10 +561,17 @@ fn dispatch_tool(
             let rep = build_inspect_report(&file)?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
+        "wordx_outline" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let rep = build_outline_report(&pkg, opt_str(args, "part"))?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
         "wordx_read" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let view = parse_view(opt_str(args, "view"))?;
             let part_path = resolve_part_path(opt_str(args, "part"));
+            let (offset, limit, max_bytes) = parse_pagination_args(args);
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let doc_xml = pkg
                 .read_part_string(&part_path)
@@ -552,26 +579,62 @@ fn dispatch_tool(
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
             let (start_p, end_p) = parse_range(opt_str(args, "range"), idx.paragraphs.len())?;
 
-            #[derive(Serialize)]
-            struct ParaOut {
-                index: usize,
-                style: Option<String>,
-                in_table: bool,
-                text: String,
-            }
-            let items: Vec<ParaOut> = idx
+            let total = end_p.saturating_sub(start_p);
+            let mut items = Vec::new();
+            let mut bytes_used = 0usize;
+            let mut has_more = false;
+            for p in idx
                 .paragraphs
                 .iter()
-                .skip(start_p)
-                .take(end_p.saturating_sub(start_p))
-                .map(|p| ParaOut {
+                .skip(start_p + offset)
+                .take(total.saturating_sub(offset))
+            {
+                let item = ParaView {
                     index: p.index,
                     style: p.style.clone(),
                     in_table: p.in_table,
                     text: render_paragraph_compact(p.span.slice(&doc_xml), view),
-                })
-                .collect();
-            serde_json::to_value(items).map_err(|e| e.to_string())
+                };
+                let item_bytes = serde_json::to_string(&item).map(|s| s.len() + 1).unwrap_or(0);
+                if !items.is_empty()
+                    && (items.len() >= limit || bytes_used + item_bytes > max_bytes)
+                {
+                    has_more = true;
+                    break;
+                }
+                bytes_used += item_bytes;
+                items.push(item);
+            }
+            if !has_more && offset + items.len() < total {
+                has_more = true;
+            }
+            let next_offset = if has_more {
+                Some(offset + items.len())
+            } else {
+                None
+            };
+            let next_range = next_offset.and_then(|no| {
+                let abs_start = start_p + no;
+                let abs_last = end_p.saturating_sub(1);
+                if abs_start <= abs_last {
+                    Some(format!("p{abs_start}..p{abs_last}"))
+                } else {
+                    None
+                }
+            });
+            let out = PaginatedResult {
+                total,
+                returned: items.len(),
+                offset,
+                limit,
+                max_bytes,
+                truncated: has_more,
+                has_more,
+                next_offset,
+                next_range,
+                items,
+            };
+            serde_json::to_value(out).map_err(|e| e.to_string())
         }
         "wordx_search" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -579,40 +642,15 @@ fn dispatch_tool(
             let use_regex = opt_bool(args, "regex", false);
             let view = parse_view(opt_str(args, "view"))?;
             let part_path = resolve_part_path(opt_str(args, "part"));
-            let re = if use_regex {
-                Some(Regex::new(pattern).map_err(|e| format!("invalid regex: {e}"))?)
-            } else {
-                None
-            };
+            let (offset, limit, max_bytes) = parse_pagination_args(args);
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let doc_xml = pkg
                 .read_part_string(&part_path)
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            #[derive(Serialize)]
-            struct Hit {
-                para_idx: usize,
-                in_table: bool,
-                style: Option<String>,
-                text: String,
-            }
-            let mut hits = Vec::new();
-            for p in &idx.paragraphs {
-                let text = render_paragraph_compact(p.span.slice(&doc_xml), view);
-                let matched = match &re {
-                    Some(r) => r.is_match(&text),
-                    None => text.contains(pattern),
-                };
-                if matched {
-                    hits.push(Hit {
-                        para_idx: p.index,
-                        in_table: p.in_table,
-                        style: p.style.clone(),
-                        text,
-                    });
-                }
-            }
-            serde_json::to_value(hits).map_err(|e| e.to_string())
+            let hits = search_paragraphs(&doc_xml, &idx, pattern, use_regex, view)?;
+            let paged = paginate_items(hits, offset, limit, max_bytes);
+            serde_json::to_value(paged).map_err(|e| e.to_string())
         }
         "wordx_validate" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -628,12 +666,15 @@ fn dispatch_tool(
                 Some(other) => return Err(format!("unknown lint profile '{other}'")),
                 None => cfg.default_profile,
             };
+            let (offset, limit, max_bytes) = parse_pagination_args(args);
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let issues = build_lint_issues(&pkg, profile)?;
-            serde_json::to_value(issues).map_err(|e| e.to_string())
+            let paged = paginate_items(issues, offset, limit, max_bytes);
+            serde_json::to_value(paged).map_err(|e| e.to_string())
         }
         "wordx_comments_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let (offset, limit, max_bytes) = parse_pagination_args(args);
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let comments = if pkg.has_part("word/comments.xml") {
                 let cxml = pkg
@@ -646,7 +687,8 @@ fn dispatch_tool(
             } else {
                 Vec::new()
             };
-            serde_json::to_value(comments).map_err(|e| e.to_string())
+            let paged = paginate_items(comments, offset, limit, max_bytes);
+            serde_json::to_value(paged).map_err(|e| e.to_string())
         }
         "wordx_table_read" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -683,13 +725,15 @@ fn dispatch_tool(
         }
         "wordx_cite_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let (offset, limit, max_bytes) = parse_pagination_args(args);
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let doc_xml = pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
             let cites = detect_citations(&doc_xml, &idx);
-            serde_json::to_value(cites).map_err(|e| e.to_string())
+            let paged = paginate_items(cites, offset, limit, max_bytes);
+            serde_json::to_value(paged).map_err(|e| e.to_string())
         }
         "wordx_cite_db_info" => {
             let explicit_db = match opt_str(args, "db") {
@@ -1922,13 +1966,15 @@ fn dispatch_tool(
         }
         "wordx_review_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let (offset, limit, max_bytes) = parse_pagination_args(args);
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let doc_xml = pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
             let items = list_revisions(&doc_xml, &idx);
-            serde_json::to_value(items).map_err(|e| e.to_string())
+            let paged = paginate_items(items, offset, limit, max_bytes);
+            serde_json::to_value(paged).map_err(|e| e.to_string())
         }
         "wordx_review_accept" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -2421,25 +2467,42 @@ pub fn tool_definitions() -> Vec<Value> {
             &["file"],
         ),
         tool_def(
+            "wordx_outline",
+            "Inspect structural heading hierarchy (p_idx, paraId, style, level), section spans, and per-section table/figure counts.",
+            json!({
+                "file": { "type": "string" },
+                "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." }
+            }),
+            &["file"],
+        ),
+        tool_def(
             "wordx_read",
-            "Read .docx paragraphs in compact JSON format with view=final|original|markup and optional part=body|header1|footer1|footnotes|endnotes.",
+            "Read .docx paragraphs in compact JSON format with view=final|original|markup, optional part, range, and cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
                 "range": { "type": "string", "description": "Optional range like p0..p40" },
                 "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
-                "view": { "type": "string", "enum": ["final", "original", "markup"] }
+                "view": { "type": "string", "enum": ["final", "original", "markup"] },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "cursor": { "type": "string" },
+                "max_bytes": { "type": "integer", "minimum": 256 }
             }),
             &["file"],
         ),
         tool_def(
             "wordx_search",
-            "Search paragraphs in a .docx part by literal substring or regex.",
+            "Search paragraphs in a .docx part by literal substring or regex with cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
                 "pattern": { "type": "string" },
                 "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
                 "regex": { "type": "boolean" },
-                "view": { "type": "string", "enum": ["final", "original", "markup"] }
+                "view": { "type": "string", "enum": ["final", "original", "markup"] },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "cursor": { "type": "string" },
+                "max_bytes": { "type": "integer", "minimum": 256 }
             }),
             &["file", "pattern"],
         ),
@@ -2451,17 +2514,27 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_lint",
-            "Run general, academic, or nature-style manuscript linter.",
+            "Run general, academic, or nature-style manuscript linter with cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
-                "profile": { "type": "string", "enum": ["general", "academic", "nature"] }
+                "profile": { "type": "string", "enum": ["general", "academic", "nature"] },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "cursor": { "type": "string" },
+                "max_bytes": { "type": "integer", "minimum": 256 }
             }),
             &["file"],
         ),
         tool_def(
             "wordx_comments_list",
-            "List review comments from word/comments.xml.",
-            json!({ "file": { "type": "string" } }),
+            "List review comments from word/comments.xml with cursor/byte-budget pagination.",
+            json!({
+                "file": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "cursor": { "type": "string" },
+                "max_bytes": { "type": "integer", "minimum": 256 }
+            }),
             &["file"],
         ),
         tool_def(
@@ -2475,8 +2548,14 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_list",
-            "List detected citation and bibliography fields across Zotero, EndNote, Mendeley, and NoteExpress.",
-            json!({ "file": { "type": "string" } }),
+            "List detected citation and bibliography fields across Zotero, EndNote, Mendeley, and NoteExpress with cursor/byte-budget pagination.",
+            json!({
+                "file": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "cursor": { "type": "string" },
+                "max_bytes": { "type": "integer", "minimum": 256 }
+            }),
             &["file"],
         ),
         tool_def(
@@ -2800,8 +2879,14 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_review_list",
-            "List every Track Changes <w:ins>/<w:del> revision with id, kind, author, date, paragraph index, and text.",
-            json!({ "file": { "type": "string" } }),
+            "List every Track Changes <w:ins>/<w:del> revision with id, kind, author, date, paragraph index, and text with cursor/byte-budget pagination.",
+            json!({
+                "file": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "cursor": { "type": "string" },
+                "max_bytes": { "type": "integer", "minimum": 256 }
+            }),
             &["file"],
         ),
         tool_def(
@@ -3020,7 +3105,7 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 39);
+        assert_eq!(tools.len(), 40);
         assert!(tools.len() <= 45);
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -3118,6 +3203,138 @@ mod tests {
                 .unwrap()
                 .contains("--toolset")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_outline_pagination_and_compact_json_work() {
+        let dir = std::env::temp_dir().join("wordx_mcp_outline_page_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("large.docx");
+
+        let mut body = String::from(
+            r#"<w:p w14:paraId="00000001"><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Methods</w:t></w:r></w:p>"#,
+        );
+        body.push_str(r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>TblCell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#);
+        for i in 1..=8 {
+            body.push_str(&format!(
+                r#"<w:p><w:ins w:id="{i}" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>Method item {i} payload text</w:t></w:r></w:ins></w:p>"#
+            ));
+        }
+        body.push_str(
+            r#"<w:p w14:paraId="00000002"><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Figures</w:t></w:r></w:p>"#,
+        );
+        body.push_str(r#"<w:p><w:r><w:drawing><w:t/></w:drawing></w:r></w:p>"#);
+
+        let doc_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>{body}<w:sectPr/></w:body></w:document>"#
+        );
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        );
+        pkg.set_part_string("word/document.xml", &doc_xml);
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let cfg = WordxConfig::default();
+        let path_s = docx_path.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_outline", "arguments": { "file": path_s } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": path_s, "limit": 3, "offset": 2 } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": path_s, "max_bytes": 256 } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_search", "arguments": { "file": path_s, "pattern": "Method item", "limit": 2, "offset": 1 } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_review_list", "arguments": { "file": path_s, "limit": 3, "cursor": "2" } }
+            }))
+            .unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &cfg).unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 5);
+
+        // 1. wordx_outline + compact JSON (no pretty indentation newlines)
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        let outline_txt = r1["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!outline_txt.contains("\n  "), "expected compact JSON, got: {outline_txt}");
+        let outline: Value = serde_json::from_str(outline_txt).unwrap();
+        assert_eq!(outline["section_count"], 2);
+        assert_eq!(outline["headings"][0]["text"], "1. Methods");
+        assert_eq!(outline["headings"][0]["table_count"], 1);
+        assert_eq!(outline["headings"][0]["figure_count"], 1);
+        assert_eq!(outline["headings"][1]["level"], 2);
+        assert_eq!(outline["headings"][1]["figure_count"], 1);
+
+        // 2. wordx_read pagination (limit=3, offset=2)
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        let read_page: Value =
+            serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(read_page["total"], 12);
+        assert_eq!(read_page["returned"], 3);
+        assert_eq!(read_page["has_more"], true);
+        assert_eq!(read_page["truncated"], true);
+        assert_eq!(read_page["next_offset"], 5);
+        assert_eq!(read_page["next_range"], "p5..p11");
+        assert_eq!(read_page["items"][0]["index"], 2);
+
+        // 3. wordx_read byte-budget truncation (max_bytes=256)
+        let r3: Value = serde_json::from_str(lines[2]).unwrap();
+        let read_budget: Value =
+            serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(read_budget["has_more"], true);
+        assert!(read_budget["returned"].as_u64().unwrap() < 12);
+
+        // 4. wordx_search fast-path + pagination
+        let r4: Value = serde_json::from_str(lines[3]).unwrap();
+        let search_page: Value =
+            serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(search_page["total"], 8);
+        assert_eq!(search_page["returned"], 2);
+        assert_eq!(search_page["next_offset"], 3);
+        assert_eq!(search_page["items"][0]["text"], "Method item 2 payload text");
+
+        // 5. wordx_review_list pagination with cursor alias
+        let r5: Value = serde_json::from_str(lines[4]).unwrap();
+        let rev_page: Value =
+            serde_json::from_str(r5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(rev_page["total"], 8);
+        assert_eq!(rev_page["offset"], 2);
+        assert_eq!(rev_page["returned"], 3);
+        assert_eq!(rev_page["next_offset"], 5);
 
         let _ = fs::remove_dir_all(&dir);
     }

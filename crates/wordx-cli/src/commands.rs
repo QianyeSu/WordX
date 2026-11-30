@@ -1,8 +1,10 @@
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use clap::ValueEnum;
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use regex::Regex;
 use serde::Serialize;
 use wordx_bridge::select_bridge;
 use wordx_cite::{
@@ -318,12 +320,482 @@ pub fn cmd_inspect(path: &Path, json_out: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ParaView {
+    pub index: usize,
+    pub style: Option<String>,
+    pub in_table: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHitItem {
+    pub para_idx: usize,
+    pub in_table: bool,
+    pub style: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PaginatedResult<T> {
+    pub total: usize,
+    pub returned: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub max_bytes: usize,
+    pub truncated: bool,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_range: Option<String>,
+    pub items: Vec<T>,
+}
+
+pub fn paginate_items<T: Serialize>(
+    all_items: Vec<T>,
+    offset: usize,
+    limit: usize,
+    max_bytes: usize,
+) -> PaginatedResult<T> {
+    let total = all_items.len();
+    let eff_limit = limit.max(1);
+    let mut items = Vec::new();
+    let mut bytes_used = 0usize;
+    let mut has_more = false;
+
+    for item in all_items.into_iter().skip(offset) {
+        let item_bytes = serde_json::to_string(&item).map(|s| s.len() + 1).unwrap_or(0);
+        if !items.is_empty() && (items.len() >= eff_limit || bytes_used + item_bytes > max_bytes) {
+            has_more = true;
+            break;
+        }
+        bytes_used += item_bytes;
+        items.push(item);
+    }
+
+    let returned = items.len();
+    let next_offset = if has_more {
+        Some(offset + returned)
+    } else {
+        None
+    };
+
+    PaginatedResult {
+        total,
+        returned,
+        offset,
+        limit: eff_limit,
+        max_bytes,
+        truncated: has_more,
+        has_more,
+        next_offset,
+        next_range: None,
+        items,
+    }
+}
+
+/// Fast-path paragraph search: when `view != ReadView::Markup && !p.has_math && !p.has_citations && !p.has_drawings`,
+/// matches directly against `&p.final_text` / `&p.original_text` and only invokes `render_paragraph_compact` on hits.
+pub fn search_paragraphs(
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    pattern: &str,
+    use_regex: bool,
+    view: ReadView,
+) -> Result<Vec<SearchHitItem>, String> {
+    let re = if use_regex {
+        Some(Regex::new(pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?)
+    } else {
+        None
+    };
+
+    let mut hits = Vec::new();
+    for p in &idx.paragraphs {
+        let fast_candidate = if view != ReadView::Markup
+            && !p.has_math
+            && !p.has_citations
+            && !p.has_drawings
+        {
+            Some(match view {
+                ReadView::Final => p.final_text.as_str(),
+                ReadView::Original => p.original_text.as_str(),
+                ReadView::Markup => unreachable!(),
+            })
+        } else {
+            None
+        };
+
+        if let Some(candidate) = fast_candidate {
+            let matched = match &re {
+                Some(r) => r.is_match(candidate),
+                None => candidate.contains(pattern),
+            };
+            if !matched {
+                continue;
+            }
+            let rendered = render_paragraph_compact(p.span.slice(doc_xml), view);
+            hits.push(SearchHitItem {
+                para_idx: p.index,
+                in_table: p.in_table,
+                style: p.style.clone(),
+                text: rendered,
+            });
+        } else {
+            let rendered = render_paragraph_compact(p.span.slice(doc_xml), view);
+            let matched = match &re {
+                Some(r) => r.is_match(&rendered),
+                None => rendered.contains(pattern),
+            };
+            if matched {
+                hits.push(SearchHitItem {
+                    para_idx: p.index,
+                    in_table: p.in_table,
+                    style: p.style.clone(),
+                    text: rendered,
+                });
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutlineHeading {
+    pub p_idx: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub para_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    pub level: u8,
+    pub text: String,
+    pub end_p_idx: usize,
+    pub para_count: usize,
+    pub table_count: usize,
+    pub figure_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutlineReport {
+    pub part: String,
+    pub total_paragraphs: usize,
+    pub total_tables: usize,
+    pub total_figures: usize,
+    pub section_count: usize,
+    pub headings: Vec<OutlineHeading>,
+}
+
+fn infer_heading_level_from_name(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "title" || trimmed == "标题" {
+        return Some(1);
+    }
+    if lower == "subtitle" || trimmed == "副标题" {
+        return Some(2);
+    }
+    if let Some(rest) = lower.strip_prefix("heading") {
+        let digits = rest.trim();
+        if let Ok(lvl) = digits.parse::<u8>() {
+            if (1..=9).contains(&lvl) {
+                return Some(lvl);
+            }
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("标题") {
+        let digits = rest.trim();
+        if let Ok(lvl) = digits.parse::<u8>() {
+            if (1..=9).contains(&lvl) {
+                return Some(lvl);
+            }
+        }
+    }
+    None
+}
+
+fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
+    let mut map = HashMap::new();
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut cur_id: Option<String> = None;
+    let mut cur_level: Option<u8> = None;
+    let mut cur_name: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"w:style" => {
+                    let mut is_para = true;
+                    let mut style_id = None;
+                    for a in e.attributes().flatten() {
+                        match a.key.as_ref() {
+                            b"w:type" => is_para = a.value.as_ref() == b"paragraph",
+                            b"w:styleId" => {
+                                style_id = Some(String::from_utf8_lossy(&a.value).into_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_para {
+                        cur_id = style_id;
+                        cur_level = None;
+                        cur_name = None;
+                    } else {
+                        cur_id = None;
+                    }
+                }
+                b"w:name" if cur_id.is_some() => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val" {
+                            cur_name = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        }
+                    }
+                }
+                b"w:outlineLvl" if cur_id.is_some() => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val" {
+                            if let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>() {
+                                if v <= 8 {
+                                    cur_level = Some(v + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => match e.name().as_ref() {
+                b"w:name" if cur_id.is_some() => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val" {
+                            cur_name = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        }
+                    }
+                }
+                b"w:outlineLvl" if cur_id.is_some() => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val" {
+                            if let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>() {
+                                if v <= 8 {
+                                    cur_level = Some(v + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:style" => {
+                if let Some(id) = cur_id.take() {
+                    let resolved = cur_level
+                        .or_else(|| cur_name.as_deref().and_then(infer_heading_level_from_name))
+                        .or_else(|| infer_heading_level_from_name(&id));
+                    if let Some(lvl) = resolved {
+                        map.insert(id, lvl);
+                    }
+                }
+                cur_level = None;
+                cur_name = None;
+            }
+            _ => {}
+        }
+    }
+
+    map
+}
+
+fn extract_inline_outline_lvl(para_xml: &str) -> Option<u8> {
+    if !para_xml.contains("outlineLvl") {
+        return None;
+    }
+    let mut reader = Reader::from_str(para_xml);
+    let mut in_ppr = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"w:pPr" => in_ppr = true,
+                b"w:outlineLvl" if in_ppr => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val" {
+                            if let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>() {
+                                if v <= 8 {
+                                    return Some(v + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) if in_ppr && e.name().as_ref() == b"w:outlineLvl" => {
+                for a in e.attributes().flatten() {
+                    if a.key.as_ref() == b"w:val" {
+                        if let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>() {
+                            if v <= 8 {
+                                return Some(v + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:pPr" => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn build_outline_report(
+    pkg: &DocxPackage,
+    part: Option<&str>,
+) -> Result<OutlineReport, String> {
+    let part_path = resolve_part_path(part);
+    let doc_xml = pkg
+        .read_part_string(&part_path)
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let style_levels = if pkg.has_part("word/styles.xml") {
+        pkg.read_part_string("word/styles.xml")
+            .ok()
+            .map(|s| parse_styles_heading_levels(&s))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    struct RawHeading {
+        p_idx: usize,
+        para_id: Option<String>,
+        style: Option<String>,
+        level: u8,
+        text: String,
+    }
+
+    let mut raw_headings = Vec::new();
+    for p in &idx.paragraphs {
+        let lvl = extract_inline_outline_lvl(p.span.slice(&doc_xml)).or_else(|| {
+            p.style.as_deref().and_then(|st| {
+                style_levels
+                    .get(st)
+                    .copied()
+                    .or_else(|| infer_heading_level_from_name(st))
+            })
+        });
+        let Some(level) = lvl else {
+            continue;
+        };
+        let text = p.final_text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        raw_headings.push(RawHeading {
+            p_idx: p.index,
+            para_id: p.para_id.clone(),
+            style: p.style.clone(),
+            level,
+            text,
+        });
+    }
+
+    let last_p_idx = idx.paragraphs.len().saturating_sub(1);
+    let mut headings = Vec::with_capacity(raw_headings.len());
+    for (i, h) in raw_headings.iter().enumerate() {
+        let mut end_p_idx = last_p_idx;
+        for next in raw_headings.iter().skip(i + 1) {
+            if next.level <= h.level {
+                end_p_idx = next.p_idx.saturating_sub(1);
+                break;
+            }
+        }
+        let end_p_idx = end_p_idx.max(h.p_idx);
+        let slice = if idx.paragraphs.is_empty() {
+            &[][..]
+        } else {
+            &idx.paragraphs[h.p_idx..=end_p_idx]
+        };
+        let mut seen_tables = BTreeSet::new();
+        let mut figure_count = 0usize;
+        for p in slice {
+            if let Some(ti) = p.table_idx {
+                seen_tables.insert(ti);
+            }
+            if p.has_drawings {
+                figure_count += 1;
+            }
+        }
+        headings.push(OutlineHeading {
+            p_idx: h.p_idx,
+            para_id: h.para_id.clone(),
+            style: h.style.clone(),
+            level: h.level,
+            text: h.text.clone(),
+            end_p_idx,
+            para_count: slice.len(),
+            table_count: seen_tables.len(),
+            figure_count,
+        });
+    }
+
+    Ok(OutlineReport {
+        part: part_path,
+        total_paragraphs: idx.paragraphs.len(),
+        total_tables: idx.tables.len(),
+        total_figures: idx.drawing_count,
+        section_count: headings.len(),
+        headings,
+    })
+}
+
+pub fn cmd_outline(path: &Path, part: Option<&str>, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = build_outline_report(&pkg, part)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Outline ({}) — {} section(s), {} paragraph(s), {} table(s), {} figure(s):",
+            rep.part,
+            rep.section_count,
+            rep.total_paragraphs,
+            rep.total_tables,
+            rep.total_figures
+        );
+        for h in &rep.headings {
+            let indent = "  ".repeat(usize::from(h.level.saturating_sub(1)));
+            let style = h.style.as_deref().unwrap_or("-");
+            let pid = h
+                .para_id
+                .as_deref()
+                .map(|id| format!(" paraId={id}"))
+                .unwrap_or_default();
+            println!(
+                "{indent}[H{} p{}..p{} ({style}{pid})] {} (paras={}, tbl={}, fig={})",
+                h.level, h.p_idx, h.end_p_idx, h.text, h.para_count, h.table_count, h.figure_count
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_read(
     path: &Path,
     range: Option<&str>,
     part: Option<&str>,
     format: ReadFormat,
     view: ReadView,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
 ) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let part_path = resolve_part_path(part);
@@ -333,19 +805,33 @@ pub fn cmd_read(
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
     let (start_p, end_p) = parse_range(range, idx.paragraphs.len())?;
+    let paginated = limit.is_some() || offset.is_some() || max_chars.is_some();
+    let eff_offset = offset.unwrap_or(0);
+    let eff_limit = limit.unwrap_or(usize::MAX);
+    let eff_max_chars = max_chars.unwrap_or(usize::MAX);
 
-    #[derive(Serialize)]
-    struct ParaView {
-        index: usize,
-        style: Option<String>,
-        in_table: bool,
-        text: String,
-    }
-
+    let slice_total = end_p.saturating_sub(start_p);
     let mut out_items = Vec::new();
-    for p in idx.paragraphs.iter().skip(start_p).take(end_p - start_p) {
+    let mut chars_used = 0usize;
+    let mut has_more = false;
+
+    for p in idx
+        .paragraphs
+        .iter()
+        .skip(start_p + eff_offset)
+        .take(slice_total.saturating_sub(eff_offset))
+    {
         let p_xml = p.span.slice(&doc_xml);
         let rendered = render_paragraph_compact(p_xml, view);
+        let item_chars = rendered.chars().count();
+        if paginated
+            && !out_items.is_empty()
+            && (out_items.len() >= eff_limit || chars_used + item_chars > eff_max_chars)
+        {
+            has_more = true;
+            break;
+        }
+        chars_used += item_chars;
         out_items.push(ParaView {
             index: p.index,
             style: p.style.clone(),
@@ -353,16 +839,52 @@ pub fn cmd_read(
             text: rendered,
         });
     }
+    if paginated && !has_more && eff_offset + out_items.len() < slice_total {
+        has_more = true;
+    }
 
     match format {
         ReadFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&out_items).map_err(|e| e.to_string())?
-            );
+            if paginated {
+                let next_offset = if has_more {
+                    Some(eff_offset + out_items.len())
+                } else {
+                    None
+                };
+                let next_range = next_offset.and_then(|no| {
+                    let abs_start = start_p + no;
+                    let abs_last = end_p.saturating_sub(1);
+                    if abs_start <= abs_last {
+                        Some(format!("p{abs_start}..p{abs_last}"))
+                    } else {
+                        None
+                    }
+                });
+                let resp = PaginatedResult {
+                    total: slice_total,
+                    returned: out_items.len(),
+                    offset: eff_offset,
+                    limit: limit.unwrap_or(slice_total),
+                    max_bytes: max_chars.unwrap_or(0),
+                    truncated: has_more,
+                    has_more,
+                    next_offset,
+                    next_range,
+                    items: out_items,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out_items).map_err(|e| e.to_string())?
+                );
+            }
         }
         ReadFormat::Md => {
-            for item in out_items {
+            for item in &out_items {
                 if item.text.trim().is_empty() {
                     continue;
                 }
@@ -373,6 +895,14 @@ pub fn cmd_read(
                     .unwrap_or_default();
                 let tbl_tag = if item.in_table { " [tbl]" } else { "" };
                 println!("[p{}{}{}] {}", item.index, style_tag, tbl_tag, item.text);
+            }
+            if has_more {
+                println!(
+                    "... truncated ({} of {} shown; next --offset {})",
+                    out_items.len(),
+                    slice_total,
+                    eff_offset + out_items.len()
+                );
             }
         }
     }
@@ -444,46 +974,46 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
 
         match event {
             Event::Start(ref e) => {
-                let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let qn = e.name();
                 if math_depth > 0 {
-                    if qn == "m:oMath" || qn == "m:oMathPara" {
+                    if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
                         math_depth += 1;
                     }
                     continue;
                 }
-                match qn.as_str() {
-                    "m:oMathPara" => {
+                match qn.as_ref() {
+                    b"m:oMathPara" => {
                         math_depth = 1;
                         math_start = ev_start;
                         math_is_display = true;
                     }
-                    "m:oMath" => {
+                    b"m:oMath" => {
                         math_depth = 1;
                         math_start = ev_start;
                         math_is_display = false;
                     }
-                    "w:drawing" => in_drawing = true,
-                    "w:ins" => {
+                    b"w:drawing" => in_drawing = true,
+                    b"w:ins" => {
                         ins_depth += 1;
                         if view == ReadView::Markup {
                             out.push_str("{+");
                         }
                     }
-                    "w:del" => {
+                    b"w:del" => {
                         del_depth += 1;
                         if view == ReadView::Markup {
                             out.push_str("{-");
                         }
                     }
-                    "w:r" => {
+                    b"w:r" => {
                         run_fld_begin = false;
                         run_fld_sep = false;
                         run_fld_end = false;
                     }
-                    "w:t" => in_wt = true,
-                    "w:delText" => in_del_text = true,
-                    "w:instrText" => in_instr = true,
-                    "w:fldChar" => {
+                    b"w:t" => in_wt = true,
+                    b"w:delText" => in_del_text = true,
+                    b"w:instrText" => in_instr = true,
+                    b"w:fldChar" => {
                         for a in e.attributes().flatten() {
                             if a.key.as_ref() == b"w:fldCharType" {
                                 match a.value.as_ref() {
@@ -548,9 +1078,9 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                 }
             }
             Event::End(ref e) => {
-                let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let qn = e.name();
                 if math_depth > 0 {
-                    if qn == "m:oMath" || qn == "m:oMathPara" {
+                    if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
                         math_depth -= 1;
                         if math_depth == 0 {
                             let visible = match view {
@@ -571,15 +1101,15 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     }
                     continue;
                 }
-                match qn.as_str() {
-                    "w:drawing" => {
+                match qn.as_ref() {
+                    b"w:drawing" => {
                         in_drawing = false;
                         out.push_str("[Figure]");
                     }
-                    "w:t" => in_wt = false,
-                    "w:delText" => in_del_text = false,
-                    "w:instrText" => in_instr = false,
-                    "w:r" => {
+                    b"w:t" => in_wt = false,
+                    b"w:delText" => in_del_text = false,
+                    b"w:instrText" => in_instr = false,
+                    b"w:r" => {
                         if run_fld_begin {
                             if field_depth == 0 {
                                 field_instr.clear();
@@ -617,13 +1147,13 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                             }
                         }
                     }
-                    "w:ins" => {
+                    b"w:ins" => {
                         if view == ReadView::Markup {
                             out.push_str("+}");
                         }
                         ins_depth = ins_depth.saturating_sub(1);
                     }
-                    "w:del" => {
+                    b"w:del" => {
                         if view == ReadView::Markup {
                             out.push_str("-}");
                         }
@@ -1351,5 +1881,108 @@ mod tests {
         assert!(joined.contains("invalid w14:paraId='A0000001'"), "{joined}");
         assert!(joined.contains("duplicate revision w:id='1'"), "{joined}");
         assert!(joined.contains("missing relationship Id 'rId99'"), "{joined}");
+    }
+
+    #[test]
+    fn outline_detects_en_cn_headings_styles_and_section_counts() {
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "word/styles.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:style w:type="paragraph" w:styleId="a3"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>"#,
+                r#"<w:p w14:paraId="11111111"><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Introduction</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Body text.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><w:t/></w:drawing></w:r></w:p>"#,
+                r#"<w:p w14:paraId="22222222"><w:pPr><w:pStyle w:val="a3"/></w:pPr><w:r><w:t>1.1 Dataset</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:p w14:paraId="33333333"><w:pPr><w:pStyle w:val="标题 1"/></w:pPr><w:r><w:t>2. 结论</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="44444444"><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>2.1.1 Outlook</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+
+        let rep = build_outline_report(&pkg, None).unwrap();
+        assert_eq!(rep.part, "word/document.xml");
+        assert_eq!(rep.section_count, 4);
+        assert_eq!(rep.total_tables, 1);
+        assert_eq!(rep.total_figures, 1);
+
+        assert_eq!(rep.headings[0].level, 1);
+        assert_eq!(rep.headings[0].para_id.as_deref(), Some("11111111"));
+        assert_eq!(rep.headings[0].p_idx, 0);
+        assert_eq!(rep.headings[0].end_p_idx, 4);
+        assert_eq!(rep.headings[0].table_count, 1);
+        assert_eq!(rep.headings[0].figure_count, 1);
+
+        assert_eq!(rep.headings[1].level, 2);
+        assert_eq!(rep.headings[1].text, "1.1 Dataset");
+        assert_eq!(rep.headings[1].table_count, 1);
+        assert_eq!(rep.headings[1].figure_count, 0);
+
+        assert_eq!(rep.headings[2].level, 1);
+        assert_eq!(rep.headings[2].text, "2. 结论");
+        assert_eq!(rep.headings[3].level, 3);
+        assert_eq!(rep.headings[3].text, "2.1.1 Outlook");
+    }
+
+    #[test]
+    fn search_fast_path_and_render_compact_preserve_parity_and_pagination() {
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Plain alpha </w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>beta</w:t></w:r></w:p>"#,
+            r#"<w:p><w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText xml:space="preserve">old </w:delText></w:r></w:del><w:ins w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>new</w:t></w:r></w:ins><w:r><w:t xml:space="preserve"> alpha</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Math alpha </w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath><w:r><w:drawing><w:t/></w:drawing></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc_xml).unwrap();
+
+        for view in [ReadView::Final, ReadView::Original, ReadView::Markup] {
+            let fast_hits = search_paragraphs(doc_xml, &idx, "alpha", false, view).unwrap();
+            let naive_hits: Vec<usize> = idx
+                .paragraphs
+                .iter()
+                .filter(|p| render_paragraph_compact(p.span.slice(doc_xml), view).contains("alpha"))
+                .map(|p| p.index)
+                .collect();
+            let fast_ids: Vec<usize> = fast_hits.iter().map(|h| h.para_idx).collect();
+            assert_eq!(fast_ids, naive_hits, "parity mismatch for {view:?}");
+        }
+
+        let old_hits = search_paragraphs(doc_xml, &idx, "old", false, ReadView::Original).unwrap();
+        assert_eq!(old_hits.len(), 1);
+        assert_eq!(old_hits[0].text, "old  alpha");
+
+        let markup_hits = search_paragraphs(doc_xml, &idx, r"\{\+new\+\}", true, ReadView::Markup).unwrap();
+        assert_eq!(markup_hits.len(), 1);
+        assert!(markup_hits[0].text.contains("{-old -}{+new+}"));
+
+        // Pagination tests
+        let items = vec!["alpha", "beta", "gamma", "delta"];
+        let page1 = paginate_items(items.clone(), 0, 2, 1024);
+        assert_eq!(page1.total, 4);
+        assert_eq!(page1.returned, 2);
+        assert!(page1.has_more);
+        assert!(page1.truncated);
+        assert_eq!(page1.next_offset, Some(2));
+        assert_eq!(page1.items, vec!["alpha", "beta"]);
+
+        // Tight max_bytes still makes forward progress (1 item) and signals has_more
+        let tight = paginate_items(items, 1, 10, 1);
+        assert_eq!(tight.returned, 1);
+        assert_eq!(tight.items, vec!["beta"]);
+        assert!(tight.has_more);
+        assert_eq!(tight.next_offset, Some(2));
     }
 }
