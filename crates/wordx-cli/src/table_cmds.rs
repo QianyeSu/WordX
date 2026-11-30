@@ -4,12 +4,14 @@ use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     CellMarginsSpec, CellVAlign, EditOptions, EditReport, EquationSyncReport,
-    LinkEquationXrefReport, LinkTableXrefReport, RichMode, TablePropsSpec, TableReorderReport,
-    TableScope, TableSyncReport, link_equation_xrefs_with_opts, link_table_xrefs_with_opts,
-    reorder_tables_by_label, sync_equations_auto_with_opts, sync_tables_auto_with_opts,
-    table_delete_row_with_opts, table_insert_row, table_merge_cells, table_set_col_widths,
-    table_set_props, table_split_cell, table_style_three_line_with_opts,
+    LinkEquationXrefReport, LinkTableXrefReport, RichMode, TableFormulaReport, TableHAlign,
+    TablePreset, TablePropsSpec, TableReorderReport, TableScope, TableSyncReport,
+    link_equation_xrefs_with_opts, link_table_xrefs_with_opts, reorder_tables_by_label,
+    sync_equations_auto_with_opts, sync_tables_auto_with_opts, table_delete_row_with_opts,
+    table_insert_row, table_merge_cells, table_set_col_widths, table_set_formula, table_set_props,
+    table_split_cell, table_style_preset,
 };
+use wordx_span::PatchSet;
 
 use crate::commands::{CommitOptions, commit_package};
 use crate::figure_cmds::{build_xref_opts, enable_update_fields_in_settings, parse_label_list};
@@ -267,20 +269,12 @@ pub fn apply_table_style_with_opts(
     repeat_header: bool,
     cant_split: bool,
 ) -> Result<EditReport, String> {
-    match preset.trim().to_ascii_lowercase().as_str() {
-        "three-line" | "three_line" | "threeline" | "academic" => {}
-        other => {
-            return Err(format!(
-                "unsupported table style preset '{other}' (expected 'three-line')"
-            ));
-        }
-    }
+    let parsed = TablePreset::parse(preset).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) =
-        table_style_three_line_with_opts(&doc_xml, table_idx, repeat_header, cant_split)
-            .map_err(|e| e.to_string())?;
+    let (updated, rep) = table_style_preset(&doc_xml, table_idx, parsed, repeat_header, cant_split)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     Ok(rep)
 }
@@ -810,6 +804,8 @@ pub fn build_table_props_spec(
     cant_split: Option<bool>,
     shading: Option<&str>,
     v_align: Option<&str>,
+    h_align: Option<&str>,
+    preset: Option<&str>,
     margin: Option<u32>,
     margin_top: Option<u32>,
     margin_bottom: Option<u32>,
@@ -818,6 +814,14 @@ pub fn build_table_props_spec(
 ) -> Result<TablePropsSpec, String> {
     let parsed_valign = v_align
         .map(CellVAlign::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let parsed_halign = h_align
+        .map(TableHAlign::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let parsed_preset = preset
+        .map(TablePreset::parse)
         .transpose()
         .map_err(|e| e.to_string())?;
     let parsed_shading = shading.map(|s| {
@@ -850,6 +854,8 @@ pub fn build_table_props_spec(
         cant_split,
         shading: parsed_shading,
         v_align: parsed_valign,
+        h_align: parsed_halign,
+        preset: parsed_preset,
         cell_margins,
     })
 }
@@ -878,6 +884,8 @@ pub fn cmd_table_props(
     cant_split: Option<bool>,
     shading: Option<&str>,
     v_align: Option<&str>,
+    h_align: Option<&str>,
+    preset: Option<&str>,
     margin: Option<u32>,
     margin_top: Option<u32>,
     margin_bottom: Option<u32>,
@@ -899,6 +907,8 @@ pub fn cmd_table_props(
         cant_split,
         shading,
         v_align,
+        h_align,
+        preset,
         margin,
         margin_top,
         margin_bottom,
@@ -942,4 +952,230 @@ pub fn cmd_table_props(
         );
     }
     Ok(())
+}
+
+fn ensure_settings_update_fields_complete(pkg: &mut DocxPackage) -> Result<(), String> {
+    if pkg.has_part("word/settings.xml") {
+        return enable_update_fields_in_settings(pkg);
+    }
+
+    pkg.set_part_string(
+        "word/settings.xml",
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:updateFields w:val="true"/>"#,
+            r#"</w:settings>"#,
+        ),
+    );
+
+    if pkg.has_part("[Content_Types].xml") {
+        let ct_xml = pkg
+            .read_part_string("[Content_Types].xml")
+            .map_err(|e| e.to_string())?;
+        if !ct_xml.contains("/word/settings.xml") {
+            let close_pos = ct_xml
+                .rfind("</Types>")
+                .ok_or_else(|| "invalid [Content_Types].xml: missing </Types>".to_string())?;
+            let mut patches = PatchSet::new();
+            patches.insert_at(
+                close_pos,
+                r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
+            );
+            let updated_ct = patches.apply(&ct_xml).map_err(|e| e.to_string())?;
+            pkg.set_part_string("[Content_Types].xml", &updated_ct);
+        }
+    }
+
+    let rels_path = "word/_rels/document.xml.rels";
+    let settings_rel_type =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
+    if pkg.has_part(rels_path) {
+        let rels_xml = pkg.read_part_string(rels_path).map_err(|e| e.to_string())?;
+        if !rels_xml.contains(settings_rel_type)
+            && !rels_xml.contains(r#"Target="settings.xml""#)
+            && !rels_xml.contains(r#"Target="/word/settings.xml""#)
+        {
+            let mut n = 1usize;
+            while rels_xml.contains(&format!(r#"Id="rId{n}""#)) {
+                n += 1;
+            }
+            let close_pos = rels_xml.rfind("</Relationships>").ok_or_else(|| {
+                "invalid word/_rels/document.xml.rels: missing </Relationships>".to_string()
+            })?;
+            let mut patches = PatchSet::new();
+            patches.insert_at(
+                close_pos,
+                format!(r#"<Relationship Id="rId{n}" Type="{settings_rel_type}" Target="settings.xml"/>"#),
+            );
+            let updated_rels = patches.apply(&rels_xml).map_err(|e| e.to_string())?;
+            pkg.set_part_string(rels_path, &updated_rels);
+        }
+    } else {
+        pkg.set_part_string(
+            rels_path,
+            format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rId1" Type="{}" Target="settings.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+                settings_rel_type
+            ),
+        );
+    }
+
+    Ok(())
+}
+
+pub fn apply_table_set_formula(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    row_idx: usize,
+    col_idx: usize,
+    expr: &str,
+) -> Result<TableFormulaReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        table_set_formula(&doc_xml, table_idx, row_idx, col_idx, expr).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    ensure_settings_update_fields_complete(pkg)?;
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_set_formula(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    row_idx: usize,
+    col_idx: usize,
+    expr: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_set_formula(&mut pkg, table_idx, row_idx, col_idx, expr)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct TableFormulaCliReport {
+        #[serde(flatten)]
+        report: TableFormulaReport,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = TableFormulaCliReport {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Set formula {} = {} (from {} cell(s), updateFields=true) at t{table_idx} r{row_idx} c{col_idx}{}",
+            out.report.expr,
+            out.report.cached_value,
+            out.report.cells_evaluated,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{apply_new, build_validate_report};
+    use std::fs;
+
+    #[test]
+    fn table_style_presets_props_and_formula_create_settings_and_validate() {
+        let dir = std::env::temp_dir().join(format!("wordx_tbl_cmds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tbl.docx");
+
+        apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:tbl>"#,
+            r#"<w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:tblLook w:val="04A0"/></w:tblPr>"#,
+            r#"<w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Val</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>X</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>12</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Y</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>18</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Sum</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>0</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.set_part_string("word/document.xml", doc_xml);
+        // Strip settings.xml & its references so set-formula tests clean creation from scratch.
+        pkg.remove_part("word/settings.xml");
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            &ct.replace(
+                r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
+                "",
+            ),
+        );
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        let cleaned_rels = rels
+            .split("<Relationship ")
+            .filter(|seg| !seg.contains("relationships/settings"))
+            .collect::<Vec<_>>()
+            .join("<Relationship ");
+        pkg.set_part_string("word/_rels/document.xml.rels", &cleaned_rels);
+
+        let apa_rep = apply_table_style_with_opts(&mut pkg, 0, "apa", true, true).unwrap();
+        assert_eq!(apa_rep.action, "table_style_apa");
+
+        let spec = build_table_props_spec(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("center"),
+            Some("ieee"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        apply_table_props(&mut pkg, 0, &spec).unwrap();
+
+        let f_rep = apply_table_set_formula(&mut pkg, 0, 3, 1, "SUM(ABOVE)").unwrap();
+        assert_eq!(f_rep.cached_value, "30");
+        assert!(pkg.has_part("word/settings.xml"));
+        let settings = pkg.read_part_string("word/settings.xml").unwrap();
+        assert!(settings.contains(r#"<w:updateFields w:val="true"/>"#));
+
+        pkg.save_atomic(&path).unwrap();
+        let val = build_validate_report(&path).unwrap();
+        assert!(val.ok, "validation failed: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

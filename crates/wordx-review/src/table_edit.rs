@@ -2,8 +2,9 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, TableCellSpan, TableRowSpan, escape_xml_attr,
-    extract_para_style_template, inject_ppr_revision_marker, parse_table_structure,
+    ByteSpan, DocumentIndex, PatchSet, RunBuilder, TableCellSpan, TableRowSpan, escape_xml_attr,
+    escape_xml_text, extract_para_style_template, inject_ppr_revision_marker,
+    parse_table_structure,
 };
 
 use crate::edit::{EditOptions, EditReport, ParaSelector, edit_replace_text};
@@ -417,6 +418,39 @@ pub fn table_delete_row_with_opts(
     ))
 }
 
+/// Built-in table border presets (`three-line`, `apa`, `ieee`, `grid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TablePreset {
+    ThreeLine,
+    Apa,
+    Ieee,
+    Grid,
+}
+
+impl TablePreset {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "three-line" | "three_line" | "threeline" | "academic" => Ok(Self::ThreeLine),
+            "apa" => Ok(Self::Apa),
+            "ieee" => Ok(Self::Ieee),
+            "grid" => Ok(Self::Grid),
+            other => Err(ReviewError::Edit(format!(
+                "unsupported table style preset '{other}' (expected three-line, apa, ieee, or grid)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThreeLine => "three-line",
+            Self::Apa => "apa",
+            Self::Ieee => "ieee",
+            Self::Grid => "grid",
+        }
+    }
+}
+
 const THREE_LINE_TBL_BORDERS: &str = concat!(
     "<w:tblBorders>",
     r#"<w:top w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#,
@@ -427,6 +461,126 @@ const THREE_LINE_TBL_BORDERS: &str = concat!(
     r#"<w:insideV w:val="none"/>"#,
     "</w:tblBorders>",
 );
+
+const APA_TBL_BORDERS: &str = concat!(
+    "<w:tblBorders>",
+    r#"<w:top w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#,
+    r#"<w:left w:val="none"/>"#,
+    r#"<w:bottom w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#,
+    r#"<w:right w:val="none"/>"#,
+    r#"<w:insideH w:val="none"/>"#,
+    r#"<w:insideV w:val="none"/>"#,
+    "</w:tblBorders>",
+);
+
+const IEEE_TBL_BORDERS: &str = concat!(
+    "<w:tblBorders>",
+    r#"<w:top w:val="double" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:left w:val="none"/>"#,
+    r#"<w:bottom w:val="double" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:right w:val="none"/>"#,
+    r#"<w:insideH w:val="none"/>"#,
+    r#"<w:insideV w:val="none"/>"#,
+    "</w:tblBorders>",
+);
+
+const GRID_TBL_BORDERS: &str = concat!(
+    "<w:tblBorders>",
+    r#"<w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    "</w:tblBorders>",
+);
+
+const GRID_TC_BORDERS: &str = concat!(
+    "<w:tcBorders>",
+    r#"<w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    r#"<w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+    "</w:tcBorders>",
+);
+
+fn preset_tbl_borders(preset: TablePreset) -> &'static str {
+    match preset {
+        TablePreset::ThreeLine => THREE_LINE_TBL_BORDERS,
+        TablePreset::Apa => APA_TBL_BORDERS,
+        TablePreset::Ieee => IEEE_TBL_BORDERS,
+        TablePreset::Grid => GRID_TBL_BORDERS,
+    }
+}
+
+fn preset_cell_borders_xml(
+    preset: TablePreset,
+    row_idx: usize,
+    total_rows: usize,
+    has_existing_tc_borders: bool,
+) -> Option<String> {
+    if preset == TablePreset::Grid {
+        return has_existing_tc_borders.then(|| GRID_TC_BORDERS.to_string());
+    }
+
+    let (top_rule, hdr_bottom_rule, bottom_rule) = match preset {
+        TablePreset::ThreeLine => (
+            r#"<w:top w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#,
+            r#"<w:bottom w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#,
+            r#"<w:bottom w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#,
+        ),
+        TablePreset::Apa => (
+            r#"<w:top w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#,
+            r#"<w:bottom w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#,
+            r#"<w:bottom w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#,
+        ),
+        TablePreset::Ieee => (
+            r#"<w:top w:val="double" w:sz="4" w:space="0" w:color="auto"/>"#,
+            r#"<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#,
+            r#"<w:bottom w:val="double" w:sz="4" w:space="0" w:color="auto"/>"#,
+        ),
+        TablePreset::Grid => unreachable!(),
+    };
+
+    let is_first = row_idx == 0;
+    let is_last = total_rows > 1 && row_idx + 1 == total_rows;
+    let none_left = r#"<w:left w:val="none"/>"#;
+    let none_right = r#"<w:right w:val="none"/>"#;
+    let none_top = r#"<w:top w:val="none"/>"#;
+    let none_bottom = r#"<w:bottom w:val="none"/>"#;
+
+    if is_first && total_rows == 1 {
+        Some(format!(
+            "<w:tcBorders>{top_rule}{none_left}{bottom_rule}{none_right}</w:tcBorders>"
+        ))
+    } else if is_first {
+        Some(format!(
+            "<w:tcBorders>{top_rule}{none_left}{hdr_bottom_rule}{none_right}</w:tcBorders>"
+        ))
+    } else if is_last {
+        if row_idx == 1 {
+            Some(format!(
+                "<w:tcBorders>{none_left}{bottom_rule}{none_right}</w:tcBorders>"
+            ))
+        } else {
+            Some(format!(
+                "<w:tcBorders>{none_top}{none_left}{bottom_rule}{none_right}</w:tcBorders>"
+            ))
+        }
+    } else if has_existing_tc_borders {
+        if row_idx == 1 {
+            Some(format!(
+                "<w:tcBorders>{none_left}{none_bottom}{none_right}</w:tcBorders>"
+            ))
+        } else {
+            Some(format!(
+                "<w:tcBorders>{none_top}{none_left}{none_bottom}{none_right}</w:tcBorders>"
+            ))
+        }
+    } else {
+        None
+    }
+}
 
 struct PrContainerSpan {
     open_tag: ByteSpan,
@@ -528,19 +682,34 @@ pub fn table_style_three_line(
     doc_xml: &str,
     table_idx: usize,
 ) -> Result<(String, EditReport), ReviewError> {
-    table_style_three_line_with_opts(doc_xml, table_idx, true, true)
+    table_style_preset(doc_xml, table_idx, TablePreset::ThreeLine, true, true)
 }
 
 /// Applies an academic three-line table style to `table_idx` with explicit control over
-/// repeating header row 0 (`w:tblHeader`) and row-break protection (`w:cantSplit`):
-/// - Top border: 1.5pt (`sz="12"`)
-/// - Header row bottom border: 0.75pt (`sz="6"`)
-/// - Bottom border: 1.5pt (`sz="12"`)
-/// - Vertical, left/right, and interior horizontal borders: `val="none"`
-/// Preserves existing table/cell widths, spans, and all cell contents via `PatchSet`.
+/// repeating header row 0 (`w:tblHeader`) and row-break protection (`w:cantSplit`).
 pub fn table_style_three_line_with_opts(
     doc_xml: &str,
     table_idx: usize,
+    repeat_header: bool,
+    cant_split: bool,
+) -> Result<(String, EditReport), ReviewError> {
+    table_style_preset(
+        doc_xml,
+        table_idx,
+        TablePreset::ThreeLine,
+        repeat_header,
+        cant_split,
+    )
+}
+
+/// Applies a parameterized table border preset (`three-line`, `apa`, `ieee`, or `grid`)
+/// to `table_idx` with explicit control over repeating header row 0 (`w:tblHeader`) and
+/// row-break protection (`w:cantSplit`). Preserves existing table/cell widths, spans, and
+/// all cell contents via `PatchSet`.
+pub fn table_style_preset(
+    doc_xml: &str,
+    table_idx: usize,
+    preset: TablePreset,
     repeat_header: bool,
     cant_split: bool,
 ) -> Result<(String, EditReport), ReviewError> {
@@ -836,7 +1005,7 @@ pub fn table_style_three_line_with_opts(
         tbl_pr.as_ref(),
         tbl_insert_offset,
         "w:tblPr",
-        THREE_LINE_TBL_BORDERS,
+        preset_tbl_borders(preset),
     );
     let mut updated_count = 1usize;
 
@@ -877,70 +1046,14 @@ pub fn table_style_three_line_with_opts(
     }
 
     for slot in &cell_slots {
-        let is_first = slot.row_idx == 0;
-        let is_last = total_rows > 1 && slot.row_idx + 1 == total_rows;
-        let borders_xml = if is_first && total_rows == 1 {
-            concat!(
-                "<w:tcBorders>",
-                r#"<w:top w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#,
-                r#"<w:left w:val="none"/>"#,
-                r#"<w:bottom w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#,
-                r#"<w:right w:val="none"/>"#,
-                "</w:tcBorders>",
-            )
-        } else if is_first {
-            concat!(
-                "<w:tcBorders>",
-                r#"<w:top w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#,
-                r#"<w:left w:val="none"/>"#,
-                r#"<w:bottom w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#,
-                r#"<w:right w:val="none"/>"#,
-                "</w:tcBorders>",
-            )
-        } else if is_last {
-            if slot.row_idx == 1 {
-                concat!(
-                    "<w:tcBorders>",
-                    r#"<w:left w:val="none"/>"#,
-                    r#"<w:bottom w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#,
-                    r#"<w:right w:val="none"/>"#,
-                    "</w:tcBorders>",
-                )
-            } else {
-                concat!(
-                    "<w:tcBorders>",
-                    r#"<w:top w:val="none"/>"#,
-                    r#"<w:left w:val="none"/>"#,
-                    r#"<w:bottom w:val="single" w:sz="12" w:space="0" w:color="auto"/>"#,
-                    r#"<w:right w:val="none"/>"#,
-                    "</w:tcBorders>",
-                )
-            }
-        } else if slot
+        let has_existing_borders = slot
             .tc_pr
             .as_ref()
             .and_then(|pr| pr.existing_borders)
-            .is_some()
-        {
-            if slot.row_idx == 1 {
-                concat!(
-                    "<w:tcBorders>",
-                    r#"<w:left w:val="none"/>"#,
-                    r#"<w:bottom w:val="none"/>"#,
-                    r#"<w:right w:val="none"/>"#,
-                    "</w:tcBorders>",
-                )
-            } else {
-                concat!(
-                    "<w:tcBorders>",
-                    r#"<w:top w:val="none"/>"#,
-                    r#"<w:left w:val="none"/>"#,
-                    r#"<w:bottom w:val="none"/>"#,
-                    r#"<w:right w:val="none"/>"#,
-                    "</w:tcBorders>",
-                )
-            }
-        } else {
+            .is_some();
+        let Some(borders_xml) =
+            preset_cell_borders_xml(preset, slot.row_idx, total_rows, has_existing_borders)
+        else {
             continue;
         };
 
@@ -950,16 +1063,20 @@ pub fn table_style_three_line_with_opts(
             slot.tc_pr.as_ref(),
             slot.tc_open_end,
             "w:tcPr",
-            borders_xml,
+            &borders_xml,
         );
         updated_count += 1;
     }
 
+    let action_name = match preset {
+        TablePreset::ThreeLine => "table_style_three_line".to_string(),
+        other => format!("table_style_{}", other.as_str()),
+    };
     let updated = patches.apply(doc_xml)?;
     Ok((
         updated,
         EditReport {
-            action: "table_style_three_line".to_string(),
+            action: action_name,
             para_idx: table_idx,
             replacements: updated_count,
             track_changes: false,
@@ -1253,6 +1370,36 @@ impl CellVAlign {
     }
 }
 
+/// Table or cell horizontal alignment values (`w:jc w:val="..."`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableHAlign {
+    Left,
+    Center,
+    Right,
+}
+
+impl TableHAlign {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "start" => Ok(Self::Left),
+            "center" | "middle" => Ok(Self::Center),
+            "right" | "end" => Ok(Self::Right),
+            other => Err(ReviewError::Edit(format!(
+                "invalid horizontal alignment '{other}' (expected left, center, or right)"
+            ))),
+        }
+    }
+
+    pub fn as_w_val(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+}
+
 /// Table-level default cell padding (`<w:tblCellMar>`) in twips.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellMarginsSpec {
@@ -1277,8 +1424,132 @@ pub struct TablePropsSpec {
     pub shading: Option<Option<String>>,
     /// Cell vertical alignment (`top` | `center` | `bottom`).
     pub v_align: Option<CellVAlign>,
+    /// Horizontal alignment (`left` | `center` | `right`): sets `<w:tblPr><w:jc/>` when
+    /// `rows`/`cols` are omitted, or cell paragraph `<w:pPr><w:jc/>` when `rows`/`cols` target cells.
+    pub h_align: Option<TableHAlign>,
+    /// Border preset (`three-line` | `apa` | `ieee` | `grid`) in strict `CT_TblPr`/`CT_TcPr` order.
+    pub preset: Option<TablePreset>,
     /// Table-level `<w:tblCellMar>` cell padding in twips.
     pub cell_margins: Option<CellMarginsSpec>,
+}
+
+fn ppr_child_rank(name: &str) -> u8 {
+    match name {
+        "w:pStyle" => 1,
+        "w:keepNext" => 2,
+        "w:keepLines" => 3,
+        "w:pageBreakBefore" => 4,
+        "w:framePr" => 5,
+        "w:widowControl" => 6,
+        "w:numPr" => 9,
+        "w:pBdr" => 11,
+        "w:shd" => 12,
+        "w:tabs" => 13,
+        "w:kinsoku" => 15,
+        "w:wordWrap" => 16,
+        "w:overflowPunct" => 17,
+        "w:autoSpaceDE" => 18,
+        "w:autoSpaceDN" => 19,
+        "w:bidi" => 20,
+        "w:adjustRightInd" => 22,
+        "w:snapToGrid" => 23,
+        "w:spacing" => 24,
+        "w:ind" => 25,
+        "w:contextualSpacing" => 26,
+        "w:jc" => 28,
+        "w:textDirection" => 29,
+        "w:textAlignment" => 30,
+        "w:outlineLvl" => 32,
+        "w:rPr" => 40,
+        "w:sectPr" => 45,
+        "w:pPrChange" => 48,
+        _ => 35,
+    }
+}
+
+fn patch_paragraph_h_align(
+    doc_xml: &str,
+    patches: &mut PatchSet,
+    para_span: ByteSpan,
+    jc_val: &str,
+) -> Result<(), ReviewError> {
+    let para_xml = para_span.slice(doc_xml);
+    if !para_xml.contains("</w:p>") {
+        if let Some(prefix) = para_xml.strip_suffix("/>") {
+            patches.replace(
+                para_span,
+                format!(
+                    r#"{}><w:pPr><w:jc w:val="{jc_val}"/></w:pPr></w:p>"#,
+                    prefix.trim_end()
+                ),
+            );
+            return Ok(());
+        }
+    }
+
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut p_open_end: Option<usize> = None;
+    let mut ppr_start = 0usize;
+    let mut ppr_span: Option<ByteSpan> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if depth == 0 && e.name().as_ref() == b"w:p" {
+                    p_open_end = Some(para_span.start + ev_end);
+                } else if depth == 1 && e.name().as_ref() == b"w:pPr" {
+                    ppr_start = ev_start;
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 1 && e.name().as_ref() == b"w:pPr" {
+                    ppr_span = Some(ByteSpan {
+                        start: para_span.start + ev_start,
+                        end: para_span.start + ev_end,
+                    });
+                    break;
+                }
+            }
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 && e.name().as_ref() == b"w:pPr" {
+                    ppr_span = Some(ByteSpan {
+                        start: para_span.start + ppr_start,
+                        end: para_span.start + ev_end,
+                    });
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(sp) = ppr_span {
+        let mut children = parse_tc_pr_direct_children(sp.slice(doc_xml))?;
+        upsert_ranked_child(
+            &mut children,
+            "w:jc",
+            format!(r#"<w:jc w:val="{jc_val}"/>"#),
+            ppr_child_rank,
+        );
+        patches.replace(sp, render_pr_container("w:pPr", &children));
+    } else if let Some(open_end) = p_open_end {
+        patches.insert_at(
+            open_end,
+            format!(r#"<w:pPr><w:jc w:val="{jc_val}"/></w:pPr>"#),
+        );
+    }
+    Ok(())
 }
 
 fn cell_mar_rank(name: &str) -> u8 {
@@ -1436,8 +1707,9 @@ fn extract_tbl_and_row_prs(
 }
 
 /// Applies row properties (`<w:tblHeader/>`, `<w:cantSplit/>`), cell properties
-/// (`<w:shd/>`, `<w:vAlign/>`), and/or table cell margins (`<w:tblCellMar>`) to
-/// `table_idx` in strict ECMA-376 child element order via `PatchSet`.
+/// (`<w:shd/>`, `<w:vAlign/>`, cell `<w:pPr><w:jc/>`), and/or table-level properties
+/// (`<w:jc/>`, `<w:tblBorders/>` presets, `<w:tblCellMar>`) to `table_idx` in strict
+/// ECMA-376 child element order via `PatchSet`.
 /// Enforces the OOXML invariant that `<w:tblHeader/>` forms a contiguous block
 /// starting from row 0 (`0..k`).
 pub fn table_set_props(
@@ -1449,10 +1721,12 @@ pub fn table_set_props(
         && spec.cant_split.is_none()
         && spec.shading.is_none()
         && spec.v_align.is_none()
+        && spec.h_align.is_none()
+        && spec.preset.is_none()
         && spec.cell_margins.is_none()
     {
         return Err(ReviewError::Edit(
-            "specify at least one property to update (tbl_header, cant_split, shading, v_align, or cell_margins)".to_string(),
+            "specify at least one property to update (tbl_header, cant_split, shading, v_align, h_align, preset, or cell_margins)".to_string(),
         ));
     }
 
@@ -1555,60 +1829,94 @@ pub fn table_set_props(
     let mut patches = PatchSet::new();
     let mut updates = 0usize;
 
-    // 1. Table-level <w:tblCellMar> inside <w:tblPr>.
-    if let Some(ref mar) = spec.cell_margins {
-        if mar.top.is_none() && mar.bottom.is_none() && mar.left.is_none() && mar.right.is_none() {
-            return Err(ReviewError::Edit(
-                "cell_margins must specify at least one side (top, bottom, left, or right)"
-                    .to_string(),
-            ));
-        }
+    let table_scoped_h_align = spec
+        .h_align
+        .filter(|_| spec.rows.is_none() && spec.cols.is_none());
+    let cell_scoped_h_align = spec
+        .h_align
+        .filter(|_| spec.rows.is_some() || spec.cols.is_some());
+
+    // 1. Table-level <w:jc/>, <w:tblBorders/> preset, and <w:tblCellMar> inside <w:tblPr>
+    //    in strict ECMA-376 CT_TblPr child rank order.
+    if spec.cell_margins.is_some() || spec.preset.is_some() || table_scoped_h_align.is_some() {
         let mut tbl_children = if let Some(sp) = tbl_pr_span {
             parse_tc_pr_direct_children(sp.slice(doc_xml))?
         } else {
             Vec::new()
         };
-        let mut mar_children = if let Some((_, existing_mar)) =
-            tbl_children.iter().find(|(n, _)| n == "w:tblCellMar")
-        {
-            parse_tc_pr_direct_children(existing_mar)?
-        } else {
-            Vec::new()
-        };
-        if let Some(t) = mar.top {
+
+        if let Some(ha) = table_scoped_h_align {
             upsert_ranked_child(
-                &mut mar_children,
-                "w:top",
-                format!(r#"<w:top w:w="{t}" w:type="dxa"/>"#),
-                cell_mar_rank,
+                &mut tbl_children,
+                "w:jc",
+                format!(r#"<w:jc w:val="{}"/>"#, ha.as_w_val()),
+                tbl_pr_child_rank,
             );
         }
-        if let Some(l) = mar.left {
+
+        if let Some(preset) = spec.preset {
             upsert_ranked_child(
-                &mut mar_children,
-                "w:left",
-                format!(r#"<w:left w:w="{l}" w:type="dxa"/>"#),
-                cell_mar_rank,
+                &mut tbl_children,
+                "w:tblBorders",
+                preset_tbl_borders(preset).to_string(),
+                tbl_pr_child_rank,
             );
         }
-        if let Some(b) = mar.bottom {
-            upsert_ranked_child(
-                &mut mar_children,
-                "w:bottom",
-                format!(r#"<w:bottom w:w="{b}" w:type="dxa"/>"#),
-                cell_mar_rank,
-            );
+
+        if let Some(ref mar) = spec.cell_margins {
+            if mar.top.is_none()
+                && mar.bottom.is_none()
+                && mar.left.is_none()
+                && mar.right.is_none()
+            {
+                return Err(ReviewError::Edit(
+                    "cell_margins must specify at least one side (top, bottom, left, or right)"
+                        .to_string(),
+                ));
+            }
+            let mut mar_children = if let Some((_, existing_mar)) =
+                tbl_children.iter().find(|(n, _)| n == "w:tblCellMar")
+            {
+                parse_tc_pr_direct_children(existing_mar)?
+            } else {
+                Vec::new()
+            };
+            if let Some(t) = mar.top {
+                upsert_ranked_child(
+                    &mut mar_children,
+                    "w:top",
+                    format!(r#"<w:top w:w="{t}" w:type="dxa"/>"#),
+                    cell_mar_rank,
+                );
+            }
+            if let Some(l) = mar.left {
+                upsert_ranked_child(
+                    &mut mar_children,
+                    "w:left",
+                    format!(r#"<w:left w:w="{l}" w:type="dxa"/>"#),
+                    cell_mar_rank,
+                );
+            }
+            if let Some(b) = mar.bottom {
+                upsert_ranked_child(
+                    &mut mar_children,
+                    "w:bottom",
+                    format!(r#"<w:bottom w:w="{b}" w:type="dxa"/>"#),
+                    cell_mar_rank,
+                );
+            }
+            if let Some(r) = mar.right {
+                upsert_ranked_child(
+                    &mut mar_children,
+                    "w:right",
+                    format!(r#"<w:right w:w="{r}" w:type="dxa"/>"#),
+                    cell_mar_rank,
+                );
+            }
+            let mar_xml = render_pr_container("w:tblCellMar", &mar_children);
+            upsert_ranked_child(&mut tbl_children, "w:tblCellMar", mar_xml, tbl_pr_child_rank);
         }
-        if let Some(r) = mar.right {
-            upsert_ranked_child(
-                &mut mar_children,
-                "w:right",
-                format!(r#"<w:right w:w="{r}" w:type="dxa"/>"#),
-                cell_mar_rank,
-            );
-        }
-        let mar_xml = render_pr_container("w:tblCellMar", &mar_children);
-        upsert_ranked_child(&mut tbl_children, "w:tblCellMar", mar_xml, tbl_pr_child_rank);
+
         let tbl_pr_xml = render_pr_container("w:tblPr", &tbl_children);
         if let Some(sp) = tbl_pr_span {
             patches.replace(sp, tbl_pr_xml);
@@ -1677,77 +1985,116 @@ pub fn table_set_props(
         updates += 1;
     }
 
-    // 3. Cell-level <w:shd/> and <w:vAlign/> inside <w:tcPr>.
-    if normalized_shading.is_some() || spec.v_align.is_some() {
-        let target_rows: Vec<usize> = match &spec.rows {
+    // 3. Cell-level borders (from preset), <w:shd/>, <w:vAlign/>, and cell <w:pPr><w:jc/>.
+    let apply_cell_filter_props =
+        normalized_shading.is_some() || spec.v_align.is_some() || cell_scoped_h_align.is_some();
+    if spec.preset.is_some() || apply_cell_filter_props {
+        let mut target_row_flags = vec![false; rows.len()];
+        match &spec.rows {
             Some(rs) => {
-                let mut dedup = rs.clone();
-                dedup.sort_unstable();
-                dedup.dedup();
-                dedup
+                for &r in rs {
+                    target_row_flags[r] = true;
+                }
             }
-            None => (0..rows.len()).collect(),
-        };
+            None => target_row_flags.fill(true),
+        }
+        if let Some(ref cols) = spec.cols {
+            if cols.is_empty() {
+                return Err(ReviewError::Edit("cols filter cannot be empty".to_string()));
+            }
+        }
 
-        for r_idx in target_rows {
+        for r_idx in 0..rows.len() {
+            let row_targeted = target_row_flags[r_idx];
+            if !row_targeted && spec.preset.is_none() {
+                continue;
+            }
             let mapped = logical_cells_in_row(&rows[r_idx]);
             let total_cols = mapped.last().map(|(_, e, _)| *e).unwrap_or(0);
-            if let Some(ref cols) = spec.cols {
-                if cols.is_empty() {
-                    return Err(ReviewError::Edit("cols filter cannot be empty".to_string()));
-                }
-                for &c in cols {
-                    if c >= total_cols {
-                        return Err(ReviewError::Edit(format!(
-                            "logical col index {c} out of range (0..{total_cols}) in table {table_idx} row {r_idx}"
-                        )));
+            if row_targeted && apply_cell_filter_props {
+                if let Some(ref cols) = spec.cols {
+                    for &c in cols {
+                        if c >= total_cols {
+                            return Err(ReviewError::Edit(format!(
+                                "logical col index {c} out of range (0..{total_cols}) in table {table_idx} row {r_idx}"
+                            )));
+                        }
                     }
                 }
             }
 
             for (start_c, end_c, cell) in mapped {
-                if let Some(ref cols) = spec.cols {
-                    if !cols.iter().any(|&c| c >= start_c && c < end_c) {
-                        continue;
-                    }
-                }
+                let in_cell_filter = row_targeted
+                    && apply_cell_filter_props
+                    && spec
+                        .cols
+                        .as_ref()
+                        .is_none_or(|cols| cols.iter().any(|&c| c >= start_c && c < end_c));
+
                 let (tc_open_tag, tc_pr_span, mut tc_pr_children) =
                     extract_cell_tc_pr_children(doc_xml, cell)?;
+                let has_existing_borders = tc_pr_children.iter().any(|(n, _)| n == "w:tcBorders");
+                let preset_borders = spec.preset.and_then(|p| {
+                    preset_cell_borders_xml(p, r_idx, rows.len(), has_existing_borders)
+                });
+                let touch_tc_pr = preset_borders.is_some()
+                    || (in_cell_filter && (normalized_shading.is_some() || spec.v_align.is_some()));
 
-                if let Some(ref shd) = normalized_shading {
-                    match shd {
-                        Some(hex) => upsert_ranked_child(
+                if touch_tc_pr {
+                    if let Some(borders_xml) = preset_borders {
+                        upsert_ranked_child(
                             &mut tc_pr_children,
-                            "w:shd",
-                            format!(
-                                r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#,
-                                escape_xml_attr(hex)
-                            ),
+                            "w:tcBorders",
+                            borders_xml,
                             tc_pr_child_rank,
-                        ),
-                        None => tc_pr_children.retain(|(n, _)| n != "w:shd"),
+                        );
                     }
-                }
-                if let Some(va) = spec.v_align {
-                    upsert_ranked_child(
-                        &mut tc_pr_children,
-                        "w:vAlign",
-                        format!(r#"<w:vAlign w:val="{}"/>"#, va.as_w_val()),
-                        tc_pr_child_rank,
-                    );
+                    if in_cell_filter {
+                        if let Some(ref shd) = normalized_shading {
+                            match shd {
+                                Some(hex) => upsert_ranked_child(
+                                    &mut tc_pr_children,
+                                    "w:shd",
+                                    format!(
+                                        r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#,
+                                        escape_xml_attr(hex)
+                                    ),
+                                    tc_pr_child_rank,
+                                ),
+                                None => tc_pr_children.retain(|(n, _)| n != "w:shd"),
+                            }
+                        }
+                        if let Some(va) = spec.v_align {
+                            upsert_ranked_child(
+                                &mut tc_pr_children,
+                                "w:vAlign",
+                                format!(r#"<w:vAlign w:val="{}"/>"#, va.as_w_val()),
+                                tc_pr_child_rank,
+                            );
+                        }
+                    }
+
+                    let rebuilt = render_tc_pr(&tc_pr_children);
+                    match (tc_pr_span, rebuilt.is_empty()) {
+                        (Some(sp), true) => patches.delete(sp),
+                        (Some(sp), false) => patches.replace(sp, rebuilt),
+                        (None, true) => {}
+                        (None, false) => {
+                            let tc_open_end = cell.span.start + tc_open_tag.len();
+                            patches.insert_at(tc_open_end, rebuilt);
+                        }
+                    }
+                    updates += 1;
                 }
 
-                let rebuilt = render_tc_pr(&tc_pr_children);
-                match (tc_pr_span, rebuilt.is_empty()) {
-                    (Some(sp), true) => patches.delete(sp),
-                    (Some(sp), false) => patches.replace(sp, rebuilt),
-                    (None, true) => continue,
-                    (None, false) => {
-                        let tc_open_end = cell.span.start + tc_open_tag.len();
-                        patches.insert_at(tc_open_end, rebuilt);
+                if in_cell_filter {
+                    if let Some(ha) = cell_scoped_h_align {
+                        for &p_span in &cell.paragraph_spans {
+                            patch_paragraph_h_align(doc_xml, &mut patches, p_span, ha.as_w_val())?;
+                            updates += 1;
+                        }
                     }
                 }
-                updates += 1;
             }
         }
     }
@@ -1760,6 +2107,435 @@ pub fn table_set_props(
             para_idx: table_idx,
             replacements: updates,
             track_changes: false,
+        },
+    ))
+}
+
+/// Evaluation and insertion report returned by `table_set_formula`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableFormulaReport {
+    pub action: String,
+    pub table_idx: usize,
+    pub row_idx: usize,
+    pub col_idx: usize,
+    pub expr: String,
+    pub instruction: String,
+    pub cached_value: String,
+    pub numeric_value: f64,
+    pub cells_evaluated: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormulaFunc {
+    Sum,
+    Average,
+    Count,
+    Min,
+    Max,
+}
+
+impl FormulaFunc {
+    fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "SUM" => Ok(Self::Sum),
+            "AVERAGE" => Ok(Self::Average),
+            "COUNT" => Ok(Self::Count),
+            "MIN" => Ok(Self::Min),
+            "MAX" => Ok(Self::Max),
+            other => Err(ReviewError::Edit(format!(
+                "unsupported table formula function '{other}' (expected SUM, AVERAGE, COUNT, MIN, or MAX)"
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sum => "SUM",
+            Self::Average => "AVERAGE",
+            Self::Count => "COUNT",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+        }
+    }
+}
+
+fn parse_cell_number(raw: &str) -> Option<f64> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(first) = s.chars().next() {
+        if matches!(first, '$' | '€' | '£' | '¥') {
+            s = s[first.len_utf8()..].trim_start();
+            if s.is_empty() {
+                return None;
+            }
+        }
+    }
+    if s.contains(',') {
+        let stripped: String = s.chars().filter(|&c| c != ',').collect();
+        let bytes = s.as_bytes();
+        let valid_comma_shape = bytes
+            .iter()
+            .all(|&b| b.is_ascii_digit() || matches!(b, b',' | b'.' | b'+' | b'-'))
+            && !s.starts_with(',')
+            && !s.ends_with(',');
+        if !valid_comma_shape {
+            return None;
+        }
+        let v = stripped.parse::<f64>().ok()?;
+        return v.is_finite().then_some(v);
+    }
+    let v = s.parse::<f64>().ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn parse_a1_ref(token: &str) -> Option<(usize, usize)> {
+    let clean: String = token.trim().chars().filter(|&c| c != '$').collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let split_idx = clean
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_digit())
+        .map(|(i, _)| i)?;
+    if split_idx == 0 {
+        return None;
+    }
+    let (col_str, row_str) = clean.split_at(split_idx);
+    if !col_str.chars().all(|c| c.is_ascii_alphabetic())
+        || !row_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut col_1based = 0usize;
+    for ch in col_str.bytes() {
+        let val = usize::from(ch.to_ascii_uppercase() - b'A' + 1);
+        col_1based = col_1based.checked_mul(26)?.checked_add(val)?;
+    }
+    let row_1based = row_str.parse::<usize>().ok()?;
+    Some((row_1based.checked_sub(1)?, col_1based.checked_sub(1)?))
+}
+
+fn format_formula_number(val: f64) -> String {
+    let clean = if val.abs() < 1e-12 { 0.0 } else { val };
+    if (clean - clean.round()).abs() < 1e-9 && clean.abs() < 1e15 {
+        format!("{:.0}", clean.round())
+    } else {
+        let s = format!("{clean:.9}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+fn collect_grid_cell<'a>(
+    rows: &'a [TableRowSpan],
+    r_idx: usize,
+    logical_col: usize,
+) -> Option<(usize, &'a TableCellSpan)> {
+    let row = rows.get(r_idx)?;
+    let mut cur = 0usize;
+    for (phys_idx, cell) in row.cells.iter().enumerate() {
+        let span = cell.grid_span.max(1);
+        if logical_col >= cur && logical_col < cur + span {
+            return Some((phys_idx, cell));
+        }
+        cur += span;
+    }
+    None
+}
+
+fn push_unique_numeric_cell(
+    seen: &mut Vec<(usize, usize)>,
+    values: &mut Vec<f64>,
+    r_idx: usize,
+    phys_idx: usize,
+    cell: &TableCellSpan,
+    skip_vmerge_continue: bool,
+) {
+    if skip_vmerge_continue && cell.v_merge.as_deref() == Some("continue") {
+        return;
+    }
+    if seen.contains(&(r_idx, phys_idx)) {
+        return;
+    }
+    seen.push((r_idx, phys_idx));
+    if let Some(num) = parse_cell_number(&cell.text) {
+        values.push(num);
+    }
+}
+
+/// Evaluates `expr` (e.g. `SUM(ABOVE)`, `AVERAGE(LEFT)`, `COUNT(B2:B5)`, `MIN(RIGHT)`,
+/// `MAX(BELOW)`) over numeric cells in `table_idx`, writes a valid Word formula field
+/// (`<w:fldChar begin/>{ =EXPR }<w:fldChar separate/>cached_val<w:fldChar end/>`) into the
+/// target logical cell `(row_idx, col_idx)` while preserving `<w:tcPr>`, `<w:pPr>`, `<w:rPr>`,
+/// and any nested `<w:tbl>`, and returns the updated `word/document.xml` plus report.
+pub fn table_set_formula(
+    doc_xml: &str,
+    table_idx: usize,
+    row_idx: usize,
+    col_idx: usize,
+    expr: &str,
+) -> Result<(String, TableFormulaReport), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let tbl = index.tables.get(table_idx).ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "table index {table_idx} out of range (0..{})",
+            index.tables.len()
+        ))
+    })?;
+    let rows = parse_table_structure(doc_xml, tbl.span)?;
+    let target_row = rows.get(row_idx).ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "row index {row_idx} out of range (0..{}) in table {table_idx}",
+            rows.len()
+        ))
+    })?;
+    let target_cell = resolve_cell_by_logical_col(target_row, col_idx).map_err(|total_cols| {
+        ReviewError::Edit(format!(
+            "logical col index {col_idx} out of range (0..{total_cols}) in table {table_idx} row {row_idx}"
+        ))
+    })?;
+
+    let stripped = expr.trim().strip_prefix('=').unwrap_or(expr.trim()).trim();
+    let open_paren = stripped.find('(').ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "invalid formula '{expr}': expected FUNC(ARGS), e.g. SUM(ABOVE)"
+        ))
+    })?;
+    if !stripped.ends_with(')') {
+        return Err(ReviewError::Edit(format!(
+            "invalid formula '{expr}': missing closing ')'"
+        )));
+    }
+    let func = FormulaFunc::parse(&stripped[..open_paren])?;
+    let args_raw = stripped[open_paren + 1..stripped.len() - 1].trim();
+    if args_raw.is_empty() {
+        return Err(ReviewError::Edit(format!(
+            "invalid formula '{expr}': empty argument list"
+        )));
+    }
+
+    let mut seen_cells: Vec<(usize, usize)> = Vec::new();
+    let mut values: Vec<f64> = Vec::new();
+    let mut norm_args = Vec::new();
+
+    for raw_tok in args_raw.split(',') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            return Err(ReviewError::Edit(format!(
+                "invalid formula '{expr}': empty argument around ','"
+            )));
+        }
+        let upper = tok.to_ascii_uppercase();
+        match upper.as_str() {
+            "ABOVE" => {
+                norm_args.push("ABOVE".to_string());
+                for r in 0..row_idx {
+                    if let Some((phys_idx, cell)) = collect_grid_cell(&rows, r, col_idx) {
+                        push_unique_numeric_cell(
+                            &mut seen_cells,
+                            &mut values,
+                            r,
+                            phys_idx,
+                            cell,
+                            true,
+                        );
+                    }
+                }
+            }
+            "BELOW" => {
+                norm_args.push("BELOW".to_string());
+                for r in (row_idx + 1)..rows.len() {
+                    if let Some((phys_idx, cell)) = collect_grid_cell(&rows, r, col_idx) {
+                        push_unique_numeric_cell(
+                            &mut seen_cells,
+                            &mut values,
+                            r,
+                            phys_idx,
+                            cell,
+                            true,
+                        );
+                    }
+                }
+            }
+            "LEFT" => {
+                norm_args.push("LEFT".to_string());
+                for c in 0..col_idx {
+                    if let Some((phys_idx, cell)) = collect_grid_cell(&rows, row_idx, c) {
+                        push_unique_numeric_cell(
+                            &mut seen_cells,
+                            &mut values,
+                            row_idx,
+                            phys_idx,
+                            cell,
+                            false,
+                        );
+                    }
+                }
+            }
+            "RIGHT" => {
+                norm_args.push("RIGHT".to_string());
+                let target_row_cols: usize =
+                    target_row.cells.iter().map(|c| c.grid_span.max(1)).sum();
+                for c in (col_idx + 1)..target_row_cols {
+                    if let Some((phys_idx, cell)) = collect_grid_cell(&rows, row_idx, c) {
+                        push_unique_numeric_cell(
+                            &mut seen_cells,
+                            &mut values,
+                            row_idx,
+                            phys_idx,
+                            cell,
+                            false,
+                        );
+                    }
+                }
+            }
+            _ if tok.contains(':') => {
+                let Some((a, b)) = tok.split_once(':') else {
+                    unreachable!();
+                };
+                let (r1, c1) = parse_a1_ref(a).ok_or_else(|| {
+                    ReviewError::Edit(format!("invalid cell reference '{a}' in formula '{expr}'"))
+                })?;
+                let (r2, c2) = parse_a1_ref(b).ok_or_else(|| {
+                    ReviewError::Edit(format!("invalid cell reference '{b}' in formula '{expr}'"))
+                })?;
+                let (r_min, r_max) = (r1.min(r2), r1.max(r2));
+                let (c_min, c_max) = (c1.min(c2), c1.max(c2));
+                if r_max >= rows.len() {
+                    return Err(ReviewError::Edit(format!(
+                        "formula range '{tok}' row {} out of range (0..{})",
+                        r_max + 1,
+                        rows.len()
+                    )));
+                }
+                norm_args.push(upper);
+                for r in r_min..=r_max {
+                    for c in c_min..=c_max {
+                        if let Some((phys_idx, cell)) = collect_grid_cell(&rows, r, c) {
+                            push_unique_numeric_cell(
+                                &mut seen_cells,
+                                &mut values,
+                                r,
+                                phys_idx,
+                                cell,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {
+                if let Some((r, c)) = parse_a1_ref(tok) {
+                    if r >= rows.len() {
+                        return Err(ReviewError::Edit(format!(
+                            "formula cell '{tok}' row {} out of range (0..{})",
+                            r + 1,
+                            rows.len()
+                        )));
+                    }
+                    let (phys_idx, cell) = collect_grid_cell(&rows, r, c).ok_or_else(|| {
+                        ReviewError::Edit(format!(
+                            "formula cell '{tok}' column out of range in row {}",
+                            r + 1
+                        ))
+                    })?;
+                    norm_args.push(upper);
+                    push_unique_numeric_cell(
+                        &mut seen_cells,
+                        &mut values,
+                        r,
+                        phys_idx,
+                        cell,
+                        false,
+                    );
+                } else if let Some(lit) = parse_cell_number(tok) {
+                    norm_args.push(tok.to_string());
+                    values.push(lit);
+                } else {
+                    return Err(ReviewError::Edit(format!(
+                        "unsupported formula argument '{tok}' in '{expr}' (expected ABOVE, BELOW, LEFT, RIGHT, A1:B2, A1, or number)"
+                    )));
+                }
+            }
+        }
+    }
+
+    let numeric_value = match func {
+        FormulaFunc::Sum => values.iter().sum::<f64>(),
+        FormulaFunc::Count => values.len() as f64,
+        FormulaFunc::Average => {
+            if values.is_empty() {
+                return Err(ReviewError::Edit(format!(
+                    "formula '{expr}' found no numeric cells to average"
+                )));
+            }
+            values.iter().sum::<f64>() / (values.len() as f64)
+        }
+        FormulaFunc::Min => values
+            .iter()
+            .copied()
+            .reduce(f64::min)
+            .ok_or_else(|| {
+                ReviewError::Edit(format!(
+                    "formula '{expr}' found no numeric cells for MIN"
+                ))
+            })?,
+        FormulaFunc::Max => values
+            .iter()
+            .copied()
+            .reduce(f64::max)
+            .ok_or_else(|| {
+                ReviewError::Edit(format!(
+                    "formula '{expr}' found no numeric cells for MAX"
+                ))
+            })?,
+    };
+
+    let norm_expr = format!("={}({})", func.as_str(), norm_args.join(","));
+    let instruction = format!(" {norm_expr} ");
+    let cached_value = format_formula_number(numeric_value);
+
+    let tpl = if let Some(first_p) = target_cell.paragraph_spans.first() {
+        extract_para_style_template(first_p.slice(doc_xml))
+    } else {
+        Default::default()
+    };
+    let rpr = RunBuilder::from_style("", &tpl.run_style).build_rpr_xml();
+    let instr_escaped = escape_xml_text(&instruction);
+    let cached_escaped = escape_xml_text(&cached_value);
+    let rebuilt_para = format!(
+        r#"<w:p>{p_pr}<w:r>{rpr}<w:fldChar w:fldCharType="begin"/></w:r><w:r>{rpr}<w:instrText xml:space="preserve">{instr_escaped}</w:instrText></w:r><w:r>{rpr}<w:fldChar w:fldCharType="separate"/></w:r><w:r>{rpr}<w:t>{cached_escaped}</w:t></w:r><w:r>{rpr}<w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        p_pr = tpl.p_pr_xml,
+    );
+
+    let mut patches = PatchSet::new();
+    patch_cell_paragraphs_preserving_nested_tables(
+        &mut patches,
+        doc_xml,
+        target_cell,
+        0,
+        rebuilt_para,
+    );
+    let updated = patches.apply(doc_xml)?;
+
+    Ok((
+        updated,
+        TableFormulaReport {
+            action: "table_set_formula".to_string(),
+            table_idx,
+            row_idx,
+            col_idx,
+            expr: norm_expr,
+            instruction,
+            cached_value,
+            numeric_value,
+            cells_evaluated: values.len(),
         },
     ))
 }
@@ -3012,5 +3788,148 @@ mod tests {
         let (updated, rep) = table_delete_row_with_opts(doc, 0, 1, true).unwrap();
         assert_eq!(rep.action, "table_delete_row");
         assert!(!updated.contains("ADDIN EN.CITE"));
+    }
+
+    #[test]
+    fn table_presets_and_h_align_preserve_strict_ct_tbl_pr_order() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:tblLook w:val="04A0"/></w:tblPr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000"/></w:tcPr><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000"/></w:tcPr><w:p><w:r><w:t>Score</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000"/></w:tcPr><w:p><w:r><w:t>10</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000"/></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000"/></w:tcPr><w:p><w:r><w:t>20</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#
+        );
+
+        let (apa_doc, apa_rep) =
+            table_style_preset(doc, 0, TablePreset::Apa, true, true).unwrap();
+        assert_eq!(apa_rep.action, "table_style_apa");
+        assert!(apa_doc.contains(r#"<w:top w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#));
+        assert!(apa_doc.contains(r#"<w:insideV w:val="none"/>"#));
+
+        let (ieee_doc, ieee_rep) =
+            table_style_preset(doc, 0, TablePreset::Ieee, true, true).unwrap();
+        assert_eq!(ieee_rep.action, "table_style_ieee");
+        assert!(ieee_doc.contains(r#"<w:top w:val="double" w:sz="4" w:space="0" w:color="auto"/>"#));
+        assert!(ieee_doc.contains(r#"<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#));
+
+        // Transitioning from three-line/ieee to Grid replaces leftover w:val="none" cell borders.
+        let (grid_doc, grid_rep) =
+            table_style_preset(&ieee_doc, 0, TablePreset::Grid, false, true).unwrap();
+        assert_eq!(grid_rep.action, "table_style_grid");
+        assert!(grid_doc.contains(r#"<w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#));
+        assert!(!grid_doc.contains(r#"<w:left w:val="none"/>"#));
+
+        // Props: table-level --h-align center + --preset three-line + margins -> strict CT_TblPr order.
+        let (tbl_props_doc, _) = table_set_props(
+            doc,
+            0,
+            &TablePropsSpec {
+                h_align: Some(TableHAlign::Center),
+                preset: Some(TablePreset::ThreeLine),
+                cell_margins: Some(CellMarginsSpec {
+                    top: Some(60),
+                    bottom: Some(60),
+                    left: None,
+                    right: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pos = |pat: &str| tbl_props_doc.find(pat).expect(pat);
+        assert!(pos("<w:tblW") < pos(r#"<w:jc w:val="center"/>"#));
+        assert!(pos(r#"<w:jc w:val="center"/>"#) < pos("<w:tblBorders>"));
+        assert!(pos("<w:tblBorders>") < pos("<w:tblCellMar>"));
+        assert!(pos("<w:tblCellMar>") < pos("<w:tblLook"));
+
+        // Cell-scoped h_align sets <w:pPr><w:jc w:val="right"/></w:pPr> on targeted cell only.
+        let (cell_aligned, _) = table_set_props(
+            &tbl_props_doc,
+            0,
+            &TablePropsSpec {
+                rows: Some(vec![1, 2]),
+                cols: Some(vec![1]),
+                h_align: Some(TableHAlign::Right),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let idx = DocumentIndex::parse(&cell_aligned).unwrap();
+        let rows = parse_table_structure(&cell_aligned, idx.tables[0].span).unwrap();
+        assert!(!rows[0].cells[1].span.slice(&cell_aligned).contains(r#"<w:jc w:val="right"/>"#));
+        assert!(rows[1].cells[1].span.slice(&cell_aligned).contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#));
+        assert!(rows[2].cells[1].span.slice(&cell_aligned).contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#));
+    }
+
+    #[test]
+    fn table_set_formula_evaluates_directions_ranges_gridspan_and_nested_tables() {
+        let inner_tbl = r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>999</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let doc = format!(
+            concat!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+                r#"<w:tr>"#,
+                r#"<w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>Q1</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>Q2</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>RowSum</w:t></w:r></w:p></w:tc>"#,
+                r#"</w:tr>"#,
+                r#"<w:tr>"#,
+                r#"<w:tc><w:p><w:r><w:t>Alpha</w:t></w:r></w:p>{inner_tbl}<w:p><w:r><w:t></w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>10</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>$20.50</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>0</w:t></w:r></w:p></w:tc>"#,
+                r#"</w:tr>"#,
+                r#"<w:tr>"#,
+                r#"<w:tc><w:p><w:r><w:t>Beta</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>1,000</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>30</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>0</w:t></w:r></w:p></w:tc>"#,
+                r#"</w:tr>"#,
+                r#"<w:tr>"#,
+                r#"<w:tc><w:p><w:r><w:t>Summary</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>0</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>0</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>0</w:t></w:r></w:p></w:tc>"#,
+                r#"</w:tr>"#,
+                r#"</w:tbl></w:body></w:document>"#
+            ),
+            inner_tbl = inner_tbl
+        );
+
+        // 1. SUM(LEFT) at row 1 col 3 -> 10 + 20.50 = 30.5
+        let (d1, r1) = table_set_formula(&doc, 0, 1, 3, "SUM(LEFT)").unwrap();
+        assert_eq!(r1.cached_value, "30.5");
+        assert_eq!(r1.cells_evaluated, 2);
+        assert!(d1.contains(r#"<w:fldChar w:fldCharType="begin"/>"#));
+        assert!(d1.contains(" =SUM(LEFT) "));
+        assert!(d1.contains(r#"<w:fldChar w:fldCharType="separate"/>"#));
+        assert!(d1.contains("<w:t>30.5</w:t>"));
+        assert!(d1.contains(r#"<w:fldChar w:fldCharType="end"/>"#));
+        // Nested table 999 untouched!
+        assert!(d1.contains(inner_tbl));
+
+        // 2. AVERAGE(B2:C3) -> (10 + 20.5 + 1000 + 30) / 4 = 265.125
+        let (d2, r2) = table_set_formula(&d1, 0, 3, 1, "=average(b2:c3)").unwrap();
+        assert_eq!(r2.expr, "=AVERAGE(B2:C3)");
+        assert_eq!(r2.cached_value, "265.125");
+        assert_eq!(r2.cells_evaluated, 4);
+
+        // 3. COUNT(ABOVE) at row 3 col 2 -> Q1/Q2 rows 1..2 numeric ("20.50", "30", skips header "Q2") -> 2
+        let (d3, r3) = table_set_formula(&d2, 0, 3, 2, "COUNT(ABOVE)").unwrap();
+        assert_eq!(r3.cached_value, "2");
+
+        // 4. MIN(RIGHT) / MAX(BELOW)
+        let (d4, r4) = table_set_formula(&d3, 0, 1, 0, "MIN(RIGHT)").unwrap();
+        // Preserves nested table in cell (1,0) while updating outer paragraph to MIN=10!
+        assert!(d4.contains(inner_tbl));
+        assert_eq!(r4.cached_value, "10");
+
+        let (_d5, r5) = table_set_formula(&d4, 0, 0, 2, "MAX(BELOW)").unwrap();
+        assert_eq!(r5.cached_value, "30");
+
+        // Reject unsupported function and empty AVERAGE
+        assert!(table_set_formula(&doc, 0, 3, 1, "MEDIAN(ABOVE)").is_err());
+        assert!(table_set_formula(&doc, 0, 0, 1, "AVERAGE(ABOVE)").is_err());
     }
 }

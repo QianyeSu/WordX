@@ -68,8 +68,8 @@ use crate::review_cmds::{
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_insert_row,
     apply_table_link, apply_table_merge, apply_table_props, apply_table_reorder,
-    apply_table_split, apply_table_style_with_opts, apply_table_sync, apply_table_widths,
-    build_table_props_spec, parse_u32_list, parse_usize_list,
+    apply_table_set_formula, apply_table_split, apply_table_style_with_opts, apply_table_sync,
+    apply_table_widths, build_table_props_spec, parse_u32_list, parse_usize_list,
 };
 
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
@@ -2141,6 +2141,8 @@ fn dispatch_tool(
                         args.get("cant_split").and_then(|v| v.as_bool()),
                         opt_str(args, "shading"),
                         opt_str(args, "v_align"),
+                        opt_str(args, "h_align"),
+                        opt_str(args, "preset"),
                         opt_u32_arg("margin")?,
                         opt_u32_arg("margin_top")?,
                         opt_u32_arg("margin_bottom")?,
@@ -2148,6 +2150,21 @@ fn dispatch_tool(
                         opt_u32_arg("margin_right")?,
                     )?;
                     let rep = apply_table_props(&mut pkg, table, &spec)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "set_formula" => {
+                    let table = opt_usize(args, "table").unwrap_or(0);
+                    let row = opt_usize(args, "row")
+                        .ok_or_else(|| "missing 'row' for set_formula".to_string())?;
+                    let col = opt_usize(args, "col")
+                        .ok_or_else(|| "missing 'col' for set_formula".to_string())?;
+                    let expr = req_str(args, "expr")?;
+                    let rep = apply_table_set_formula(&mut pkg, table, row, col, expr)?;
                     let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -4235,12 +4252,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_table_edit",
-            "Modify table cells, insert/append/delete rows, merge/split cells, set column widths, set row/cell props, apply three-line style, sync/reorder/link table xrefs, or toggle checkboxes.",
+            "Modify table cells, insert/append/delete rows, merge/split cells, set column widths, set row/cell/table props (including presets and horizontal alignment), evaluate/set formula fields, apply presets (three-line/apa/ieee/grid), sync/reorder/link table xrefs, or toggle checkboxes.",
             {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "merge", "split", "widths", "props", "style", "sync", "reorder", "link", "checkbox"] },
+                    "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "merge", "split", "widths", "props", "style", "set_formula", "sync", "reorder", "link", "checkbox"] },
                     "table": { "type": "integer" },
                     "row": { "type": "integer" },
                     "before_row": { "type": "integer" },
@@ -4257,7 +4274,9 @@ fn build_tool_definitions() -> Vec<Value> {
                     "cant_split": { "type": "boolean" },
                     "repeat_header": { "type": "boolean" },
                     "shading": { "type": "string" },
-                    "v_align": { "type": "string", "enum": ["top", "center", "bottom"] }
+                    "v_align": { "type": "string", "enum": ["top", "center", "bottom"] },
+                    "h_align": { "type": "string", "enum": ["left", "center", "right"] },
+                    "expr": { "type": "string" }
                 }) {
                     Value::Object(map) => map,
                     _ => unreachable!(),
@@ -8314,6 +8333,110 @@ mod tests {
             .unwrap();
         let val: Value = serde_json::from_str(val_json_str).unwrap();
         assert_eq!(val["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_table_presets_h_align_and_formula_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_tbl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tbl.docx");
+        let p = path.display().to_string();
+
+        apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:tbl>"#,
+            r#"<w:tblPr><w:tblW w:w="8000" w:type="dxa"/><w:tblLook w:val="04A0"/></w:tblPr>"#,
+            r#"<w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Val</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>10</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>20</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Avg</w:t></w:r></w:p></w:tc><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>0</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.set_part_string("word/document.xml", doc_xml);
+        pkg.save_atomic(&path).unwrap();
+
+        let sha1 = sha256_file_hex(&path).unwrap();
+        let bad_sha = "0".repeat(64);
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        let reqs1 = format!(
+            "{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p, "action": "style", "table": 0, "preset": "grid" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p, "action": "props", "table": 0, "preset": "apa", "h_align": "center" } }
+            }),
+        );
+        let mut out1 = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs1.as_bytes()), &mut out1, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps1: Vec<Value> = String::from_utf8(out1)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 48);
+        assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
+        assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
+
+        let sha2 = sha256_file_hex(&path).unwrap();
+        assert_ne!(sha1, sha2);
+
+        let reqs2 = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p, "action": "set_formula", "table": 0, "row": 3, "col": 1, "expr": "AVERAGE(ABOVE)", "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p, "action": "set_formula", "table": 0, "row": 3, "col": 1, "expr": "AVERAGE(ABOVE)", "if_match": &sha2 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p } }
+            }),
+        );
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs2.as_bytes()), &mut out2, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps2: Vec<Value> = String::from_utf8(out2)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps2[0]["result"]["isError"], true);
+        assert_eq!(resps2[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps2[1]["result"]["isError"], false, "{}", resps2[1]);
+        let f_rep: Value =
+            serde_json::from_str(resps2[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(f_rep["report"]["cached_value"], "15");
+        let val: Value =
+            serde_json::from_str(resps2[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true);
+
+        let final_pkg = DocxPackage::open(&path).unwrap();
+        let final_doc = final_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(final_doc.contains(r#"<w:jc w:val="center"/>"#));
+        assert!(final_doc.contains(" =AVERAGE(ABOVE) "));
+        assert!(final_doc.contains("<w:t>15</w:t>"));
+        let final_settings = final_pkg.read_part_string("word/settings.xml").unwrap();
+        assert!(final_settings.contains(r#"<w:updateFields w:val="true"/>"#));
 
         let _ = fs::remove_dir_all(&dir);
     }
