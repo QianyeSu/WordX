@@ -25,15 +25,16 @@ use commands::{
 };
 use config::WordxConfig;
 use doc_cmds::{
-    cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_export_pages, cmd_export_pdf,
-    cmd_footnote_add, cmd_footnote_delete, cmd_footnote_list, cmd_link_add, cmd_link_check,
-    cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_sanitize, cmd_sdt_get,
-    cmd_sdt_list, cmd_sdt_set,
+    cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_export_md, cmd_export_pages,
+    cmd_export_pdf, cmd_footnote_add, cmd_footnote_delete, cmd_footnote_list, cmd_link_add,
+    cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_sanitize,
+    cmd_sdt_get, cmd_sdt_list, cmd_sdt_set,
 };
 use edit_cmds::{
-    cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_delete, cmd_edit_insert,
-    cmd_edit_replace, cmd_review_accept_all, cmd_review_stats, cmd_search, cmd_table_append_row,
-    cmd_table_checkbox, cmd_table_list, cmd_table_read, cmd_table_set_cell,
+    cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md,
+    cmd_edit_delete, cmd_edit_insert, cmd_edit_replace, cmd_review_accept_all, cmd_review_stats,
+    cmd_search, cmd_table_append_row, cmd_table_checkbox, cmd_table_list, cmd_table_read,
+    cmd_table_set_cell,
 };
 use figure_cmds::{
     cmd_figure_insert, cmd_figure_link, cmd_figure_list, cmd_figure_renumber, cmd_figure_reorder,
@@ -493,6 +494,30 @@ enum EditCmd {
         author: Option<String>,
         #[arg(long)]
         allow_citation_delete: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Parse Markdown (headings, lists, tables, $...$/$$...$$ math) and append OOXML blocks via PatchSet
+    AppendMd {
+        file: PathBuf,
+        #[arg(long)]
+        md: Option<String>,
+        #[arg(long)]
+        md_file: Option<PathBuf>,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -1643,6 +1668,20 @@ enum ExportCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Export .docx to clean GFM Markdown (headings, lists, tables, OMML math, footnotes, media)
+    Md {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        extract_media: Option<PathBuf>,
+        #[arg(long, default_value = "final")]
+        view: String,
+        #[arg(long)]
+        frontmatter: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2500,6 +2539,29 @@ fn main() {
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 allow_citation_delete,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            EditCmd::AppendMd {
+                file,
+                md,
+                md_file,
+                after,
+                output,
+                track,
+                author,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_edit_append_md(
+                &file,
+                output.as_deref(),
+                md.as_deref(),
+                md_file.as_deref(),
+                after.as_deref(),
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -3956,6 +4018,21 @@ fn main() {
                 dpi,
                 json,
             } => cmd_export_pages(&file, &out_dir, dpi, json),
+            ExportCmd::Md {
+                file,
+                output,
+                extract_media,
+                view,
+                frontmatter,
+                json,
+            } => cmd_export_md(
+                &file,
+                output.as_deref(),
+                extract_media.as_deref(),
+                &view,
+                frontmatter,
+                json,
+            ),
         },
         Commands::List { action } => match action {
             ListCmd::Ls { file, json } => cmd_list_ls(&file, json),

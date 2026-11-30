@@ -8,13 +8,14 @@ use wordx_bridge::{render_pdf_pages, select_bridge};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
-    DeleteBookmarkResult, ListItemInput, ListKind, MediaAuditReport, MetadataReport, NoteKind,
-    ParaSelector, RestartListResult, SanitizeReport, SdtSelector, SdtSetReport,
-    SecurityAuditReport, add_bookmark, add_hyperlink, add_list_items_with_opts, add_note,
-    anonymize_authors_in_xml, audit_media_references, audit_package_security, delete_bookmark,
-    delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
-    fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part, list_bookmarks,
-    list_hyperlinks, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
+    DeleteBookmarkResult, ExportMarkdownOptions, ListItemInput, ListKind, MarkdownView,
+    MediaAuditReport, MetadataReport, NoteKind, ParaSelector, RestartListResult, SanitizeReport,
+    SdtSelector, SdtSetReport, SecurityAuditReport, add_bookmark, add_hyperlink,
+    add_list_items_with_opts, add_note, anonymize_authors_in_xml, audit_media_references,
+    audit_package_security, delete_bookmark, delete_note_with_opts, ensure_notes_in_content_types,
+    ensure_notes_in_rels, export_markdown, fix_duplicate_docpr_ids_in_parts, inspect_metadata,
+    is_macro_or_activex_part, list_bookmarks, list_hyperlinks, list_notes,
+    list_numbered_paragraphs, normalize_macro_enabled_content_types,
     prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
     sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, source_part_for_rels,
     strip_external_template_in_settings, strip_hidden_text_in_xml, strip_rsids_in_xml,
@@ -22,7 +23,7 @@ use wordx_review::{
 };
 use wordx_span::DocumentIndex;
 
-use crate::commands::{CommitOptions, commit_package, parse_range};
+use crate::commands::{CommitOptions, PkgReadStore, commit_package, parse_range};
 
 pub fn cmd_footnote_list(path: &Path, endnote: bool, json_out: bool) -> Result<(), String> {
     let kind = if endnote {
@@ -1166,6 +1167,139 @@ pub fn cmd_export_pages(
         for p in &rep.pages {
             println!("  {p}");
         }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportMdCliReport {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extract_media_dir: Option<String>,
+    pub view: String,
+    pub frontmatter: bool,
+    pub media_files_written: usize,
+    pub paragraphs_exported: usize,
+    pub tables_exported: usize,
+    pub headings_exported: usize,
+    pub lists_exported: usize,
+    pub math_exported: usize,
+    pub footnotes_exported: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+}
+
+fn compute_media_prefix(output_md: Option<&Path>, extract_dir: &Path) -> String {
+    if let Some(out_parent) = output_md.and_then(|p| p.parent()) {
+        if !out_parent.as_os_str().is_empty() {
+            if let Ok(rel) = extract_dir.strip_prefix(out_parent) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    extract_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| extract_dir.to_string_lossy().replace('\\', "/"))
+}
+
+pub fn apply_export_md(
+    input: &Path,
+    output: Option<&Path>,
+    extract_media_dir: Option<&Path>,
+    view_raw: &str,
+    frontmatter: bool,
+) -> Result<(ExportMdCliReport, String), String> {
+    let view = MarkdownView::parse(view_raw).map_err(|e| e.to_string())?;
+    let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let extract_media_prefix = extract_media_dir.map(|d| compute_media_prefix(output, d));
+    let res = export_markdown(
+        &PkgReadStore(&pkg),
+        &ExportMarkdownOptions {
+            view,
+            frontmatter,
+            extract_media_prefix,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut media_files_written = 0usize;
+    if let Some(media_dir) = extract_media_dir {
+        fs::create_dir_all(media_dir).map_err(|e| e.to_string())?;
+        for m in &res.media_extracted {
+            let fname = m
+                .rel_path
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("image.bin");
+            fs::write(media_dir.join(fname), &m.bytes).map_err(|e| e.to_string())?;
+            media_files_written += 1;
+        }
+    }
+
+    if let Some(out_md) = output {
+        if let Some(parent) = out_md.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(out_md, res.markdown.as_bytes()).map_err(|e| e.to_string())?;
+    }
+
+    let rep = ExportMdCliReport {
+        source: input.display().to_string(),
+        output: output.map(|p| p.display().to_string()),
+        extract_media_dir: extract_media_dir.map(|d| d.display().to_string()),
+        view: view.as_str().to_string(),
+        frontmatter,
+        media_files_written,
+        paragraphs_exported: res.paragraphs_exported,
+        tables_exported: res.tables_exported,
+        headings_exported: res.headings_exported,
+        lists_exported: res.lists_exported,
+        math_exported: res.math_exported,
+        footnotes_exported: res.footnotes_exported,
+        markdown: if output.is_none() {
+            Some(res.markdown.clone())
+        } else {
+            None
+        },
+    };
+    Ok((rep, res.markdown))
+}
+
+pub fn cmd_export_md(
+    input: &Path,
+    output: Option<&Path>,
+    extract_media_dir: Option<&Path>,
+    view_raw: &str,
+    frontmatter: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let (rep, md_text) = apply_export_md(input, output, extract_media_dir, view_raw, frontmatter)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if let Some(ref out_path) = rep.output {
+        println!(
+            "[OK] Exported Markdown (headings={}, lists={}, tables={}, math={}, media={}) -> {out_path}",
+            rep.headings_exported,
+            rep.lists_exported,
+            rep.tables_exported,
+            rep.math_exported,
+            rep.media_files_written
+        );
+    } else {
+        print!("{md_text}");
     }
     Ok(())
 }

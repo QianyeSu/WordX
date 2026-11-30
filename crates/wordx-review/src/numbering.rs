@@ -86,12 +86,12 @@ pub struct RestartListResult {
 }
 
 #[derive(Default)]
-struct NumberingLookup {
-    num_to_abstract: HashMap<u64, u64>,
-    abstract_lvl_fmt: HashMap<(u64, u8), String>,
+pub(crate) struct NumberingLookup {
+    pub(crate) num_to_abstract: HashMap<u64, u64>,
+    pub(crate) abstract_lvl_fmt: HashMap<(u64, u8), String>,
 }
 
-fn parse_numbering_lookup(numbering_xml: &str) -> Result<NumberingLookup, ReviewError> {
+pub(crate) fn parse_numbering_lookup(numbering_xml: &str) -> Result<NumberingLookup, ReviewError> {
     let mut out = NumberingLookup::default();
     let mut reader = Reader::from_str(numbering_xml);
     reader.config_mut().trim_text(false);
@@ -455,7 +455,7 @@ fn build_abstract_num_xml(abs_id: u64, kind: ListKind) -> String {
     )
 }
 
-fn upsert_numbering_definition(
+pub(crate) fn upsert_numbering_definition(
     existing_numbering_xml: Option<&str>,
     kind: ListKind,
     start_override: Option<u64>,

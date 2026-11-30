@@ -9,6 +9,7 @@ pub mod hyperlinks;
 pub mod layout;
 pub mod lint;
 pub mod bookmarks;
+pub mod markdown;
 pub mod merge;
 pub mod numbering;
 pub mod rich;
@@ -119,6 +120,10 @@ pub use wordx_omml::{MathFormatOptions, MathFormatReport};
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
     lint_document, lint_document_with_styles, lint_submission_package_parts,
+};
+pub use markdown::{
+    AppendMarkdownOptions, AppendMarkdownReport, ExportMarkdownOptions, ExportMarkdownResult,
+    ExtractedMedia, MarkdownView, append_markdown_to_doc, append_markdown_to_pkg, export_markdown,
 };
 pub use merge::{
     MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite, MergeReport,

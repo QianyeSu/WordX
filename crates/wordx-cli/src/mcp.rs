@@ -42,12 +42,15 @@ use crate::commands::{
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
-    SanitizeSecurityOptions, apply_bookmark_add, apply_bookmark_delete, apply_export_pages,
-    apply_export_pdf, apply_footnote_add, apply_footnote_delete_with_opts, apply_link_add,
-    apply_list_add_with_opts, apply_list_restart, apply_sanitize_with_security, apply_sdt_set,
-    build_link_check_report, inspect_package_security_and_metadata, parse_list_items_input,
+    SanitizeSecurityOptions, apply_bookmark_add, apply_bookmark_delete, apply_export_md,
+    apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_delete_with_opts,
+    apply_link_add, apply_list_add_with_opts, apply_list_restart, apply_sanitize_with_security,
+    apply_sdt_set, build_link_check_report, inspect_package_security_and_metadata,
+    parse_list_items_input,
 };
-use crate::edit_cmds::{apply_comments_add_with_range, apply_comments_delete};
+use crate::edit_cmds::{
+    apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
+};
 use crate::figure_cmds::{
     apply_figure_insert_with_opts, apply_figure_link, apply_figure_renumber, apply_figure_reorder,
     apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
@@ -390,6 +393,9 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         "wordx_link" => matches!(opt_str(args, "action"), Some("list" | "check")),
         "wordx_cite_sync_preview" => opt_str(args, "action") == Some("prefs_get"),
         "wordx_sanitize" => opt_bool(args, "inspect_only", false),
+        "wordx_export" => {
+            opt_str(args, "action") == Some("md") && opt_str(args, "output").is_none()
+        }
         _ => false,
     }
 }
@@ -1587,6 +1593,38 @@ fn dispatch_tool(
             let dry_run = opt_bool(args, "dry_run", false);
             let track = opt_bool(args, "track", false);
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            if opt_str(args, "md").is_some() || opt_str(args, "md_file").is_some() {
+                let md_file = match opt_str(args, "md_file") {
+                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                    None => None,
+                };
+                let after = opt_str(args, "after")
+                    .or_else(|| opt_str(args, "para"))
+                    .or_else(|| opt_str(args, "anchor"));
+                let rep = apply_edit_append_md(
+                    &mut pkg,
+                    opt_str(args, "md"),
+                    md_file.as_deref(),
+                    after,
+                    track,
+                    author,
+                )?;
+                let save_rep = commit_package(
+                    &mut pkg,
+                    &input,
+                    &dest,
+                    track,
+                    mcp_commit_opts(args, cfg, dry_run),
+                )?;
+                return Ok(json!({
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": save_rep.map(|r| r.destination.display().to_string())
+                }));
+            }
+
             let before = match opt_str(args, "position").unwrap_or("after") {
                 "before" => true,
                 "after" => false,
@@ -1594,8 +1632,6 @@ fn dispatch_tool(
             };
             let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
                 .map_err(|e| e.to_string())?;
-
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let doc_xml = pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
@@ -3253,8 +3289,28 @@ fn dispatch_tool(
                     let rep = apply_export_pages(&input, &out_dir, dpi)?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
+                "md" => {
+                    let out_md = match opt_str(args, "output") {
+                        Some(p) => Some(sandbox.check_write_path(Path::new(p))?),
+                        None => None,
+                    };
+                    let extract_dir = match opt_str(args, "extract_media") {
+                        Some(p) => Some(sandbox.check_write_path(Path::new(p))?),
+                        None => None,
+                    };
+                    let view = opt_str(args, "view").unwrap_or("final");
+                    let frontmatter = opt_bool(args, "frontmatter", false);
+                    let (rep, _) = apply_export_md(
+                        &input,
+                        out_md.as_deref(),
+                        extract_dir.as_deref(),
+                        view,
+                        frontmatter,
+                    )?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
                 other => Err(format!(
-                    "unknown wordx_export action '{other}' (expected pdf|pages)"
+                    "unknown wordx_export action '{other}' (expected pdf|pages|md)"
                 )),
             }
         }
@@ -4005,13 +4061,16 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_edit_insert_paragraph",
-            "Insert a new style-matched paragraph before or after an anchor paragraph.",
+            "Insert a new style-matched paragraph before/after an anchor, or parse and append Markdown (md/md_file) blocks via PatchSet.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "para": { "type": "string" },
                 "anchor": { "type": "string" },
+                "after": { "type": "string" },
                 "text": { "type": "string" },
+                "md": { "type": "string" },
+                "md_file": { "type": "string" },
                 "position": { "type": "string", "enum": ["after", "before"] },
                 "plain": { "type": "boolean" },
                 "track": { "type": "boolean" },
@@ -4019,7 +4078,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
-            &["file", "text", "position"],
+            &["file"],
         ),
         tool_def(
             "wordx_edit_delete_paragraph",
@@ -4476,12 +4535,15 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_export",
-            "Export .docx to PDF or render .docx/.pdf pages to PNG images.",
+            "Export .docx to PDF, GFM Markdown (with optional media extraction and YAML frontmatter), or render .docx/.pdf pages to PNG images.",
             json!({
                 "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["pdf", "pages"] },
+                "action": { "type": "string", "enum": ["pdf", "pages", "md"] },
                 "output": { "type": "string" },
                 "out_dir": { "type": "string" },
+                "extract_media": { "type": "string" },
+                "view": { "type": "string", "enum": ["final", "original", "markup"] },
+                "frontmatter": { "type": "boolean" },
                 "dpi": { "type": "integer", "minimum": 1 }
             }),
             &["file", "action"],
@@ -7758,6 +7820,94 @@ mod tests {
         let doc_xml = final_pkg.read_part_string("word/document.xml").unwrap();
         assert!(doc_xml.contains("Smith, J. (2024a). Arctic Feedback."));
         assert!(doc_xml.contains("Smith, J. (2024b). Zonal Winds."));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_markdown_export_and_append_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_md_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.docx");
+        let md_out = dir.join("exported.md");
+        let p = path.display().to_string();
+        let md_out_s = md_out.display().to_string();
+
+        apply_new(&path, "blank", "a4", Some("MD Title"), Some("AuthorX"), true).unwrap();
+        let sha = sha256_file_hex(&path).unwrap();
+        let bad_sha = "0".repeat(64);
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        let md_payload = "## Section Two\n\nResult **ok** with $E = mc^2$.\n\n- Item 1\n- Item 2\n\n| K | V |\n| --- | --- |\n| A | 10 |\n";
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_edit_insert_paragraph", "arguments": { "file": &p, "md": md_payload, "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_edit_insert_paragraph", "arguments": { "file": &p, "md": md_payload, "after": "p0", "track": true, "if_match": &sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_export", "arguments": { "file": &p, "action": "md", "view": "final", "frontmatter": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_export", "arguments": { "file": &p, "action": "md", "output": &md_out_s, "view": "markup" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+
+        assert_eq!(resps[0]["result"]["isError"], true);
+        assert_eq!(resps[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+
+        assert_eq!(resps[1]["result"]["isError"], false, "append md failed: {}", resps[1]);
+        let app_rep: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(app_rep["report"]["headings_inserted"], 1);
+        assert_eq!(app_rep["report"]["lists_inserted"], 2);
+        assert_eq!(app_rep["report"]["tables_inserted"], 1);
+
+        assert_eq!(resps[2]["result"]["isError"], false);
+        let exp_inline: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let md_text = exp_inline["markdown"].as_str().unwrap();
+        assert!(md_text.contains("## Section Two"));
+        assert!(md_text.contains("**ok**"));
+        assert!(md_text.contains("- Item 1"));
+        assert!(md_text.contains("| K | V |"));
+        assert!(md_text.contains("author: \"AuthorX\""));
+
+        assert_eq!(resps[3]["result"]["isError"], false);
+        let file_md = fs::read_to_string(&md_out).unwrap();
+        assert!(file_md.contains("++"));
+
+        let val: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

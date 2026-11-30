@@ -121,11 +121,11 @@ pub struct MergeReport {
 }
 
 #[derive(Debug, Clone)]
-struct RelRecord {
-    id: String,
-    rel_type: String,
-    target: String,
-    target_mode: Option<String>,
+pub(crate) struct RelRecord {
+    pub(crate) id: String,
+    pub(crate) rel_type: String,
+    pub(crate) target: String,
+    pub(crate) target_mode: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -271,7 +271,7 @@ fn is_singleton_doc_rel(rel_type: &str, target: &str) -> bool {
         || lower_target == "endnotes.xml"
 }
 
-fn parse_rels(rels_xml: &str) -> Result<Vec<RelRecord>, ReviewError> {
+pub(crate) fn parse_rels(rels_xml: &str) -> Result<Vec<RelRecord>, ReviewError> {
     let mut reader = Reader::from_str(rels_xml);
     reader.config_mut().trim_text(false);
     let mut out = Vec::new();
@@ -454,7 +454,7 @@ fn sync_root_xmlns(base_doc_xml: &str, part_doc_xml: &str) -> Result<String, Rev
     Ok(out)
 }
 
-fn find_root_open_tag_span(xml: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_root_open_tag_span(xml: &str) -> Option<(usize, usize)> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     loop {
