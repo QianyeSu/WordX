@@ -530,12 +530,21 @@ fn apply_spec_to_citation_item(item: &mut Value, spec: &CitationItemSpec) {
     }
 }
 
+fn uri_or_id_matches_key(candidate: &str, keys: &[String]) -> bool {
+    let slash_tail = candidate.rsplit('/').next().unwrap_or("");
+    let colon_tail = candidate.rsplit(':').next().unwrap_or("");
+    keys.iter().any(|k| {
+        k == candidate
+            || (!slash_tail.is_empty() && k == slash_tail)
+            || (!colon_tail.is_empty() && k == colon_tail)
+    })
+}
+
 fn citation_item_matches_any_key(item: &Value, keys: &[String]) -> bool {
     if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
         for uri in uris {
             if let Some(u) = uri.as_str() {
-                let tail = u.rsplit('/').next().unwrap_or("");
-                if keys.iter().any(|k| k == u || (!tail.is_empty() && k == tail)) {
+                if uri_or_id_matches_key(u, keys) {
                     return true;
                 }
             }
@@ -547,7 +556,16 @@ fn citation_item_matches_any_key(item: &Value, keys: &[String]) -> bool {
             Value::Number(n) => n.to_string(),
             _ => String::new(),
         };
-        if !id_str.is_empty() && keys.iter().any(|k| k == &id_str) {
+        if !id_str.is_empty() && uri_or_id_matches_key(&id_str, keys) {
+            return true;
+        }
+    }
+    if let Some(ck) = item
+        .get("itemData")
+        .and_then(|d| d.get("citation-key"))
+        .and_then(|v| v.as_str())
+    {
+        if !ck.is_empty() && keys.iter().any(|k| k == ck) {
             return true;
         }
     }
@@ -1105,5 +1123,55 @@ mod tests {
             updated.display_text,
             "(see 2024, p. 12; cf. Fig. 2; 2018, sec. 45)"
         );
+
+        // Also verify BibTeX URN URIs (`urn:wordx:bibtex:<key>`) match bare citation keys
+        let bib_entry = BibEntry {
+            key: "Chemke2024".to_string(),
+            uri: "urn:wordx:bibtex:Chemke2024".to_string(),
+            title: "Hadley".to_string(),
+            first_author: "Chemke".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "id": "urn:wordx:bibtex:Chemke2024",
+                "type": "article-journal",
+                "author": [{ "family": "Chemke" }],
+                "issued": { "date-parts": [[2024]] }
+            }),
+        };
+        let bib_field = ZoteroLiveBuilder::build_field_xml_with_specs(
+            "cidBib",
+            &[ResolvedCitationItem {
+                entry: bib_entry,
+                spec: CitationItemSpec {
+                    key: "Chemke2024".to_string(),
+                    locator: Some("7".to_string()),
+                    label: Some("section".to_string()),
+                    prefix: None,
+                    suffix: None,
+                    suppress_author: true,
+                },
+            }],
+            "(2024, sec. 7)",
+            false,
+            &RunStyle::default(),
+        )
+        .unwrap();
+        let bib_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{bib_field}</w:p></w:body></w:document>"#
+        );
+        let bib_upd = mutate_zotero_citation_items_with_specs(
+            &bib_doc,
+            "cidBib",
+            &[],
+            &[],
+            &[CitationItemSpec {
+                key: "Chemke2024".to_string(),
+                prefix: Some("cf.".to_string()),
+                ..Default::default()
+            }],
+            &RunStyle::default(),
+        )
+        .unwrap();
+        assert_eq!(bib_upd.display_text, "(cf. 2024, sec. 7)");
     }
 }
