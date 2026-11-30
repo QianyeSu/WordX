@@ -2,7 +2,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use wordx_cite::unlink_citations;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     AlignKind, EditOptions, FormatPreset, IndentSpec, LineNumberMode, LineSpacingSpec,
@@ -19,12 +18,12 @@ use crate::cite_cmds::{
     parse_preview_cite_style, resolve_inject_display_and_locator_label,
 };
 use crate::commands::{
-    CommitOptions, commit_package, parse_unlink_scope, resolve_part_path,
+    CommitOptions, apply_cite_unlink, commit_package, parse_unlink_scope, resolve_part_path,
     strip_comments_from_package,
 };
 use crate::doc_cmds::{
-    apply_footnote_add, apply_footnote_delete, apply_link_add, apply_list_add, apply_sanitize,
-    parse_list_items_input,
+    apply_footnote_add, apply_footnote_delete_with_opts, apply_link_add, apply_list_add,
+    apply_sanitize, parse_list_items_input,
 };
 use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
@@ -37,9 +36,9 @@ use crate::format_cmds::{
 };
 use crate::review_cmds::{apply_comments_resolve, apply_review_accept, apply_review_reject};
 use crate::table_cmds::{
-    apply_eq_link, apply_eq_sync, apply_table_delete_row, apply_table_insert_row, apply_table_link,
-    apply_table_merge, apply_table_reorder, apply_table_split, apply_table_style, apply_table_sync,
-    apply_table_widths,
+    apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_insert_row,
+    apply_table_link, apply_table_merge, apply_table_reorder, apply_table_split,
+    apply_table_style, apply_table_sync, apply_table_widths,
 };
 
 #[derive(Debug, Deserialize)]
@@ -373,6 +372,8 @@ pub enum BatchOp {
         #[serde(default)]
         table: usize,
         row: usize,
+        #[serde(default)]
+        allow_citation_delete: bool,
     },
     EqSync {
         #[serde(default)]
@@ -413,6 +414,8 @@ pub enum BatchOp {
         id: u64,
         #[serde(default)]
         endnote: bool,
+        #[serde(default)]
+        allow_citation_delete: bool,
     },
     LinkAdd {
         #[serde(default)]
@@ -884,10 +887,8 @@ pub fn execute_batch_script(
             }
             BatchOp::UnlinkCitations { kinds } => {
                 let scope = parse_unlink_scope(&kinds)?;
-                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
-                let (updated, rep) = unlink_citations(doc_xml, idx, scope)
+                let rep = apply_cite_unlink(&mut pkg, scope)
                     .map_err(|e| format!("op[{step_idx}] unlink_citations: {e}"))?;
-                pkg.set_part_string("word/document.xml", &updated);
                 cached_doc = None;
                 details.push(format!(
                     "unlink_citations (fields={}, sdt={})",
@@ -1369,8 +1370,12 @@ pub fn execute_batch_script(
                     rep.replacements
                 ));
             }
-            BatchOp::TableDeleteRow { table, row } => {
-                apply_table_delete_row(&mut pkg, table, row)
+            BatchOp::TableDeleteRow {
+                table,
+                row,
+                allow_citation_delete,
+            } => {
+                apply_table_delete_row_with_opts(&mut pkg, table, row, allow_citation_delete)
                     .map_err(|e| format!("op[{step_idx}] table_delete_row: {e}"))?;
                 cached_doc = None;
                 details.push(format!("table_delete_row t{table} row={row}"));
@@ -1435,8 +1440,12 @@ pub fn execute_batch_script(
                     rep.id, rep.para_idx
                 ));
             }
-            BatchOp::FootnoteDelete { id, endnote } => {
-                apply_footnote_delete(&mut pkg, id, endnote)
+            BatchOp::FootnoteDelete {
+                id,
+                endnote,
+                allow_citation_delete,
+            } => {
+                apply_footnote_delete_with_opts(&mut pkg, id, endnote, allow_citation_delete)
                     .map_err(|e| format!("op[{step_idx}] footnote_delete: {e}"))?;
                 cached_doc = None;
                 details.push(format!("footnote_delete #{id} (endnote={endnote})"));

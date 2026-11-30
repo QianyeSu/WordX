@@ -715,6 +715,8 @@ enum TableCmd {
         table: usize,
         #[arg(long)]
         row: usize,
+        #[arg(long)]
+        allow_citation_delete: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1106,6 +1108,21 @@ enum CiteCmd {
     /// Inject a live Zotero CSL field, yellow placeholder, or EndNote temporary citation
     Inject {
         file: PathBuf,
+        /// Target OOXML part: body (default), footnotes, or endnotes
+        #[arg(long)]
+        part: Option<String>,
+        /// Target note w:id when `--part` is footnotes or endnotes
+        #[arg(long)]
+        note_id: Option<u64>,
+        /// Target table index (0-based) for table cell injection
+        #[arg(long)]
+        table: Option<usize>,
+        /// Target row index (0-based) for table cell injection
+        #[arg(long)]
+        row: Option<usize>,
+        /// Target column index (0-based) for table cell injection
+        #[arg(long)]
+        col: Option<usize>,
         #[arg(long)]
         para: Option<String>,
         #[arg(long)]
@@ -1543,6 +1560,8 @@ enum FootnoteCmd {
         id: u64,
         #[arg(long)]
         endnote: bool,
+        #[arg(long)]
+        allow_citation_delete: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2991,6 +3010,7 @@ fn main() {
                 file,
                 table,
                 row,
+                allow_citation_delete,
                 output,
                 dry_run,
                 word_sync,
@@ -3001,6 +3021,7 @@ fn main() {
                 output.as_deref(),
                 table,
                 row,
+                allow_citation_delete,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -3386,6 +3407,11 @@ fn main() {
             ),
             CiteCmd::Inject {
                 file,
+                part,
+                note_id,
+                table,
+                row,
+                col,
                 para,
                 anchor,
                 after,
@@ -3419,6 +3445,11 @@ fn main() {
                     Ok(m) => cmd_cite_inject(
                         &file,
                         output.as_deref(),
+                        part.as_deref(),
+                        note_id,
+                        table,
+                        row,
+                        col,
                         para.as_deref(),
                         anchor.as_deref(),
                         after.as_deref(),
@@ -3833,6 +3864,7 @@ fn main() {
                 file,
                 id,
                 endnote,
+                allow_citation_delete,
                 output,
                 dry_run,
                 word_sync,
@@ -3843,6 +3875,7 @@ fn main() {
                 output.as_deref(),
                 id,
                 endnote,
+                allow_citation_delete,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

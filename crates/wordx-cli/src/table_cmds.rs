@@ -7,8 +7,8 @@ use wordx_review::{
     LinkEquationXrefReport, LinkTableXrefReport, RichMode, TablePropsSpec, TableReorderReport,
     TableScope, TableSyncReport, link_equation_xrefs_with_opts, link_table_xrefs_with_opts,
     reorder_tables_by_label, sync_equations_auto_with_opts, sync_tables_auto_with_opts,
-    table_delete_row, table_insert_row, table_merge_cells, table_set_col_widths, table_set_props,
-    table_split_cell, table_style_three_line_with_opts,
+    table_delete_row_with_opts, table_insert_row, table_merge_cells, table_set_col_widths,
+    table_set_props, table_split_cell, table_style_three_line_with_opts,
 };
 
 use crate::commands::{CommitOptions, commit_package};
@@ -399,16 +399,18 @@ pub fn cmd_table_insert_row(
     Ok(())
 }
 
-pub fn apply_table_delete_row(
+pub fn apply_table_delete_row_with_opts(
     pkg: &mut DocxPackage,
     table_idx: usize,
     row_idx: usize,
+    allow_citation_delete: bool,
 ) -> Result<EditReport, String> {
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let (updated, rep) =
-        table_delete_row(&doc_xml, table_idx, row_idx).map_err(|e| e.to_string())?;
+        table_delete_row_with_opts(&doc_xml, table_idx, row_idx, allow_citation_delete)
+            .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     Ok(rep)
 }
@@ -418,12 +420,13 @@ pub fn cmd_table_delete_row(
     output: Option<&Path>,
     table_idx: usize,
     row_idx: usize,
+    allow_citation_delete: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_delete_row(&mut pkg, table_idx, row_idx)?;
+    let rep = apply_table_delete_row_with_opts(&mut pkg, table_idx, row_idx, allow_citation_delete)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {

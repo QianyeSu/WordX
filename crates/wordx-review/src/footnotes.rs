@@ -362,14 +362,27 @@ pub fn add_note(
 
 /// Deletes a footnote or endnote (`w:id="id"`) from both `word/document.xml`
 /// and `word/footnotes.xml` / `word/endnotes.xml` via surgical `PatchSet`.
+/// Refuses deletion if live citations exist inside the note (`allow_citation_delete = false`).
 pub fn delete_note(
     doc_xml: &str,
     notes_xml: &str,
     id: u64,
     kind: NoteKind,
 ) -> Result<(String, String), ReviewError> {
+    delete_note_with_opts(doc_xml, notes_xml, id, kind, false)
+}
+
+/// Deletes a footnote or endnote (`w:id="id"`) with explicit `allow_citation_delete` guard.
+pub fn delete_note_with_opts(
+    doc_xml: &str,
+    notes_xml: &str,
+    id: u64,
+    kind: NoteKind,
+    allow_citation_delete: bool,
+) -> Result<(String, String), ReviewError> {
     let id_str = id.to_string();
-    let (updated_notes_xml, removed_from_notes) = delete_note_body(notes_xml, &id_str, kind)?;
+    let (updated_notes_xml, removed_from_notes) =
+        delete_note_body(notes_xml, &id_str, kind, allow_citation_delete)?;
     let (updated_doc_xml, removed_from_doc) = delete_note_refs_in_doc(doc_xml, &id_str, kind)?;
 
     if !removed_from_notes && !removed_from_doc {
@@ -637,11 +650,12 @@ fn delete_note_body(
     notes_xml: &str,
     id_str: &str,
     kind: NoteKind,
+    allow_citation_delete: bool,
 ) -> Result<(String, bool), ReviewError> {
     let note_tag = kind.note_tag().as_bytes();
     let mut reader = Reader::from_str(notes_xml);
     reader.config_mut().trim_text(false);
-    let mut patches = PatchSet::new();
+    let mut matched_spans = Vec::new();
     let mut target_start: Option<usize> = None;
 
     loop {
@@ -660,7 +674,7 @@ fn delete_note_body(
             }
             Event::Empty(ref e) if e.name().as_ref() == note_tag => {
                 if attr_matches(e, b"w:id", id_str) {
-                    patches.delete(ByteSpan {
+                    matched_spans.push(ByteSpan {
                         start: ev_start,
                         end: ev_end,
                     });
@@ -668,7 +682,7 @@ fn delete_note_body(
             }
             Event::End(ref e) if e.name().as_ref() == note_tag => {
                 if let Some(start) = target_start.take() {
-                    patches.delete(ByteSpan {
+                    matched_spans.push(ByteSpan {
                         start,
                         end: ev_end,
                     });
@@ -678,8 +692,29 @@ fn delete_note_body(
         }
     }
 
-    if patches.is_empty() {
+    if matched_spans.is_empty() {
         return Ok((notes_xml.to_string(), false));
+    }
+
+    if !allow_citation_delete {
+        let notes_idx = DocumentIndex::parse(notes_xml)?;
+        let cites = wordx_cite::detect_citations(notes_xml, &notes_idx);
+        let has_cite = cites.iter().any(|c| {
+            matched_spans
+                .iter()
+                .any(|sp| c.span.start >= sp.start && c.span.end <= sp.end)
+        });
+        if has_cite {
+            return Err(ReviewError::Edit(format!(
+                "refusing to delete {:?} w:id='{id_str}' because it contains managed citation fields (pass --allow-citation-delete to override)",
+                kind
+            )));
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    for sp in matched_spans {
+        patches.delete(sp);
     }
     Ok((patches.apply(notes_xml)?, true))
 }
@@ -959,5 +994,28 @@ mod tests {
         let (r2, rc2) = ensure_notes_in_rels(&r1, NoteKind::Footnote).unwrap();
         assert!(!rc2);
         assert_eq!(r1, r2);
+    }
+
+    #[test]
+    fn delete_note_guards_citations_unless_allowed() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Claim</w:t></w:r><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let notes = concat!(
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"fn1","citationItems":[]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Smith, 2020)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p></w:footnote></w:footnotes>"#
+        );
+
+        let err = delete_note(doc, notes, 1, NoteKind::Footnote).unwrap_err();
+        assert!(err.to_string().contains("managed citation fields"));
+
+        let (doc2, notes2) =
+            delete_note_with_opts(doc, notes, 1, NoteKind::Footnote, true).unwrap();
+        assert!(!doc2.contains(r#"w:id="1""#));
+        assert!(!notes2.contains(r#"w:id="1""#));
     }
 }
