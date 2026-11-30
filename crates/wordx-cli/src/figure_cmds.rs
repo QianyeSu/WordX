@@ -54,10 +54,13 @@ pub struct FigureActionReport {
 
 pub fn cmd_figure_list(path: &Path, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
+    let mut batch = pkg
+        .read_parts_batch_strings(&["word/document.xml", "word/_rels/document.xml.rels"])
         .map_err(|e| e.to_string())?;
-    let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
+    let doc_xml = batch
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let rels_xml = batch.remove("word/_rels/document.xml.rels");
     let figs = list_figures(&doc_xml, rels_xml.as_deref()).map_err(|e| e.to_string())?;
 
     let items: Vec<FigureListItem> = figs
@@ -115,15 +118,22 @@ pub fn apply_figure_replace(
         fs::read(image_path).map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
     let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
 
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
+    let mut batch = pkg
+        .read_parts_batch_strings(&[
+            "word/document.xml",
+            "word/_rels/document.xml.rels",
+            "[Content_Types].xml",
+        ])
         .map_err(|e| e.to_string())?;
-    let rels_xml = pkg
-        .read_part_string("word/_rels/document.xml.rels")
-        .map_err(|e| e.to_string())?;
-    let ct_xml = pkg
-        .read_part_string("[Content_Types].xml")
-        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let rels_xml = batch
+        .remove("word/_rels/document.xml.rels")
+        .ok_or_else(|| "missing required OOXML part: word/_rels/document.xml.rels".to_string())?;
+    let ct_xml = batch
+        .remove("[Content_Types].xml")
+        .ok_or_else(|| "missing required OOXML part: [Content_Types].xml".to_string())?;
 
     let figs = list_figures(&doc_xml, Some(&rels_xml)).map_err(|e| e.to_string())?;
     let fig = figs.get(figure_idx).ok_or_else(|| {
@@ -174,13 +184,13 @@ pub fn apply_figure_replace(
         .and_then(|t| Path::new(t).extension().and_then(|e| e.to_str()))
         .is_some_and(|e| e.eq_ignore_ascii_case(info.format.ext()));
 
-    let (media_path, used_rid, updated_doc_after_rid) =
+    let (media_path, used_rid, updated_doc_after_rid, rels_latest) =
         if rid_use_count == 1 && same_ext && fig.media_target.is_some() && fig.blip_rid.is_some()
         {
             let mpath = fig.media_target.clone().unwrap();
             let rid = fig.blip_rid.clone().unwrap();
             pkg.set_part_bytes(&mpath, image_bytes);
-            (mpath, rid, doc_xml)
+            (mpath, rid, doc_xml, rels_xml)
         } else {
             let names = pkg.part_names();
             let (mpath, rel_target) = next_media_paths(&names, info.format.ext());
@@ -196,13 +206,10 @@ pub fn apply_figure_replace(
                 info.format == ImageFormat::Svg,
             )
             .map_err(|e| e.to_string())?;
-            (mpath, new_rid, updated_doc)
+            (mpath, new_rid, updated_doc, rels2)
         };
 
-    // Re-locate figure after any rel/rId patch to update extents cleanly
-    let rels_latest = pkg
-        .read_part_string("word/_rels/document.xml.rels")
-        .map_err(|e| e.to_string())?;
+    // Re-locate figure using already-loaded/updated rels XML to update extents without re-opening ZIP
     let figs_after = list_figures(&updated_doc_after_rid, Some(&rels_latest))
         .map_err(|e| e.to_string())?;
     let fig_after = figs_after
@@ -273,15 +280,31 @@ pub fn apply_figure_insert_with_opts(
         fs::read(image_path).map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
     let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
 
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
+    let names = pkg.part_names();
+    let mut batch_targets: Vec<&str> = vec![
+        "word/document.xml",
+        "word/_rels/document.xml.rels",
+        "[Content_Types].xml",
+    ];
+    for part_name in &names {
+        if (part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
+            && part_name.ends_with(".xml")
+        {
+            batch_targets.push(part_name.as_str());
+        }
+    }
+    let mut batch = pkg
+        .read_parts_batch_strings(&batch_targets)
         .map_err(|e| e.to_string())?;
-    let rels_xml = pkg
-        .read_part_string("word/_rels/document.xml.rels")
-        .map_err(|e| e.to_string())?;
-    let ct_xml = pkg
-        .read_part_string("[Content_Types].xml")
-        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let rels_xml = batch
+        .remove("word/_rels/document.xml.rels")
+        .ok_or_else(|| "missing required OOXML part: word/_rels/document.xml.rels".to_string())?;
+    let ct_xml = batch
+        .remove("[Content_Types].xml")
+        .ok_or_else(|| "missing required OOXML part: [Content_Types].xml".to_string())?;
 
     let after_para_idx = if para.is_some() || anchor.is_some() {
         let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
@@ -306,7 +329,6 @@ pub fn apply_figure_insert_with_opts(
         pkg.set_part_string("[Content_Types].xml", &ct2);
     }
 
-    let names = pkg.part_names();
     let (media_path, rel_target) = next_media_paths(&names, info.format.ext());
     pkg.set_part_bytes(&media_path, image_bytes);
 
@@ -314,15 +336,13 @@ pub fn apply_figure_insert_with_opts(
         append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
 
-    let mut extra_parts = Vec::new();
-    for part_name in &names {
-        if (part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
-            && part_name.ends_with(".xml")
-            && let Ok(xml) = pkg.read_part_string(part_name)
-        {
-            extra_parts.push(xml);
-        }
-    }
+    let extra_parts: Vec<String> = batch
+        .into_iter()
+        .filter(|(k, _)| {
+            (k.starts_with("word/header") || k.starts_with("word/footer")) && k.ends_with(".xml")
+        })
+        .map(|(_, v)| v)
+        .collect();
     let mut part_refs = Vec::with_capacity(1 + extra_parts.len());
     part_refs.push(doc_xml.as_str());
     for s in &extra_parts {

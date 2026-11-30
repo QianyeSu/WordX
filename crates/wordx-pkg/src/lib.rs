@@ -479,6 +479,20 @@ fn read_bounded_zip_entry<R: Read>(
     Ok(buf)
 }
 
+fn read_batch_from_archive<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    targets: &[(String, usize)],
+    max_part_bytes: u64,
+    out: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(), PkgError> {
+    for (norm, idx) in targets {
+        let mut file = archive.by_index(*idx)?;
+        let data = read_bounded_zip_entry(&mut file, norm, max_part_bytes)?;
+        out.insert(norm.clone(), data);
+    }
+    Ok(())
+}
+
 impl DocxPackage {
     /// Opens a `.docx` file from disk using default [`PackageLimits`], indexing its
     /// Central Directory without decompressing media entries into memory.
@@ -593,6 +607,70 @@ impl DocxPackage {
         let norm = validate_part_name(name)?;
         let bytes = self.read_part_bytes(&norm)?;
         String::from_utf8(bytes).map_err(|source| PkgError::Utf8 { part: norm, source })
+    }
+
+    /// Reads raw bytes for multiple parts under a single underlying `ZipArchive` open,
+    /// reflecting in-memory edits and silently skipping absent or removed parts.
+    pub fn read_parts_batch(&self, names: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, PkgError> {
+        let mut out = BTreeMap::new();
+        let mut seen = HashSet::with_capacity(names.len());
+        let mut from_archive: Vec<(String, usize)> = Vec::new();
+
+        for raw in names {
+            let norm = validate_part_name(raw)?;
+            if !seen.insert(norm.clone()) || self.removed_parts.contains(&norm) {
+                continue;
+            }
+            if let Some(bytes) = self.modified_parts.get(&norm) {
+                out.insert(norm, bytes.clone());
+            } else if let Some(&idx) = self.entry_index.get(&norm) {
+                from_archive.push((norm, idx));
+            }
+        }
+
+        if !from_archive.is_empty() {
+            from_archive.sort_unstable_by_key(|(_, idx)| *idx);
+            match &self.source {
+                PackageSource::File(path) => {
+                    let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
+                    read_batch_from_archive(
+                        &mut archive,
+                        &from_archive,
+                        self.limits.max_part_bytes,
+                        &mut out,
+                    )?;
+                }
+                PackageSource::Bytes(bytes) => {
+                    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+                    read_batch_from_archive(
+                        &mut archive,
+                        &from_archive,
+                        self.limits.max_part_bytes,
+                        &mut out,
+                    )?;
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Reads UTF-8 XML/text content for multiple parts under a single underlying `ZipArchive` open,
+    /// reflecting in-memory edits and silently skipping absent or removed parts.
+    pub fn read_parts_batch_strings(
+        &self,
+        names: &[&str],
+    ) -> Result<BTreeMap<String, String>, PkgError> {
+        let raw = self.read_parts_batch(names)?;
+        let mut out = BTreeMap::new();
+        for (part, bytes) in raw {
+            let text = String::from_utf8(bytes).map_err(|source| PkgError::Utf8 {
+                part: part.clone(),
+                source,
+            })?;
+            out.insert(part, text);
+        }
+        Ok(out)
     }
 
     /// Validates `name` and inserts or replaces a part in memory without mutating untouched entries.
@@ -1574,6 +1652,68 @@ mod tests {
             disk_ar.by_name("word/document.xml").unwrap().compression(),
             CompressionMethod::Deflated
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_parts_batch_handles_present_modified_removed_missing_duplicates_and_invalid() {
+        let dir = std::env::temp_dir().join(format!("wordx_pkg_batch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("batch.docx");
+
+        let raw = build_sample_docx_bytes(&[
+            ("word/styles.xml", b"<w:styles/>", CompressionMethod::Deflated),
+            ("word/settings.xml", b"<w:settings/>", CompressionMethod::Deflated),
+            ("word/comments.xml", b"<w:comments/>", CompressionMethod::Deflated),
+            ("word/old.xml", b"<w:old/>", CompressionMethod::Deflated),
+        ]);
+        fs::write(&path, &raw).unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string("word/styles.xml", "<w:styles edited=\"1\"/>");
+        pkg.set_part_string("word/added.xml", "<w:added/>");
+        pkg.remove_part("word/old.xml");
+
+        let batch = pkg
+            .read_parts_batch_strings(&[
+                "word/document.xml",
+                "/word/document.xml",
+                "word/styles.xml",
+                "word/settings.xml",
+                "word/comments.xml",
+                "word/added.xml",
+                "word/old.xml",
+                "word/missing.xml",
+            ])
+            .unwrap();
+
+        assert_eq!(batch.len(), 5);
+        assert_eq!(
+            batch.get("word/document.xml").unwrap(),
+            &pkg.read_part_string("word/document.xml").unwrap()
+        );
+        assert_eq!(batch.get("word/styles.xml").unwrap(), "<w:styles edited=\"1\"/>");
+        assert_eq!(batch.get("word/settings.xml").unwrap(), "<w:settings/>");
+        assert_eq!(batch.get("word/comments.xml").unwrap(), "<w:comments/>");
+        assert_eq!(batch.get("word/added.xml").unwrap(), "<w:added/>");
+        assert!(!batch.contains_key("word/old.xml"));
+        assert!(!batch.contains_key("word/missing.xml"));
+
+        let err = pkg
+            .read_parts_batch(&["word/document.xml", "../../etc/passwd"])
+            .unwrap_err();
+        assert!(matches!(err, PkgError::InvalidPartName(_)));
+
+        // Verify bytes-backed package parity as well.
+        let mem_pkg = DocxPackage::from_bytes(raw).unwrap();
+        let mem_batch = mem_pkg
+            .read_parts_batch(&["word/styles.xml", "word/settings.xml", "word/missing.xml"])
+            .unwrap();
+        assert_eq!(mem_batch.get("word/styles.xml").unwrap(), b"<w:styles/>");
+        assert_eq!(mem_batch.get("word/settings.xml").unwrap(), b"<w:settings/>");
+        assert!(!mem_batch.contains_key("word/missing.xml"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
@@ -21,19 +21,16 @@ use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
     LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
     MergeReport, ReviewError, RichMode, SecurityAuditReport, StatsOptions, StatsView,
-    TextboxReplaceReport, TextboxSelector, compute_document_stats, extract_inline_outline_lvl,
-    find_duplicate_docpr_ids, infer_heading_level_from_name, lint_document_with_styles,
-    list_textboxes, merge_packages, parse_comments, parse_comments_full,
-    parse_styles_heading_levels, read_textbox, replace_textbox_text,
-    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
+    TextboxReplaceReport, TextboxSelector, audit_media_references, audit_package_security,
+    compute_document_stats, extract_inline_outline_lvl, find_duplicate_docpr_ids,
+    infer_heading_level_from_name, lint_document_with_styles, list_textboxes, merge_packages,
+    parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
+    replace_textbox_text, strip_comment_entries_from_content_types,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml, sync_app_xml_stats,
+    validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, scan_paragraphs_streaming,
-};
-
-use crate::doc_cmds::{
-    audit_package_media, audit_package_security_in_pkg, collect_docpr_candidate_parts,
 };
 
 pub fn resolve_part_path(part: Option<&str>) -> String {
@@ -641,18 +638,17 @@ pub fn build_outline_report(
     part: Option<&str>,
 ) -> Result<OutlineReport, String> {
     let part_path = resolve_part_path(part);
-    let doc_xml = pkg
-        .read_part_string(&part_path)
+    let batch = pkg
+        .read_parts_batch_strings(&[part_path.as_str(), "word/styles.xml"])
         .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let style_levels = if pkg.has_part("word/styles.xml") {
-        pkg.read_part_string("word/styles.xml")
-            .ok()
-            .map(|s| parse_styles_heading_levels(&s))
-            .unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
+    let doc_xml = batch
+        .get(&part_path)
+        .ok_or_else(|| format!("missing required OOXML part: {part_path}"))?;
+    let idx = DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())?;
+    let style_levels = batch
+        .get("word/styles.xml")
+        .map(|s| parse_styles_heading_levels(s))
+        .unwrap_or_default();
 
     struct RawHeading {
         p_idx: usize,
@@ -749,29 +745,22 @@ pub struct StatsCliReport {
 }
 
 pub fn build_stats_report(pkg: &DocxPackage, opts: &StatsOptions) -> Result<DocStatsReport, String> {
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
+    let batch = pkg
+        .read_parts_batch_strings(&[
+            "word/document.xml",
+            "word/styles.xml",
+            "word/footnotes.xml",
+            "word/endnotes.xml",
+        ])
         .map_err(|e| e.to_string())?;
-    let styles_xml = if pkg.has_part("word/styles.xml") {
-        pkg.read_part_string("word/styles.xml").ok()
-    } else {
-        None
-    };
-    let footnotes_xml = if pkg.has_part("word/footnotes.xml") {
-        pkg.read_part_string("word/footnotes.xml").ok()
-    } else {
-        None
-    };
-    let endnotes_xml = if pkg.has_part("word/endnotes.xml") {
-        pkg.read_part_string("word/endnotes.xml").ok()
-    } else {
-        None
-    };
+    let doc_xml = batch
+        .get("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
     compute_document_stats(
-        &doc_xml,
-        styles_xml.as_deref(),
-        footnotes_xml.as_deref(),
-        endnotes_xml.as_deref(),
+        doc_xml,
+        batch.get("word/styles.xml").map(String::as_str),
+        batch.get("word/footnotes.xml").map(String::as_str),
+        batch.get("word/endnotes.xml").map(String::as_str),
         opts,
     )
     .map_err(|e| e.to_string())
@@ -1615,9 +1604,34 @@ fn validate_rels_targets(rels_part: &str, rels_xml: &str, part_errors: &mut Vec<
 
 pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
+    let part_names = pkg.part_names();
+    let batch_targets: Vec<&str> = part_names
+        .iter()
+        .filter(|p| p.ends_with(".xml") || p.ends_with(".rels"))
+        .map(String::as_str)
+        .collect();
+    let mut raw_parts = pkg.read_parts_batch(&batch_targets).map_err(|e| e.to_string())?;
+
+    let doc_bytes = raw_parts
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let doc_xml = String::from_utf8(doc_bytes).map_err(|e| {
+        format!("UTF-8 decode error in part 'word/document.xml': {e}")
+    })?;
+
+    let mut decoded_parts: BTreeMap<String, String> = BTreeMap::new();
+    let mut utf8_errors: BTreeMap<String, String> = BTreeMap::new();
+    for (part, bytes) in raw_parts {
+        match String::from_utf8(bytes) {
+            Ok(text) => {
+                decoded_parts.insert(part, text);
+            }
+            Err(err) => {
+                utf8_errors.insert(part, err.to_string());
+            }
+        }
+    }
+
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let mut cite_rep = validate_citations(&doc_xml, &idx);
     let mut zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
@@ -1626,28 +1640,24 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
 
     if !pkg.has_part("[Content_Types].xml") {
         part_errors.push("missing [Content_Types].xml".to_string());
-    } else {
-        match pkg.read_part_string("[Content_Types].xml") {
-            Ok(ct_xml) => validate_content_types(&ct_xml, &pkg, &mut part_errors),
-            Err(e) => part_errors.push(format!("[Content_Types].xml: unreadable UTF-8/ZIP part: {e}")),
-        }
+    } else if let Some(ct_xml) = decoded_parts.get("[Content_Types].xml") {
+        validate_content_types(ct_xml, &pkg, &mut part_errors);
+    } else if let Some(err) = utf8_errors.get("[Content_Types].xml") {
+        part_errors.push(format!("[Content_Types].xml: unreadable UTF-8/ZIP part: {err}"));
     }
 
-    let doc_rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
-        match pkg.read_part_string("word/_rels/document.xml.rels") {
-            Ok(s) => Some(s),
-            Err(e) => {
-                part_errors.push(format!(
-                    "word/_rels/document.xml.rels: unreadable UTF-8/ZIP part: {e}"
-                ));
-                None
-            }
-        }
+    let doc_rels_xml = if let Some(s) = decoded_parts.get("word/_rels/document.xml.rels") {
+        Some(s.as_str())
     } else {
+        if let Some(err) = utf8_errors.get("word/_rels/document.xml.rels") {
+            part_errors.push(format!(
+                "word/_rels/document.xml.rels: unreadable UTF-8/ZIP part: {err}"
+            ));
+        }
         None
     };
 
-    let broken_hyperlinks = if let Some(ref rels_xml) = doc_rels_xml {
+    let broken_hyperlinks = if let Some(rels_xml) = doc_rels_xml {
         validate_hyperlinks(&doc_xml, rels_xml)
     } else {
         Vec::new()
@@ -1655,7 +1665,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
 
     let bookmark_errors = validate_bookmarks(&doc_xml);
 
-    let declared_rels = match doc_rels_xml.as_deref() {
+    let declared_rels = match doc_rels_xml {
         Some(rels_xml) => {
             validate_rels_targets("word/_rels/document.xml.rels", rels_xml, &mut part_errors);
             match parse_declared_rel_ids(rels_xml) {
@@ -1676,7 +1686,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         &mut part_errors,
     );
 
-    for part_name in pkg.part_names() {
+    for part_name in &part_names {
         let is_indexable = (part_name.starts_with("word/header")
             || part_name.starts_with("word/footer"))
             && part_name.ends_with(".xml")
@@ -1696,8 +1706,8 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                 | "word/styles.xml"
         );
         if is_indexable {
-            match pkg.read_part_string(&part_name) {
-                Ok(xml) => match DocumentIndex::parse(&xml) {
+            if let Some(xml) = decoded_parts.get(part_name) {
+                match DocumentIndex::parse(xml) {
                     Ok(p_idx) => {
                         if !p_idx.ignorable_ok {
                             part_errors.push(format!(
@@ -1707,8 +1717,8 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                         }
                         if part_name == "word/comments.xml" {
                             validate_para_ids_and_doc_invariants(
-                                &part_name,
-                                &xml,
+                                part_name,
+                                xml,
                                 None,
                                 &mut part_errors,
                             );
@@ -1716,7 +1726,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                             part_name.as_str(),
                             "word/footnotes.xml" | "word/endnotes.xml"
                         ) {
-                            let note_cites = validate_citations(&xml, &p_idx);
+                            let note_cites = validate_citations(xml, &p_idx);
                             cite_rep.total_fields += note_cites.total_fields;
                             cite_rep.zotero_items += note_cites.zotero_items;
                             cite_rep.zotero_bibs += note_cites.zotero_bibs;
@@ -1731,23 +1741,23 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                                 cite_rep.errors.push(err);
                             }
                             zotero_track_changes_hazards
-                                .extend(detect_zotero_track_changes_hazards(&xml, &p_idx));
+                                .extend(detect_zotero_track_changes_hazards(xml, &p_idx));
                         }
                     }
                     Err(e) => part_errors.push(format!("{part_name}: XML/index error: {e}")),
-                },
-                Err(e) => part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {e}")),
+                }
+            } else if let Some(err) = utf8_errors.get(part_name) {
+                part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {err}"));
             }
         } else if is_other_xml || is_extra_rels {
-            match pkg.read_part_string(&part_name) {
-                Ok(xml) => {
-                    if let Err(e) = check_xml_well_formed(&xml) {
-                        part_errors.push(format!("{part_name}: XML error: {e}"));
-                    } else if is_extra_rels {
-                        validate_rels_targets(&part_name, &xml, &mut part_errors);
-                    }
+            if let Some(xml) = decoded_parts.get(part_name) {
+                if let Err(e) = check_xml_well_formed(xml) {
+                    part_errors.push(format!("{part_name}: XML error: {e}"));
+                } else if is_extra_rels {
+                    validate_rels_targets(part_name, xml, &mut part_errors);
                 }
-                Err(e) => part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {e}")),
+            } else if let Some(err) = utf8_errors.get(part_name) {
+                part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {err}"));
             }
         }
     }
@@ -1760,49 +1770,81 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         ));
     }
 
-    let duplicate_docpr_ids = match collect_docpr_candidate_parts(&pkg) {
-        Ok(owned) => {
-            let refs: Vec<(&str, &str)> = owned
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            match find_duplicate_docpr_ids(&refs) {
-                Ok(dups) => {
-                    for d in &dups {
-                        part_errors.push(format!(
-                            "duplicate wp:docPr id='{}' ({} occurrences in {:?})",
-                            d.id, d.count, d.parts
-                        ));
-                    }
-                    dups
-                }
-                Err(_) => Vec::new(),
+    let mut docpr_refs: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml.as_str())];
+    for (part, xml) in &decoded_parts {
+        let is_docpr_part = ((part.starts_with("word/header") || part.starts_with("word/footer"))
+            && part.ends_with(".xml"))
+            || matches!(
+                part.as_str(),
+                "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
+            );
+        if is_docpr_part {
+            docpr_refs.push((part.as_str(), xml.as_str()));
+        }
+    }
+    let duplicate_docpr_ids = match find_duplicate_docpr_ids(&docpr_refs) {
+        Ok(dups) => {
+            for d in &dups {
+                part_errors.push(format!(
+                    "duplicate wp:docPr id='{}' ({} occurrences in {:?})",
+                    d.id, d.count, d.parts
+                ));
             }
+            dups
         }
         Err(_) => Vec::new(),
     };
 
-    let mut warnings = Vec::new();
-    let (unused_media_parts, unused_media_bytes) = match audit_package_media(&pkg) {
-        Ok(audit) => {
-            if !audit.unused_media_parts.is_empty() {
-                warnings.push(ValidateWarning {
-                    kind: "unused_media".to_string(),
-                    message: format!(
-                        "{} unreferenced word/media/* file(s) ({} bytes); run `wordx sanitize --prune-unused-media` to remove",
-                        audit.unused_media_parts.len(),
-                        audit.unused_media_bytes
-                    ),
-                    parts: audit.unused_media_parts.clone(),
-                    bytes: Some(audit.unused_media_bytes),
-                });
+    let mut xml_refs_all: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml.as_str())];
+    let mut xml_refs_no_ct: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml.as_str())];
+    let mut rels_refs: Vec<(&str, &str)> = Vec::new();
+    for (name, xml) in &decoded_parts {
+        if name.ends_with(".rels") {
+            rels_refs.push((name.as_str(), xml.as_str()));
+        } else if name.ends_with(".xml") {
+            xml_refs_all.push((name.as_str(), xml.as_str()));
+            if name != "[Content_Types].xml" {
+                xml_refs_no_ct.push((name.as_str(), xml.as_str()));
             }
-            (audit.unused_media_parts, audit.unused_media_bytes)
         }
-        Err(_) => (Vec::new(), 0),
+    }
+
+    let mut warnings = Vec::new();
+    let media_parts: Vec<(String, u64)> = if part_names.iter().any(|p| p.starts_with("word/media/"))
+    {
+        pkg.part_sizes()
+            .map(|sizes| {
+                sizes
+                    .into_iter()
+                    .filter(|(name, _)| name.starts_with("word/media/"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
     };
+    let (unused_media_parts, unused_media_bytes) =
+        match audit_media_references(&media_parts, &xml_refs_no_ct, &rels_refs) {
+            Ok(audit) => {
+                if !audit.unused_media_parts.is_empty() {
+                    warnings.push(ValidateWarning {
+                        kind: "unused_media".to_string(),
+                        message: format!(
+                            "{} unreferenced word/media/* file(s) ({} bytes); run `wordx sanitize --prune-unused-media` to remove",
+                            audit.unused_media_parts.len(),
+                            audit.unused_media_bytes
+                        ),
+                        parts: audit.unused_media_parts.clone(),
+                        bytes: Some(audit.unused_media_bytes),
+                    });
+                }
+                (audit.unused_media_parts, audit.unused_media_bytes)
+            }
+            Err(_) => (Vec::new(), 0),
+        };
     let unused_media_count = unused_media_parts.len();
-    let security_audit = audit_package_security_in_pkg(&pkg)?;
+    let security_audit = audit_package_security(&part_names, &xml_refs_all, &rels_refs)
+        .map_err(|e| e.to_string())?;
 
     let ok = idx.ignorable_ok
         && cite_rep.is_ok()
@@ -1931,22 +1973,21 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
 }
 
 pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<LintIssue>, String> {
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
+    let batch = pkg
+        .read_parts_batch_strings(&["word/document.xml", "word/styles.xml"])
         .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let styles_xml = if pkg.has_part("word/styles.xml") {
-        Some(
-            pkg.read_part_string("word/styles.xml")
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
-    let mut issues =
-        lint_document_with_styles(&doc_xml, styles_xml.as_deref(), &idx, profile);
+    let doc_xml = batch
+        .get("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let idx = DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())?;
+    let mut issues = lint_document_with_styles(
+        doc_xml,
+        batch.get("word/styles.xml").map(String::as_str),
+        &idx,
+        profile,
+    );
 
-    for h in detect_zotero_track_changes_hazards(&doc_xml, &idx) {
+    for h in detect_zotero_track_changes_hazards(doc_xml, &idx) {
         issues.push(LintIssue {
             code: "ZOTERO_TRACK_HAZARD".to_string(),
             severity: LintSeverity::Warning,
@@ -1996,21 +2037,25 @@ pub fn cmd_comments_list(
 ) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let mut items = if pkg.has_part("word/comments.xml") {
-        let xml = pkg
-            .read_part_string("word/comments.xml")
+        let batch = pkg
+            .read_parts_batch_strings(&[
+                "word/comments.xml",
+                "word/document.xml",
+                "word/commentsExtended.xml",
+            ])
             .map_err(|e| e.to_string())?;
-        let doc_xml = pkg
-            .read_part_string("word/document.xml")
-            .map_err(|e| e.to_string())?;
-        let ext_xml = if pkg.has_part("word/commentsExtended.xml") {
-            Some(
-                pkg.read_part_string("word/commentsExtended.xml")
-                    .map_err(|e| e.to_string())?,
-            )
-        } else {
-            None
-        };
-        parse_comments_full(&xml, &doc_xml, ext_xml.as_deref()).map_err(|e| e.to_string())?
+        let xml = batch
+            .get("word/comments.xml")
+            .ok_or_else(|| "missing required OOXML part: word/comments.xml".to_string())?;
+        let doc_xml = batch
+            .get("word/document.xml")
+            .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+        parse_comments_full(
+            xml,
+            doc_xml,
+            batch.get("word/commentsExtended.xml").map(String::as_str),
+        )
+        .map_err(|e| e.to_string())?
     } else {
         Vec::new()
     };
@@ -2054,14 +2099,20 @@ pub fn cmd_comments_list(
 }
 
 pub fn detect_package_citations(pkg: &DocxPackage) -> Result<Vec<DetectedCitation>, String> {
+    let batch = pkg
+        .read_parts_batch_strings(&[
+            "word/document.xml",
+            "word/footnotes.xml",
+            "word/endnotes.xml",
+        ])
+        .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for part_name in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
-        if !pkg.has_part(part_name) {
+        let Some(xml) = batch.get(part_name) else {
             continue;
-        }
-        let xml = pkg.read_part_string(part_name).map_err(|e| e.to_string())?;
-        let idx = DocumentIndex::parse(&xml).map_err(|e| e.to_string())?;
-        out.extend(detect_citations_in_part(part_name, &xml, &idx));
+        };
+        let idx = DocumentIndex::parse(xml).map_err(|e| e.to_string())?;
+        out.extend(detect_citations_in_part(part_name, xml, &idx));
     }
     Ok(out)
 }
@@ -2106,17 +2157,23 @@ pub fn parse_unlink_scope(kinds_raw: &str) -> Result<UnlinkScope, String> {
 }
 
 pub fn apply_cite_unlink(pkg: &mut DocxPackage, scope: UnlinkScope) -> Result<UnlinkReport, String> {
+    let batch = pkg
+        .read_parts_batch_strings(&[
+            "word/document.xml",
+            "word/footnotes.xml",
+            "word/endnotes.xml",
+        ])
+        .map_err(|e| e.to_string())?;
     let mut total = UnlinkReport {
         fields_unlinked: 0,
         sdt_unlinked: 0,
     };
     for part_name in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
-        if !pkg.has_part(part_name) {
+        let Some(xml) = batch.get(part_name) else {
             continue;
-        }
-        let xml = pkg.read_part_string(part_name).map_err(|e| e.to_string())?;
-        let idx = DocumentIndex::parse(&xml).map_err(|e| e.to_string())?;
-        let (updated_xml, rep) = unlink_citations(&xml, &idx, scope).map_err(|e| e.to_string())?;
+        };
+        let idx = DocumentIndex::parse(xml).map_err(|e| e.to_string())?;
+        let (updated_xml, rep) = unlink_citations(xml, &idx, scope).map_err(|e| e.to_string())?;
         if rep.fields_unlinked + rep.sdt_unlinked > 0 {
             pkg.set_part_string(part_name, &updated_xml);
         }
@@ -3318,6 +3375,68 @@ mod tests {
                 assert_eq!(s.text, e.text);
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_validate_stats_and_lint_preserve_exact_multipart_parity() {
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_batch_val_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("multipart.docx");
+
+        apply_new(&path, "blank", "a4", Some("Batch"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">"#,
+                r#"<w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Intro</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Body with duplicate docPr.</w:t></w:r><w:r><w:drawing><wp:inline><wp:docPr id="7" name="Pic1"/></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="7" name="HdrPic"/></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"</w:hdr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:t>Note text.</w:t></w:r></w:p></w:footnote></w:footnotes>"#,
+        );
+        pkg.set_part_bytes("word/media/unused.png", vec![0x89, 0x50, 0x4E, 0x47]);
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let val = build_validate_report(&path).unwrap();
+        assert!(!val.ok);
+        assert_eq!(val.duplicate_docpr_ids.len(), 1);
+        assert_eq!(val.duplicate_docpr_ids[0].id, "7");
+        assert_eq!(val.unused_media_count, 1);
+        assert_eq!(val.unused_media_parts, vec!["word/media/unused.png".to_string()]);
+
+        let reopened = DocxPackage::open(&path).unwrap();
+        let stats = build_stats_report(
+            &reopened,
+            &StatsOptions {
+                include_footnotes: true,
+                ..StatsOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.paragraphs, 2);
+        assert_eq!(stats.footnotes, 1);
+        assert!(stats.en_words >= 8);
+
+        let outline = build_outline_report(&reopened, None).unwrap();
+        assert_eq!(outline.headings.len(), 1);
+        assert_eq!(outline.headings[0].text, "1. Intro");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
