@@ -383,13 +383,14 @@ pub fn ensure_image_content_type(
         escape_xml_attr(ext),
         escape_xml_attr(content_type)
     );
-    let close_idx = ct_xml
-        .rfind("</Types>")
+    let insert_idx = ct_xml
+        .find("<Override")
+        .or_else(|| ct_xml.rfind("</Types>"))
         .ok_or_else(|| ReviewError::Xml("missing </Types> in [Content_Types].xml".into()))?;
     let mut updated = String::with_capacity(ct_xml.len() + tag.len());
-    updated.push_str(&ct_xml[..close_idx]);
+    updated.push_str(&ct_xml[..insert_idx]);
     updated.push_str(&tag);
-    updated.push_str(&ct_xml[close_idx..]);
+    updated.push_str(&ct_xml[insert_idx..]);
     verify_well_formed_xml(&updated)?;
     Ok((updated, true))
 }
@@ -728,8 +729,9 @@ pub fn renumber_figures(
                 .and_then(|r| r.rpr_xml.clone())
                 .unwrap_or_else(|| RunBuilder::from_style("", &style.run_style).build_rpr_xml());
 
-            let replacement_xml = if opts.track_changes {
+            let (patch_span, replacement_xml) = if opts.track_changes {
                 let mut xml = String::new();
+                let mut last_reopen: Option<String> = None;
                 let mut c = 0usize;
                 for (s, e, before, after) in &local_edits {
                     if *s > c {
@@ -756,7 +758,12 @@ pub fn renumber_figures(
                     );
                     xml.push_str(&tb.wrap_insertion(&ins_run)?);
                     if let Some(ref ins) = cluster.ins_wrapper {
-                        xml.push_str(&ins.open_tag);
+                        let reopen = crate::track::reopen_ins_tag_with_id(
+                            &ins.open_tag,
+                            tb.alloc_id(),
+                        );
+                        xml.push_str(&reopen);
+                        last_reopen = Some(reopen);
                     }
                     c = *e;
                 }
@@ -767,8 +774,16 @@ pub fn renumber_figures(
                         space_preserve_attr(tail),
                         escape_xml_text(tail)
                     ));
+                    last_reopen = None;
                 }
-                xml
+                let sp = crate::track::finalize_split_ins_patch(
+                    cluster.ins_wrapper.as_ref(),
+                    cluster_span.start,
+                    cluster_span.end,
+                    &mut xml,
+                    last_reopen.as_deref(),
+                );
+                (sp, xml)
             } else {
                 let mut new_text = String::with_capacity(hay.len());
                 let mut cursor = 0usize;
@@ -778,14 +793,17 @@ pub fn renumber_figures(
                     cursor = *e;
                 }
                 new_text.push_str(&hay[cursor..]);
-                format!(
-                    "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-                    space_preserve_attr(&new_text),
-                    escape_xml_text(&new_text)
+                (
+                    cluster_span,
+                    format!(
+                        "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
+                        space_preserve_attr(&new_text),
+                        escape_xml_text(&new_text)
+                    ),
                 )
             };
 
-            patches.replace(cluster_span, replacement_xml);
+            patches.replace(patch_span, replacement_xml);
         }
     }
 
@@ -837,10 +855,11 @@ mod tests {
 
     #[test]
     fn builds_four_piece_drawingml_preserving_root() {
-        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
         let (ct2, added) = ensure_image_content_type(ct, "png", "image/png").unwrap();
         assert!(added);
         assert!(ct2.contains(r#"Extension="png""#));
+        assert!(ct2.find(r#"Extension="png""#).unwrap() < ct2.find("<Override").unwrap());
 
         let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId3" Type="t" Target="styles.xml"/></Relationships>"#;
         let (rels2, rid) = append_image_relationship(rels, "media/image1.png").unwrap();

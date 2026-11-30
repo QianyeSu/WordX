@@ -392,6 +392,7 @@ pub fn add_comment(
         let mid = &cluster.combined_text[m_start..m_end];
         let tail = &cluster.combined_text[m_end..run_offsets[last_idx].1];
 
+        let mut next_rev_id = index.revision_stats.max_id + 1;
         let mut rebuilt = String::new();
         if !lead.is_empty() {
             rebuilt.push_str(&format!(
@@ -405,7 +406,9 @@ pub fn add_comment(
         }
         rebuilt.push_str(&format!(r#"<w:commentRangeStart w:id="{comment_id}"/>"#));
         if let Some(ref ins) = cluster.ins_wrapper {
-            rebuilt.push_str(&ins.open_tag);
+            let reopen_mid = crate::track::reopen_ins_tag_with_id(&ins.open_tag, next_rev_id);
+            next_rev_id += 1;
+            rebuilt.push_str(&reopen_mid);
         }
         rebuilt.push_str(&format!(
             "<w:r>{rpr_mid}<w:t{}>{}</w:t></w:r>",
@@ -418,8 +421,11 @@ pub fn add_comment(
         rebuilt.push_str(&format!(
             r#"<w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r>"#
         ));
+        let mut trailing_reopen: Option<String> = None;
         if let Some(ref ins) = cluster.ins_wrapper {
-            rebuilt.push_str(&ins.open_tag);
+            let reopen_tail = crate::track::reopen_ins_tag_with_id(&ins.open_tag, next_rev_id);
+            rebuilt.push_str(&reopen_tail);
+            trailing_reopen = Some(reopen_tail);
         }
         if !tail.is_empty() {
             rebuilt.push_str(&format!(
@@ -427,8 +433,16 @@ pub fn add_comment(
                 space_preserve_attr(tail),
                 escape_xml_text(tail)
             ));
+            trailing_reopen = None;
         }
-        patches.replace(span, rebuilt);
+        let patch_span = crate::track::finalize_split_ins_patch(
+            cluster.ins_wrapper.as_ref(),
+            span.start,
+            span.end,
+            &mut rebuilt,
+            trailing_reopen.as_deref(),
+        );
+        patches.replace(patch_span, rebuilt);
         anchored_text = mid.to_string();
     } else {
         anchored_text = para.final_text.clone();

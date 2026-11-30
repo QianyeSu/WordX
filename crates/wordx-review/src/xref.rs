@@ -1293,14 +1293,14 @@ pub fn sync_figures_auto_with_opts(
                 modified_paras.insert(p_idx);
             }
 
-            let replacement_xml = build_cluster_edit_replacement(
+            let (patch_span, replacement_xml) = build_cluster_edit_replacement(
                 &cluster,
                 &cluster_base_rpr(&cluster, &style.run_style),
                 &local_edits,
                 opts.track_changes,
                 &mut tb,
             )?;
-            patches.replace(cluster_byte_span(&cluster), replacement_xml);
+            patches.replace(patch_span, replacement_xml);
         }
     }
 
@@ -1564,6 +1564,7 @@ pub fn link_figure_xrefs_with_opts(
     let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
 
     let mut next_bm_id = next_bookmark_id(&index);
+    let mut next_rev_id = index.revision_stats.max_id + 1;
     let seq_id = scope.seq_identifier();
     let mut fig_to_bm: HashMap<(Option<String>, usize), String> = HashMap::new();
     let mut caption_para_set: HashSet<usize> = HashSet::new();
@@ -1630,7 +1631,7 @@ pub fn link_figure_xrefs_with_opts(
                         bookmarks_created.push(bm_name.clone());
                         captions_linked += 1;
 
-                        let xml = build_caption_seq_cluster_xml(
+                        let (patch_span, xml) = build_caption_seq_cluster_xml(
                             first_cluster,
                             &cluster_base_rpr(first_cluster, &style.run_style),
                             abs_start,
@@ -1641,8 +1642,9 @@ pub fn link_figure_xrefs_with_opts(
                             "",
                             bm_id,
                             &bm_name,
+                            &mut next_rev_id,
                         );
-                        patches.replace(cluster_byte_span(first_cluster), xml);
+                        patches.replace(patch_span, xml);
                     }
                 }
             }
@@ -1696,13 +1698,14 @@ pub fn link_figure_xrefs_with_opts(
                 continue;
             }
 
-            let xml = build_linked_prose_cluster_xml(
+            let (patch_span, xml) = build_linked_prose_cluster_xml(
                 &cluster,
                 &cluster_base_rpr(&cluster, &style.run_style),
                 &local_matches,
+                &mut next_rev_id,
             );
             prose_refs_linked += local_matches.len();
-            patches.replace(cluster_byte_span(&cluster), xml);
+            patches.replace(patch_span, xml);
         }
     }
 
@@ -2305,14 +2308,14 @@ pub fn sync_tables_auto_with_opts(
                 modified_paras.insert(p_idx);
             }
 
-            let replacement_xml = build_cluster_edit_replacement(
+            let (patch_span, replacement_xml) = build_cluster_edit_replacement(
                 &cluster,
                 &cluster_base_rpr(&cluster, &style.run_style),
                 &local_edits,
                 opts.track_changes,
                 &mut tb,
             )?;
-            patches.replace(cluster_byte_span(&cluster), replacement_xml);
+            patches.replace(patch_span, replacement_xml);
         }
     }
 
@@ -2472,6 +2475,7 @@ pub fn link_table_xrefs_with_opts(
     let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
 
     let mut next_bm_id = next_bookmark_id(&index);
+    let mut next_rev_id = index.revision_stats.max_id + 1;
     let seq_id = scope.seq_identifier();
     let mut tbl_to_bm: HashMap<(Option<String>, usize), String> = HashMap::new();
     let mut caption_para_set: HashSet<usize> = HashSet::new();
@@ -2537,7 +2541,7 @@ pub fn link_table_xrefs_with_opts(
                         bookmarks_created.push(bm_name.clone());
                         captions_linked += 1;
 
-                        let xml = build_caption_seq_cluster_xml(
+                        let (patch_span, xml) = build_caption_seq_cluster_xml(
                             first_cluster,
                             &cluster_base_rpr(first_cluster, &style.run_style),
                             abs_start,
@@ -2548,8 +2552,9 @@ pub fn link_table_xrefs_with_opts(
                             "",
                             bm_id,
                             &bm_name,
+                            &mut next_rev_id,
                         );
-                        patches.replace(cluster_byte_span(first_cluster), xml);
+                        patches.replace(patch_span, xml);
                     }
                 }
             }
@@ -2604,13 +2609,14 @@ pub fn link_table_xrefs_with_opts(
                 continue;
             }
 
-            let xml = build_linked_prose_cluster_xml(
+            let (patch_span, xml) = build_linked_prose_cluster_xml(
                 &cluster,
                 &cluster_base_rpr(&cluster, &style.run_style),
                 &local_matches,
+                &mut next_rev_id,
             );
             prose_refs_linked += local_matches.len();
-            patches.replace(cluster_byte_span(&cluster), xml);
+            patches.replace(patch_span, xml);
         }
     }
 
@@ -3292,14 +3298,14 @@ pub fn sync_equations_auto_with_opts(
                 modified_paras.insert(p_idx);
             }
 
-            let replacement_xml = build_cluster_edit_replacement(
+            let (patch_span, replacement_xml) = build_cluster_edit_replacement(
                 &cluster,
                 &cluster_base_rpr(&cluster, &style.run_style),
                 &local_edits,
                 opts.track_changes,
                 &mut tb,
             )?;
-            patches.replace(cluster_byte_span(&cluster), replacement_xml);
+            patches.replace(patch_span, replacement_xml);
         }
     }
 
@@ -3694,6 +3700,7 @@ pub fn link_equation_xrefs_with_opts(
     let mode = resolve_numbering_mode(xref_opts.numbering, &parsed_labels);
 
     let mut next_bm_id = next_bookmark_id(&index);
+    let mut next_rev_id = index.revision_stats.max_id + 1;
     let mut eq_to_bm: HashMap<(Option<String>, usize), String> = HashMap::new();
     let mut eq_para_set: HashSet<usize> = HashSet::new();
     for (b, key) in blocks.iter().zip(parsed_labels.iter()) {
@@ -3785,7 +3792,7 @@ pub fn link_equation_xrefs_with_opts(
                                 bookmarks_created.push(bm_name.clone());
                                 equations_linked += 1;
 
-                                let xml = build_caption_seq_cluster_xml(
+                                let (patch_span, xml) = build_caption_seq_cluster_xml(
                                     first_cluster,
                                     &cluster_base_rpr(first_cluster, &style.run_style),
                                     abs_start,
@@ -3796,8 +3803,9 @@ pub fn link_equation_xrefs_with_opts(
                                     suffix_str,
                                     bm_id,
                                     &bm_name,
+                                    &mut next_rev_id,
                                 );
-                                patches.replace(cluster_byte_span(first_cluster), xml);
+                                patches.replace(patch_span, xml);
                                 continue;
                             }
                         }
@@ -3823,7 +3831,7 @@ pub fn link_equation_xrefs_with_opts(
                                 bookmarks_created.push(bm_name.clone());
                                 equations_linked += 1;
 
-                                let xml = build_caption_seq_cluster_xml(
+                                let (patch_span, xml) = build_caption_seq_cluster_xml(
                                     last_cluster,
                                     &cluster_base_rpr(last_cluster, &style.run_style),
                                     trimmed_lead,
@@ -3834,8 +3842,9 @@ pub fn link_equation_xrefs_with_opts(
                                     close_p,
                                     bm_id,
                                     &bm_name,
+                                    &mut next_rev_id,
                                 );
-                                patches.replace(cluster_byte_span(last_cluster), xml);
+                                patches.replace(patch_span, xml);
                             }
                         }
                     }
@@ -3901,13 +3910,14 @@ pub fn link_equation_xrefs_with_opts(
                 continue;
             }
 
-            let xml = build_linked_prose_cluster_xml(
+            let (patch_span, xml) = build_linked_prose_cluster_xml(
                 &cluster,
                 &cluster_base_rpr(&cluster, &style.run_style),
                 &local_matches,
+                &mut next_rev_id,
             );
             prose_refs_linked += local_matches.len();
-            patches.replace(cluster_byte_span(&cluster), xml);
+            patches.replace(patch_span, xml);
         }
     }
 
@@ -4133,10 +4143,12 @@ fn build_cluster_edit_replacement(
     local_edits: &[(usize, usize, String, String)],
     track_changes: bool,
     tb: &mut TrackChangeBuilder,
-) -> Result<String, ReviewError> {
+) -> Result<(ByteSpan, String), ReviewError> {
+    let span = cluster_byte_span(cluster);
     let hay = &cluster.combined_text;
     if track_changes {
         let mut xml = String::new();
+        let mut last_reopen: Option<String> = None;
         let mut c = 0usize;
         for (s, e, before, after) in local_edits {
             if *s > c {
@@ -4163,7 +4175,9 @@ fn build_cluster_edit_replacement(
             );
             xml.push_str(&tb.wrap_insertion(&ins_run)?);
             if let Some(ref ins) = cluster.ins_wrapper {
-                xml.push_str(&ins.open_tag);
+                let reopen = crate::track::reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id());
+                xml.push_str(&reopen);
+                last_reopen = Some(reopen);
             }
             c = *e;
         }
@@ -4174,8 +4188,16 @@ fn build_cluster_edit_replacement(
                 space_preserve_attr(tail),
                 escape_xml_text(tail)
             ));
+            last_reopen = None;
         }
-        Ok(xml)
+        let patch_span = crate::track::finalize_split_ins_patch(
+            cluster.ins_wrapper.as_ref(),
+            span.start,
+            span.end,
+            &mut xml,
+            last_reopen.as_deref(),
+        );
+        Ok((patch_span, xml))
     } else {
         let mut new_text = String::with_capacity(hay.len());
         let mut cursor = 0usize;
@@ -4185,10 +4207,13 @@ fn build_cluster_edit_replacement(
             cursor = *e;
         }
         new_text.push_str(&hay[cursor..]);
-        Ok(format!(
-            "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(&new_text),
-            escape_xml_text(&new_text)
+        Ok((
+            span,
+            format!(
+                "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
+                space_preserve_attr(&new_text),
+                escape_xml_text(&new_text)
+            ),
         ))
     }
 }
@@ -4205,13 +4230,16 @@ fn build_caption_seq_cluster_xml(
     suffix_after_num: &str,
     bm_id: u64,
     bm_name: &str,
-) -> String {
+    next_rev_id: &mut u64,
+) -> (ByteSpan, String) {
+    let span = cluster_byte_span(cluster);
     let hay = &cluster.combined_text;
     let lead_txt = &hay[..abs_start];
     let tail_txt = &hay[abs_end..];
     let seq_field = build_complex_field(base_rpr, &format!(" SEQ {seq_id} \\* ARABIC "), num_str);
 
     let mut xml = String::new();
+    let mut trailing_reopen: Option<String> = None;
     if !lead_txt.is_empty() {
         xml.push_str(&format!(
             "<w:r>{base_rpr}<w:t{}>{}</w:t></w:r>",
@@ -4243,7 +4271,10 @@ fn build_caption_seq_cluster_xml(
     }
     xml.push_str(&format!(r#"<w:bookmarkEnd w:id="{bm_id}"/>"#));
     if let Some(ref ins) = cluster.ins_wrapper {
-        xml.push_str(&ins.open_tag);
+        let reopen = crate::track::reopen_ins_tag_with_id(&ins.open_tag, *next_rev_id);
+        *next_rev_id += 1;
+        xml.push_str(&reopen);
+        trailing_reopen = Some(reopen);
     }
     if !tail_txt.is_empty() {
         xml.push_str(&format!(
@@ -4251,17 +4282,28 @@ fn build_caption_seq_cluster_xml(
             space_preserve_attr(tail_txt),
             escape_xml_text(tail_txt)
         ));
+        trailing_reopen = None;
     }
-    xml
+    let patch_span = crate::track::finalize_split_ins_patch(
+        cluster.ins_wrapper.as_ref(),
+        span.start,
+        span.end,
+        &mut xml,
+        trailing_reopen.as_deref(),
+    );
+    (patch_span, xml)
 }
 
 fn build_linked_prose_cluster_xml(
     cluster: &EditableCluster,
     base_rpr: &str,
     local_matches: &[(usize, usize, String, String)],
-) -> String {
+    next_rev_id: &mut u64,
+) -> (ByteSpan, String) {
+    let span = cluster_byte_span(cluster);
     let hay = &cluster.combined_text;
     let mut xml = String::new();
+    let mut last_reopen: Option<String> = None;
     let mut cursor = 0usize;
     for (s, e, matched, bm) in local_matches {
         if *s > cursor {
@@ -4278,7 +4320,10 @@ fn build_linked_prose_cluster_xml(
         let ref_field = build_complex_field(base_rpr, &format!(" REF {bm} \\h "), matched);
         xml.push_str(&ref_field);
         if let Some(ref ins) = cluster.ins_wrapper {
-            xml.push_str(&ins.open_tag);
+            let reopen = crate::track::reopen_ins_tag_with_id(&ins.open_tag, *next_rev_id);
+            *next_rev_id += 1;
+            xml.push_str(&reopen);
+            last_reopen = Some(reopen);
         }
         cursor = *e;
     }
@@ -4289,8 +4334,16 @@ fn build_linked_prose_cluster_xml(
             space_preserve_attr(tail),
             escape_xml_text(tail)
         ));
+        last_reopen = None;
     }
-    xml
+    let patch_span = crate::track::finalize_split_ins_patch(
+        cluster.ins_wrapper.as_ref(),
+        span.start,
+        span.end,
+        &mut xml,
+        last_reopen.as_deref(),
+    );
+    (patch_span, xml)
 }
 
 fn build_field_display_replacement(
