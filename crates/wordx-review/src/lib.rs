@@ -75,10 +75,14 @@ pub use numbering::{
 };
 pub use sanitize::{
     DocPrDuplicate, DocPrFixReport, MediaAuditReport, MetadataReport, SanitizeReport,
-    anonymize_authors_in_xml, audit_media_references, collect_part_rel_ids,
-    find_duplicate_docpr_ids, fix_duplicate_docpr_ids_in_parts, inspect_metadata,
-    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, resolve_rel_target,
-    sanitize_app_xml, sanitize_core_xml, source_part_for_rels, strip_rsids_in_xml,
+    SecurityAuditReport, SecurityFinding, SecurityRelStripResult, SecurityThreatKind,
+    anonymize_authors_in_xml, audit_media_references, audit_package_security,
+    classify_dangerous_rel_uri, collect_part_rel_ids, find_duplicate_docpr_ids,
+    fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part,
+    normalize_macro_enabled_content_types, prune_content_type_overrides_for_parts,
+    prune_unused_media_rels_in_xml, resolve_rel_target, sanitize_app_xml, sanitize_core_xml,
+    source_part_for_rels, strip_external_template_in_settings, strip_rsids_in_xml,
+    strip_security_refs_in_xml, strip_security_rels_in_xml,
 };
 pub use sdt::{
     SdtDetail, SdtInfo, SdtKind, SdtSelector, SdtSetReport, sdt_get, sdt_list, sdt_set,

@@ -20,19 +20,21 @@ use wordx_pkg::{
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
     LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
-    MergeReport, ReviewError, RichMode, StatsOptions, StatsView, TextboxReplaceReport,
-    TextboxSelector, compute_document_stats, extract_inline_outline_lvl, find_duplicate_docpr_ids,
-    infer_heading_level_from_name, lint_document_with_styles, list_textboxes, merge_packages,
-    parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
-    replace_textbox_text, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml, sync_app_xml_stats,
-    validate_bookmarks, validate_hyperlinks,
+    MergeReport, ReviewError, RichMode, SecurityAuditReport, StatsOptions, StatsView,
+    TextboxReplaceReport, TextboxSelector, compute_document_stats, extract_inline_outline_lvl,
+    find_duplicate_docpr_ids, infer_heading_level_from_name, lint_document_with_styles,
+    list_textboxes, merge_packages, parse_comments, parse_comments_full,
+    parse_styles_heading_levels, read_textbox, replace_textbox_text,
+    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
+    strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, scan_paragraphs_streaming,
 };
 
-use crate::doc_cmds::{audit_package_media, collect_docpr_candidate_parts};
+use crate::doc_cmds::{
+    audit_package_media, audit_package_security_in_pkg, collect_docpr_candidate_parts,
+};
 
 pub fn resolve_part_path(part: Option<&str>) -> String {
     match part.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1362,6 +1364,7 @@ pub struct ValidateOut {
     pub unused_media_count: usize,
     pub unused_media_bytes: u64,
     pub unused_media_parts: Vec<String>,
+    pub security_audit: SecurityAuditReport,
     pub warnings: Vec<ValidateWarning>,
 }
 
@@ -1799,12 +1802,14 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         Err(_) => (Vec::new(), 0),
     };
     let unused_media_count = unused_media_parts.len();
+    let security_audit = audit_package_security_in_pkg(&pkg)?;
 
     let ok = idx.ignorable_ok
         && cite_rep.is_ok()
         && broken_hyperlinks.is_empty()
         && bookmark_errors.is_empty()
-        && part_errors.is_empty();
+        && part_errors.is_empty()
+        && security_audit.is_clean;
     Ok(ValidateOut {
         ok,
         ignorable_ok: idx.ignorable_ok,
@@ -1819,6 +1824,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         unused_media_count,
         unused_media_bytes,
         unused_media_parts,
+        security_audit,
         warnings,
     })
 }
@@ -1890,6 +1896,17 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
         }
         for err in &out.part_errors {
             eprintln!("  - Part error: {err}");
+        }
+        for f in &out.security_audit.findings {
+            let tgt = f
+                .target
+                .as_deref()
+                .map(|t| format!(" (target='{t}')"))
+                .unwrap_or_default();
+            eprintln!(
+                "  - Security threat [{:?}] {}{}: {}",
+                f.kind, f.part, tgt, f.detail
+            );
         }
         for w in &out.zotero_track_changes_hazards {
             let loc = w
