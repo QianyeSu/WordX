@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -785,6 +786,16 @@ pub struct RenumberReport {
     pub changes: Vec<RenumberChange>,
 }
 
+fn figure_renumber_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?((?i:Figures?|Figs?\.?)|图)(\s*)([Ss]?)(\d+)([a-zA-Z]?)",
+        )
+        .unwrap()
+    })
+}
+
 /// Safely renumbers `Figure N` / `Fig. N` citations across editable prose & captions
 /// in a single simultaneous pass (preventing `3->4` colliding into `4->5`), skipping
 /// `Extended Data Fig.` and `Supplementary Fig.` unless specifically targeted, and
@@ -800,16 +811,20 @@ pub fn renumber_figures(
         opts.resolved_date(),
         index.revision_stats.max_id,
     );
-    let fig_re = Regex::new(
-        r"((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?((?i:Figures?|Figs?\.?)|图)(\s*)([Ss]?)(\d+)([a-zA-Z]?)",
-    )
-    .map_err(|e| ReviewError::Edit(e.to_string()))?;
+    let fig_re = figure_renumber_regex();
 
     let mut patches = PatchSet::new();
     let mut changes = Vec::new();
     let mut modified_paras = std::collections::BTreeSet::new();
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        let final_text = para.final_text.trim();
+        if final_text.is_empty()
+            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+            || !fig_re.is_match(final_text)
+        {
+            continue;
+        }
         let style = extract_para_style_template(para.span.slice(doc_xml));
         let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
@@ -1139,5 +1154,29 @@ mod tests {
         let figs = list_figures(&doc2, Some(rels)).unwrap();
         assert_eq!(figs.len(), 1);
         assert_eq!(figs[0].blip_rid.as_deref(), Some("rId4"));
+    }
+
+    #[test]
+    fn renumber_figures_prefilter_skips_non_matching_and_matches_split_runs() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>No figure mentions here at all, 2024.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">See Fig. </w:t></w:r><w:r><w:t>2b</w:t></w:r><w:r><w:t> and Extended Data Fig. 2.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let opts = EditOptions {
+            track_changes: false,
+            author: "Tester".into(),
+            date_iso: None,
+            mode: crate::RichMode::Markup,
+            allow_citation_delete: false,
+        };
+        let (out, rep) =
+            renumber_figures(doc, &RenumberRule::Shift { from: 2, delta: 3 }, &opts).unwrap();
+        assert_eq!(rep.replacements, 1);
+        assert_eq!(rep.paragraphs_modified, 1);
+        let idx = DocumentIndex::parse(&out).unwrap();
+        assert_eq!(idx.paragraphs[0].final_text, "No figure mentions here at all, 2024.");
+        assert_eq!(idx.paragraphs[1].final_text, "See Fig. 5b and Extended Data Fig. 2.");
     }
 }
