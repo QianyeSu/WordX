@@ -1218,6 +1218,7 @@ fn dispatch_tool(
                 Some("general") => LintProfile::General,
                 Some("academic") => LintProfile::Academic,
                 Some("nature") => LintProfile::Nature,
+                Some("submission") => LintProfile::Submission,
                 Some(other) => return Err(format!("unknown lint profile '{other}'")),
                 None => cfg.default_profile,
             };
@@ -3164,6 +3165,7 @@ fn dispatch_tool(
                     strip_macros: opt_bool(args, "strip_macros", false),
                     strip_external_templates: opt_bool(args, "strip_external_templates", false),
                     strip_tracking_links: opt_bool(args, "strip_tracking_links", false),
+                    strip_hidden_text: opt_bool(args, "strip_hidden_text", false),
                 },
             )?;
             let sr = commit_package(
@@ -3870,7 +3872,7 @@ fn build_tool_definitions() -> Vec<Value> {
             "Run general, academic, or nature-style manuscript linter with cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
-                "profile": { "type": "string", "enum": ["general", "academic", "nature"] },
+                "profile": { "type": "string", "enum": ["general", "academic", "nature", "submission"] },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
@@ -4437,7 +4439,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_sanitize",
-            "Inspect or strip identifying core.xml/app.xml metadata, anonymize authors, strip rsid attributes, prune unreferenced media/rels, fix duplicate wp:docPr IDs, and strip VBA macros, remote templates, or tracking/dangerous external links.",
+            "Inspect or strip identifying core.xml/app.xml metadata, anonymize authors, strip rsid attributes, prune unreferenced media/rels, fix duplicate wp:docPr IDs, strip hidden text runs (<w:vanish/>/<w:webHidden/>), and strip VBA macros, remote templates, or tracking/dangerous external links.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
@@ -4449,6 +4451,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "strip_macros": { "type": "boolean" },
                 "strip_external_templates": { "type": "boolean" },
                 "strip_tracking_links": { "type": "boolean" },
+                "strip_hidden_text": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -7495,6 +7498,84 @@ mod tests {
                 .unwrap();
         assert_eq!(val["ok"], true);
         assert_eq!(val["security_audit"]["is_clean"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_submission_lint_and_sanitize_strip_hidden_text() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_sub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sub.docx");
+        let p = path.display().to_string();
+
+        apply_new(&path, "nature", "a4", Some("Draft"), Some("Jane Doe"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body><w:p><w:r><w:t>Clean prose. </w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden reviewer remark</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        let sha = sha256_file_hex(&path).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: vec!["core".to_string(), "review".to_string()],
+            untrusted_fence: false,
+        };
+
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_lint", "arguments": { "file": &p, "profile": "submission" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_sanitize", "arguments": { "file": &p, "strip_hidden_text": true, "if_match": &sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_lint", "arguments": { "file": &p, "profile": "submission" } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+
+        let before: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let before_items = before["items"].as_array().unwrap();
+        assert!(before_items.iter().any(|i| i["code"] == "SUB001"));
+        assert!(before_items.iter().any(|i| i["code"] == "SUB004"));
+
+        let san: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(san["report"]["hidden_runs_stripped"], 1);
+
+        let after: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let after_items = after["items"].as_array().unwrap();
+        assert!(
+            !after_items.iter().any(|i| i["code"].as_str().unwrap_or("").starts_with("SUB")),
+            "expected zero SUB* issues after sanitize, got {after:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -46,6 +46,8 @@ pub struct ParagraphSpan {
     pub has_revisions: bool,
     pub has_comments: bool,
     pub has_drawings: bool,
+    #[serde(default)]
+    pub has_hidden_text: bool,
 }
 
 /// Metadata for a `<w:tbl>` table.
@@ -238,6 +240,7 @@ struct ActivePara {
     has_revisions: bool,
     has_comments: bool,
     has_drawings: bool,
+    has_hidden_text: bool,
 }
 
 #[derive(Debug)]
@@ -737,6 +740,19 @@ fn extract_w_id(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
     None
 }
 
+fn is_on_off_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == b"w:val" {
+            let v = attr_str(&attr);
+            return !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            );
+        }
+    }
+    true
+}
+
 fn record_revision_attrs(
     e: &quick_xml::events::BytesStart<'_>,
     seen_rev_ids: &mut std::collections::HashSet<String>,
@@ -812,6 +828,8 @@ impl DocumentIndex {
         let mut del_depth = 0usize;
         let mut txbx_depth = 0usize;
         let mut fallback_depth = 0usize;
+        let mut rpr_depth = 0usize;
+        let mut pr_change_depth = 0usize;
         let mut in_text = false;
         let mut in_del_text = false;
         let mut in_instr_text = false;
@@ -1046,6 +1064,7 @@ impl DocumentIndex {
                                 has_revisions: false,
                                 has_comments: false,
                                 has_drawings: false,
+                                has_hidden_text: false,
                             });
                         }
                         b"w:pPr" => {
@@ -1127,13 +1146,25 @@ impl DocumentIndex {
                             revision_stats.tbl_grid_change_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
-                        b"w:rPrChange"
-                        | b"w:pPrChange"
-                        | b"w:sectPrChange"
+                        b"w:rPrChange" | b"w:pPrChange" => {
+                            pr_change_depth += 1;
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                        }
+                        b"w:sectPrChange"
                         | b"w:tblPrChange"
                         | b"w:tcPrChange"
                         | b"w:trPrChange" => {
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                        }
+                        b"w:rPr" => {
+                            rpr_depth += 1;
+                        }
+                        b"w:vanish" | b"w:webHidden" => {
+                            if rpr_depth > 0 && pr_change_depth == 0 && is_on_off_enabled(e) {
+                                if let Some(p) = p_stack.last_mut() {
+                                    p.has_hidden_text = true;
+                                }
+                            }
                         }
                         b"w:r" => {
                             current_run = Some(ActiveRun {
@@ -1416,6 +1447,7 @@ impl DocumentIndex {
                                 has_revisions: false,
                                 has_comments: false,
                                 has_drawings: false,
+                                has_hidden_text: false,
                             });
                             if in_textbox {
                                 if let Some(tb) = choice_txbx_stack.last_mut() {
@@ -1572,6 +1604,13 @@ impl DocumentIndex {
                         | b"w:tcPrChange"
                         | b"w:trPrChange" => {
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                        }
+                        b"w:vanish" | b"w:webHidden" => {
+                            if rpr_depth > 0 && pr_change_depth == 0 && is_on_off_enabled(e) {
+                                if let Some(p) = p_stack.last_mut() {
+                                    p.has_hidden_text = true;
+                                }
+                            }
                         }
                         b"w:br" | b"w:cr" => {
                             if in_del_text || del_depth > 0 {
@@ -1787,6 +1826,12 @@ impl DocumentIndex {
                         b"w:delText" => in_del_text = false,
                         b"w:instrText" => in_instr_text = false,
                         b"m:t" => in_math_text = false,
+                        b"w:rPr" => {
+                            rpr_depth = rpr_depth.saturating_sub(1);
+                        }
+                        b"w:rPrChange" | b"w:pPrChange" => {
+                            pr_change_depth = pr_change_depth.saturating_sub(1);
+                        }
                         b"w:pPr" => {
                             if let Some(p) = p_stack.last_mut() {
                                 p.ppr_depth = p.ppr_depth.saturating_sub(1);
@@ -1960,6 +2005,7 @@ impl DocumentIndex {
                                     has_revisions: p.has_revisions,
                                     has_comments: p.has_comments,
                                     has_drawings: p.has_drawings,
+                                    has_hidden_text: p.has_hidden_text,
                                 });
                             }
                         }
@@ -2172,5 +2218,25 @@ mod tests {
         assert_eq!(inner.parent_table_idx, Some(0));
         assert_eq!(inner.rows, 2);
         assert_eq!(inner.cols, 3);
+    }
+
+    #[test]
+    fn indexes_hidden_text_vanish_and_web_hidden_respecting_val_off_and_fallback() {
+        let doc = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden A</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:webHidden w:val="1"/></w:rPr><w:t>Hidden B</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vanish w:val="0"/></w:rPr><w:t>Visible C</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:rPrChange w:id="1" w:author="A"><w:rPr><w:vanish/></w:rPr></w:rPrChange></w:rPr><w:t>Visible D</w:t></w:r></w:p>"#,
+            r#"<w:p><mc:AlternateContent><mc:Choice Requires="wps"><w:r><w:t>Choice</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:rPr><w:vanish/></w:rPr><w:t>Fb</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.paragraphs.len(), 5);
+        assert!(idx.paragraphs[0].has_hidden_text);
+        assert!(idx.paragraphs[1].has_hidden_text);
+        assert!(!idx.paragraphs[2].has_hidden_text);
+        assert!(!idx.paragraphs[3].has_hidden_text);
+        assert!(!idx.paragraphs[4].has_hidden_text);
     }
 }

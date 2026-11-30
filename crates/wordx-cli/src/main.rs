@@ -327,6 +327,8 @@ enum Commands {
         #[arg(long)]
         strip_tracking_links: bool,
         #[arg(long)]
+        strip_hidden: bool,
+        #[arg(long)]
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
@@ -3897,6 +3899,7 @@ fn main() {
             strip_macros,
             strip_external_templates,
             strip_tracking_links,
+            strip_hidden,
             dry_run,
             word_sync,
             if_match,
@@ -3912,6 +3915,7 @@ fn main() {
             strip_macros,
             strip_external_templates,
             strip_tracking_links,
+            strip_hidden,
             make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),

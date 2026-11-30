@@ -17,8 +17,8 @@ use wordx_review::{
     list_hyperlinks, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
     prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
     sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, source_part_for_rels,
-    strip_external_template_in_settings, strip_rsids_in_xml, strip_security_refs_in_xml,
-    strip_security_rels_in_xml,
+    strip_external_template_in_settings, strip_hidden_text_in_xml, strip_rsids_in_xml,
+    strip_security_refs_in_xml, strip_security_rels_in_xml,
 };
 use wordx_span::DocumentIndex;
 
@@ -573,11 +573,25 @@ pub fn audit_package_media(pkg: &DocxPackage) -> Result<MediaAuditReport, String
     audit_media_references(&media_parts, &xml_refs, &rels_refs).map_err(|e| e.to_string())
 }
 
+fn hidden_text_xml_parts(pkg: &DocxPackage) -> Vec<String> {
+    pkg.part_names()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.as_str(),
+                "word/document.xml" | "word/footnotes.xml" | "word/endnotes.xml"
+            ) || ((p.starts_with("word/header") || p.starts_with("word/footer"))
+                && p.ends_with(".xml"))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SanitizeSecurityOptions {
     pub strip_macros: bool,
     pub strip_external_templates: bool,
     pub strip_tracking_links: bool,
+    pub strip_hidden_text: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -695,6 +709,17 @@ pub fn apply_sanitize_with_security(
             if cnt > 0 {
                 pkg.set_part_string(&part, &updated);
                 rep.rsids_removed += cnt;
+            }
+        }
+    }
+
+    if security.strip_hidden_text {
+        for part in hidden_text_xml_parts(pkg) {
+            let xml = pkg.read_part_string(&part).map_err(|e| e.to_string())?;
+            let (updated, cnt) = strip_hidden_text_in_xml(&xml).map_err(|e| e.to_string())?;
+            if cnt > 0 {
+                pkg.set_part_string(&part, &updated);
+                rep.hidden_runs_stripped += cnt;
             }
         }
     }
@@ -910,6 +935,7 @@ pub struct SanitizeCliReport {
     pub external_templates_stripped: usize,
     pub tracking_links_stripped: usize,
     pub dangerous_rels_stripped: usize,
+    pub hidden_runs_stripped: usize,
     pub dry_run: bool,
     pub destination: Option<String>,
 }
@@ -926,6 +952,7 @@ pub fn cmd_sanitize(
     strip_macros: bool,
     strip_external_templates: bool,
     strip_tracking_links: bool,
+    strip_hidden_text: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -975,6 +1002,7 @@ pub fn cmd_sanitize(
             strip_macros,
             strip_external_templates,
             strip_tracking_links,
+            strip_hidden_text,
         },
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
@@ -992,6 +1020,7 @@ pub fn cmd_sanitize(
         external_templates_stripped: rep.external_templates_stripped,
         tracking_links_stripped: rep.tracking_links_stripped,
         dangerous_rels_stripped: rep.dangerous_rels_stripped,
+        hidden_runs_stripped: rep.hidden_runs_stripped,
         dry_run: save_rep.is_none(),
         destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
     };
@@ -1004,7 +1033,7 @@ pub fn cmd_sanitize(
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Sanitized package (core_cleared={:?}, app_cleared={:?}, authors_anonymized={}, rsids_removed={}, pruned_media={}, pruned_rels={}, docpr_ids_reassigned={}, macros_stripped={}, templates_stripped={}, tracking_stripped={}, dangerous_rels_stripped={}){}",
+            "{prefix} Sanitized package (core_cleared={:?}, app_cleared={:?}, authors_anonymized={}, rsids_removed={}, pruned_media={}, pruned_rels={}, docpr_ids_reassigned={}, macros_stripped={}, templates_stripped={}, tracking_stripped={}, dangerous_rels_stripped={}, hidden_runs_stripped={}){}",
             out_rep.core_fields_cleared,
             out_rep.app_fields_cleared,
             out_rep.authors_anonymized,
@@ -1016,6 +1045,7 @@ pub fn cmd_sanitize(
             out_rep.external_templates_stripped,
             out_rep.tracking_links_stripped,
             out_rep.dangerous_rels_stripped,
+            out_rep.hidden_runs_stripped,
             out_rep
                 .destination
                 .as_deref()
@@ -1915,6 +1945,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             CommitOptions::default(),
             false,
         )

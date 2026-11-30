@@ -23,11 +23,11 @@ use wordx_review::{
     MergeReport, ReviewError, RichMode, SecurityAuditReport, StatsOptions, StatsView,
     TextboxReplaceReport, TextboxSelector, audit_media_references, audit_package_security,
     compute_document_stats, extract_inline_outline_lvl, find_duplicate_docpr_ids,
-    infer_heading_level_from_name, lint_document_with_styles, list_textboxes, merge_packages,
-    parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
-    replace_textbox_text, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml, sync_app_xml_stats,
-    validate_bookmarks, validate_hyperlinks,
+    infer_heading_level_from_name, lint_document_with_styles, lint_submission_package_parts,
+    list_textboxes, merge_packages, parse_comments, parse_comments_full,
+    parse_styles_heading_levels, read_textbox, replace_textbox_text,
+    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
+    strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, scan_paragraphs_streaming,
@@ -60,6 +60,7 @@ pub enum ProfileArg {
     General,
     Academic,
     Nature,
+    Submission,
 }
 
 impl From<ProfileArg> for LintProfile {
@@ -68,6 +69,7 @@ impl From<ProfileArg> for LintProfile {
             ProfileArg::General => LintProfile::General,
             ProfileArg::Academic => LintProfile::Academic,
             ProfileArg::Nature => LintProfile::Nature,
+            ProfileArg::Submission => LintProfile::Submission,
         }
     }
 }
@@ -1973,8 +1975,20 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
 }
 
 pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<LintIssue>, String> {
+    let part_names: &[&str] = if profile == LintProfile::Submission {
+        &[
+            "word/document.xml",
+            "word/styles.xml",
+            "docProps/core.xml",
+            "docProps/app.xml",
+            "word/comments.xml",
+            "word/commentsExtended.xml",
+        ]
+    } else {
+        &["word/document.xml", "word/styles.xml"]
+    };
     let batch = pkg
-        .read_parts_batch_strings(&["word/document.xml", "word/styles.xml"])
+        .read_parts_batch_strings(part_names)
         .map_err(|e| e.to_string())?;
     let doc_xml = batch
         .get("word/document.xml")
@@ -1986,6 +2000,17 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
         &idx,
         profile,
     );
+
+    if profile == LintProfile::Submission {
+        issues.extend(lint_submission_package_parts(
+            doc_xml,
+            &idx,
+            batch.get("docProps/core.xml").map(String::as_str),
+            batch.get("docProps/app.xml").map(String::as_str),
+            batch.get("word/comments.xml").map(String::as_str),
+            batch.get("word/commentsExtended.xml").map(String::as_str),
+        ));
+    }
 
     for h in detect_zotero_track_changes_hazards(doc_xml, &idx) {
         issues.push(LintIssue {
@@ -3437,6 +3462,63 @@ mod tests {
         let outline = build_outline_report(&reopened, None).unwrap();
         assert_eq!(outline.headings.len(), 1);
         assert_eq!(outline.headings[0].text, "1. Intro");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submission_lint_flags_pii_and_hidden_text_and_clears_after_sanitize() {
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_sub_lint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manuscript.docx");
+        apply_new(
+            &path,
+            "nature",
+            "a4",
+            Some("Clean Manuscript Title"),
+            Some("Jane Author"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body><w:p><w:r><w:t>Visible text. </w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden draft note</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
+        pkg.set_part_string("word/document.xml", doc);
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let opened = DocxPackage::open(&path).unwrap();
+        let issues = build_lint_issues(&opened, LintProfile::from(ProfileArg::Submission)).unwrap();
+        assert!(issues.iter().any(|i| i.code == "SUB001"));
+        assert!(issues.iter().any(|i| i.code == "SUB004"));
+
+        crate::doc_cmds::cmd_sanitize(
+            &path,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let reopened = DocxPackage::open(&path).unwrap();
+        let after = build_lint_issues(&reopened, LintProfile::Submission).unwrap();
+        assert!(
+            !after.iter().any(|i| i.code.starts_with("SUB")),
+            "expected no SUB* issues after sanitize, got {after:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
