@@ -3123,7 +3123,7 @@ fn dispatch_tool(
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    let has_if_match = commit_opts.if_match.is_some();
+                    let has_if_match = commit_opts.expected_sha256.is_some();
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let rep = apply_cite_repair(&mut pkg)?;
                     let sr = if rep.repairs_applied > 0

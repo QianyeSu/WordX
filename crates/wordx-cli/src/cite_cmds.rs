@@ -1567,7 +1567,7 @@ pub fn cmd_cite_repair(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
-    let has_if_match = commit.if_match.is_some();
+    let has_if_match = commit.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let report = apply_cite_repair(&mut pkg)?;
     let save_rep = if report.repairs_applied > 0 || output.is_some() || has_if_match {
