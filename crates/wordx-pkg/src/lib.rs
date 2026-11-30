@@ -2,7 +2,7 @@ mod atomic;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, BufWriter, Cursor, Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -78,6 +78,7 @@ enum PackageSource {
 #[derive(Debug, Clone)]
 pub struct DocxPackage {
     source: PackageSource,
+    raw_entry_names: Vec<String>,
     original_order: Vec<String>,
     entry_index: HashMap<String, usize>,
     modified_parts: BTreeMap<String, Vec<u8>>,
@@ -87,6 +88,99 @@ pub struct DocxPackage {
 /// Normalizes ZIP entry paths to forward slashes (`/`), preventing Windows backslash corruption.
 pub fn normalize_part_name(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+fn read_raw_cd_entry_names<R: Read + Seek>(reader: &mut R) -> Result<Vec<String>, PkgError> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    if file_len < 22 {
+        return Ok(Vec::new());
+    }
+
+    let tail_len = file_len.min(22 + 65_535) as usize;
+    let tail_start = file_len - tail_len as u64;
+    reader.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0u8; tail_len];
+    reader.read_exact(&mut tail)?;
+
+    let mut eocd_pos = None;
+    for pos in (0..=tail_len - 22).rev() {
+        if tail[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            if pos + 22 + comment_len == tail_len {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+
+    let Some(pos) = eocd_pos else {
+        return Ok(Vec::new());
+    };
+
+    let mut cd_size = u32::from_le_bytes([
+        tail[pos + 12],
+        tail[pos + 13],
+        tail[pos + 14],
+        tail[pos + 15],
+    ]) as u64;
+    let mut cd_offset = u32::from_le_bytes([
+        tail[pos + 16],
+        tail[pos + 17],
+        tail[pos + 18],
+        tail[pos + 19],
+    ]) as u64;
+
+    if cd_size == u32::MAX as u64 || cd_offset == u32::MAX as u64 {
+        let eocd_abs = tail_start + pos as u64;
+        if eocd_abs >= 20 {
+            reader.seek(SeekFrom::Start(eocd_abs - 20))?;
+            let mut loc = [0u8; 20];
+            reader.read_exact(&mut loc)?;
+            if loc[0..4] == [0x50, 0x4b, 0x06, 0x07] {
+                let z64_off = u64::from_le_bytes(loc[8..16].try_into().unwrap_or([0; 8]));
+                if z64_off + 56 <= file_len {
+                    reader.seek(SeekFrom::Start(z64_off))?;
+                    let mut z64 = [0u8; 56];
+                    reader.read_exact(&mut z64)?;
+                    if z64[0..4] == [0x50, 0x4b, 0x06, 0x06] {
+                        cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap_or([0; 8]));
+                        cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap_or([0; 8]));
+                    }
+                }
+            }
+        }
+    }
+
+    if cd_size == 0
+        || cd_offset.saturating_add(cd_size) > file_len
+        || cd_size > 256 * 1024 * 1024
+    {
+        return Ok(Vec::new());
+    }
+
+    reader.seek(SeekFrom::Start(cd_offset))?;
+    let mut cd_buf = vec![0u8; cd_size as usize];
+    reader.read_exact(&mut cd_buf)?;
+
+    let mut names = Vec::new();
+    let mut cursor = 0usize;
+    while cursor + 46 <= cd_buf.len() {
+        if cd_buf[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            break;
+        }
+        let fname_len = u16::from_le_bytes([cd_buf[cursor + 28], cd_buf[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd_buf[cursor + 30], cd_buf[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd_buf[cursor + 32], cd_buf[cursor + 33]]) as usize;
+        let name_start = cursor + 46;
+        let name_end = name_start + fname_len;
+        if name_end > cd_buf.len() {
+            break;
+        }
+        let raw_name = String::from_utf8_lossy(&cd_buf[name_start..name_end]);
+        names.push(normalize_part_name(&raw_name));
+        cursor = name_end + extra_len + comment_len;
+    }
+    Ok(names)
 }
 
 fn build_entry_index<R: Read + Seek>(
@@ -109,12 +203,15 @@ impl DocxPackage {
     /// loading the archive or decompressing media entries into memory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PkgError> {
         let path = path.as_ref().to_path_buf();
-        let file = BufReader::new(fs::File::open(&path)?);
+        let mut file = BufReader::new(fs::File::open(&path)?);
+        let raw_entry_names = read_raw_cd_entry_names(&mut file)?;
+        file.seek(SeekFrom::Start(0))?;
         let mut archive = ZipArchive::new(file)?;
         let (original_order, entry_index) = build_entry_index(&mut archive)?;
         drop(archive);
         Ok(Self {
             source: PackageSource::File(path),
+            raw_entry_names,
             original_order,
             entry_index,
             modified_parts: BTreeMap::new(),
@@ -124,11 +221,15 @@ impl DocxPackage {
 
     /// Loads a `.docx` container from raw ZIP bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, PkgError> {
-        let mut archive = ZipArchive::new(Cursor::new(&bytes))?;
+        let mut cursor = Cursor::new(&bytes);
+        let raw_entry_names = read_raw_cd_entry_names(&mut cursor)?;
+        cursor.set_position(0);
+        let mut archive = ZipArchive::new(cursor)?;
         let (original_order, entry_index) = build_entry_index(&mut archive)?;
         drop(archive);
         Ok(Self {
             source: PackageSource::Bytes(bytes),
+            raw_entry_names,
             original_order,
             entry_index,
             modified_parts: BTreeMap::new(),
@@ -218,11 +319,11 @@ impl DocxPackage {
         self.removed_parts.insert(norm);
     }
 
-    /// Returns normalized ZIP entry names that appear more than once in the underlying archive
+    /// Returns normalized ZIP entry names that appear more than once in the raw Central Directory
     /// (excluding entries marked for removal), paired with their occurrence counts.
     pub fn duplicate_zip_entries(&self) -> Vec<(String, usize)> {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for name in &self.original_order {
+        for name in &self.raw_entry_names {
             if !self.removed_parts.contains(name) {
                 *counts.entry(name.as_str()).or_insert(0) += 1;
             }
