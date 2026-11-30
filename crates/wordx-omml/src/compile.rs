@@ -119,14 +119,32 @@ fn is_nary_stop_command(s: &str) -> bool {
     false
 }
 
+/// Maximum recursion / nesting depth enforced across LaTeX math compilation and OMML extraction.
+pub const MAX_OMML_DEPTH: usize = 128;
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    fn enter_depth(&mut self) -> Result<(), OmmlError> {
+        self.depth += 1;
+        if self.depth > MAX_OMML_DEPTH {
+            self.depth -= 1;
+            return Err(OmmlError::NestingLimitExceeded);
+        }
+        Ok(())
     }
 
     fn rest(&self) -> &'a str {
@@ -154,6 +172,22 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_seq(&mut self, stop_on_rbrace: bool, stop_on_right: bool) -> Result<Expr, OmmlError> {
+        let counted = stop_on_rbrace || stop_on_right;
+        if counted {
+            self.enter_depth()?;
+        }
+        let res = self.parse_seq_inner(stop_on_rbrace, stop_on_right);
+        if counted {
+            self.depth -= 1;
+        }
+        res
+    }
+
+    fn parse_seq_inner(
+        &mut self,
+        stop_on_rbrace: bool,
+        stop_on_right: bool,
+    ) -> Result<Expr, OmmlError> {
         let mut items = Vec::new();
         loop {
             self.skip_ws();
@@ -178,7 +212,15 @@ impl<'a> Parser<'a> {
         Ok(collapse_seq(items))
     }
 
+    #[inline(never)]
     fn parse_seq_until_bracket(&mut self) -> Result<Expr, OmmlError> {
+        self.enter_depth()?;
+        let res = self.parse_seq_until_bracket_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_seq_until_bracket_inner(&mut self) -> Result<Expr, OmmlError> {
         let mut items = Vec::new();
         let mut bracket_depth = 0usize;
         loop {
@@ -205,7 +247,15 @@ impl<'a> Parser<'a> {
         Ok(collapse_seq(items))
     }
 
+    #[inline(never)]
     fn parse_nary_body(&mut self) -> Result<Expr, OmmlError> {
+        self.enter_depth()?;
+        let res = self.parse_nary_body_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_nary_body_inner(&mut self) -> Result<Expr, OmmlError> {
         let mut items = Vec::new();
         let mut paren_depth = 0usize;
         loop {
@@ -246,7 +296,15 @@ impl<'a> Parser<'a> {
         Ok(collapse_seq(items))
     }
 
+    #[inline(never)]
     fn parse_matrix_rows(&mut self, env_name: &str) -> Result<Vec<Vec<Expr>>, OmmlError> {
+        self.enter_depth()?;
+        let res = self.parse_matrix_rows_inner(env_name);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_matrix_rows_inner(&mut self, env_name: &str) -> Result<Vec<Vec<Expr>>, OmmlError> {
         let mut rows: Vec<Vec<Expr>> = Vec::new();
         let mut cur_row: Vec<Expr> = Vec::new();
         let mut cur_cell: Vec<Expr> = Vec::new();
@@ -302,7 +360,15 @@ impl<'a> Parser<'a> {
         Ok(rows)
     }
 
+    #[inline(never)]
     fn parse_aligned_lines(&mut self, env_name: &str) -> Result<Vec<Expr>, OmmlError> {
+        self.enter_depth()?;
+        let res = self.parse_aligned_lines_inner(env_name);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_aligned_lines_inner(&mut self, env_name: &str) -> Result<Vec<Expr>, OmmlError> {
         let mut lines: Vec<Expr> = Vec::new();
         let mut cur_line: Vec<Expr> = Vec::new();
 
@@ -415,14 +481,20 @@ impl<'a> Parser<'a> {
             self.bump();
             self.parse_seq(true, false)
         } else {
-            self.parse_atom()
+            self.enter_depth()?;
+            let res = self.parse_atom();
+            self.depth -= 1;
+            res
         }
     }
 
     fn parse_group(&mut self) -> Result<Expr, OmmlError> {
         self.skip_ws();
         if self.peek() != Some('{') {
-            return self.parse_atom();
+            self.enter_depth()?;
+            let res = self.parse_atom();
+            self.depth -= 1;
+            return res;
         }
         self.bump();
         self.parse_seq(true, false)
@@ -438,11 +510,17 @@ impl<'a> Parser<'a> {
         }
         self.bump(); // consume '{'
         let mut depth = 1usize;
+        if self.depth + depth > MAX_OMML_DEPTH {
+            return Err(OmmlError::NestingLimitExceeded);
+        }
         let mut out = String::new();
         while let Some(c) = self.bump() {
             match c {
                 '{' => {
                     depth += 1;
+                    if self.depth + depth > MAX_OMML_DEPTH {
+                        return Err(OmmlError::NestingLimitExceeded);
+                    }
                     out.push(c);
                 }
                 '}' => {
@@ -468,7 +546,10 @@ impl<'a> Parser<'a> {
     fn parse_atom(&mut self) -> Result<Expr, OmmlError> {
         self.skip_ws();
         match self.peek() {
-            Some('{') => self.parse_group(),
+            Some('{') => {
+                self.bump();
+                self.parse_seq(true, false)
+            }
             Some('\\') => self.parse_command(),
             Some(ch) => {
                 self.bump();
@@ -489,6 +570,221 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
+    fn parse_escaped_cmd(&mut self) -> Result<Expr, OmmlError> {
+        let escaped = self.bump().ok_or(OmmlError::UnexpectedEnd)?;
+        let text = match escaped {
+            ',' | ':' | ';' | ' ' => " ".to_string(),
+            '!' => String::new(),
+            '|' => "‖".to_string(),
+            other => other.to_string(),
+        };
+        Ok(Expr::Run {
+            text,
+            style: MathRunStyle::Plain,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_nary_cmd(
+        &mut self,
+        chr: &'static str,
+        lim_loc: NaryLimLoc,
+    ) -> Result<Expr, OmmlError> {
+        let (sub, sup) = self.parse_optional_sub_sup()?;
+        let body = self.parse_nary_body()?;
+        Ok(Expr::Nary {
+            chr,
+            lim_loc,
+            sub: sub.map(Box::new),
+            sup: sup.map(Box::new),
+            body: Box::new(body),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_limit_op_cmd(&mut self, op_text: &str) -> Result<Expr, OmmlError> {
+        let (sub, sup) = self.parse_optional_sub_sup()?;
+        let base = Expr::Run {
+            text: op_text.to_string(),
+            style: MathRunStyle::Plain,
+        };
+        Ok(wrap_lim_low_upp(base, sub, sup))
+    }
+
+    #[inline(never)]
+    fn parse_frac_cmd(&mut self) -> Result<Expr, OmmlError> {
+        let num = self.parse_group()?;
+        let den = self.parse_group()?;
+        Ok(Expr::Frac {
+            num: Box::new(num),
+            den: Box::new(den),
+            no_bar: false,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_binom_cmd(&mut self) -> Result<Expr, OmmlError> {
+        let num = self.parse_group()?;
+        let den = self.parse_group()?;
+        Ok(Expr::Delim {
+            beg: "(".to_string(),
+            end: ")".to_string(),
+            inner: Box::new(Expr::Frac {
+                num: Box::new(num),
+                den: Box::new(den),
+                no_bar: true,
+            }),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_over_under_brace(
+        &mut self,
+        chr: &'static str,
+        pos: &'static str,
+    ) -> Result<Expr, OmmlError> {
+        let inner = self.parse_group()?;
+        let (sub, sup) = self.parse_optional_sub_sup()?;
+        let grp = Expr::GroupChr {
+            chr,
+            pos,
+            inner: Box::new(inner),
+        };
+        Ok(wrap_lim_low_upp(grp, sub, sup))
+    }
+
+    #[inline(never)]
+    fn parse_xarrow_cmd(&mut self, cmd: &str) -> Result<Expr, OmmlError> {
+        self.skip_ws();
+        let sub = if self.peek() == Some('[') {
+            self.bump();
+            Some(self.parse_seq_until_bracket()?)
+        } else {
+            None
+        };
+        let sup_raw = self.parse_group()?;
+        let sup = if is_empty_expr(&sup_raw) {
+            None
+        } else {
+            Some(sup_raw)
+        };
+        let arrow = Expr::Run {
+            text: if cmd == "xrightarrow" {
+                "→".to_string()
+            } else {
+                "←".to_string()
+            },
+            style: MathRunStyle::Plain,
+        };
+        Ok(wrap_lim_low_upp(arrow, sub, sup))
+    }
+
+    #[inline(never)]
+    fn parse_sqrt_cmd(&mut self) -> Result<Expr, OmmlError> {
+        self.skip_ws();
+        let deg = if self.peek() == Some('[') {
+            self.bump();
+            Some(Box::new(self.parse_seq_until_bracket()?))
+        } else {
+            None
+        };
+        let inner = self.parse_group()?;
+        Ok(Expr::Rad {
+            deg,
+            inner: Box::new(inner),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_left_cmd(&mut self) -> Result<Expr, OmmlError> {
+        let beg = self.read_delim()?;
+        let inner = self.parse_seq(false, true)?;
+        if !starts_with_command(self.rest(), "right") {
+            return Err(OmmlError::UnclosedDelimiter);
+        }
+        self.pos += r"\right".len();
+        let end = self.read_delim()?;
+        Ok(Expr::Delim {
+            beg,
+            end,
+            inner: Box::new(inner),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_begin_cmd(&mut self) -> Result<Expr, OmmlError> {
+        let env_raw = self.read_brace_text()?;
+        let env = env_raw.trim();
+        match env {
+            "aligned" | "align*" | "align" => {
+                let lines = self.parse_aligned_lines(env)?;
+                return Ok(Expr::EqArr { lines });
+            }
+            "array" => {
+                let spec = self.read_brace_text()?;
+                let col_aligns = parse_array_col_spec(&spec);
+                let rows = self.parse_matrix_rows(env)?;
+                return Ok(Expr::Matrix {
+                    rows,
+                    default_align: "center",
+                    col_aligns,
+                });
+            }
+            _ => {}
+        }
+        let (delim, left_align) = match env {
+            "matrix" => (None, false),
+            "pmatrix" => (Some(("(".to_string(), ")".to_string())), false),
+            "bmatrix" => (Some(("[".to_string(), "]".to_string())), false),
+            "Bmatrix" => (Some(("{".to_string(), "}".to_string())), false),
+            "vmatrix" => (Some(("|".to_string(), "|".to_string())), false),
+            "Vmatrix" => (Some(("‖".to_string(), "‖".to_string())), false),
+            "cases" => (Some(("{".to_string(), String::new())), true),
+            other => return Err(OmmlError::UnsupportedCommand(format!("begin{{{other}}}"))),
+        };
+        let rows = self.parse_matrix_rows(env)?;
+        let mat = Expr::Matrix {
+            rows,
+            default_align: if left_align { "left" } else { "center" },
+            col_aligns: Vec::new(),
+        };
+        Ok(match delim {
+            Some((beg, end)) => Expr::Delim {
+                beg,
+                end,
+                inner: Box::new(mat),
+            },
+            None => mat,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_text_cmd(&mut self, style: MathRunStyle) -> Result<Expr, OmmlError> {
+        let txt = self.read_brace_text()?;
+        Ok(Expr::Run { text: txt, style })
+    }
+
+    #[inline(never)]
+    fn parse_styled_group(&mut self, style: MathRunStyle) -> Result<Expr, OmmlError> {
+        let inner = self.parse_group()?;
+        Ok(apply_run_style(inner, style))
+    }
+
+    #[inline(never)]
+    fn parse_symbol_cmd(cmd: &str) -> Result<Expr, OmmlError> {
+        let (sym, upright) =
+            map_symbol(cmd).ok_or_else(|| OmmlError::UnsupportedCommand(cmd.to_string()))?;
+        Ok(Expr::Run {
+            text: sym.to_string(),
+            style: if upright {
+                MathRunStyle::Plain
+            } else {
+                MathRunStyle::Italic
+            },
+        })
+    }
+
     fn parse_command(&mut self) -> Result<Expr, OmmlError> {
         self.bump(); // consume '\'
         let start = self.pos;
@@ -501,99 +797,21 @@ impl<'a> Parser<'a> {
         }
         let cmd = &self.src[start..self.pos];
         if cmd.is_empty() {
-            let escaped = self.bump().ok_or(OmmlError::UnexpectedEnd)?;
-            let text = match escaped {
-                ',' | ':' | ';' | ' ' => " ".to_string(),
-                '!' => String::new(),
-                '|' => "‖".to_string(),
-                other => other.to_string(),
-            };
-            return Ok(Expr::Run {
-                text,
-                style: MathRunStyle::Plain,
-            });
+            return self.parse_escaped_cmd();
         }
-
         if let Some((chr, lim_loc)) = map_nary(cmd) {
-            let (sub, sup) = self.parse_optional_sub_sup()?;
-            let body = self.parse_nary_body()?;
-            return Ok(Expr::Nary {
-                chr,
-                lim_loc,
-                sub: sub.map(Box::new),
-                sup: sup.map(Box::new),
-                body: Box::new(body),
-            });
+            return self.parse_nary_cmd(chr, lim_loc);
         }
-
         if let Some(op_text) = map_limit_operator(cmd) {
-            let (sub, sup) = self.parse_optional_sub_sup()?;
-            let base = Expr::Run {
-                text: op_text.to_string(),
-                style: MathRunStyle::Plain,
-            };
-            return Ok(match (sub, sup) {
-                (Some(s), Some(p)) => Expr::LimUpp {
-                    base: Box::new(Expr::LimLow {
-                        base: Box::new(base),
-                        lim: Box::new(s),
-                    }),
-                    lim: Box::new(p),
-                },
-                (Some(s), None) => Expr::LimLow {
-                    base: Box::new(base),
-                    lim: Box::new(s),
-                },
-                (None, Some(p)) => Expr::LimUpp {
-                    base: Box::new(base),
-                    lim: Box::new(p),
-                },
-                (None, None) => base,
-            });
+            return self.parse_limit_op_cmd(op_text);
         }
-
         match cmd {
-            "frac" | "dfrac" | "tfrac" => {
-                let num = self.parse_group()?;
-                let den = self.parse_group()?;
-                Ok(Expr::Frac {
-                    num: Box::new(num),
-                    den: Box::new(den),
-                    no_bar: false,
-                })
-            }
-            "binom" | "dbinom" | "tbinom" => {
-                let num = self.parse_group()?;
-                let den = self.parse_group()?;
-                Ok(Expr::Delim {
-                    beg: "(".to_string(),
-                    end: ")".to_string(),
-                    inner: Box::new(Expr::Frac {
-                        num: Box::new(num),
-                        den: Box::new(den),
-                        no_bar: true,
-                    }),
-                })
-            }
-            "mathrm" | "operatorname" => {
-                let inner = self.parse_group()?;
-                Ok(apply_run_style(inner, MathRunStyle::Plain))
-            }
-            "text" | "textrm" | "mbox" => {
-                let txt = self.read_brace_text()?;
-                Ok(Expr::Run {
-                    text: txt,
-                    style: MathRunStyle::NormalText,
-                })
-            }
-            "mathbf" => {
-                let inner = self.parse_group()?;
-                Ok(apply_run_style(inner, MathRunStyle::Bold))
-            }
-            "boldsymbol" | "bm" => {
-                let inner = self.parse_group()?;
-                Ok(apply_run_style(inner, MathRunStyle::BoldItalic))
-            }
+            "frac" | "dfrac" | "tfrac" => self.parse_frac_cmd(),
+            "binom" | "dbinom" | "tbinom" => self.parse_binom_cmd(),
+            "mathrm" | "operatorname" => self.parse_styled_group(MathRunStyle::Plain),
+            "text" | "textrm" | "mbox" => self.parse_text_cmd(MathRunStyle::NormalText),
+            "mathbf" => self.parse_styled_group(MathRunStyle::Bold),
+            "boldsymbol" | "bm" => self.parse_styled_group(MathRunStyle::BoldItalic),
             "mathbb" => {
                 let txt = self.read_brace_text()?;
                 Ok(Expr::Run {
@@ -652,135 +870,13 @@ impl<'a> Parser<'a> {
                     lim: Box::new(lim),
                 })
             }
-            "overbrace" => {
-                let inner = self.parse_group()?;
-                let (sub, sup) = self.parse_optional_sub_sup()?;
-                let grp = Expr::GroupChr {
-                    chr: "⏞",
-                    pos: "top",
-                    inner: Box::new(inner),
-                };
-                Ok(wrap_lim_low_upp(grp, sub, sup))
-            }
-            "underbrace" => {
-                let inner = self.parse_group()?;
-                let (sub, sup) = self.parse_optional_sub_sup()?;
-                let grp = Expr::GroupChr {
-                    chr: "⏟",
-                    pos: "bot",
-                    inner: Box::new(inner),
-                };
-                Ok(wrap_lim_low_upp(grp, sub, sup))
-            }
-            "xrightarrow" | "xleftarrow" => {
-                self.skip_ws();
-                let sub = if self.peek() == Some('[') {
-                    self.bump();
-                    Some(self.parse_seq_until_bracket()?)
-                } else {
-                    None
-                };
-                let sup_raw = self.parse_group()?;
-                let sup = if is_empty_expr(&sup_raw) {
-                    None
-                } else {
-                    Some(sup_raw)
-                };
-                let arrow = Expr::Run {
-                    text: if cmd == "xrightarrow" {
-                        "→".to_string()
-                    } else {
-                        "←".to_string()
-                    },
-                    style: MathRunStyle::Plain,
-                };
-                Ok(wrap_lim_low_upp(arrow, sub, sup))
-            }
-            "sqrt" => {
-                self.skip_ws();
-                let deg = if self.peek() == Some('[') {
-                    self.bump();
-                    Some(Box::new(self.parse_seq_until_bracket()?))
-                } else {
-                    None
-                };
-                let inner = self.parse_group()?;
-                Ok(Expr::Rad {
-                    deg,
-                    inner: Box::new(inner),
-                })
-            }
-            "left" => {
-                let beg = self.read_delim()?;
-                let inner = self.parse_seq(false, true)?;
-                if !starts_with_command(self.rest(), "right") {
-                    return Err(OmmlError::UnclosedDelimiter);
-                }
-                self.pos += r"\right".len();
-                let end = self.read_delim()?;
-                Ok(Expr::Delim {
-                    beg,
-                    end,
-                    inner: Box::new(inner),
-                })
-            }
-            "begin" => {
-                let env_raw = self.read_brace_text()?;
-                let env = env_raw.trim();
-                match env {
-                    "aligned" | "align*" | "align" => {
-                        let lines = self.parse_aligned_lines(env)?;
-                        return Ok(Expr::EqArr { lines });
-                    }
-                    "array" => {
-                        let spec = self.read_brace_text()?;
-                        let col_aligns = parse_array_col_spec(&spec);
-                        let rows = self.parse_matrix_rows(env)?;
-                        return Ok(Expr::Matrix {
-                            rows,
-                            default_align: "center",
-                            col_aligns,
-                        });
-                    }
-                    _ => {}
-                }
-                let (delim, left_align) = match env {
-                    "matrix" => (None, false),
-                    "pmatrix" => (Some(("(".to_string(), ")".to_string())), false),
-                    "bmatrix" => (Some(("[".to_string(), "]".to_string())), false),
-                    "Bmatrix" => (Some(("{".to_string(), "}".to_string())), false),
-                    "vmatrix" => (Some(("|".to_string(), "|".to_string())), false),
-                    "Vmatrix" => (Some(("‖".to_string(), "‖".to_string())), false),
-                    "cases" => (Some(("{".to_string(), String::new())), true),
-                    other => return Err(OmmlError::UnsupportedCommand(format!("begin{{{other}}}"))),
-                };
-                let rows = self.parse_matrix_rows(env)?;
-                let mat = Expr::Matrix {
-                    rows,
-                    default_align: if left_align { "left" } else { "center" },
-                    col_aligns: Vec::new(),
-                };
-                Ok(match delim {
-                    Some((beg, end)) => Expr::Delim {
-                        beg,
-                        end,
-                        inner: Box::new(mat),
-                    },
-                    None => mat,
-                })
-            }
-            _ => {
-                let (sym, upright) =
-                    map_symbol(cmd).ok_or_else(|| OmmlError::UnsupportedCommand(cmd.to_string()))?;
-                Ok(Expr::Run {
-                    text: sym.to_string(),
-                    style: if upright {
-                        MathRunStyle::Plain
-                    } else {
-                        MathRunStyle::Italic
-                    },
-                })
-            }
+            "overbrace" => self.parse_over_under_brace("⏞", "top"),
+            "underbrace" => self.parse_over_under_brace("⏟", "bot"),
+            "xrightarrow" | "xleftarrow" => self.parse_xarrow_cmd(cmd),
+            "sqrt" => self.parse_sqrt_cmd(),
+            "left" => self.parse_left_cmd(),
+            "begin" => self.parse_begin_cmd(),
+            _ => Self::parse_symbol_cmd(cmd),
         }
     }
 
@@ -1185,145 +1281,292 @@ fn map_symbol(cmd: &str) -> Option<(&'static str, bool)> {
 }
 
 fn emit_expr(expr: &Expr) -> String {
+    let mut out = String::new();
+    emit_into(expr, &mut out);
+    out
+}
+
+#[inline(never)]
+fn emit_seq_into(items: &[Expr], out: &mut String) {
+    let mut acc_text = String::new();
+    let mut acc_style: Option<MathRunStyle> = None;
+    let mut pending_aln = false;
+
+    let flush = |out: &mut String,
+                 text: &mut String,
+                 st: &mut Option<MathRunStyle>,
+                 aln: &mut bool| {
+        if !text.is_empty() {
+            out.push_str(&emit_run_styled_with_aln(
+                text,
+                st.unwrap_or(MathRunStyle::Italic),
+                *aln,
+            ));
+            text.clear();
+            *st = None;
+            *aln = false;
+        }
+    };
+
+    let flush_empty_aln = |out: &mut String, aln: &mut bool| {
+        if *aln {
+            out.push_str("<m:r><m:rPr><m:aln/></m:rPr>");
+            out.push_str(R_FONTS);
+            out.push_str("<m:t/></m:r>");
+            *aln = false;
+        }
+    };
+
+    for item in items {
+        match item {
+            Expr::Run { text, style } => {
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some(s) = acc_style {
+                    if s == *style {
+                        acc_text.push_str(text);
+                    } else {
+                        flush(out, &mut acc_text, &mut acc_style, &mut pending_aln);
+                        acc_text.push_str(text);
+                        acc_style = Some(*style);
+                    }
+                } else {
+                    acc_text.push_str(text);
+                    acc_style = Some(*style);
+                }
+            }
+            Expr::Aln => {
+                flush(out, &mut acc_text, &mut acc_style, &mut pending_aln);
+                flush_empty_aln(out, &mut pending_aln);
+                pending_aln = true;
+            }
+            other => {
+                flush(out, &mut acc_text, &mut acc_style, &mut pending_aln);
+                flush_empty_aln(out, &mut pending_aln);
+                emit_into(other, out);
+            }
+        }
+    }
+    flush(out, &mut acc_text, &mut acc_style, &mut pending_aln);
+    flush_empty_aln(out, &mut pending_aln);
+}
+
+#[inline(never)]
+fn emit_frac_into(num: &Expr, den: &Expr, no_bar: bool, out: &mut String) {
+    out.push_str("<m:f><m:fPr>");
+    if no_bar {
+        out.push_str(r#"<m:type m:val="noBar"/>"#);
+    }
+    out.push_str(CTRL_PR);
+    out.push_str("</m:fPr><m:num>");
+    emit_into(num, out);
+    out.push_str("</m:num><m:den>");
+    emit_into(den, out);
+    out.push_str("</m:den></m:f>");
+}
+
+#[inline(never)]
+fn emit_delim_into(beg: &str, end: &str, inner: &Expr, out: &mut String) {
+    out.push_str(r#"<m:d><m:dPr><m:begChr m:val=""#);
+    out.push_str(&escape_xml_attr(beg));
+    out.push_str(r#""/><m:endChr m:val=""#);
+    out.push_str(&escape_xml_attr(end));
+    out.push_str(r#""/>"#);
+    out.push_str(CTRL_PR);
+    out.push_str("</m:dPr><m:e>");
+    emit_into(inner, out);
+    out.push_str("</m:e></m:d>");
+}
+
+#[inline(never)]
+fn emit_rad_into(deg: Option<&Expr>, inner: &Expr, out: &mut String) {
+    out.push_str("<m:rad><m:radPr>");
+    if deg.is_some() {
+        out.push_str(r#"<m:degHide m:val="0"/>"#);
+    } else {
+        out.push_str(r#"<m:degHide m:val="1"/>"#);
+    }
+    out.push_str(CTRL_PR);
+    out.push_str("</m:radPr>");
+    if let Some(d) = deg {
+        out.push_str("<m:deg>");
+        emit_into(d, out);
+        out.push_str("</m:deg>");
+    } else {
+        out.push_str("<m:deg/>");
+    }
+    out.push_str("<m:e>");
+    emit_into(inner, out);
+    out.push_str("</m:e></m:rad>");
+}
+
+#[inline(never)]
+fn emit_nary_into(
+    chr: &str,
+    lim_loc: NaryLimLoc,
+    sub: Option<&Expr>,
+    sup: Option<&Expr>,
+    body: &Expr,
+    out: &mut String,
+) {
+    let loc = match lim_loc {
+        NaryLimLoc::UndOvr => "undOvr",
+        NaryLimLoc::SubSup => "subSup",
+    };
+    out.push_str(r#"<m:nary><m:naryPr><m:chr m:val=""#);
+    out.push_str(&escape_xml_attr(chr));
+    out.push_str(r#""/><m:limLoc m:val=""#);
+    out.push_str(loc);
+    out.push_str(r#""/>"#);
+    if sub.is_none() {
+        out.push_str(r#"<m:subHide m:val="1"/>"#);
+    }
+    if sup.is_none() {
+        out.push_str(r#"<m:supHide m:val="1"/>"#);
+    }
+    out.push_str(CTRL_PR);
+    out.push_str("</m:naryPr>");
+    if let Some(s) = sub {
+        out.push_str("<m:sub>");
+        emit_into(s, out);
+        out.push_str("</m:sub>");
+    } else {
+        out.push_str("<m:sub/>");
+    }
+    if let Some(p) = sup {
+        out.push_str("<m:sup>");
+        emit_into(p, out);
+        out.push_str("</m:sup>");
+    } else {
+        out.push_str("<m:sup/>");
+    }
+    out.push_str("<m:e>");
+    emit_into(body, out);
+    out.push_str("</m:e></m:nary>");
+}
+
+#[inline(never)]
+fn emit_matrix_into(
+    rows: &[Vec<Expr>],
+    default_align: &str,
+    col_aligns: &[&str],
+    out: &mut String,
+) {
+    let col_count = rows
+        .iter()
+        .map(|r| r.len())
+        .max()
+        .unwrap_or(0)
+        .max(col_aligns.len())
+        .max(1);
+    out.push_str(r#"<m:m><m:mPr><m:plcHide m:val="1"/><m:mcs>"#);
+    if col_aligns.is_empty() {
+        out.push_str(&format!(
+            r#"<m:mc><m:mcPr><m:count m:val="{col_count}"/><m:mcJc m:val="{default_align}"/></m:mcPr></m:mc>"#
+        ));
+    } else {
+        let mut cur_jc = col_aligns.first().copied().unwrap_or(default_align);
+        let mut cur_count = 1usize;
+        for col_idx in 1..col_count {
+            let jc = col_aligns.get(col_idx).copied().unwrap_or(default_align);
+            if jc == cur_jc {
+                cur_count += 1;
+            } else {
+                out.push_str(&format!(
+                    r#"<m:mc><m:mcPr><m:count m:val="{cur_count}"/><m:mcJc m:val="{cur_jc}"/></m:mcPr></m:mc>"#
+                ));
+                cur_jc = jc;
+                cur_count = 1;
+            }
+        }
+        out.push_str(&format!(
+            r#"<m:mc><m:mcPr><m:count m:val="{cur_count}"/><m:mcJc m:val="{cur_jc}"/></m:mcPr></m:mc>"#
+        ));
+    }
+    out.push_str("</m:mcs>");
+    out.push_str(CTRL_PR);
+    out.push_str("</m:mPr>");
+    for row in rows {
+        out.push_str("<m:mr>");
+        for cell in row {
+            out.push_str("<m:e>");
+            emit_into(cell, out);
+            out.push_str("</m:e>");
+        }
+        out.push_str("</m:mr>");
+    }
+    out.push_str("</m:m>");
+}
+
+fn emit_into(expr: &Expr, out: &mut String) {
     match expr {
-        Expr::Seq(items) => {
-            // Merge adjacent runs with matching style for cleaner OMML.
-            let mut out = String::new();
-            let mut acc_text = String::new();
-            let mut acc_style: Option<MathRunStyle> = None;
-            let mut pending_aln = false;
-
-            let flush = |out: &mut String,
-                         text: &mut String,
-                         st: &mut Option<MathRunStyle>,
-                         aln: &mut bool| {
-                if !text.is_empty() {
-                    out.push_str(&emit_run_styled_with_aln(
-                        text,
-                        st.unwrap_or(MathRunStyle::Italic),
-                        *aln,
-                    ));
-                    text.clear();
-                    *st = None;
-                    *aln = false;
-                }
-            };
-
-            let flush_empty_aln = |out: &mut String, aln: &mut bool| {
-                if *aln {
-                    out.push_str(&format!(
-                        "<m:r><m:rPr><m:aln/></m:rPr>{R_FONTS}<m:t/></m:r>"
-                    ));
-                    *aln = false;
-                }
-            };
-
-            for item in items {
-                match item {
-                    Expr::Run { text, style } => {
-                        if text.is_empty() {
-                            continue;
-                        }
-                        if let Some(s) = acc_style {
-                            if s == *style {
-                                acc_text.push_str(text);
-                            } else {
-                                flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
-                                acc_text.push_str(text);
-                                acc_style = Some(*style);
-                            }
-                        } else {
-                            acc_text.push_str(text);
-                            acc_style = Some(*style);
-                        }
-                    }
-                    Expr::Aln => {
-                        flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
-                        flush_empty_aln(&mut out, &mut pending_aln);
-                        pending_aln = true;
-                    }
-                    other => {
-                        flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
-                        flush_empty_aln(&mut out, &mut pending_aln);
-                        out.push_str(&emit_expr(other));
-                    }
-                }
-            }
-            flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
-            flush_empty_aln(&mut out, &mut pending_aln);
-            out
-        }
+        Expr::Seq(items) => emit_seq_into(items, out),
         Expr::Run { text, style } => {
-            if text.is_empty() {
-                String::new()
-            } else {
-                emit_run_styled(text, *style)
+            if !text.is_empty() {
+                out.push_str(&emit_run_styled(text, *style));
             }
         }
-        Expr::Frac { num, den, no_bar } => {
-            let fpr = if *no_bar {
-                format!(r#"<m:fPr><m:type m:val="noBar"/>{CTRL_PR}</m:fPr>"#)
-            } else {
-                format!("<m:fPr>{CTRL_PR}</m:fPr>")
-            };
-            format!(
-                "<m:f>{fpr}<m:num>{}</m:num><m:den>{}</m:den></m:f>",
-                emit_expr(num),
-                emit_expr(den)
-            )
+        Expr::Frac { num, den, no_bar } => emit_frac_into(num, den, *no_bar, out),
+        Expr::Sup { base, sup } => {
+            out.push_str("<m:sSup><m:sSupPr>");
+            out.push_str(CTRL_PR);
+            out.push_str("</m:sSupPr><m:e>");
+            emit_into(base, out);
+            out.push_str("</m:e><m:sup>");
+            emit_into(sup, out);
+            out.push_str("</m:sup></m:sSup>");
         }
-        Expr::Sup { base, sup } => format!(
-            "<m:sSup><m:sSupPr>{CTRL_PR}</m:sSupPr><m:e>{}</m:e><m:sup>{}</m:sup></m:sSup>",
-            emit_expr(base),
-            emit_expr(sup)
-        ),
-        Expr::Sub { base, sub } => format!(
-            "<m:sSub><m:sSubPr>{CTRL_PR}</m:sSubPr><m:e>{}</m:e><m:sub>{}</m:sub></m:sSub>",
-            emit_expr(base),
-            emit_expr(sub)
-        ),
-        Expr::SubSup { base, sub, sup } => format!(
-            "<m:sSubSup><m:sSubSupPr>{CTRL_PR}</m:sSubSupPr><m:e>{}</m:e><m:sub>{}</m:sub><m:sup>{}</m:sup></m:sSubSup>",
-            emit_expr(base),
-            emit_expr(sub),
-            emit_expr(sup)
-        ),
-        Expr::Delim { beg, end, inner } => {
-            let b = escape_xml_attr(beg);
-            let e = escape_xml_attr(end);
-            format!(
-                r#"<m:d><m:dPr><m:begChr m:val="{b}"/><m:endChr m:val="{e}"/>{CTRL_PR}</m:dPr><m:e>{}</m:e></m:d>"#,
-                emit_expr(inner)
-            )
+        Expr::Sub { base, sub } => {
+            out.push_str("<m:sSub><m:sSubPr>");
+            out.push_str(CTRL_PR);
+            out.push_str("</m:sSubPr><m:e>");
+            emit_into(base, out);
+            out.push_str("</m:e><m:sub>");
+            emit_into(sub, out);
+            out.push_str("</m:sub></m:sSub>");
         }
-        Expr::Bar { pos, inner } => format!(
-            r#"<m:bar><m:barPr><m:pos m:val="{pos}"/>{CTRL_PR}</m:barPr><m:e>{}</m:e></m:bar>"#,
-            emit_expr(inner)
-        ),
+        Expr::SubSup { base, sub, sup } => {
+            out.push_str("<m:sSubSup><m:sSubSupPr>");
+            out.push_str(CTRL_PR);
+            out.push_str("</m:sSubSupPr><m:e>");
+            emit_into(base, out);
+            out.push_str("</m:e><m:sub>");
+            emit_into(sub, out);
+            out.push_str("</m:sub><m:sup>");
+            emit_into(sup, out);
+            out.push_str("</m:sup></m:sSubSup>");
+        }
+        Expr::Delim { beg, end, inner } => emit_delim_into(beg, end, inner, out),
+        Expr::Bar { pos, inner } => {
+            out.push_str(r#"<m:bar><m:barPr><m:pos m:val=""#);
+            out.push_str(pos);
+            out.push_str(r#""/>"#);
+            out.push_str(CTRL_PR);
+            out.push_str("</m:barPr><m:e>");
+            emit_into(inner, out);
+            out.push_str("</m:e></m:bar>");
+        }
         Expr::Acc { chr, inner } => {
-            let esc_chr = escape_xml_attr(chr);
-            format!(
-                r#"<m:acc><m:accPr><m:chr m:val="{esc_chr}"/>{CTRL_PR}</m:accPr><m:e>{}</m:e></m:acc>"#,
-                emit_expr(inner)
-            )
+            out.push_str(r#"<m:acc><m:accPr><m:chr m:val=""#);
+            out.push_str(&escape_xml_attr(chr));
+            out.push_str(r#""/>"#);
+            out.push_str(CTRL_PR);
+            out.push_str("</m:accPr><m:e>");
+            emit_into(inner, out);
+            out.push_str("</m:e></m:acc>");
         }
-        Expr::Rad { deg, inner } => match deg {
-            Some(d) => format!(
-                r#"<m:rad><m:radPr><m:degHide m:val="0"/>{CTRL_PR}</m:radPr><m:deg>{}</m:deg><m:e>{}</m:e></m:rad>"#,
-                emit_expr(d),
-                emit_expr(inner)
-            ),
-            None => format!(
-                r#"<m:rad><m:radPr><m:degHide m:val="1"/>{CTRL_PR}</m:radPr><m:deg/><m:e>{}</m:e></m:rad>"#,
-                emit_expr(inner)
-            ),
-        },
+        Expr::Rad { deg, inner } => emit_rad_into(deg.as_deref(), inner, out),
         Expr::GroupChr { chr, pos, inner } => {
-            let esc_chr = escape_xml_attr(chr);
-            format!(
-                r#"<m:groupChr><m:groupChrPr><m:chr m:val="{esc_chr}"/><m:pos m:val="{pos}"/>{CTRL_PR}</m:groupChrPr><m:e>{}</m:e></m:groupChr>"#,
-                emit_expr(inner)
-            )
+            out.push_str(r#"<m:groupChr><m:groupChrPr><m:chr m:val=""#);
+            out.push_str(&escape_xml_attr(chr));
+            out.push_str(r#""/><m:pos m:val=""#);
+            out.push_str(pos);
+            out.push_str(r#""/>"#);
+            out.push_str(CTRL_PR);
+            out.push_str("</m:groupChrPr><m:e>");
+            emit_into(inner, out);
+            out.push_str("</m:e></m:groupChr>");
         }
         Expr::Nary {
             chr,
@@ -1331,105 +1574,46 @@ fn emit_expr(expr: &Expr) -> String {
             sub,
             sup,
             body,
-        } => {
-            let loc = match lim_loc {
-                NaryLimLoc::UndOvr => "undOvr",
-                NaryLimLoc::SubSup => "subSup",
-            };
-            let sub_hide = if sub.is_none() {
-                r#"<m:subHide m:val="1"/>"#
-            } else {
-                ""
-            };
-            let sup_hide = if sup.is_none() {
-                r#"<m:supHide m:val="1"/>"#
-            } else {
-                ""
-            };
-            let sub_xml = match sub {
-                Some(s) => format!("<m:sub>{}</m:sub>", emit_expr(s)),
-                None => "<m:sub/>".to_string(),
-            };
-            let sup_xml = match sup {
-                Some(p) => format!("<m:sup>{}</m:sup>", emit_expr(p)),
-                None => "<m:sup/>".to_string(),
-            };
-            format!(
-                r#"<m:nary><m:naryPr><m:chr m:val="{}"/><m:limLoc m:val="{loc}"/>{sub_hide}{sup_hide}{CTRL_PR}</m:naryPr>{sub_xml}{sup_xml}<m:e>{}</m:e></m:nary>"#,
-                escape_xml_attr(chr),
-                emit_expr(body)
-            )
+        } => emit_nary_into(chr, *lim_loc, sub.as_deref(), sup.as_deref(), body, out),
+        Expr::LimLow { base, lim } => {
+            out.push_str("<m:limLow><m:limLowPr>");
+            out.push_str(CTRL_PR);
+            out.push_str("</m:limLowPr><m:e>");
+            emit_into(base, out);
+            out.push_str("</m:e><m:lim>");
+            emit_into(lim, out);
+            out.push_str("</m:lim></m:limLow>");
         }
-        Expr::LimLow { base, lim } => format!(
-            "<m:limLow><m:limLowPr>{CTRL_PR}</m:limLowPr><m:e>{}</m:e><m:lim>{}</m:lim></m:limLow>",
-            emit_expr(base),
-            emit_expr(lim)
-        ),
-        Expr::LimUpp { base, lim } => format!(
-            "<m:limUpp><m:limUppPr>{CTRL_PR}</m:limUppPr><m:e>{}</m:e><m:lim>{}</m:lim></m:limUpp>",
-            emit_expr(base),
-            emit_expr(lim)
-        ),
+        Expr::LimUpp { base, lim } => {
+            out.push_str("<m:limUpp><m:limUppPr>");
+            out.push_str(CTRL_PR);
+            out.push_str("</m:limUppPr><m:e>");
+            emit_into(base, out);
+            out.push_str("</m:e><m:lim>");
+            emit_into(lim, out);
+            out.push_str("</m:lim></m:limUpp>");
+        }
         Expr::Matrix {
             rows,
             default_align,
             col_aligns,
-        } => {
-            let col_count = rows
-                .iter()
-                .map(|r| r.len())
-                .max()
-                .unwrap_or(0)
-                .max(col_aligns.len())
-                .max(1);
-            let mut mcs_xml = String::new();
-            if col_aligns.is_empty() {
-                mcs_xml.push_str(&format!(
-                    r#"<m:mc><m:mcPr><m:count m:val="{col_count}"/><m:mcJc m:val="{default_align}"/></m:mcPr></m:mc>"#
-                ));
-            } else {
-                let mut cur_jc = col_aligns.first().copied().unwrap_or(default_align);
-                let mut cur_count = 1usize;
-                for col_idx in 1..col_count {
-                    let jc = col_aligns.get(col_idx).copied().unwrap_or(default_align);
-                    if jc == cur_jc {
-                        cur_count += 1;
-                    } else {
-                        mcs_xml.push_str(&format!(
-                            r#"<m:mc><m:mcPr><m:count m:val="{cur_count}"/><m:mcJc m:val="{cur_jc}"/></m:mcPr></m:mc>"#
-                        ));
-                        cur_jc = jc;
-                        cur_count = 1;
-                    }
-                }
-                mcs_xml.push_str(&format!(
-                    r#"<m:mc><m:mcPr><m:count m:val="{cur_count}"/><m:mcJc m:val="{cur_jc}"/></m:mcPr></m:mc>"#
-                ));
-            }
-            let mut mr_xml = String::new();
-            for row in rows {
-                mr_xml.push_str("<m:mr>");
-                for cell in row {
-                    mr_xml.push_str("<m:e>");
-                    mr_xml.push_str(&emit_expr(cell));
-                    mr_xml.push_str("</m:e>");
-                }
-                mr_xml.push_str("</m:mr>");
-            }
-            format!(
-                r#"<m:m><m:mPr><m:plcHide m:val="1"/><m:mcs>{mcs_xml}</m:mcs>{CTRL_PR}</m:mPr>{mr_xml}</m:m>"#
-            )
-        }
+        } => emit_matrix_into(rows, default_align, col_aligns, out),
         Expr::EqArr { lines } => {
-            let mut e_xml = String::new();
+            out.push_str("<m:eqArr><m:eqArrPr>");
+            out.push_str(CTRL_PR);
+            out.push_str("</m:eqArrPr>");
             for line in lines {
-                e_xml.push_str("<m:e>");
-                e_xml.push_str(&emit_expr(line));
-                e_xml.push_str("</m:e>");
+                out.push_str("<m:e>");
+                emit_into(line, out);
+                out.push_str("</m:e>");
             }
-            format!("<m:eqArr><m:eqArrPr>{CTRL_PR}</m:eqArrPr>{e_xml}</m:eqArr>")
+            out.push_str("</m:eqArr>");
         }
-        Expr::Aln => format!("<m:r><m:rPr><m:aln/></m:rPr>{R_FONTS}<m:t/></m:r>"),
+        Expr::Aln => {
+            out.push_str("<m:r><m:rPr><m:aln/></m:rPr>");
+            out.push_str(R_FONTS);
+            out.push_str("<m:t/></m:r>");
+        }
     }
 }
 
@@ -1692,5 +1876,47 @@ mod tests {
         assert!(nested.contains(r#"<m:sty m:val="p"/>"#));
         assert!(nested.contains(r#"<m:sty m:val="b"/>"#));
         assert!(lint_omml(&nested).is_empty());
+    }
+
+    #[test]
+    fn enforces_max_omml_depth_on_nested_latex() {
+        let mut at_limit = String::from("x");
+        for _ in 0..MAX_OMML_DEPTH {
+            at_limit = format!("{{{at_limit}}}");
+        }
+        assert!(compile_latex_to_omml(&at_limit, false).is_ok());
+
+        let too_deep_braces = format!("{{{at_limit}}}");
+        assert!(matches!(
+            compile_latex_to_omml(&too_deep_braces, false),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
+
+        let mut deep_frac = String::from("1");
+        for _ in 0..=MAX_OMML_DEPTH {
+            deep_frac = format!(r"\frac{{{deep_frac}}}{{2}}");
+        }
+        assert!(matches!(
+            compile_latex_to_omml(&deep_frac, false),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
+
+        let mut deep_sqrt = String::from("x");
+        for _ in 0..=MAX_OMML_DEPTH {
+            deep_sqrt = format!(r"\sqrt{{{deep_sqrt}}}");
+        }
+        assert!(matches!(
+            compile_latex_to_omml(&deep_sqrt, false),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
+
+        let mut deep_delim = String::from("x");
+        for _ in 0..=MAX_OMML_DEPTH {
+            deep_delim = format!(r"\left({deep_delim}\right)");
+        }
+        assert!(matches!(
+            compile_latex_to_omml(&deep_delim, false),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
     }
 }
