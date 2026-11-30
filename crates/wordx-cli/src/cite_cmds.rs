@@ -4,14 +4,15 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::Serialize;
 use wordx_cite::{
-    BibEntry, BibFileBackend, CitationInsertMode, CitationItemSpec, CiteAuditReport,
-    CiteRepairReport, CustomXmlCiteMetadata, EndnoteTempBuilder, MutateCitationResult,
-    PreviewCiteStyle, ResolvedCitationItem, SyncPreviewReport, ZoteroLiveBuilder,
-    ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter,
-    ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
+    BibEntry, BibExportFormat, BibFileBackend, CitationInsertMode, CitationItemSpec,
+    CiteAuditReport, CiteRepairReport, CustomXmlCiteMetadata, EndnoteTempBuilder,
+    ExportedBibReport, MutateCitationResult, PreviewCiteStyle, ResolvedCitationItem,
+    SyncPreviewReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
+    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
     ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
-    format_author_year_items, generate_citation_id, inspect_custom_xml_zotero_metadata,
-    mark_zotero_has_bibliography, mutate_zotero_citation_items_with_specs, read_zotero_prefs,
+    export_embedded_citations_in_parts, format_author_year_items, generate_citation_id,
+    inspect_custom_xml_zotero_metadata, mark_zotero_has_bibliography,
+    mutate_zotero_citation_items_with_specs, parse_bib_export_format, read_zotero_prefs,
     repair_citations_in_parts, resolved_item_to_citation_item,
     sync_zotero_citation_previews_in_parts_with_opts, write_zotero_prefs,
 };
@@ -2008,6 +2009,87 @@ pub fn cmd_cite_repair(
         for w in &r.warnings {
             println!("  [WARNING] {w}");
         }
+    }
+    Ok(())
+}
+
+pub fn resolve_bib_export_format(
+    format_raw: Option<&str>,
+    output: Option<&Path>,
+) -> Result<BibExportFormat, String> {
+    if let Some(raw) = format_raw {
+        return parse_bib_export_format(raw).map_err(|e| e.to_string());
+    }
+    if let Some(out) = output {
+        if let Some(ext) = out.extension().and_then(|e| e.to_str()) {
+            match ext.to_ascii_lowercase().as_str() {
+                "ris" => return Ok(BibExportFormat::Ris),
+                "json" => return Ok(BibExportFormat::CslJson),
+                "bib" => return Ok(BibExportFormat::Bibtex),
+                _ => {}
+            }
+        }
+    }
+    Ok(BibExportFormat::Bibtex)
+}
+
+pub fn apply_cite_export_bib(
+    pkg: &DocxPackage,
+    format: BibExportFormat,
+) -> Result<ExportedBibReport, String> {
+    let batch = pkg
+        .read_parts_batch_strings(&[
+            "word/document.xml",
+            "word/footnotes.xml",
+            "word/endnotes.xml",
+        ])
+        .map_err(|e| e.to_string())?;
+    let mut parts_owned: Vec<(&str, &String)> = Vec::new();
+    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if let Some(xml) = batch.get(fixed) {
+            parts_owned.push((fixed, xml));
+        }
+    }
+    let parts_ref: Vec<(&str, &str)> = parts_owned.iter().map(|(n, x)| (*n, x.as_str())).collect();
+    export_embedded_citations_in_parts(&parts_ref, format).map_err(|e| e.to_string())
+}
+
+pub fn cmd_cite_export_bib(
+    input: &Path,
+    output: Option<&Path>,
+    format_raw: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let format = resolve_bib_export_format(format_raw, output)?;
+    let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_cite_export_bib(&pkg, format)?;
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(out_path, rep.content.as_bytes()).map_err(|e| e.to_string())?;
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if let Some(out_path) = output {
+        println!(
+            "[OK] Exported {} unique reference(s) ({:?}, raw={}, zotero={}, endnote={}) -> {}",
+            rep.unique_entries,
+            rep.format,
+            rep.raw_entries_found,
+            rep.zotero_entries,
+            rep.endnote_entries,
+            out_path.display()
+        );
+        for w in &rep.warnings {
+            println!("  [WARNING] {w}");
+        }
+    } else {
+        print!("{}", rep.content);
     }
     Ok(())
 }

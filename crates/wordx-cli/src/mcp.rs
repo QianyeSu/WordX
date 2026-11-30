@@ -26,10 +26,10 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
-    apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs,
+    apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_export_bib,
     apply_cite_inject_targeted, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
     apply_cite_sync_preview_with_opts, build_inject_item_specs, parse_citation_mode,
-    parse_preview_cite_style, resolve_inject_display_and_locator_label,
+    parse_preview_cite_style, resolve_bib_export_format, resolve_inject_display_and_locator_label,
     search_citations_data_filtered,
 };
 use crate::commands::{
@@ -596,7 +596,6 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         | "wordx_lint"
         | "wordx_comments_list"
         | "wordx_table_read"
-        | "wordx_cite_list"
         | "wordx_cite_audit"
         | "wordx_cite_db_info"
         | "wordx_cite_search"
@@ -605,6 +604,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         | "wordx_math_render"
         | "wordx_review_list"
         | "wordx_diff" => false,
+        "wordx_cite_list" => opt_str(args, "output").is_some(),
         "wordx_stats" => opt_bool(args, "sync_app_xml", false),
         "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" => {
             opt_str(args, "action") != Some("list")
@@ -1325,12 +1325,17 @@ fn dispatch_tool(
             let item_types = parse_str_list_arg(args, "type");
             let collection = opt_str(args, "collection").map(str::to_string);
             let recursive = opt_bool(args, "recursive", false);
+            let export_arg = opt_str(args, "export");
+            let output_arg = opt_str(args, "output");
             let has_lib_filters = opt_str(args, "db").is_some()
                 || opt_str(args, "bib").is_some()
                 || collection.is_some()
                 || recursive
                 || !tags.is_empty()
                 || !item_types.is_empty();
+            if export_arg.is_none() && output_arg.is_some() {
+                return Err("'output' requires 'export' ('bib'|'ris'|'json')".to_string());
+            }
             if let Some(file_raw) = opt_str(args, "file") {
                 if has_lib_filters {
                     return Err(
@@ -1340,9 +1345,34 @@ fn dispatch_tool(
                 }
                 let file = sandbox.check_read_path(Path::new(file_raw))?;
                 let cached = doc_cache.get_or_load(&file)?;
-                let cites = detect_package_citations(&cached.pkg)?;
-                let paged = paginate_items(cites, offset, limit, max_bytes);
-                serde_json::to_value(paged).map_err(|e| e.to_string())
+                if export_arg.is_some() {
+                    let out_path = match output_arg {
+                        Some(p) => Some(sandbox.check_write_path(Path::new(p))?),
+                        None => None,
+                    };
+                    let fmt = resolve_bib_export_format(export_arg, out_path.as_deref())?;
+                    let rep = apply_cite_export_bib(&cached.pkg, fmt)?;
+                    if let Some(ref p) = out_path {
+                        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        fs::write(p, rep.content.as_bytes()).map_err(|e| e.to_string())?;
+                    }
+                    let mut v = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
+                    if let (Some(p), Value::Object(obj)) = (out_path, &mut v) {
+                        obj.insert(
+                            "output".to_string(),
+                            Value::String(p.display().to_string()),
+                        );
+                    }
+                    Ok(v)
+                } else {
+                    let cites = detect_package_citations(&cached.pkg)?;
+                    let paged = paginate_items(cites, offset, limit, max_bytes);
+                    serde_json::to_value(paged).map_err(|e| e.to_string())
+                }
+            } else if export_arg.is_some() {
+                Err("missing required string argument 'file' when 'export' is set".to_string())
             } else if has_lib_filters {
                 let explicit_db = match opt_str(args, "db") {
                     Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
@@ -3981,9 +4011,11 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_list",
-            "List detected citation and bibliography fields in a .docx file, or filtered Zotero/bib library entries with cursor/byte-budget pagination.",
+            "List detected citation and bibliography fields in a .docx file, export embedded Zotero/EndNote references (export=bib|ris|json), or list filtered Zotero/bib library entries with pagination.",
             json!({
                 "file": { "type": "string" },
+                "export": { "type": "string", "enum": ["bib", "ris", "json"] },
+                "output": { "type": "string" },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
                 "collection": { "type": "string" },
@@ -6292,8 +6324,8 @@ mod tests {
         for def in tool_definitions() {
             let name = def["name"].as_str().unwrap();
             let props = def["inputSchema"]["properties"].as_object().unwrap();
-            let is_mutating_schema =
-                props.contains_key("dry_run") || (props.contains_key("output") && name != "wordx_export");
+            let is_mutating_schema = props.contains_key("dry_run")
+                || (props.contains_key("output") && !matches!(name, "wordx_export" | "wordx_cite_list"));
             if is_mutating_schema {
                 assert!(
                     props.contains_key("if_match"),
@@ -7928,6 +7960,162 @@ mod tests {
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_list_export_bib_ris_json_roundtrip() {
+        assert_eq!(tool_definitions().len(), 48);
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_cite_export_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("traveling.docx");
+        let seed_bib = dir.join("seed.bib");
+        let out_bib = dir.join("exported.bib");
+        let out_ris = dir.join("exported.ris");
+
+        fs::write(
+            &seed_bib,
+            concat!(
+                "@article{Chemke2024,\n",
+                "  author = {Chemke, Rei},\n",
+                "  title = {Hadley Cell Contraction},\n",
+                "  journal = {Nature Climate Change},\n",
+                "  volume = {14},\n",
+                "  pages = {123-130},\n",
+                "  doi = {10.1038/s41558-024-0001},\n",
+                "  year = {2024}\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Zotero site</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:footnote w:id="1"><w:p>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve"> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Lee&lt;/Author&gt;&lt;Year&gt;2023&lt;/Year&gt;&lt;record&gt;&lt;rec-number&gt;9&lt;/rec-number&gt;&lt;ref-type name="Journal Article"&gt;17&lt;/ref-type&gt;&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;Lee, Wei&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;&lt;titles&gt;&lt;title&gt;Monsoon Shift&lt;/title&gt;&lt;secondary-title&gt;Science&lt;/secondary-title&gt;&lt;/titles&gt;&lt;dates&gt;&lt;year&gt;2023&lt;/year&gt;&lt;/dates&gt;&lt;/record&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Lee, 2023)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+                r#"</w:p></w:footnote></w:footnotes>"#
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p = docx_path.display().to_string();
+        let seed_s = seed_bib.display().to_string();
+        let out_bib_s = out_bib.display().to_string();
+        let out_ris_s = out_ris.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &p, "anchor": "Zotero site",
+                        "keys": ["Chemke2024"], "bib": &seed_s, "superscript": true
+                    }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_list",
+                    "arguments": { "file": &p, "export": "bib", "output": &out_bib_s }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_list",
+                    "arguments": { "file": &p, "export": "ris", "output": &out_ris_s }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_list",
+                    "arguments": { "file": &p, "export": "json" }
+                }
+            }))
+            .unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        for r in &resps {
+            assert_eq!(r["result"]["isError"], false, "{r}");
+        }
+
+        let r2: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r2["unique_entries"], 2);
+        assert_eq!(r2["zotero_entries"], 1);
+        assert_eq!(r2["endnote_entries"], 1);
+
+        let r4: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let csl_arr: Vec<Value> = serde_json::from_str(r4["content"].as_str().unwrap()).unwrap();
+        assert_eq!(csl_arr.len(), 2);
+
+        // Exported .bib and .ris parse back cleanly via BibFileBackend
+        let back_bib = wordx_cite::BibFileBackend::open(&out_bib).unwrap();
+        assert_eq!(back_bib.len(), 2);
+        assert!(back_bib.get_by_key("Chemke2024").is_some());
+        assert!(back_bib.get_by_key("Lee2023").is_some());
+
+        let back_ris = wordx_cite::BibFileBackend::open(&out_ris).unwrap();
+        assert_eq!(back_ris.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
