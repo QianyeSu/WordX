@@ -85,7 +85,7 @@ pub use format::{
 };
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
-    lint_document,
+    lint_document, lint_document_with_styles,
 };
 pub use rich::{RichMode, compile_inline_xml};
 pub use table_edit::{

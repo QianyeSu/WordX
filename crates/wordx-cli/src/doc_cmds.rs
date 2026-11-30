@@ -6,11 +6,11 @@ use serde::Serialize;
 use wordx_bridge::{render_pdf_pages, select_bridge};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AddHyperlinkResult, AddNoteResult, ListItemInput, ListKind, MetadataReport, NoteKind,
-    ParaSelector, SanitizeReport, add_hyperlink, add_list_items, add_note,
+    AddHyperlinkResult, AddNoteResult, BrokenHyperlink, ListItemInput, ListKind, MetadataReport,
+    NoteKind, ParaSelector, SanitizeReport, add_hyperlink, add_list_items, add_note,
     anonymize_authors_in_xml, delete_note, ensure_notes_in_content_types, ensure_notes_in_rels,
     inspect_metadata, list_hyperlinks, list_notes, list_numbered_paragraphs, sanitize_app_xml,
-    sanitize_core_xml, strip_rsids_in_xml, validate_hyperlinks,
+    sanitize_core_xml, strip_rsids_in_xml,
 };
 
 use crate::commands::{CommitOptions, commit_package};
@@ -399,7 +399,27 @@ pub fn build_link_check_report(path: &Path) -> Result<LinkCheckReport, String> {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
     };
     let all = list_hyperlinks(&doc_xml, &rels_xml).map_err(|e| e.to_string())?;
-    let broken = validate_hyperlinks(&doc_xml, &rels_xml);
+    let broken: Vec<BrokenHyperlink> = all
+        .iter()
+        .filter(|item| item.broken)
+        .filter_map(|item| {
+            let rid = item.r_id.as_ref()?;
+            let reason = if rid.trim().is_empty() {
+                "empty r:id attribute on <w:hyperlink>".to_string()
+            } else if item.url.is_some() {
+                format!("relationship '{rid}' has an empty Target")
+            } else {
+                format!("relationship '{rid}' missing from word/_rels/document.xml.rels")
+            };
+            Some(BrokenHyperlink {
+                index: item.index,
+                r_id: rid.clone(),
+                text: item.text.clone(),
+                para_idx: item.para_idx,
+                reason,
+            })
+        })
+        .collect();
     Ok(LinkCheckReport {
         ok: broken.is_empty(),
         total: all.len(),

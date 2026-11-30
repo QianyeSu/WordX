@@ -13,7 +13,7 @@ use wordx_cite::{
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{DocxPackage, SaveOptions, SaveReport};
 use wordx_review::{
-    BrokenHyperlink, LintIssue, LintProfile, LintSeverity, audit_document_fonts, lint_document,
+    BrokenHyperlink, LintIssue, LintProfile, LintSeverity, lint_document_with_styles,
     parse_comments, parse_comments_with_anchors, strip_comment_entries_from_content_types,
     strip_comment_entries_from_rels, strip_comments_from_document_xml, validate_hyperlinks,
 };
@@ -1055,16 +1055,16 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let mut issues = lint_document(&doc_xml, &idx, profile);
-
-    if pkg.has_part("word/styles.xml") {
-        let styles_xml = pkg
-            .read_part_string("word/styles.xml")
-            .map_err(|e| e.to_string())?;
-        issues.retain(|i| i.code != "FONT_PLATFORM_DRIFT");
-        let font_audit = audit_document_fonts(&doc_xml, Some(&styles_xml));
-        issues.extend(font_audit.drift_warnings);
-    }
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let mut issues =
+        lint_document_with_styles(&doc_xml, styles_xml.as_deref(), &idx, profile);
 
     for h in detect_zotero_track_changes_hazards(&doc_xml, &idx) {
         issues.push(LintIssue {

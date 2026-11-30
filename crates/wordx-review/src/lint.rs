@@ -108,12 +108,25 @@ fn classify_os_specific_font(name: &str) -> Option<&'static str> {
 }
 
 fn scan_rfonts(xml: &str, is_doc: bool, acc: &mut BTreeMap<String, FontAccum>) {
+    let mut dummy_issues = Vec::new();
+    scan_xml_spacing_and_rfonts(xml, is_doc, false, &mut dummy_issues, acc);
+}
+
+fn scan_xml_spacing_and_rfonts(
+    xml: &str,
+    is_doc: bool,
+    check_spacing: bool,
+    issues: &mut Vec<LintIssue>,
+    acc: &mut BTreeMap<String, FontAccum>,
+) {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
-    let mut para_idx: Option<usize> = None;
+    let mut p_stack: Vec<usize> = Vec::new();
     let mut next_para_idx = 0usize;
     let mut fallback_depth = 0usize;
+    let mut in_wt = false;
+    let mut has_preserve = false;
 
     loop {
         match reader.read_event() {
@@ -127,11 +140,25 @@ fn scan_rfonts(xml: &str, is_doc: bool, acc: &mut BTreeMap<String, FontAccum>) {
                 if fallback_depth > 0 {
                     continue;
                 }
-                if is_doc && qn.as_ref() == b"w:p" {
-                    para_idx = Some(next_para_idx);
-                    next_para_idx += 1;
-                } else if qn.as_ref() == b"w:rFonts" {
-                    record_rfonts_attrs(e, if is_doc { para_idx } else { None }, acc);
+                match qn.as_ref() {
+                    b"w:p" if is_doc => {
+                        p_stack.push(next_para_idx);
+                        next_para_idx += 1;
+                    }
+                    b"w:rFonts" => {
+                        record_rfonts_attrs(
+                            e,
+                            if is_doc { p_stack.last().copied() } else { None },
+                            acc,
+                        );
+                    }
+                    b"w:t" if check_spacing => {
+                        in_wt = true;
+                        has_preserve = e.attributes().flatten().any(|a| {
+                            a.key.as_ref() == b"xml:space" && a.value.as_ref() == b"preserve"
+                        });
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Empty(ref e)) => {
@@ -142,15 +169,39 @@ fn scan_rfonts(xml: &str, is_doc: bool, acc: &mut BTreeMap<String, FontAccum>) {
                 if is_doc && qn.as_ref() == b"w:p" {
                     next_para_idx += 1;
                 } else if qn.as_ref() == b"w:rFonts" {
-                    record_rfonts_attrs(e, if is_doc { para_idx } else { None }, acc);
+                    record_rfonts_attrs(
+                        e,
+                        if is_doc { p_stack.last().copied() } else { None },
+                        acc,
+                    );
+                }
+            }
+            Ok(Event::Text(ref e)) if check_spacing && in_wt && fallback_depth == 0 => {
+                if !has_preserve {
+                    if let Ok(t) = e.unescape() {
+                        if t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace) {
+                            issues.push(LintIssue {
+                                code: "W001".to_string(),
+                                severity: LintSeverity::Warning,
+                                para_idx: p_stack.last().copied(),
+                                message: "<w:t> has boundary whitespace without xml:space=\"preserve\"".to_string(),
+                                snippet: t.chars().take(60).collect(),
+                            });
+                        }
+                    }
                 }
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
                 if qn.as_ref() == b"mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
-                } else if fallback_depth == 0 && is_doc && qn.as_ref() == b"w:p" {
-                    para_idx = None;
+                } else if fallback_depth == 0 {
+                    if check_spacing && qn.as_ref() == b"w:t" {
+                        in_wt = false;
+                        has_preserve = false;
+                    } else if is_doc && qn.as_ref() == b"w:p" {
+                        p_stack.pop();
+                    }
                 }
             }
             _ => {}
@@ -204,19 +255,8 @@ fn record_rfonts_attrs(
     }
 }
 
-/// Audits `w:ascii`, `w:hAnsi`, `w:eastAsia`, and `w:cs` font declarations across
-/// `word/document.xml` and optional `word/styles.xml`, flagging OS-specific fonts with
-/// `FONT_PLATFORM_DRIFT` warnings when portable cross-platform fonts are absent.
-pub fn audit_document_fonts(doc_xml: &str, styles_xml: Option<&str>) -> FontAuditReport {
-    let mut acc: BTreeMap<String, FontAccum> = BTreeMap::new();
-    scan_rfonts(doc_xml, true, &mut acc);
-    if let Some(sxml) = styles_xml {
-        scan_rfonts(sxml, false, &mut acc);
-    }
-
-    let has_portable_latin = acc
-        .keys()
-        .any(|name| is_portable_latin_font(name));
+fn finalize_font_audit(acc: BTreeMap<String, FontAccum>) -> FontAuditReport {
+    let has_portable_latin = acc.keys().any(|name| is_portable_latin_font(name));
 
     let mut fonts = Vec::with_capacity(acc.len());
     let mut drift_warnings = Vec::new();
@@ -258,10 +298,34 @@ pub fn audit_document_fonts(doc_xml: &str, styles_xml: Option<&str>) -> FontAudi
     }
 }
 
+/// Audits `w:ascii`, `w:hAnsi`, `w:eastAsia`, and `w:cs` font declarations across
+/// `word/document.xml` and optional `word/styles.xml`, flagging OS-specific fonts with
+/// `FONT_PLATFORM_DRIFT` warnings when portable cross-platform fonts are absent.
+pub fn audit_document_fonts(doc_xml: &str, styles_xml: Option<&str>) -> FontAuditReport {
+    let mut acc: BTreeMap<String, FontAccum> = BTreeMap::new();
+    scan_rfonts(doc_xml, true, &mut acc);
+    if let Some(sxml) = styles_xml {
+        scan_rfonts(sxml, false, &mut acc);
+    }
+    finalize_font_audit(acc)
+}
+
 /// Runs deterministic structural, citation, math, spacing, and academic
-/// typography checks across `word/document.xml`.
+/// typography checks across `word/document.xml` in a single XML pass.
 pub fn lint_document(
     xml: &str,
+    index: &DocumentIndex,
+    profile: LintProfile,
+) -> Vec<LintIssue> {
+    lint_document_with_styles(xml, None, index, profile)
+}
+
+/// Runs deterministic structural, citation, math, spacing, cross-platform font drift
+/// (including optional `word/styles.xml`), and academic typography checks across
+/// `word/document.xml` without re-scanning `xml`.
+pub fn lint_document_with_styles(
+    xml: &str,
+    styles_xml: Option<&str>,
     index: &DocumentIndex,
     profile: LintProfile,
 ) -> Vec<LintIssue> {
@@ -280,8 +344,12 @@ pub fn lint_document(
         });
     }
 
-    // W001: <w:t> with boundary whitespace missing xml:space="preserve".
-    check_run_boundary_spacing(xml, &mut issues);
+    // Single pass over `xml`: W001 run-boundary spacing + w:rFonts extraction.
+    let mut font_acc: BTreeMap<String, FontAccum> = BTreeMap::new();
+    scan_xml_spacing_and_rfonts(xml, true, true, &mut issues, &mut font_acc);
+    if let Some(sxml) = styles_xml {
+        scan_rfonts(sxml, false, &mut font_acc);
+    }
 
     // W002: Citation integrity gate.
     let cite_rep = validate_citations(xml, index);
@@ -389,67 +457,11 @@ pub fn lint_document(
         }
     }
 
-    // Cross-platform font drift check.
-    let font_audit = audit_document_fonts(xml, None);
+    // Cross-platform font drift check (using accumulated document + styles fonts).
+    let font_audit = finalize_font_audit(font_acc);
     issues.extend(font_audit.drift_warnings);
 
     issues
-}
-
-fn check_run_boundary_spacing(xml: &str, issues: &mut Vec<LintIssue>) {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-
-    let mut para_idx: Option<usize> = None;
-    let mut next_para_idx = 0usize;
-    let mut in_wt = false;
-    let mut has_preserve = false;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:p" => {
-                    para_idx = Some(next_para_idx);
-                    next_para_idx += 1;
-                }
-                b"w:t" => {
-                    in_wt = true;
-                    has_preserve = e.attributes().flatten().any(|a| {
-                        a.key.as_ref() == b"xml:space" && a.value.as_ref() == b"preserve"
-                    });
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) if e.name().as_ref() == b"w:p" => {
-                next_para_idx += 1;
-            }
-            Ok(Event::Text(ref e)) if in_wt => {
-                if !has_preserve {
-                    if let Ok(t) = e.unescape() {
-                        if t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace) {
-                            issues.push(LintIssue {
-                                code: "W001".to_string(),
-                                severity: LintSeverity::Warning,
-                                para_idx,
-                                message: "<w:t> has boundary whitespace without xml:space=\"preserve\"".to_string(),
-                                snippet: t.chars().take(60).collect(),
-                            });
-                        }
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"w:t" => {
-                    in_wt = false;
-                    has_preserve = false;
-                }
-                b"w:p" => para_idx = None,
-                _ => {}
-            },
-            _ => {}
-        }
-    }
 }
 
 #[cfg(test)]
@@ -500,5 +512,11 @@ mod tests {
         let idx_drift = DocumentIndex::parse(drift_doc).unwrap();
         let lint_issues = lint_document(drift_doc, &idx_drift, LintProfile::General);
         assert!(lint_issues.iter().any(|i| i.code == "FONT_PLATFORM_DRIFT"));
+
+        let clean_doc = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t> leading</w:t></w:r></w:p></w:body></w:document>"#;
+        let idx_clean = DocumentIndex::parse(clean_doc).unwrap();
+        let combined = lint_document_with_styles(clean_doc, Some(styles), &idx_clean, LintProfile::General);
+        assert!(combined.iter().any(|i| i.code == "W001"));
+        assert!(combined.iter().any(|i| i.code == "FONT_PLATFORM_DRIFT" && i.snippet.contains("Segoe UI")));
     }
 }
