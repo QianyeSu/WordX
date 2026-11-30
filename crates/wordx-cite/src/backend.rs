@@ -462,8 +462,17 @@ mod tests {
             &RunStyle::default(),
         )
         .unwrap();
-        let json_part = xml.split("CSL_CITATION ").nth(1).unwrap().split("</w:instrText>").next().unwrap().trim().replace("&quot;", "\"");
-        let parsed: Value = serde_json::from_str(&json_part).unwrap();
+        let mut chunks = Vec::new();
+        let mut rest = xml.as_str();
+        while let Some(pos) = rest.find("<w:instrText") {
+            let gt = rest[pos..].find('>').unwrap() + pos + 1;
+            let end = rest[gt..].find("</w:instrText>").unwrap() + gt;
+            chunks.push(&rest[gt..end]);
+            rest = &rest[end + 14..];
+        }
+        let joined = chunks.concat().replace("&quot;", "\"");
+        let json_part = joined.split("CSL_CITATION ").nth(1).unwrap().trim();
+        let parsed: Value = serde_json::from_str(json_part).unwrap();
         let c0 = &parsed["citationItems"][0];
         assert_eq!(c0["locator"], "12");
         assert_eq!(c0["label"], "page");

@@ -283,42 +283,6 @@ pub fn build_inject_item_specs(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn apply_cite_inject(
-    pkg: &mut DocxPackage,
-    para: Option<&str>,
-    anchor: Option<&str>,
-    after: Option<&str>,
-    keys: &[String],
-    label: Option<&str>,
-    mode: CitationInsertMode,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-    style_id: Option<&str>,
-    superscript: bool,
-    track: bool,
-    author: &str,
-) -> Result<CiteInjectReport, String> {
-    apply_cite_inject_with_specs(
-        pkg,
-        para,
-        anchor,
-        after,
-        keys,
-        label,
-        &[],
-        mode,
-        explicit_db,
-        config_override,
-        bib_file,
-        style_id,
-        superscript,
-        track,
-        author,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn apply_cite_inject_with_specs(
     pkg: &mut DocxPackage,
     para: Option<&str>,
@@ -866,34 +830,6 @@ pub struct CiteEditReport {
     pub display_text: String,
     pub dry_run: bool,
     pub destination: Option<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn apply_cite_edit(
-    pkg: &mut DocxPackage,
-    field: &str,
-    append_keys: &[String],
-    remove_keys: &[String],
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-) -> Result<MutateCitationResult, String> {
-    apply_cite_edit_with_specs(
-        pkg,
-        field,
-        append_keys,
-        remove_keys,
-        None,
-        None,
-        None,
-        None,
-        false,
-        None,
-        None,
-        explicit_db,
-        config_override,
-        bib_file,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
