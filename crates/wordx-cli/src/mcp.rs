@@ -8110,12 +8110,11 @@ mod tests {
 
         // Exported .bib and .ris parse back cleanly via BibFileBackend
         let back_bib = wordx_cite::BibFileBackend::open(&out_bib).unwrap();
-        assert_eq!(back_bib.len(), 2);
-        assert!(back_bib.get_by_key("Chemke2024").is_some());
-        assert!(back_bib.get_by_key("Lee2023").is_some());
+        assert_eq!(back_bib.entries().len(), 2);
+        assert_eq!(back_bib.get_by_keys(&["Chemke2024", "Lee2023"]).unwrap().len(), 2);
 
         let back_ris = wordx_cite::BibFileBackend::open(&out_ris).unwrap();
-        assert_eq!(back_ris.len(), 2);
+        assert_eq!(back_ris.entries().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
