@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wordx_cite::{ZoteroSqliteBackend, detect_citations, unlink_citations};
+use wordx_cite::{ZoteroPrefsPatch, ZoteroSqliteBackend, detect_citations, unlink_citations};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
@@ -26,8 +26,9 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_inject_with_specs,
-    apply_cite_sync_preview, build_inject_item_specs, parse_citation_mode,
-    parse_preview_cite_style, resolve_inject_display_and_locator_label, search_citations_data,
+    apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_sync_preview, build_inject_item_specs,
+    parse_citation_mode, parse_preview_cite_style, resolve_inject_display_and_locator_label,
+    search_citations_data,
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_stats_sync_app_xml,
@@ -491,6 +492,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         "wordx_list" => opt_str(args, "action") != Some("ls"),
         "wordx_sdt" => !matches!(opt_str(args, "action"), Some("list" | "get")),
         "wordx_link" => !matches!(opt_str(args, "action"), Some("list" | "check")),
+        "wordx_cite_sync_preview" => opt_str(args, "action") != Some("prefs_get"),
         "wordx_sanitize" => opt_bool(args, "inspect_only", false),
         _ => true,
     }
@@ -2883,26 +2885,78 @@ fn dispatch_tool(
         }
         "wordx_cite_sync_preview" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
-            let mode = parse_preview_cite_style(opt_str(args, "style_mode").unwrap_or("nature"))?;
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_cite_sync_preview(&mut pkg, mode)?;
-            let sr = commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            let action = opt_str(args, "action").unwrap_or("sync");
+            match action {
+                "prefs_get" => {
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_cite_prefs_get(&pkg)?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "prefs_set" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let patch = ZoteroPrefsPatch {
+                        style_id: opt_str(args, "style").map(str::to_string),
+                        locale: opt_str(args, "locale").map(str::to_string),
+                        has_bibliography: args.get("has_bibliography").and_then(|v| v.as_bool()),
+                        delay_citation_updates: args
+                            .get("delay_citation_updates")
+                            .and_then(|v| v.as_bool()),
+                        automatic_journal_abbreviations: args
+                            .get("automatic_journal_abbreviations")
+                            .and_then(|v| v.as_bool()),
+                        store_references: args.get("store_references").and_then(|v| v.as_bool()),
+                        field_type: opt_str(args, "field_type").map(str::to_string),
+                        note_type: opt_str(args, "note_type").map(str::to_string),
+                    };
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let (prefs, changed, custom_props_created) =
+                        apply_cite_prefs_set(&mut pkg, &patch)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "prefs": prefs,
+                        "changed": changed,
+                        "custom_props_created": custom_props_created,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "sync" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mode =
+                        parse_preview_cite_style(opt_str(args, "style_mode").unwrap_or("nature"))?;
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_cite_sync_preview(&mut pkg, mode)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set)"
+                )),
+            }
         }
         "wordx_list" => {
             let action = req_str(args, "action")?;
@@ -3874,11 +3928,20 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_sync_preview",
-            "Synchronize visible preview strings of Zotero CSL fields to match nature or author-year style.",
+            "Synchronize Zotero CSL preview text (action=sync) or get/set ZOTERO_PREF_* preferences in docProps/custom.xml (action=prefs_get|prefs_set).",
             json!({
                 "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set"] },
                 "output": { "type": "string" },
                 "style_mode": { "type": "string", "enum": ["nature", "author-year"] },
+                "style": { "type": "string" },
+                "locale": { "type": "string" },
+                "has_bibliography": { "type": "boolean" },
+                "delay_citation_updates": { "type": "boolean" },
+                "automatic_journal_abbreviations": { "type": "boolean" },
+                "store_references": { "type": "boolean" },
+                "field_type": { "type": "string" },
+                "note_type": { "type": "string" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -4970,6 +5033,139 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn mcp_cite_prefs_get_set_roundtrip() {
+        let dir = std::env::temp_dir().join("wordx_mcp_cite_prefs_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("prefs.docx");
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "customXml/item1.xml",
+            r#"<data zotero-version="7.0"><style id="http://www.zotero.org/styles/nature" locale="en-US"/></data>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: Vec::new(),
+            untrusted_fence: false,
+        };
+        let path_s = docx_path.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": path_s, "action": "prefs_get" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "file": path_s,
+                        "action": "prefs_set",
+                        "style": "apa",
+                        "locale": "zh-CN",
+                        "delay_citation_updates": true,
+                        "automatic_journal_abbreviations": false,
+                        "store_references": true,
+                        "field_type": "Field",
+                        "note_type": "0"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": path_s, "action": "prefs_get" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": path_s } }
+            }),
+        );
+
+        let mut output = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
+            .unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 4);
+        for line in &lines {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["result"]["isError"], false, "unexpected error: {v}");
+        }
+
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        let get1: Value =
+            serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(get1["found"], false);
+        assert_eq!(get1["custom_xml_metadata"].as_array().unwrap().len(), 1);
+        assert_eq!(get1["custom_xml_metadata"][0]["is_zotero"], true);
+
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        let set_out: Value =
+            serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(set_out["changed"], true);
+        assert_eq!(set_out["custom_props_created"], true);
+
+        let r3: Value = serde_json::from_str(lines[2]).unwrap();
+        let get2: Value =
+            serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(get2["found"], true);
+        assert_eq!(
+            get2["prefs"]["style_id"],
+            "http://www.zotero.org/styles/apa"
+        );
+        assert_eq!(get2["prefs"]["locale"], "zh-CN");
+        assert_eq!(get2["prefs"]["delay_citation_updates"], true);
+        assert_eq!(get2["prefs"]["automatic_journal_abbreviations"], false);
+        assert_eq!(get2["prefs"]["store_references"], true);
+        assert_eq!(get2["prefs"]["field_type"], "Field");
+        assert_eq!(get2["prefs"]["note_type"], "0");
+
+        let r4: Value = serde_json::from_str(lines[3]).unwrap();
+        let val_out: Value =
+            serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(val_out["ok"], true);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

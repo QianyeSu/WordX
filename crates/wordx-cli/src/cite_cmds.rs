@@ -2,13 +2,14 @@ use std::path::Path;
 
 use serde::Serialize;
 use wordx_cite::{
-    BibEntry, BibFileBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,
-    MutateCitationResult, PreviewCiteStyle, ResolvedCitationItem, SyncPreviewReport,
-    ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroSqliteBackend, build_zotero_bib_field_xml,
-    ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
-    format_author_year_items, generate_citation_id, mark_zotero_has_bibliography,
-    mutate_zotero_citation_items_with_specs, resolved_item_to_citation_item,
-    sync_zotero_citation_previews,
+    BibEntry, BibFileBackend, CitationInsertMode, CitationItemSpec, CustomXmlCiteMetadata,
+    EndnoteTempBuilder, MutateCitationResult, PreviewCiteStyle, ResolvedCitationItem,
+    SyncPreviewReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
+    ZoteroSqliteBackend, build_zotero_bib_field_xml, ensure_custom_props_in_content_types,
+    ensure_custom_props_in_root_rels, ensure_zotero_prefs, format_author_year_items,
+    generate_citation_id, inspect_custom_xml_zotero_metadata, mark_zotero_has_bibliography,
+    mutate_zotero_citation_items_with_specs, read_zotero_prefs, resolved_item_to_citation_item,
+    sync_zotero_citation_previews, write_zotero_prefs,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
@@ -1102,6 +1103,182 @@ pub fn cmd_cite_sync_preview(
         for c in &rep.changes {
             println!("  field #{}: '{}' -> '{}'", c.field_index, c.before, c.after);
         }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CitePrefsGetReport {
+    pub found: bool,
+    pub prefs: Option<ZoteroPrefs>,
+    pub custom_xml_metadata: Vec<CustomXmlCiteMetadata>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CitePrefsSetReport {
+    pub prefs: ZoteroPrefs,
+    pub changed: bool,
+    pub custom_props_created: bool,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_cite_prefs_get(pkg: &DocxPackage) -> Result<CitePrefsGetReport, String> {
+    let custom_xml = if pkg.has_part("docProps/custom.xml") {
+        Some(
+            pkg.read_part_string("docProps/custom.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let prefs = read_zotero_prefs(custom_xml.as_deref()).map_err(|e| e.to_string())?;
+
+    let mut custom_xml_parts: Vec<(String, String)> = Vec::new();
+    for part_name in pkg.part_names() {
+        if part_name.starts_with("customXml/item") && part_name.ends_with(".xml") {
+            if let Ok(content) = pkg.read_part_string(&part_name) {
+                custom_xml_parts.push((part_name, content));
+            }
+        }
+    }
+    let part_refs: Vec<(&str, &str)> = custom_xml_parts
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let custom_xml_metadata = inspect_custom_xml_zotero_metadata(&part_refs);
+
+    Ok(CitePrefsGetReport {
+        found: prefs.is_some(),
+        prefs,
+        custom_xml_metadata,
+    })
+}
+
+pub fn cmd_cite_prefs_get(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_cite_prefs_get(&pkg)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if let Some(ref p) = rep.prefs {
+        println!("Zotero Preferences (chunks={}):", p.chunk_count);
+        println!(
+            "  Style                   : {}",
+            p.style_id.as_deref().unwrap_or("(unset)")
+        );
+        println!(
+            "  Locale                  : {}",
+            p.locale.as_deref().unwrap_or("(unset)")
+        );
+        println!("  Has Bibliography        : {:?}", p.has_bibliography);
+        println!("  Field Type              : {:?}", p.field_type);
+        println!("  Note Type               : {:?}", p.note_type);
+        println!("  Delay Citation Updates  : {:?}", p.delay_citation_updates);
+        println!(
+            "  Auto Journal Abbrev     : {:?}",
+            p.automatic_journal_abbreviations
+        );
+        println!("  Store References        : {:?}", p.store_references);
+        if !rep.custom_xml_metadata.is_empty() {
+            println!("  customXml parts         : {}", rep.custom_xml_metadata.len());
+        }
+    } else {
+        println!("No ZOTERO_PREF_* entries found in docProps/custom.xml.");
+        if !rep.custom_xml_metadata.is_empty() {
+            println!("Found {} customXml/item*.xml part(s).", rep.custom_xml_metadata.len());
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_cite_prefs_set(
+    pkg: &mut DocxPackage,
+    patch: &ZoteroPrefsPatch,
+) -> Result<(ZoteroPrefs, bool, bool), String> {
+    let had_custom = pkg.has_part("docProps/custom.xml");
+    let existing_custom = if had_custom {
+        Some(
+            pkg.read_part_string("docProps/custom.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let sess = generate_citation_id();
+    let (updated_custom, prefs, changed) =
+        write_zotero_prefs(existing_custom.as_deref(), patch, &sess).map_err(|e| e.to_string())?;
+
+    if changed {
+        pkg.set_part_string("docProps/custom.xml", &updated_custom);
+        if !had_custom {
+            if pkg.has_part("_rels/.rels") {
+                let rels = pkg.read_part_string("_rels/.rels").map_err(|e| e.to_string())?;
+                let (new_rels, rel_changed) =
+                    ensure_custom_props_in_root_rels(&rels).map_err(|e| e.to_string())?;
+                if rel_changed {
+                    pkg.set_part_string("_rels/.rels", &new_rels);
+                }
+            }
+            if pkg.has_part("[Content_Types].xml") {
+                let ct = pkg
+                    .read_part_string("[Content_Types].xml")
+                    .map_err(|e| e.to_string())?;
+                let (new_ct, ct_changed) =
+                    ensure_custom_props_in_content_types(&ct).map_err(|e| e.to_string())?;
+                if ct_changed {
+                    pkg.set_part_string("[Content_Types].xml", &new_ct);
+                }
+            }
+        }
+    }
+
+    Ok((prefs, changed, !had_custom && changed))
+}
+
+pub fn cmd_cite_prefs_set(
+    input: &Path,
+    output: Option<&Path>,
+    patch: &ZoteroPrefsPatch,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let (prefs, changed, custom_props_created) = apply_cite_prefs_set(&mut pkg, patch)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let rep = CitePrefsSetReport {
+        prefs,
+        changed,
+        custom_props_created,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated Zotero prefs (changed={}, chunks={}, style={:?}, locale={:?}){}",
+            rep.changed,
+            rep.prefs.chunk_count,
+            rep.prefs.style_id,
+            rep.prefs.locale,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
     }
     Ok(())
 }
