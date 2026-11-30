@@ -19,7 +19,7 @@ use cite_cmds::{
 use clap::{Parser, Subcommand};
 use commands::{
     CommitOptions, ReadFormat, ReadView, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
-    cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_read, cmd_validate,
+    cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_outline, cmd_read, cmd_validate,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -72,6 +72,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect heading hierarchy, section spans, and per-section table/figure counts
+    Outline {
+        file: PathBuf,
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Read paragraphs with compact folded math and citation markers
     Read {
         file: PathBuf,
@@ -83,6 +91,12 @@ enum Commands {
         format: ReadFormat,
         #[arg(long, value_enum, default_value_t = ReadView::Final)]
         view: ReadView,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+        #[arg(long)]
+        max_chars: Option<usize>,
     },
     /// Search paragraphs by text or regex with compact output
     Search {
@@ -96,6 +110,12 @@ enum Commands {
         view: ReadView,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        offset: Option<usize>,
+        #[arg(long)]
+        max_chars: Option<usize>,
     },
     /// Validate XML well-formedness, mc:Ignorable namespaces, and citation JSON/XML integrity
     Validate {
@@ -1631,13 +1651,26 @@ fn main() {
 
     let result = match cli.command {
         Commands::Inspect { file, json } => cmd_inspect(&file, json),
+        Commands::Outline { file, part, json } => cmd_outline(&file, part.as_deref(), json),
         Commands::Read {
             file,
             range,
             part,
             format,
             view,
-        } => cmd_read(&file, range.as_deref(), part.as_deref(), format, view),
+            limit,
+            offset,
+            max_chars,
+        } => cmd_read(
+            &file,
+            range.as_deref(),
+            part.as_deref(),
+            format,
+            view,
+            limit,
+            offset,
+            max_chars,
+        ),
         Commands::Search {
             file,
             pattern,
@@ -1645,7 +1678,20 @@ fn main() {
             regex,
             view,
             json,
-        } => cmd_search(&file, &pattern, part.as_deref(), regex, view, json),
+            limit,
+            offset,
+            max_chars,
+        } => cmd_search(
+            &file,
+            &pattern,
+            part.as_deref(),
+            regex,
+            view,
+            json,
+            limit,
+            offset,
+            max_chars,
+        ),
         Commands::Validate { file, json } => cmd_validate(&file, json),
         Commands::Lint {
             file,
