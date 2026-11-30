@@ -245,7 +245,7 @@ fn detects_unbalanced_word_fields_without_panic() {
     assert!(!out.status.success());
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["ok"], false);
-    assert!(!val["orphan_fld_chars"].as_array().unwrap().is_empty());
+    assert!(!val["citation_report"]["errors"].as_array().unwrap().is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }
