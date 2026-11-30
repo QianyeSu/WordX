@@ -1,4 +1,5 @@
 mod atomic;
+pub mod scaffold;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -12,6 +13,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 pub use atomic::{
     refresh_session_backup, session_backup_path, sha256_file_hex, sha256_hex, strip_quarantine,
     write_bytes_atomic,
+};
+pub use scaffold::{
+    NewDocOptions, NewDocPreset, NewDocReport, PaperPreset, build_scaffold_bytes, create_new_docx,
 };
 
 /// Errors produced while reading, modifying, or atomically writing `.docx` packages.

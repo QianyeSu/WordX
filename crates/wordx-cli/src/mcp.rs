@@ -31,10 +31,11 @@ use crate::cite_cmds::{
     search_citations_data,
 };
 use crate::commands::{
-    CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_stats_sync_app_xml,
-    build_inspect_report, build_lint_issues, build_outline_report, build_stats_report,
-    build_validate_report, commit_package, paginate_items, parse_range, parse_unlink_scope,
-    render_paragraph_compact, resolve_part_path, search_paragraphs, strip_comments_from_package,
+    CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_new,
+    apply_stats_sync_app_xml, build_inspect_report, build_lint_issues, build_outline_report,
+    build_stats_report, build_validate_report, commit_package, paginate_items, parse_range,
+    parse_unlink_scope, render_paragraph_compact, resolve_part_path, search_paragraphs,
+    strip_comments_from_package,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
@@ -836,6 +837,20 @@ fn dispatch_tool(
     doc_cache: &mut McpDocCache,
 ) -> Result<Value, String> {
     match name {
+        "wordx_new" => {
+            let dest = sandbox.check_write_path(Path::new(req_str(args, "file")?))?;
+            let preset = opt_str(args, "preset").unwrap_or("blank");
+            let paper = opt_str(args, "paper").unwrap_or("a4");
+            let rep = apply_new(
+                &dest,
+                preset,
+                paper,
+                opt_str(args, "title"),
+                opt_str(args, "author"),
+                opt_bool(args, "force", false),
+            )?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
         "wordx_inspect" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let cached = doc_cache.get_or_load(&file)?;
@@ -3285,6 +3300,19 @@ pub fn tool_definitions() -> &'static [Value] {
 fn build_tool_definitions() -> Vec<Value> {
     vec![
         tool_def(
+            "wordx_new",
+            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter).",
+            json!({
+                "file": { "type": "string" },
+                "preset": { "type": "string", "enum": ["blank", "academic-en", "academic-zh", "nature", "cover-letter"] },
+                "title": { "type": "string" },
+                "author": { "type": "string" },
+                "paper": { "type": "string", "enum": ["a4", "letter"] },
+                "force": { "type": "boolean" }
+            }),
+            &["file"],
+        ),
+        tool_def(
             "wordx_inspect",
             "Inspect .docx package parts, namespaces, mc:Ignorable integrity, math, citations, and Track Changes stats.",
             json!({ "file": { "type": "string" } }),
@@ -4081,7 +4109,7 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 45);
+        assert_eq!(tools.len(), 46);
         assert!(tools.len() <= 50);
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -5263,6 +5291,58 @@ mod tests {
         let insp: Value = serde_json::from_str(l4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(insp["paragraphs"][0]["page_break_before"], true);
         assert_eq!(insp["paragraphs"][0]["widow_control"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_wordx_new_scaffolds_and_validates_all_presets() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_new_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out_docx = dir.join("zh.docx");
+        let p_s = out_docx.display().to_string();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_new", "arguments": { "file": &p_s, "preset": "academic-zh", "title": "测试标题", "author": "作者", "paper": "a4" } }
+            })).unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_new", "arguments": { "file": &p_s, "preset": "blank" } }
+            })).unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p_s } }
+            })).unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_new", "arguments": { "file": &p_s, "preset": "nature", "paper": "letter", "force": true } }
+            })).unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 4);
+
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r1["result"]["isError"], false);
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(r2["result"]["isError"], true);
+        let r3: Value = serde_json::from_str(lines[2]).unwrap();
+        let val: Value = serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(val["ok"], true);
+        let r4: Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(r4["result"]["isError"], false);
 
         let _ = fs::remove_dir_all(&dir);
     }
