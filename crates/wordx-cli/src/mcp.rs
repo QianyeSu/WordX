@@ -7,9 +7,7 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wordx_cite::{
-    ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend, detect_citations, unlink_citations,
-};
+use wordx_cite::{ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
@@ -29,25 +27,25 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs,
-    apply_cite_inject_with_specs, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
+    apply_cite_inject_targeted, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
     apply_cite_sync_preview, build_inject_item_specs, parse_citation_mode,
     parse_preview_cite_style, resolve_inject_display_and_locator_label,
     search_citations_data_filtered,
 };
 use crate::commands::{
-    CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_merge, apply_new,
-    apply_stats_sync_app_xml, apply_textbox_replace, build_inspect_report,
+    CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_cite_unlink,
+    apply_merge, apply_new, apply_stats_sync_app_xml, apply_textbox_replace, build_inspect_report,
     build_inspect_report_fast, build_lint_issues, build_outline_report, build_stats_report,
-    build_validate_report, commit_package, paginate_items, parse_range, parse_unlink_scope,
-    render_paragraph_compact, resolve_part_path, search_paragraphs, search_paragraphs_streaming,
-    strip_comments_from_package,
+    build_validate_report, commit_package, detect_package_citations, paginate_items, parse_range,
+    parse_unlink_scope, render_paragraph_compact, resolve_part_path, search_paragraphs,
+    search_paragraphs_streaming, strip_comments_from_package,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
     apply_bookmark_add, apply_bookmark_delete, apply_export_pages, apply_export_pdf,
-    apply_footnote_add, apply_footnote_delete, apply_link_add, apply_list_add_with_opts,
-    apply_list_restart, apply_sanitize_with_opts, apply_sdt_set, build_link_check_report,
-    inspect_package_metadata, parse_list_items_input,
+    apply_footnote_add, apply_footnote_delete_with_opts, apply_link_add,
+    apply_list_add_with_opts, apply_list_restart, apply_sanitize_with_opts, apply_sdt_set,
+    build_link_check_report, inspect_package_metadata, parse_list_items_input,
 };
 use crate::edit_cmds::{apply_comments_add_with_range, apply_comments_delete};
 use crate::figure_cmds::{
@@ -64,10 +62,10 @@ use crate::review_cmds::{
     apply_comments_resolve, apply_diff, apply_review_accept, apply_review_reject,
 };
 use crate::table_cmds::{
-    apply_eq_link, apply_eq_sync, apply_table_delete_row, apply_table_insert_row, apply_table_link,
-    apply_table_merge, apply_table_props, apply_table_reorder, apply_table_split,
-    apply_table_style_with_opts, apply_table_sync, apply_table_widths, build_table_props_spec,
-    parse_u32_list, parse_usize_list,
+    apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_insert_row,
+    apply_table_link, apply_table_merge, apply_table_props, apply_table_reorder,
+    apply_table_split, apply_table_style_with_opts, apply_table_sync, apply_table_widths,
+    build_table_props_spec, parse_u32_list, parse_usize_list,
 };
 
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
@@ -1318,7 +1316,7 @@ fn dispatch_tool(
                 }
                 let file = sandbox.check_read_path(Path::new(file_raw))?;
                 let cached = doc_cache.get_or_load(&file)?;
-                let cites = detect_citations(&cached.doc_xml, &cached.doc_index);
+                let cites = detect_package_citations(&cached.pkg)?;
                 let paged = paginate_items(cites, offset, limit, max_bytes);
                 serde_json::to_value(paged).map_err(|e| e.to_string())
             } else if has_lib_filters {
@@ -1789,7 +1787,13 @@ fn dispatch_tool(
                     let table = opt_usize(args, "table").unwrap_or(0);
                     let row = opt_usize(args, "row")
                         .ok_or_else(|| "missing 'row' for delete_row".to_string())?;
-                    let rep = apply_table_delete_row(&mut pkg, table, row)?;
+                    let allow_citation_delete = opt_bool(args, "allow_citation_delete", false);
+                    let rep = apply_table_delete_row_with_opts(
+                        &mut pkg,
+                        table,
+                        row,
+                        allow_citation_delete,
+                    )?;
                     let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -2046,8 +2050,13 @@ fn dispatch_tool(
             };
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let mut rep = apply_cite_inject_with_specs(
+            let mut rep = apply_cite_inject_targeted(
                 &mut pkg,
+                opt_str(args, "part"),
+                args.get("note_id").and_then(|v| v.as_u64()),
+                opt_usize(args, "table"),
+                opt_usize(args, "row"),
+                opt_usize(args, "col"),
                 opt_str(args, "para"),
                 opt_str(args, "anchor"),
                 opt_str(args, "after"),
@@ -2081,12 +2090,7 @@ fn dispatch_tool(
             let scope = parse_unlink_scope(opt_str(args, "kinds").unwrap_or("all"))?;
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let (updated, rep) = unlink_citations(&doc_xml, &idx, scope).map_err(|e| e.to_string())?;
-            pkg.set_part_string("word/document.xml", &updated);
+            let rep = apply_cite_unlink(&mut pkg, scope)?;
             let save_rep = commit_package(
                 &mut pkg,
                 &input,
@@ -3062,8 +3066,9 @@ fn dispatch_tool(
                         .get("id")
                         .and_then(|v| v.as_u64())
                         .ok_or_else(|| "missing integer 'id' for footnote delete".to_string())?;
+                    let allow_citation_delete = opt_bool(args, "allow_citation_delete", false);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    apply_footnote_delete(&mut pkg, id, endnote)?;
+                    apply_footnote_delete_with_opts(&mut pkg, id, endnote, allow_citation_delete)?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -4071,6 +4076,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "label": { "type": "string" },
                     "checked": { "type": "boolean" },
                     "markup": { "type": "boolean" },
+                    "allow_citation_delete": { "type": "boolean" },
                     "track": { "type": "boolean" },
                     "author": { "type": "string" },
                     "if_match": { "type": "string" },
@@ -4084,10 +4090,15 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_inject",
-            "Inject a live Zotero CSL field, yellow placeholder, or EndNote CWYW temporary citation (supports locator, label, prefix, suffix, suppress_author, and item_specs).",
+            "Inject a live Zotero CSL field, yellow placeholder, or EndNote CWYW temporary citation into body, footnotes/endnotes, or table cells (supports note_id, table/row/col, locator, label, prefix, suffix, suppress_author, and item_specs).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
+                "part": { "type": "string", "enum": ["body", "footnotes", "endnotes"] },
+                "note_id": { "type": "integer", "minimum": 1 },
+                "table": { "type": "integer", "minimum": 0 },
+                "row": { "type": "integer", "minimum": 0 },
+                "col": { "type": "integer", "minimum": 0 },
                 "para": { "type": "string" },
                 "anchor": { "type": "string" },
                 "after": { "type": "string" },
@@ -4376,7 +4387,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_footnote",
-            "List, add, or delete footnotes (or endnotes when endnote=true).",
+            "List, add, or delete footnotes (or endnotes when endnote=true, with citation-delete protection unless allow_citation_delete=true).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
@@ -4387,6 +4398,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "text": { "type": "string" },
                 "id": { "type": "integer" },
                 "endnote": { "type": "boolean" },
+                "allow_citation_delete": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -7130,6 +7142,228 @@ mod tests {
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_notes_tables_and_delete_guards_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_cite_notes_tbl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("manuscript.docx");
+        let unlinked_path = dir.join("unlinked.docx");
+        let bib_path = dir.join("refs.bib");
+
+        fs::write(
+            &bib_path,
+            concat!(
+                "@article{chemke2020,\n",
+                "  author = {Chemke, Rei},\n",
+                "  title = {Hadley Cell Contraction},\n",
+                "  year = {2020}\n",
+                "}\n",
+                "@article{frierson2013,\n",
+                "  author = {Frierson, Dargan},\n",
+                "  title = {Heat Transport},\n",
+                "  year = {2013}\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Main claim</w:t></w:r><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Row0</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Ref</w:t></w:r></w:p></w:tc></w:tr>"#,
+                r#"<w:tr><w:tc><w:p><w:r><w:t>Row1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cite here</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>"#,
+                r#"<w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> Footnote evidence</w:t></w:r></w:p></w:footnote>"#,
+                r#"</w:footnotes>"#
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p = docx_path.display().to_string();
+        let bib_s = bib_path.display().to_string();
+        let unlinked_s = unlinked_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            // 1. Inject into footnote w:id="1"
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &p, "part": "footnotes", "note_id": 1,
+                        "keys": ["chemke2020"], "bib": &bib_s, "superscript": false
+                    }
+                }
+            }))
+            .unwrap(),
+            // 2. Inject into table 0 row 1 col 1
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &p, "table": 0, "row": 1, "col": 1,
+                        "keys": ["frierson2013"], "bib": &bib_s, "superscript": false
+                    }
+                }
+            }))
+            .unwrap(),
+            // 3. List citations across body + footnotes
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_cite_list", "arguments": { "file": &p } }
+            }))
+            .unwrap(),
+            // 4. Sync previews across body + footnotes
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "file": &p, "action": "sync", "style_mode": "nature" }
+                }
+            }))
+            .unwrap(),
+            // 5. Refuse deleting footnote #1 containing citation
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_footnote", "arguments": { "file": &p, "action": "delete", "id": 1 } }
+            }))
+            .unwrap(),
+            // 6. Refuse deleting table row 1 containing citation
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p, "action": "delete_row", "table": 0, "row": 1 } }
+            }))
+            .unwrap(),
+            // 7. Unlink citations across both document.xml & footnotes.xml
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_cite_unlink", "arguments": { "file": &p, "output": &unlinked_s, "kinds": "all" } }
+            }))
+            .unwrap(),
+            // 8. Delete row 1 with allow_citation_delete=true on original file
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p, "action": "delete_row", "table": 0, "row": 1, "allow_citation_delete": true } }
+            }))
+            .unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 8);
+
+        // 1: footnote inject has note_index=1 and part=word/footnotes.xml
+        assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+        let r1: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r1["part"], "word/footnotes.xml");
+        assert_eq!(r1["note_index"], 1);
+        assert_eq!(r1["note_id"], 1);
+
+        // 2: table inject has note_index=0 and part=word/document.xml
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        let r2: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r2["part"], "word/document.xml");
+        assert_eq!(r2["note_index"], 0);
+
+        // 3: list returns both body table cell citation & footnote citation
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let r3: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let list_items = r3["items"].as_array().unwrap();
+        assert_eq!(list_items.len(), 2);
+        assert!(list_items.iter().any(|c| c["part"] == "word/document.xml"));
+        assert!(list_items.iter().any(|c| c["part"] == "word/footnotes.xml"));
+
+        // 4: sync-preview scans & updates both parts (body=1, footnote=2)
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+        let r4: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r4["report"]["fields_scanned"], 2);
+        assert_eq!(r4["report"]["fields_updated"], 2);
+
+        // 5 & 6: delete guards block destructive removal
+        assert_eq!(resps[4]["result"]["isError"], true);
+        assert!(
+            resps[4]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("managed citation fields")
+        );
+        assert_eq!(resps[5]["result"]["isError"], true);
+        assert!(
+            resps[5]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("managed citation fields")
+        );
+
+        // 7: unlink clears both document.xml and footnotes.xml
+        assert_eq!(resps[6]["result"]["isError"], false, "{}", resps[6]);
+        let r7: Value =
+            serde_json::from_str(resps[6]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r7["fields_unlinked"], 2);
+
+        // 8: delete_row with allow_citation_delete=true succeeds
+        assert_eq!(resps[7]["result"]["isError"], false, "{}", resps[7]);
 
         let _ = fs::remove_dir_all(&dir);
     }

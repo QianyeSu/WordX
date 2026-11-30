@@ -26,7 +26,7 @@ pub use bib_sync::{
     MutateCitationResult, PreviewCiteStyle, SyncPreviewItem, SyncPreviewReport,
     ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards, format_author_year_items,
     mutate_zotero_citation_items, mutate_zotero_citation_items_with_specs,
-    sync_zotero_citation_previews,
+    sync_zotero_citation_previews, sync_zotero_citation_previews_in_parts,
 };
 pub use custom_props::{
     CustomXmlCiteMetadata, ZoteroPrefs, ZoteroPrefsPatch, chunk_zotero_pref,
@@ -35,7 +35,8 @@ pub use custom_props::{
     mark_zotero_has_bibliography, parse_zotero_pref_xml, read_zotero_prefs, write_zotero_prefs,
 };
 pub use detect::{
-    CitationKind, DetectedCitation, classify_instr, detect_citations, extract_zotero_metadata,
+    CitationKind, DetectedCitation, classify_instr, detect_citations, detect_citations_in_part,
+    extract_zotero_metadata,
 };
 pub use repair::{
     CiteRepairReport, CiteRepairResult, NormalizedDisplayRun, ReassignedCitationId,
@@ -139,5 +140,95 @@ mod tests {
         let idx2 = DocumentIndex::parse(&unlinked).unwrap();
         assert_eq!(idx2.fields.len(), 0);
         assert_eq!(idx2.paragraphs[0].plain_text, "Text1 and (Smith, 2020).");
+    }
+
+    #[test]
+    fn builds_note_index_and_syncs_previews_across_body_footnotes_and_endnotes() {
+        let e1 = BibEntry {
+            key: "K1".to_string(),
+            uri: "http://zotero.org/users/1/items/K1".to_string(),
+            title: "Body Study".to_string(),
+            first_author: "Chemke".to_string(),
+            year: "2020".to_string(),
+            csl_json: json!({
+                "id": 1,
+                "type": "article-journal",
+                "title": "Body Study",
+                "author": [{ "family": "Chemke" }],
+                "issued": { "date-parts": [[2020]] }
+            }),
+        };
+        let e2 = BibEntry {
+            key: "K2".to_string(),
+            uri: "http://zotero.org/users/1/items/K2".to_string(),
+            title: "Note Study".to_string(),
+            first_author: "Frierson".to_string(),
+            year: "2013".to_string(),
+            csl_json: json!({
+                "id": 2,
+                "type": "article-journal",
+                "title": "Note Study",
+                "author": [{ "family": "Frierson" }],
+                "issued": { "date-parts": [[2013]] }
+            }),
+        };
+
+        let item1 = vec![ResolvedCitationItem {
+            entry: e1,
+            spec: CitationItemSpec {
+                key: "K1".to_string(),
+                ..Default::default()
+            },
+        }];
+        let item2 = vec![ResolvedCitationItem {
+            entry: e2,
+            spec: CitationItemSpec {
+                key: "K2".to_string(),
+                ..Default::default()
+            },
+        }];
+
+        let f_body = ZoteroLiveBuilder::build_field_xml_with_specs_and_note_index(
+            "cidB1",
+            &item1,
+            "?",
+            false,
+            &wordx_span::RunStyle::default(),
+            0,
+        )
+        .unwrap();
+        let f_fn = ZoteroLiveBuilder::build_field_xml_with_specs_and_note_index(
+            "cidF1",
+            &item2,
+            "?",
+            false,
+            &wordx_span::RunStyle::default(),
+            2,
+        )
+        .unwrap();
+        assert!(f_fn.contains(r#""noteIndex":2"#));
+
+        let doc_xml = wrap_body(&format!("<w:body><w:p>{f_body}</w:p></w:body>"));
+        let fn_xml = format!(
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="2"><w:p>{f_fn}</w:p></w:footnote></w:footnotes>"#
+        );
+
+        let (updated_parts, rep) = sync_zotero_citation_previews_in_parts(
+            &[
+                ("word/document.xml", &doc_xml),
+                ("word/footnotes.xml", &fn_xml),
+            ],
+            PreviewCiteStyle::NatureNumeric,
+        )
+        .unwrap();
+        assert_eq!(rep.fields_scanned, 2);
+        assert_eq!(rep.fields_updated, 2);
+        assert_eq!(rep.unique_references, 2);
+        assert_eq!(updated_parts.len(), 2);
+        assert_eq!(rep.changes[0].part.as_deref(), Some("word/document.xml"));
+        assert_eq!(rep.changes[0].after, "1");
+        assert_eq!(rep.changes[1].part.as_deref(), Some("word/footnotes.xml"));
+        assert_eq!(rep.changes[1].after, "2");
+        assert!(updated_parts[1].1.contains(r#""noteIndex":2"#));
     }
 }

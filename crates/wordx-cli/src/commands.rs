@@ -8,9 +8,9 @@ use regex::Regex;
 use serde::Serialize;
 use wordx_bridge::select_bridge;
 use wordx_cite::{
-    CitationKind, UnlinkScope, ZoteroTrackChangeHazard, classify_instr, detect_citations,
-    detect_zotero_track_changes_hazards, extract_zotero_metadata, unlink_citations,
-    validate_citations,
+    CitationKind, DetectedCitation, UnlinkReport, UnlinkScope, ZoteroTrackChangeHazard,
+    classify_instr, detect_citations_in_part, detect_zotero_track_changes_hazards,
+    extract_zotero_metadata, unlink_citations, validate_citations,
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{
@@ -1616,8 +1616,8 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let cite_rep = validate_citations(&doc_xml, &idx);
-    let zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
+    let mut cite_rep = validate_citations(&doc_xml, &idx);
+    let mut zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
 
     let mut part_errors = Vec::new();
 
@@ -1709,6 +1709,26 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                                 None,
                                 &mut part_errors,
                             );
+                        } else if matches!(
+                            part_name.as_str(),
+                            "word/footnotes.xml" | "word/endnotes.xml"
+                        ) {
+                            let note_cites = validate_citations(&xml, &p_idx);
+                            cite_rep.total_fields += note_cites.total_fields;
+                            cite_rep.zotero_items += note_cites.zotero_items;
+                            cite_rep.zotero_bibs += note_cites.zotero_bibs;
+                            cite_rep.endnote_cites += note_cites.endnote_cites;
+                            cite_rep.mendeley_cites += note_cites.mendeley_cites;
+                            cite_rep.noteexpress_cites += note_cites.noteexpress_cites;
+                            for err in note_cites.errors {
+                                part_errors.push(format!(
+                                    "{part_name}: citation field {} ({:?}): {}",
+                                    err.field_index, err.kind, err.message
+                                ));
+                                cite_rep.errors.push(err);
+                            }
+                            zotero_track_changes_hazards
+                                .extend(detect_zotero_track_changes_hazards(&xml, &p_idx));
                         }
                     }
                     Err(e) => part_errors.push(format!("{part_name}: XML/index error: {e}")),
@@ -2016,13 +2036,22 @@ pub fn cmd_comments_list(
     Ok(())
 }
 
+pub fn detect_package_citations(pkg: &DocxPackage) -> Result<Vec<DetectedCitation>, String> {
+    let mut out = Vec::new();
+    for part_name in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if !pkg.has_part(part_name) {
+            continue;
+        }
+        let xml = pkg.read_part_string(part_name).map_err(|e| e.to_string())?;
+        let idx = DocumentIndex::parse(&xml).map_err(|e| e.to_string())?;
+        out.extend(detect_citations_in_part(part_name, &xml, &idx));
+    }
+    Ok(out)
+}
+
 pub fn cmd_cite_list(path: &Path, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let cites = detect_citations(&doc_xml, &idx);
+    let cites = detect_package_citations(&pkg)?;
 
     if json_out {
         println!(
@@ -2036,7 +2065,11 @@ pub fn cmd_cite_list(path: &Path, json_out: bool) -> Result<(), String> {
                 .para_idx
                 .map(|i| format!("p{i}"))
                 .unwrap_or_else(|| "p?".to_string());
-            println!("  {p}: {}", c.compact_marker());
+            let prefix = match c.part.as_deref() {
+                Some("word/document.xml") | None => p,
+                Some(part) => format!("{part}:{p}"),
+            };
+            println!("  {prefix}: {}", c.compact_marker());
         }
     }
     Ok(())
@@ -2055,6 +2088,27 @@ pub fn parse_unlink_scope(kinds_raw: &str) -> Result<UnlinkScope, String> {
     }
 }
 
+pub fn apply_cite_unlink(pkg: &mut DocxPackage, scope: UnlinkScope) -> Result<UnlinkReport, String> {
+    let mut total = UnlinkReport {
+        fields_unlinked: 0,
+        sdt_unlinked: 0,
+    };
+    for part_name in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if !pkg.has_part(part_name) {
+            continue;
+        }
+        let xml = pkg.read_part_string(part_name).map_err(|e| e.to_string())?;
+        let idx = DocumentIndex::parse(&xml).map_err(|e| e.to_string())?;
+        let (updated_xml, rep) = unlink_citations(&xml, &idx, scope).map_err(|e| e.to_string())?;
+        if rep.fields_unlinked + rep.sdt_unlinked > 0 {
+            pkg.set_part_string(part_name, &updated_xml);
+        }
+        total.fields_unlinked += rep.fields_unlinked;
+        total.sdt_unlinked += rep.sdt_unlinked;
+    }
+    Ok(total)
+}
+
 pub fn cmd_cite_unlink(
     input: &Path,
     output: &Path,
@@ -2063,13 +2117,7 @@ pub fn cmd_cite_unlink(
 ) -> Result<(), String> {
     let scope = parse_unlink_scope(kinds_raw)?;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-
-    let (updated_xml, rep) = unlink_citations(&doc_xml, &idx, scope).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated_xml);
+    let rep = apply_cite_unlink(&mut pkg, scope)?;
 
     if let Some(save_rep) = commit_package(&mut pkg, input, output, false, commit)? {
         println!(

@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use quick_xml::Reader;
+use quick_xml::events::Event;
 use serde::Serialize;
 use wordx_cite::{
     BibEntry, BibFileBackend, CitationInsertMode, CitationItemSpec, CiteAuditReport,
@@ -10,21 +12,25 @@ use wordx_cite::{
     ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
     format_author_year_items, generate_citation_id, inspect_custom_xml_zotero_metadata,
     mark_zotero_has_bibliography, mutate_zotero_citation_items_with_specs, read_zotero_prefs,
-    repair_citations_in_parts, resolved_item_to_citation_item, sync_zotero_citation_previews,
-    write_zotero_prefs,
+    repair_citations_in_parts, resolved_item_to_citation_item,
+    sync_zotero_citation_previews_in_parts, write_zotero_prefs,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
 use wordx_span::{
-    DocumentIndex, PatchSet, RunStyle, escape_xml_text, extract_editable_clusters,
-    extract_para_style_template, space_preserve_attr,
+    ByteSpan, DocumentIndex, PatchSet, RunStyle, escape_xml_text, extract_editable_clusters,
+    extract_para_style_template, parse_table_structure, space_preserve_attr,
 };
 
 use crate::commands::{CommitOptions, commit_package};
 
 #[derive(Debug, Serialize)]
 pub struct CiteInjectReport {
+    pub part: String,
     pub para_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note_id: Option<u64>,
+    pub note_index: u64,
     pub citation_id: Option<String>,
     pub mode: CitationInsertMode,
     pub keys: Vec<String>,
@@ -371,6 +377,203 @@ pub fn apply_cite_inject_with_specs(
     track: bool,
     author: &str,
 ) -> Result<CiteInjectReport, String> {
+    apply_cite_inject_targeted(
+        pkg,
+        None,
+        None,
+        None,
+        None,
+        None,
+        para,
+        anchor,
+        after,
+        keys,
+        display_override,
+        item_specs,
+        mode,
+        explicit_db,
+        config_override,
+        bib_file,
+        style_id,
+        superscript,
+        track,
+        author,
+    )
+}
+
+fn resolve_target_part_path(part: Option<&str>) -> Result<&'static str, String> {
+    match part.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok("word/document.xml"),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "body" | "document" | "word/document.xml" => Ok("word/document.xml"),
+            "footnotes" | "footnote" | "word/footnotes.xml" => Ok("word/footnotes.xml"),
+            "endnotes" | "endnote" | "word/endnotes.xml" => Ok("word/endnotes.xml"),
+            _ => Err(format!(
+                "unsupported citation --part '{raw}' (expected body|footnotes|endnotes)"
+            )),
+        },
+    }
+}
+
+fn locate_note_span(xml: &str, part_path: &str, note_id: u64) -> Result<ByteSpan, String> {
+    let tag_bytes: &[u8] = if part_path == "word/endnotes.xml" {
+        b"w:endnote"
+    } else {
+        b"w:footnote"
+    };
+    let id_str = note_id.to_string();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut active_start: Option<(usize, bool)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| e.to_string())?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if e.name().as_ref() == tag_bytes => {
+                let mut id_match = false;
+                let mut is_separator = false;
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"w:id"
+                        && String::from_utf8_lossy(&attr.value) == id_str
+                    {
+                        id_match = true;
+                    } else if attr.key.as_ref() == b"w:type" {
+                        let t = String::from_utf8_lossy(&attr.value);
+                        if t.eq_ignore_ascii_case("separator")
+                            || t.eq_ignore_ascii_case("continuationSeparator")
+                        {
+                            is_separator = true;
+                        }
+                    }
+                }
+                if id_match {
+                    active_start = Some((ev_start, is_separator));
+                }
+            }
+            Event::End(ref e) if e.name().as_ref() == tag_bytes => {
+                if let Some((st, is_sep)) = active_start.take() {
+                    if is_sep {
+                        return Err(format!(
+                            "note w:id='{note_id}' in {part_path} is a separator note"
+                        ));
+                    }
+                    return Ok(ByteSpan {
+                        start: st,
+                        end: ev_end,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(format!("note w:id='{note_id}' not found in {part_path}"))
+}
+
+fn find_enclosing_note_id(xml: &str, part_path: &str, para_span: ByteSpan) -> Option<u64> {
+    if part_path == "word/document.xml" {
+        return None;
+    }
+    let tag_bytes: &[u8] = if part_path == "word/endnotes.xml" {
+        b"w:endnote"
+    } else {
+        b"w:footnote"
+    };
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut active: Option<(usize, Option<u64>)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(ev) => ev,
+            Err(_) => break,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if e.name().as_ref() == tag_bytes => {
+                let mut id_val = None;
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"w:id" {
+                        id_val = String::from_utf8_lossy(&attr.value).parse::<u64>().ok();
+                    }
+                }
+                active = Some((ev_start, id_val));
+            }
+            Event::End(ref e) if e.name().as_ref() == tag_bytes => {
+                if let Some((st, id_val)) = active.take() {
+                    if st <= para_span.start && para_span.end <= ev_end {
+                        return id_val;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cite_inject_targeted(
+    pkg: &mut DocxPackage,
+    target_part: Option<&str>,
+    note_id: Option<u64>,
+    table: Option<usize>,
+    row: Option<usize>,
+    col: Option<usize>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    after: Option<&str>,
+    keys: &[String],
+    display_override: Option<&str>,
+    item_specs: &[CitationItemSpec],
+    mode: CitationInsertMode,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    style_id: Option<&str>,
+    superscript: bool,
+    track: bool,
+    author: &str,
+) -> Result<CiteInjectReport, String> {
+    let part_path = resolve_target_part_path(target_part)?;
+    let table_cell = match (table, row, col) {
+        (None, None, None) => None,
+        (Some(t), Some(r), Some(c)) => Some((t, r, c)),
+        _ => {
+            return Err(
+                "table cell target requires all three of --table <IDX>, --row <IDX>, and --col <IDX>"
+                    .to_string(),
+            );
+        }
+    };
+    if table_cell.is_some() && (note_id.is_some() || para.is_some() || anchor.is_some()) {
+        return Err(
+            "cannot combine --table/--row/--col with --note-id, --para, or --anchor".to_string(),
+        );
+    }
+    if note_id.is_some() && part_path == "word/document.xml" {
+        return Err(
+            "--note-id requires --part footnotes or --part endnotes".to_string(),
+        );
+    }
+    if part_path != "word/document.xml"
+        && note_id.is_none()
+        && para.is_none()
+        && anchor.is_none()
+        && table_cell.is_none()
+    {
+        return Err(format!(
+            "when targeting {part_path}, specify --note-id <ID> (or --para/--anchor)"
+        ));
+    }
+    if !pkg.has_part(part_path) {
+        return Err(format!("document has no {part_path}"));
+    }
+
     let eff_keys: Vec<String> = if keys.is_empty() && !item_specs.is_empty() {
         item_specs.iter().map(|s| s.key.clone()).collect()
     } else {
@@ -428,11 +631,98 @@ pub fn apply_cite_inject_with_specs(
     });
 
     let doc_xml = pkg
-        .read_part_string("word/document.xml")
+        .read_part_string(part_path)
         .map_err(|e| e.to_string())?;
     let index = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
-    let target_para = resolve_paragraph(&index, &selector).map_err(|e| e.to_string())?;
+
+    let (target_para, resolved_note_id) = if let Some((t_idx, r_idx, c_idx)) = table_cell {
+        let tbl = index.tables.get(t_idx).ok_or_else(|| {
+            format!(
+                "table index {t_idx} out of range (0..{}) in {part_path}",
+                index.tables.len()
+            )
+        })?;
+        let rows = parse_table_structure(&doc_xml, tbl.span).map_err(|e| e.to_string())?;
+        let row_span = rows.get(r_idx).ok_or_else(|| {
+            format!(
+                "row index {r_idx} out of range (0..{}) in table {t_idx}",
+                rows.len()
+            )
+        })?;
+        let cell = row_span.cells.get(c_idx).ok_or_else(|| {
+            format!(
+                "col index {c_idx} out of range (0..{}) in row {r_idx} of table {t_idx}",
+                row_span.cells.len()
+            )
+        })?;
+        let mut chosen_span = cell.paragraph_spans.last().copied();
+        if let Some(needle) = after.filter(|s| !s.is_empty()) {
+            for p_sp in &cell.paragraph_spans {
+                let clusters = extract_editable_clusters(&doc_xml, *p_sp)
+                    .map_err(|e| e.to_string())?;
+                if clusters.iter().any(|c| c.combined_text.contains(needle)) {
+                    chosen_span = Some(*p_sp);
+                    break;
+                }
+            }
+        }
+        let target_sp = chosen_span.ok_or_else(|| {
+            format!("table {t_idx} row {r_idx} col {c_idx} has no paragraph")
+        })?;
+        let found = index
+            .paragraphs
+            .iter()
+            .find(|p| p.span == target_sp)
+            .ok_or_else(|| "internal table paragraph span mismatch".to_string())?;
+        let enclosing_nid = find_enclosing_note_id(&doc_xml, part_path, found.span);
+        (found, enclosing_nid)
+    } else if let Some(nid) = note_id {
+        let note_span = locate_note_span(&doc_xml, part_path, nid)?;
+        let note_paras: Vec<&wordx_span::ParagraphSpan> = index
+            .paragraphs
+            .iter()
+            .filter(|p| p.span.start >= note_span.start && p.span.end <= note_span.end)
+            .collect();
+        if note_paras.is_empty() {
+            return Err(format!("note w:id='{nid}' in {part_path} has no paragraphs"));
+        }
+        let found = if para.is_some() || anchor.is_some() {
+            let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+            let p = resolve_paragraph(&index, &selector).map_err(|e| e.to_string())?;
+            if p.span.start < note_span.start || p.span.end > note_span.end {
+                return Err(format!(
+                    "paragraph p{} does not reside inside note w:id='{nid}'",
+                    p.index
+                ));
+            }
+            p
+        } else if let Some(needle) = after.filter(|s| !s.is_empty()) {
+            let mut matched = None;
+            for p in &note_paras {
+                let clusters = extract_editable_clusters(&doc_xml, p.span)
+                    .map_err(|e| e.to_string())?;
+                if clusters.iter().any(|c| c.combined_text.contains(needle)) {
+                    matched = Some(*p);
+                    break;
+                }
+            }
+            matched.unwrap_or(*note_paras.last().expect("checked non-empty"))
+        } else {
+            *note_paras.last().expect("checked non-empty")
+        };
+        (found, Some(nid))
+    } else {
+        let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+        let p = resolve_paragraph(&index, &selector).map_err(|e| e.to_string())?;
+        let enclosing_nid = find_enclosing_note_id(&doc_xml, part_path, p.span);
+        (p, enclosing_nid)
+    };
+
+    let note_index = if part_path == "word/document.xml" {
+        0
+    } else {
+        resolved_note_id.unwrap_or(1)
+    };
 
     let tpl = extract_para_style_template(target_para.span.slice(&doc_xml));
     let display_label = display_override
@@ -459,12 +749,13 @@ pub fn apply_cite_inject_with_specs(
     };
 
     let raw_cite_xml = match mode {
-        CitationInsertMode::Live => ZoteroLiveBuilder::build_field_xml_with_specs(
+        CitationInsertMode::Live => ZoteroLiveBuilder::build_field_xml_with_specs_and_note_index(
             citation_id.as_deref().unwrap(),
             &resolved_items,
             &display_label,
             superscript,
             &tpl.run_style,
+            note_index,
         )
         .map_err(|e| e.to_string())?,
         CitationInsertMode::Placeholder => ZoteroPlaceholderBackend::build_placeholder_xml_styled(
@@ -586,7 +877,7 @@ pub fn apply_cite_inject_with_specs(
     }
 
     let updated_doc = patches.apply(&doc_xml).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated_doc);
+    pkg.set_part_string(part_path, &updated_doc);
 
     let mut custom_props_updated = false;
     if mode == CitationInsertMode::Live {
@@ -631,7 +922,10 @@ pub fn apply_cite_inject_with_specs(
     }
 
     Ok(CiteInjectReport {
+        part: part_path.to_string(),
         para_index: target_para.index,
+        note_id: resolved_note_id,
+        note_index,
         citation_id,
         mode,
         keys: entries.into_iter().map(|e| e.key).collect(),
@@ -667,6 +961,11 @@ fn default_display_label(entries: &[BibEntry], mode: CitationInsertMode) -> Stri
 pub fn cmd_cite_inject(
     input: &Path,
     output: Option<&Path>,
+    target_part: Option<&str>,
+    note_id: Option<u64>,
+    table: Option<usize>,
+    row: Option<usize>,
+    col: Option<usize>,
     para: Option<&str>,
     anchor: Option<&str>,
     after: Option<&str>,
@@ -704,8 +1003,13 @@ pub fn cmd_cite_inject(
 
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let mut rep = apply_cite_inject_with_specs(
+    let mut rep = apply_cite_inject_targeted(
         &mut pkg,
+        target_part,
+        note_id,
+        table,
+        row,
+        col,
         para,
         anchor,
         after,
@@ -735,10 +1039,12 @@ pub fn cmd_cite_inject(
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Injected {:?} citation [{}] into p{} ({})",
+            "{prefix} Injected {:?} citation [{}] into {} p{} (note_index={}, {})",
             rep.mode,
             rep.keys.join(", "),
+            rep.part,
             rep.para_index,
+            rep.note_index,
             rep.display_label
         );
         if let Some(ref dest_str) = rep.destination {
@@ -1129,12 +1435,22 @@ pub fn apply_cite_sync_preview(
     pkg: &mut DocxPackage,
     style_mode: PreviewCiteStyle,
 ) -> Result<SyncPreviewReport, String> {
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let (updated, rep) =
-        sync_zotero_citation_previews(&doc_xml, style_mode).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
+    let mut part_pairs = Vec::new();
+    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if pkg.has_part(fixed) {
+            let xml = pkg.read_part_string(fixed).map_err(|e| e.to_string())?;
+            part_pairs.push((fixed.to_string(), xml));
+        }
+    }
+    let parts_ref: Vec<(&str, &str)> = part_pairs
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    let (updated_parts, rep) =
+        sync_zotero_citation_previews_in_parts(&parts_ref, style_mode).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in updated_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
     Ok(rep)
 }
 

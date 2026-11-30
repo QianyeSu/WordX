@@ -11,7 +11,7 @@ use wordx_review::{
     DeleteBookmarkResult, ListItemInput, ListKind, MediaAuditReport, MetadataReport, NoteKind,
     ParaSelector, RestartListResult, SanitizeReport, SdtSelector, SdtSetReport, add_bookmark,
     add_hyperlink, add_list_items_with_opts, add_note, anonymize_authors_in_xml,
-    audit_media_references, delete_bookmark, delete_note, ensure_notes_in_content_types,
+    audit_media_references, delete_bookmark, delete_note_with_opts, ensure_notes_in_content_types,
     ensure_notes_in_rels, fix_duplicate_docpr_ids_in_parts, inspect_metadata, list_bookmarks,
     list_hyperlinks, list_notes, list_numbered_paragraphs, prune_content_type_overrides_for_parts,
     prune_unused_media_rels_in_xml, restart_list_range, sanitize_app_xml, sanitize_core_xml,
@@ -197,8 +197,37 @@ pub fn apply_footnote_delete(
     let notes_xml = pkg
         .read_part_string(kind.part_path())
         .map_err(|e| e.to_string())?;
+pub fn apply_footnote_delete(
+    pkg: &mut DocxPackage,
+    id: u64,
+    endnote: bool,
+) -> Result<(), String> {
+    apply_footnote_delete_with_opts(pkg, id, endnote, false)
+}
+
+pub fn apply_footnote_delete_with_opts(
+    pkg: &mut DocxPackage,
+    id: u64,
+    endnote: bool,
+    allow_citation_delete: bool,
+) -> Result<(), String> {
+    let kind = if endnote {
+        NoteKind::Endnote
+    } else {
+        NoteKind::Footnote
+    };
+    if !pkg.has_part(kind.part_path()) {
+        return Err(format!("document has no {}", kind.part_path()));
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let notes_xml = pkg
+        .read_part_string(kind.part_path())
+        .map_err(|e| e.to_string())?;
     let (updated_doc, updated_notes) =
-        delete_note(&doc_xml, &notes_xml, id, kind).map_err(|e| e.to_string())?;
+        delete_note_with_opts(&doc_xml, &notes_xml, id, kind, allow_citation_delete)
+            .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated_doc);
     pkg.set_part_string(kind.part_path(), &updated_notes);
     Ok(())
@@ -217,12 +246,13 @@ pub fn cmd_footnote_delete(
     output: Option<&Path>,
     id: u64,
     endnote: bool,
+    allow_citation_delete: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    apply_footnote_delete(&mut pkg, id, endnote)?;
+    apply_footnote_delete_with_opts(&mut pkg, id, endnote, allow_citation_delete)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     let out_rep = NoteDeleteCliReport {

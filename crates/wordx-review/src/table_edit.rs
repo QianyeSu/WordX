@@ -359,10 +359,21 @@ pub fn table_insert_row(
 }
 
 /// Deletes row `row_idx` from `table_idx` using a surgical byte-span patch.
+/// Refuses deletion if live citations exist inside the row (`allow_citation_delete = false`).
 pub fn table_delete_row(
     doc_xml: &str,
     table_idx: usize,
     row_idx: usize,
+) -> Result<(String, EditReport), ReviewError> {
+    table_delete_row_with_opts(doc_xml, table_idx, row_idx, false)
+}
+
+/// Deletes row `row_idx` from `table_idx` with explicit `allow_citation_delete` guard.
+pub fn table_delete_row_with_opts(
+    doc_xml: &str,
+    table_idx: usize,
+    row_idx: usize,
+    allow_citation_delete: bool,
 ) -> Result<(String, EditReport), ReviewError> {
     let index = DocumentIndex::parse(doc_xml)?;
     let tbl = index.tables.get(table_idx).ok_or_else(|| {
@@ -378,6 +389,18 @@ pub fn table_delete_row(
             rows.len()
         ))
     })?;
+
+    if !allow_citation_delete {
+        let cites = wordx_cite::detect_citations(doc_xml, &index);
+        if cites
+            .iter()
+            .any(|c| c.span.start >= row.span.start && c.span.end <= row.span.end)
+        {
+            return Err(ReviewError::Edit(format!(
+                "refusing to delete row {row_idx} of table {table_idx} because it contains managed citation fields (pass --allow-citation-delete to override)"
+            )));
+        }
+    }
 
     let mut patches = PatchSet::new();
     patches.delete(row.span);
@@ -2972,5 +2995,22 @@ mod tests {
             parse_table_structure(&inner_edited, idx_ie.tables[1].span).unwrap()[0].cells[1].text,
             "InnerBUpdated"
         );
+    }
+
+    #[test]
+    fn table_delete_row_guards_citations_unless_allowed() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Study</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Lee&lt;/Author&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Lee, 2022)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#
+        );
+
+        let err = table_delete_row(doc, 0, 1).unwrap_err();
+        assert!(err.to_string().contains("managed citation fields"));
+
+        let (updated, rep) = table_delete_row_with_opts(doc, 0, 1, true).unwrap();
+        assert_eq!(rep.action, "table_delete_row");
+        assert!(!updated.contains("ADDIN EN.CITE"));
     }
 }

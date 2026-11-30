@@ -35,9 +35,11 @@ impl CitationKind {
     }
 }
 
-/// A detected citation or bibliography field in `word/document.xml`.
+/// A detected citation or bibliography field in `word/document.xml` (or footnotes/endnotes).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectedCitation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     pub field_index: Option<usize>,
     pub kind: CitationKind,
     pub span: ByteSpan,
@@ -139,8 +141,25 @@ pub fn extract_zotero_json_slice(instr: &str) -> Option<&str> {
     }
 }
 
-/// Detects all citation/bibliography fields and Mendeley SDT blocks in `word/document.xml`.
+/// Detects all citation/bibliography fields and Mendeley SDT blocks in a single XML part.
 pub fn detect_citations(xml: &str, index: &DocumentIndex) -> Vec<DetectedCitation> {
+    detect_citations_inner(None, xml, index)
+}
+
+/// Detects all citation/bibliography fields and Mendeley SDT blocks in a named OOXML part.
+pub fn detect_citations_in_part(
+    part_name: &str,
+    xml: &str,
+    index: &DocumentIndex,
+) -> Vec<DetectedCitation> {
+    detect_citations_inner(Some(part_name), xml, index)
+}
+
+fn detect_citations_inner(
+    part_name: Option<&str>,
+    xml: &str,
+    index: &DocumentIndex,
+) -> Vec<DetectedCitation> {
     let mut out = Vec::new();
     for field in &index.fields {
         let kind = classify_instr(&field.instr_text);
@@ -153,6 +172,7 @@ pub fn detect_citations(xml: &str, index: &DocumentIndex) -> Vec<DetectedCitatio
             (None, Vec::new())
         };
         out.push(DetectedCitation {
+            part: part_name.map(str::to_string),
             field_index: Some(field.index),
             kind,
             span: field.full_span,
@@ -171,6 +191,7 @@ pub fn detect_citations(xml: &str, index: &DocumentIndex) -> Vec<DetectedCitatio
             .iter()
             .position(|p| p.span.start <= sdt_span.start && sdt_span.end <= p.span.end);
         out.push(DetectedCitation {
+            part: part_name.map(str::to_string),
             field_index: None,
             kind: CitationKind::MendeleySdt,
             span: *sdt_span,

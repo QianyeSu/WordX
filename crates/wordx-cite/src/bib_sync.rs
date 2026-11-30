@@ -21,6 +21,8 @@ pub enum PreviewCiteStyle {
 /// A single citation field updated during `sync_zotero_citation_previews`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncPreviewItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     pub field_index: usize,
     pub citation_id: Option<String>,
     pub before: String,
@@ -341,10 +343,28 @@ pub fn sync_zotero_citation_previews(
     doc_xml: &str,
     style_mode: PreviewCiteStyle,
 ) -> Result<(String, SyncPreviewReport), CiteError> {
-    let index = DocumentIndex::parse(doc_xml)?;
+    let (mut updated_parts, mut report) =
+        sync_zotero_citation_previews_in_parts(&[("word/document.xml", doc_xml)], style_mode)?;
+    for c in &mut report.changes {
+        c.part = None;
+    }
+    let updated_doc = updated_parts
+        .pop()
+        .map(|(_, xml)| xml)
+        .unwrap_or_else(|| doc_xml.to_string());
+    Ok((updated_doc, report))
+}
 
-    struct ParsedField<'a> {
-        field: &'a wordx_span::FieldSpan,
+/// Recomputes `ZOTERO_ITEM CSL_CITATION` display previews consistently across
+/// multiple OOXML parts (`word/document.xml`, `word/footnotes.xml`, `word/endnotes.xml`).
+/// Returns modified `(part_name, updated_xml)` pairs along with the unified report.
+pub fn sync_zotero_citation_previews_in_parts(
+    parts: &[(&str, &str)],
+    style_mode: PreviewCiteStyle,
+) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
+    struct ParsedPartField {
+        part_idx: usize,
+        field: wordx_span::FieldSpan,
         payload: Value,
         items: Vec<Value>,
     }
@@ -353,53 +373,59 @@ pub fn sync_zotero_citation_previews(
     let mut ref_to_num: HashMap<String, usize> = HashMap::new();
     let mut next_num = 1usize;
 
-    for field in &index.fields {
-        if classify_instr(&field.instr_text) != CitationKind::ZoteroItem {
-            continue;
-        }
-        if !field.balanced {
-            return Err(CiteError::UnbalancedField(field.index));
-        }
-        let json_str = extract_zotero_json_slice(&field.instr_text).ok_or_else(|| {
-            CiteError::BibParse(format!(
-                "Zotero field {} missing CSL_CITATION JSON payload",
-                field.index
-            ))
-        })?;
-        let payload: Value = serde_json::from_str(json_str)?;
-        let items = payload
-            .get("citationItems")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .ok_or_else(|| {
+    for (part_idx, &(_, xml)) in parts.iter().enumerate() {
+        let index = DocumentIndex::parse(xml)?;
+        for field in index.fields {
+            if classify_instr(&field.instr_text) != CitationKind::ZoteroItem {
+                continue;
+            }
+            if !field.balanced {
+                return Err(CiteError::UnbalancedField(field.index));
+            }
+            let json_str = extract_zotero_json_slice(&field.instr_text).ok_or_else(|| {
                 CiteError::BibParse(format!(
-                    "Zotero field {} missing 'citationItems' array",
+                    "Zotero field {} missing CSL_CITATION JSON payload",
                     field.index
                 ))
             })?;
+            let payload: Value = serde_json::from_str(json_str)?;
+            let items = payload
+                .get("citationItems")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .ok_or_else(|| {
+                    CiteError::BibParse(format!(
+                        "Zotero field {} missing 'citationItems' array",
+                        field.index
+                    ))
+                })?;
 
-        for item in &items {
-            let key = canonical_item_key(item);
-            ref_to_num.entry(key).or_insert_with(|| {
-                let num = next_num;
-                next_num += 1;
-                num
+            for item in &items {
+                let key = canonical_item_key(item);
+                ref_to_num.entry(key).or_insert_with(|| {
+                    let num = next_num;
+                    next_num += 1;
+                    num
+                });
+            }
+
+            parsed_fields.push(ParsedPartField {
+                part_idx,
+                field,
+                payload,
+                items,
             });
         }
-
-        parsed_fields.push(ParsedField {
-            field,
-            payload,
-            items,
-        });
     }
 
     let fields_scanned = parsed_fields.len();
     let unique_references = ref_to_num.len();
-    let mut patches = PatchSet::new();
+    let mut part_patches: Vec<PatchSet> = (0..parts.len()).map(|_| PatchSet::new()).collect();
     let mut changes = Vec::new();
 
     for mut pf in parsed_fields {
+        let part_name = parts[pf.part_idx].0;
+        let part_xml = parts[pf.part_idx].1;
         let (new_label, superscript) = match style_mode {
             PreviewCiteStyle::NatureNumeric => {
                 let nums: BTreeSet<usize> = pf
@@ -433,7 +459,7 @@ pub fn sync_zotero_citation_previews(
         let cur_has_super = pf
             .field
             .full_span
-            .slice(doc_xml)
+            .slice(part_xml)
             .contains(r#"w:val="superscript""#);
 
         let needs_update = pf.field.display_text != new_label
@@ -447,12 +473,13 @@ pub fn sync_zotero_citation_previews(
                 .get("citationID")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let run_style = extract_field_run_style(pf.field.full_span.slice(doc_xml));
+            let run_style = extract_field_run_style(pf.field.full_span.slice(part_xml));
             update_payload_properties(&mut pf.payload, &new_label, superscript);
             let rebuilt =
                 build_field_xml_from_payload(&pf.payload, &new_label, superscript, &run_style)?;
-            patches.replace(pf.field.full_span, rebuilt);
+            part_patches[pf.part_idx].replace(pf.field.full_span, rebuilt);
             changes.push(SyncPreviewItem {
+                part: Some(part_name.to_string()),
                 field_index: pf.field.index,
                 citation_id,
                 before: pf.field.display_text.clone(),
@@ -462,14 +489,16 @@ pub fn sync_zotero_citation_previews(
     }
 
     let fields_updated = changes.len();
-    let updated_doc_xml = if patches.is_empty() {
-        doc_xml.to_string()
-    } else {
-        patches.apply(doc_xml)?
-    };
+    let mut updated_parts = Vec::new();
+    for (idx, patches) in part_patches.into_iter().enumerate() {
+        if !patches.is_empty() {
+            let updated = patches.apply(parts[idx].1)?;
+            updated_parts.push((parts[idx].0.to_string(), updated));
+        }
+    }
 
     Ok((
-        updated_doc_xml,
+        updated_parts,
         SyncPreviewReport {
             style: style_mode,
             fields_scanned,

@@ -238,6 +238,24 @@ impl ZoteroLiveBuilder {
         superscript: bool,
         style: &RunStyle,
     ) -> Result<String, CiteError> {
+        Self::build_field_xml_with_specs_and_note_index(
+            citation_id,
+            items_with_specs,
+            display_text,
+            superscript,
+            style,
+            0,
+        )
+    }
+
+    pub fn build_field_xml_with_specs_and_note_index(
+        citation_id: &str,
+        items_with_specs: &[ResolvedCitationItem],
+        display_text: &str,
+        superscript: bool,
+        style: &RunStyle,
+        note_index: u64,
+    ) -> Result<String, CiteError> {
         if items_with_specs.is_empty() {
             return Err(CiteError::EmptyEntries);
         }
@@ -260,7 +278,7 @@ impl ZoteroLiveBuilder {
                 "unsorted": false,
                 "formattedCitation": formatted_citation,
                 "plainCitation": display_text,
-                "noteIndex": 0
+                "noteIndex": note_index
             },
             "citationItems": items,
             "schema": "https://github.com/citation-style-language/schema/raw/master/csl-citation.json"
