@@ -758,7 +758,7 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                 .numbering_lookup
                 .num_to_abstract
                 .get(&nid)
-                .and_then(|aid| self.numbering_lookup.abstract_lvl_fmt.get(&(aid, ilvl)))
+                .and_then(|aid| self.numbering_lookup.abstract_lvl_fmt.get(&(*aid, ilvl)))
                 .map(|s| s.to_ascii_lowercase());
             let ordered = fmt.as_deref().is_some_and(|f| {
                 matches!(
