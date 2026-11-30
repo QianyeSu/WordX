@@ -1,4 +1,7 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use chrono::Utc;
 use quick_xml::Reader;
@@ -383,35 +386,88 @@ fn para_compatible_for_inline_diff(a: &ParagraphSpan, b: &ParagraphSpan) -> bool
         && a.has_drawings == b.has_drawings
 }
 
-fn token_dice_similarity(a: &str, b: &str) -> f64 {
-    let ta: Vec<&str> = tokenize_for_diff(a)
-        .into_iter()
-        .filter(|t| !t.chars().all(char::is_whitespace))
-        .collect();
-    let tb: Vec<&str> = tokenize_for_diff(b)
-        .into_iter()
-        .filter(|t| !t.chars().all(char::is_whitespace))
-        .collect();
-    if ta.is_empty() && tb.is_empty() {
-        return 1.0;
-    }
-    if ta.is_empty() || tb.is_empty() {
-        return 0.0;
-    }
-    let mut counts_b: HashMap<&str, usize> = HashMap::new();
-    for tok in &tb {
-        *counts_b.entry(*tok).or_insert(0) += 1;
-    }
-    let mut overlap = 0usize;
-    for tok in &ta {
-        if let Some(c) = counts_b.get_mut(*tok) {
-            if *c > 0 {
-                *c -= 1;
-                overlap += 1;
+fn hash_token_u64(tok: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    tok.hash(&mut h);
+    h.finish()
+}
+
+fn para_hash(p: &ParagraphSpan) -> u64 {
+    let mut h = DefaultHasher::new();
+    p.final_text.hash(&mut h);
+    let flags = (p.has_math as u8)
+        | ((p.has_citations as u8) << 1)
+        | ((p.has_drawings as u8) << 2);
+    flags.hash(&mut h);
+    h.finish()
+}
+
+struct GapTokenSig {
+    total_len: usize,
+    counts: Vec<(u64, u32)>,
+}
+
+impl GapTokenSig {
+    fn from_text(text: &str) -> Self {
+        let mut hashes: Vec<u64> = tokenize_for_diff(text)
+            .into_iter()
+            .filter(|t| !t.chars().all(char::is_whitespace))
+            .map(hash_token_u64)
+            .collect();
+        let total_len = hashes.len();
+        if total_len == 0 {
+            return Self {
+                total_len: 0,
+                counts: Vec::new(),
+            };
+        }
+        hashes.sort_unstable();
+        let mut counts = Vec::with_capacity(hashes.len());
+        let mut cur = hashes[0];
+        let mut cnt = 1u32;
+        for &h in &hashes[1..] {
+            if h == cur {
+                cnt += 1;
+            } else {
+                counts.push((cur, cnt));
+                cur = h;
+                cnt = 1;
             }
         }
+        counts.push((cur, cnt));
+        Self { total_len, counts }
     }
-    (2.0 * overlap as f64) / ((ta.len() + tb.len()) as f64)
+
+    fn dice_similarity(&self, other: &Self) -> f64 {
+        let la = self.total_len;
+        let lb = other.total_len;
+        if la == 0 && lb == 0 {
+            return 1.0;
+        }
+        if la == 0 || lb == 0 {
+            return 0.0;
+        }
+        let (min_len, max_len) = if la <= lb { (la, lb) } else { (lb, la) };
+        // Exact bound: (2 * min_len) / (la + lb) < 0.20  <==>  9 * min_len < max_len.
+        if min_len.saturating_mul(9) < max_len {
+            return 0.0;
+        }
+        let mut ia = 0usize;
+        let mut ib = 0usize;
+        let mut overlap = 0usize;
+        while ia < self.counts.len() && ib < other.counts.len() {
+            match self.counts[ia].0.cmp(&other.counts[ib].0) {
+                Ordering::Less => ia += 1,
+                Ordering::Greater => ib += 1,
+                Ordering::Equal => {
+                    overlap += self.counts[ia].1.min(other.counts[ib].1) as usize;
+                    ia += 1;
+                    ib += 1;
+                }
+            }
+        }
+        (2.0 * overlap as f64) / ((la + lb) as f64)
+    }
 }
 
 fn align_paragraphs(old_p: &[&ParagraphSpan], new_p: &[&ParagraphSpan]) -> Vec<AlignOp> {
@@ -485,51 +541,274 @@ fn compute_exact_lcs_anchors(
     if m == 0 || n == 0 {
         return Vec::new();
     }
-    if m.saturating_mul(n) > 1_000_000 {
-        // Greedy monotonic anchor fallback for huge documents.
-        let mut anchors = Vec::new();
-        let mut j_cur = 0usize;
-        for (i, pa) in a.iter().enumerate() {
-            if let Some(rel) = b[j_cur..].iter().position(|pb| para_exact_eq(pa, pb)) {
-                let j = j_cur + rel;
-                anchors.push((i, j));
-                j_cur = j + 1;
-                if j_cur >= n {
-                    break;
+    let hash_a: Vec<u64> = a.iter().map(|p| para_hash(p)).collect();
+    let hash_b: Vec<u64> = b.iter().map(|p| para_hash(p)).collect();
+    let mut anchors = Vec::with_capacity(m.min(n));
+    lcs_anchors_rec(a, b, &hash_a, &hash_b, 0, m, 0, n, 0, &mut anchors);
+    anchors
+}
+
+fn patience_lis(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut tails_val: Vec<usize> = Vec::with_capacity(pairs.len());
+    let mut tails_idx: Vec<usize> = Vec::with_capacity(pairs.len());
+    let mut prev: Vec<usize> = vec![usize::MAX; pairs.len()];
+
+    for (k, &(_, j)) in pairs.iter().enumerate() {
+        let pos = tails_val.partition_point(|&v| v < j);
+        if pos > 0 {
+            prev[k] = tails_idx[pos - 1];
+        }
+        if pos == tails_val.len() {
+            tails_val.push(j);
+            tails_idx.push(k);
+        } else {
+            tails_val[pos] = j;
+            tails_idx[pos] = k;
+        }
+    }
+
+    let mut lis = Vec::with_capacity(tails_idx.len());
+    if let Some(&last_idx) = tails_idx.last() {
+        let mut cur = last_idx;
+        while cur != usize::MAX {
+            lis.push(pairs[cur]);
+            cur = prev[cur];
+        }
+        lis.reverse();
+    }
+    lis
+}
+
+#[allow(clippy::too_many_arguments)]
+fn greedy_hash_anchors(
+    a: &[&ParagraphSpan],
+    b: &[&ParagraphSpan],
+    hash_a: &[u64],
+    hash_b: &[u64],
+    a_lo: usize,
+    a_hi: usize,
+    b_lo: usize,
+    b_hi: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let mut j_cur = b_lo;
+    for i in a_lo..a_hi {
+        if j_cur >= b_hi {
+            break;
+        }
+        let ha = hash_a[i];
+        if let Some(rel) = (j_cur..b_hi).position(|j| hash_b[j] == ha && para_exact_eq(a[i], b[j]))
+        {
+            let j = j_cur + rel;
+            out.push((i, j));
+            j_cur = j + 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lcs_anchors_rec(
+    a: &[&ParagraphSpan],
+    b: &[&ParagraphSpan],
+    hash_a: &[u64],
+    hash_b: &[u64],
+    mut a_lo: usize,
+    mut a_hi: usize,
+    mut b_lo: usize,
+    mut b_hi: usize,
+    depth: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    const MAX_HIST_DEPTH: usize = 128;
+    const MAX_HIST_PROBES: usize = 64;
+
+    let mut suffix_runs: Vec<(usize, usize, usize)> = Vec::new();
+
+    while a_lo < a_hi && b_lo < b_hi {
+        while a_lo < a_hi
+            && b_lo < b_hi
+            && hash_a[a_lo] == hash_b[b_lo]
+            && para_exact_eq(a[a_lo], b[b_lo])
+        {
+            out.push((a_lo, b_lo));
+            a_lo += 1;
+            b_lo += 1;
+        }
+
+        let mut suffix_count = 0usize;
+        while a_lo < a_hi
+            && b_lo < b_hi
+            && hash_a[a_hi - 1] == hash_b[b_hi - 1]
+            && para_exact_eq(a[a_hi - 1], b[b_hi - 1])
+        {
+            a_hi -= 1;
+            b_hi -= 1;
+            suffix_count += 1;
+        }
+        if suffix_count > 0 {
+            suffix_runs.push((a_hi, b_hi, suffix_count));
+        }
+
+        if a_lo >= a_hi || b_lo >= b_hi {
+            break;
+        }
+
+        if depth >= MAX_HIST_DEPTH {
+            greedy_hash_anchors(a, b, hash_a, hash_b, a_lo, a_hi, b_lo, b_hi, out);
+            break;
+        }
+
+        let mut counts_a: HashMap<u64, u32> = HashMap::with_capacity(a_hi - a_lo);
+        for &h in &hash_a[a_lo..a_hi] {
+            *counts_a.entry(h).or_insert(0) += 1;
+        }
+
+        let mut map_b: HashMap<u64, (u32, usize, usize)> = HashMap::with_capacity(b_hi - b_lo);
+        let mut next_b = vec![usize::MAX; b_hi - b_lo];
+        for (rel, &h) in hash_b[b_lo..b_hi].iter().enumerate() {
+            match map_b.get_mut(&h) {
+                Some((cnt, _head, tail)) => {
+                    *cnt += 1;
+                    next_b[*tail] = rel;
+                    *tail = rel;
+                }
+                None => {
+                    map_b.insert(h, (1, rel, rel));
                 }
             }
         }
-        return anchors;
-    }
 
-    let cols = n + 1;
-    let mut dp = vec![0u32; (m + 1) * cols];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            let idx = i * cols + j;
-            if para_exact_eq(a[i], b[j]) {
-                dp[idx] = dp[(i + 1) * cols + (j + 1)] + 1;
-            } else {
-                dp[idx] = dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)]);
+        // 1. Patience LCS on unique common anchors.
+        let mut unique_pairs: Vec<(usize, usize)> = Vec::new();
+        for (i_rel, &h) in hash_a[a_lo..a_hi].iter().enumerate() {
+            if counts_a.get(&h) == Some(&1) {
+                if let Some(&(1, head_j_rel, _)) = map_b.get(&h) {
+                    let i = a_lo + i_rel;
+                    let j = b_lo + head_j_rel;
+                    if para_exact_eq(a[i], b[j]) {
+                        unique_pairs.push((i, j));
+                    }
+                }
             }
         }
+
+        if !unique_pairs.is_empty() {
+            let lis = patience_lis(&unique_pairs);
+            let mut prev_a = a_lo;
+            let mut prev_b = b_lo;
+            for (ai, aj) in lis {
+                if ai > prev_a && aj > prev_b {
+                    lcs_anchors_rec(
+                        a,
+                        b,
+                        hash_a,
+                        hash_b,
+                        prev_a,
+                        ai,
+                        prev_b,
+                        aj,
+                        depth + 1,
+                        out,
+                    );
+                }
+                out.push((ai, aj));
+                prev_a = ai + 1;
+                prev_b = aj + 1;
+            }
+            a_lo = prev_a;
+            b_lo = prev_b;
+            continue;
+        }
+
+        // 2. Histogram LCS fallback: expand longest contiguous run of lowest-frequency shared hash.
+        let mut best_h_info: Option<(u32, u64)> = None;
+        for &h in &hash_a[a_lo..a_hi] {
+            if let (Some(&ca), Some(&(cb, _, _))) = (counts_a.get(&h), map_b.get(&h)) {
+                let score = ca.saturating_add(cb);
+                if best_h_info.is_none_or(|(bs, _)| score < bs) {
+                    best_h_info = Some((score, h));
+                }
+            }
+        }
+        let Some((_, best_h)) = best_h_info else {
+            break;
+        };
+        let Some(&(_, head_j_rel, _)) = map_b.get(&best_h) else {
+            break;
+        };
+
+        let mut best_block: Option<(usize, usize, usize, usize, usize)> = None;
+        let mut i_probes = 0usize;
+        for i in a_lo..a_hi {
+            if hash_a[i] != best_h {
+                continue;
+            }
+            if i_probes >= MAX_HIST_PROBES {
+                break;
+            }
+            i_probes += 1;
+
+            let mut j_rel = head_j_rel;
+            let mut j_probes = 0usize;
+            while j_rel != usize::MAX && j_probes < MAX_HIST_PROBES {
+                let j = b_lo + j_rel;
+                j_probes += 1;
+                j_rel = next_b[j_rel];
+
+                if let Some((_, bsa, bea, bsb, beb)) = best_block {
+                    if i >= bsa && i < bea && j >= bsb && j < beb && (i - bsa) == (j - bsb) {
+                        continue;
+                    }
+                }
+                if !para_exact_eq(a[i], b[j]) {
+                    continue;
+                }
+
+                let mut sa = i;
+                let mut sb = j;
+                while sa > a_lo
+                    && sb > b_lo
+                    && hash_a[sa - 1] == hash_b[sb - 1]
+                    && para_exact_eq(a[sa - 1], b[sb - 1])
+                {
+                    sa -= 1;
+                    sb -= 1;
+                }
+                let mut ea = i + 1;
+                let mut eb = j + 1;
+                while ea < a_hi
+                    && eb < b_hi
+                    && hash_a[ea] == hash_b[eb]
+                    && para_exact_eq(a[ea], b[eb])
+                {
+                    ea += 1;
+                    eb += 1;
+                }
+                let run_len = ea - sa;
+                if best_block.is_none_or(|(blen, _, _, _, _)| run_len > blen) {
+                    best_block = Some((run_len, sa, ea, sb, eb));
+                }
+            }
+        }
+
+        let Some((_, sa, ea, sb, eb)) = best_block else {
+            break;
+        };
+        if sa > a_lo && sb > b_lo {
+            lcs_anchors_rec(a, b, hash_a, hash_b, a_lo, sa, b_lo, sb, depth + 1, out);
+        }
+        for k in 0..(ea - sa) {
+            out.push((sa + k, sb + k));
+        }
+        a_lo = ea;
+        b_lo = eb;
     }
 
-    let mut anchors = Vec::new();
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < m && j < n {
-        if para_exact_eq(a[i], b[j]) {
-            anchors.push((i, j));
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-            i += 1;
-        } else {
-            j += 1;
+    for &(sa_end, sb_end, sc) in suffix_runs.iter().rev() {
+        for k in 0..sc {
+            out.push((sa_end + k, sb_end + k));
         }
     }
-    anchors
 }
 
 fn align_gap(
@@ -580,6 +859,14 @@ fn align_gap(
         return;
     }
 
+    // Pre-tokenize each gap paragraph ONCE in O(r + c).
+    let old_sigs: Vec<GapTokenSig> = (o_start..o_end)
+        .map(|idx| GapTokenSig::from_text(&old_p[idx].final_text))
+        .collect();
+    let new_sigs: Vec<GapTokenSig> = (n_start..n_end)
+        .map(|idx| GapTokenSig::from_text(&new_p[idx].final_text))
+        .collect();
+
     // Weighted monotonic DP pairing similar paragraphs in the gap.
     let cols = c + 1;
     let mut dp = vec![0.0f64; (r + 1) * cols];
@@ -590,7 +877,7 @@ fn align_gap(
             let a = old_p[o_start + i];
             let b = new_p[n_start + j];
             if para_compatible_for_inline_diff(a, b) {
-                let s = token_dice_similarity(&a.final_text, &b.final_text);
+                let s = old_sigs[i].dice_similarity(&new_sigs[j]);
                 if s >= 0.20 {
                     sim_cache[i * c + j] = s;
                 }
@@ -1165,76 +1452,21 @@ fn compute_word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan> {
             old_end: old_offs[prefix + mid_m - 1].1,
         });
     } else if mid_m > 0 && mid_n > 0 {
-        if mid_m.saturating_mul(mid_n) > 250_000 {
-            raw.push(DiffSpan::Delete {
-                old_start: old_offs[prefix].0,
-                old_end: old_offs[prefix + mid_m - 1].1,
-            });
-            raw.push(DiffSpan::Insert {
-                new_start: new_offs[prefix].0,
-                new_end: new_offs[prefix + mid_n - 1].1,
-            });
-        } else {
-            let cols = mid_n + 1;
-            let mut dp = vec![0u32; (mid_m + 1) * cols];
-            for i in (0..mid_m).rev() {
-                for j in (0..mid_n).rev() {
-                    let idx = i * cols + j;
-                    if old_toks[prefix + i] == new_toks[prefix + j] {
-                        dp[idx] = dp[(i + 1) * cols + (j + 1)] + 1;
-                    } else {
-                        dp[idx] = dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)]);
-                    }
-                }
-            }
-
-            let mut i = 0usize;
-            let mut j = 0usize;
-            while i < mid_m && j < mid_n {
-                if old_toks[prefix + i] == new_toks[prefix + j] {
-                    let (os, oe) = old_offs[prefix + i];
-                    let (ns, ne) = new_offs[prefix + j];
-                    raw.push(DiffSpan::Equal {
-                        old_start: os,
-                        old_end: oe,
-                        new_start: ns,
-                        new_end: ne,
-                    });
-                    i += 1;
-                    j += 1;
-                } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-                    let (os, oe) = old_offs[prefix + i];
-                    raw.push(DiffSpan::Delete {
-                        old_start: os,
-                        old_end: oe,
-                    });
-                    i += 1;
-                } else {
-                    let (ns, ne) = new_offs[prefix + j];
-                    raw.push(DiffSpan::Insert {
-                        new_start: ns,
-                        new_end: ne,
-                    });
-                    j += 1;
-                }
-            }
-            while i < mid_m {
-                let (os, oe) = old_offs[prefix + i];
-                raw.push(DiffSpan::Delete {
-                    old_start: os,
-                    old_end: oe,
-                });
-                i += 1;
-            }
-            while j < mid_n {
-                let (ns, ne) = new_offs[prefix + j];
-                raw.push(DiffSpan::Insert {
-                    new_start: ns,
-                    new_end: ne,
-                });
-                j += 1;
-            }
-        }
+        let mut vf = Vec::new();
+        let mut vb = Vec::new();
+        myers_diff_rec(
+            &old_toks,
+            &old_offs,
+            &new_toks,
+            &new_offs,
+            prefix,
+            prefix + mid_m,
+            prefix,
+            prefix + mid_n,
+            &mut vf,
+            &mut vb,
+            &mut raw,
+        );
     }
 
     if suffix > 0 {
@@ -1247,6 +1479,319 @@ fn compute_word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan> {
     }
 
     coalesce_diff_spans(old_text, raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn myers_diff_rec(
+    old_toks: &[&str],
+    old_offs: &[(usize, usize)],
+    new_toks: &[&str],
+    new_offs: &[(usize, usize)],
+    mut a_start: usize,
+    mut a_end: usize,
+    mut b_start: usize,
+    mut b_end: usize,
+    vf: &mut Vec<isize>,
+    vb: &mut Vec<isize>,
+    out: &mut Vec<DiffSpan>,
+) {
+    let pre_a = a_start;
+    let pre_b = b_start;
+    while a_start < a_end && b_start < b_end && old_toks[a_start] == new_toks[b_start] {
+        a_start += 1;
+        b_start += 1;
+    }
+    if a_start > pre_a {
+        out.push(DiffSpan::Equal {
+            old_start: old_offs[pre_a].0,
+            old_end: old_offs[a_start - 1].1,
+            new_start: new_offs[pre_b].0,
+            new_end: new_offs[b_start - 1].1,
+        });
+    }
+
+    let post_a_end = a_end;
+    let post_b_end = b_end;
+    while a_start < a_end && b_start < b_end && old_toks[a_end - 1] == new_toks[b_end - 1] {
+        a_end -= 1;
+        b_end -= 1;
+    }
+
+    let n = a_end - a_start;
+    let m = b_end - b_start;
+
+    if n == 0 && m == 0 {
+        // Only suffix remains (emitted below).
+    } else if n == 0 {
+        out.push(DiffSpan::Insert {
+            new_start: new_offs[b_start].0,
+            new_end: new_offs[b_end - 1].1,
+        });
+    } else if m == 0 {
+        out.push(DiffSpan::Delete {
+            old_start: old_offs[a_start].0,
+            old_end: old_offs[a_end - 1].1,
+        });
+    } else if n == 1 {
+        let target = old_toks[a_start];
+        if let Some(rel) = new_toks[b_start..b_end].iter().position(|&t| t == target) {
+            if rel > 0 {
+                out.push(DiffSpan::Insert {
+                    new_start: new_offs[b_start].0,
+                    new_end: new_offs[b_start + rel - 1].1,
+                });
+            }
+            out.push(DiffSpan::Equal {
+                old_start: old_offs[a_start].0,
+                old_end: old_offs[a_start].1,
+                new_start: new_offs[b_start + rel].0,
+                new_end: new_offs[b_start + rel].1,
+            });
+            if b_start + rel + 1 < b_end {
+                out.push(DiffSpan::Insert {
+                    new_start: new_offs[b_start + rel + 1].0,
+                    new_end: new_offs[b_end - 1].1,
+                });
+            }
+        } else {
+            out.push(DiffSpan::Delete {
+                old_start: old_offs[a_start].0,
+                old_end: old_offs[a_start].1,
+            });
+            out.push(DiffSpan::Insert {
+                new_start: new_offs[b_start].0,
+                new_end: new_offs[b_end - 1].1,
+            });
+        }
+    } else if m == 1 {
+        let target = new_toks[b_start];
+        if let Some(rel) = old_toks[a_start..a_end].iter().position(|&t| t == target) {
+            if rel > 0 {
+                out.push(DiffSpan::Delete {
+                    old_start: old_offs[a_start].0,
+                    old_end: old_offs[a_start + rel - 1].1,
+                });
+            }
+            out.push(DiffSpan::Equal {
+                old_start: old_offs[a_start + rel].0,
+                old_end: old_offs[a_start + rel].1,
+                new_start: new_offs[b_start].0,
+                new_end: new_offs[b_start].1,
+            });
+            if a_start + rel + 1 < a_end {
+                out.push(DiffSpan::Delete {
+                    old_start: old_offs[a_start + rel + 1].0,
+                    old_end: old_offs[a_end - 1].1,
+                });
+            }
+        } else {
+            out.push(DiffSpan::Delete {
+                old_start: old_offs[a_start].0,
+                old_end: old_offs[a_end - 1].1,
+            });
+            out.push(DiffSpan::Insert {
+                new_start: new_offs[b_start].0,
+                new_end: new_offs[b_start].1,
+            });
+        }
+    } else {
+        let (u, v, x, y) =
+            find_middle_snake(&old_toks[a_start..a_end], &new_toks[b_start..b_end], vf, vb);
+        if u > 0 || v > 0 {
+            myers_diff_rec(
+                old_toks,
+                old_offs,
+                new_toks,
+                new_offs,
+                a_start,
+                a_start + u,
+                b_start,
+                b_start + v,
+                vf,
+                vb,
+                out,
+            );
+        }
+        if x > u {
+            out.push(DiffSpan::Equal {
+                old_start: old_offs[a_start + u].0,
+                old_end: old_offs[a_start + x - 1].1,
+                new_start: new_offs[b_start + v].0,
+                new_end: new_offs[b_start + y - 1].1,
+            });
+        }
+        if x < n || y < m {
+            myers_diff_rec(
+                old_toks,
+                old_offs,
+                new_toks,
+                new_offs,
+                a_start + x,
+                a_end,
+                b_start + y,
+                b_end,
+                vf,
+                vb,
+                out,
+            );
+        }
+    }
+
+    if a_end < post_a_end {
+        out.push(DiffSpan::Equal {
+            old_start: old_offs[a_end].0,
+            old_end: old_offs[post_a_end - 1].1,
+            new_start: new_offs[b_end].0,
+            new_end: new_offs[post_b_end - 1].1,
+        });
+    }
+}
+
+fn find_middle_snake(
+    a: &[&str],
+    b: &[&str],
+    vf: &mut Vec<isize>,
+    vb: &mut Vec<isize>,
+) -> (usize, usize, usize, usize) {
+    const NEG_INF: isize = isize::MIN / 4;
+    const POS_INF: isize = isize::MAX / 4;
+
+    let n = a.len();
+    let m = b.len();
+    let n_i = n as isize;
+    let m_i = m as isize;
+    let max_d = (n + m + 1) / 2;
+    let max_d_i = max_d as isize;
+    let offset_i = max_d_i;
+    let vec_len = 2 * max_d + 1;
+
+    vf.resize(vec_len, NEG_INF);
+    vf.fill(NEG_INF);
+    vb.resize(vec_len, POS_INF);
+    vb.fill(POS_INF);
+
+    let delta = n_i - m_i;
+    let odd = (delta & 1) != 0;
+
+    let mut fx = 0isize;
+    while fx < n_i && fx < m_i && a[fx as usize] == b[fx as usize] {
+        fx += 1;
+    }
+    vf[offset_i as usize] = fx;
+
+    let mut bx = n_i;
+    let mut by = m_i;
+    while bx > 0 && by > 0 && a[(bx - 1) as usize] == b[(by - 1) as usize] {
+        bx -= 1;
+        by -= 1;
+    }
+    vb[offset_i as usize] = bx;
+
+    if !odd && delta == 0 && fx >= bx {
+        return (0, 0, n, m);
+    }
+
+    for d in 1..=max_d_i {
+        let mut k = -d;
+        while k <= d {
+            let x_down = if k < d {
+                let px = vf[(offset_i + k + 1) as usize];
+                if px >= 0 && px <= n_i && (px - k) >= 0 && (px - k) <= m_i {
+                    px
+                } else {
+                    NEG_INF
+                }
+            } else {
+                NEG_INF
+            };
+            let x_right = if k > -d {
+                let px = vf[(offset_i + k - 1) as usize];
+                if px >= 0 && px < n_i && (px + 1 - k) >= 0 && (px + 1 - k) <= m_i {
+                    px + 1
+                } else {
+                    NEG_INF
+                }
+            } else {
+                NEG_INF
+            };
+
+            let x0 = x_down.max(x_right);
+            if x0 < 0 {
+                vf[(offset_i + k) as usize] = NEG_INF;
+                k += 2;
+                continue;
+            }
+            let y0 = x0 - k;
+            let mut x = x0;
+            let mut y = y0;
+            while x < n_i && y < m_i && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            vf[(offset_i + k) as usize] = x;
+
+            if odd {
+                let c = k - delta;
+                if c >= -(d - 1) && c <= d - 1 {
+                    let b_x = vb[(offset_i + c) as usize];
+                    if b_x <= n_i && x >= b_x {
+                        return (x0 as usize, y0 as usize, x as usize, y as usize);
+                    }
+                }
+            }
+            k += 2;
+        }
+
+        let mut c = -d;
+        while c <= d {
+            let k = delta + c;
+            let x_up = if c > -d {
+                let px = vb[(offset_i + c - 1) as usize];
+                if px >= 0 && px <= n_i && (px - k) >= 0 && (px - k) <= m_i {
+                    px
+                } else {
+                    POS_INF
+                }
+            } else {
+                POS_INF
+            };
+            let x_left = if c < d {
+                let px = vb[(offset_i + c + 1) as usize];
+                if px > 0 && px <= n_i && (px - 1 - k) >= 0 && (px - 1 - k) <= m_i {
+                    px - 1
+                } else {
+                    POS_INF
+                }
+            } else {
+                POS_INF
+            };
+
+            let x_end = x_up.min(x_left);
+            if x_end > n_i {
+                vb[(offset_i + c) as usize] = POS_INF;
+                c += 2;
+                continue;
+            }
+            let y_end = x_end - k;
+            let mut x = x_end;
+            let mut y = y_end;
+            while x > 0 && y > 0 && a[(x - 1) as usize] == b[(y - 1) as usize] {
+                x -= 1;
+                y -= 1;
+            }
+            vb[(offset_i + c) as usize] = x;
+
+            if !odd && k >= -d && k <= d {
+                let f_x = vf[(offset_i + k) as usize];
+                if f_x >= 0 && f_x >= x {
+                    return (x as usize, y as usize, x_end as usize, y_end as usize);
+                }
+            }
+            c += 2;
+        }
+    }
+
+    (n / 2, m / 2, n / 2, m / 2)
 }
 
 fn coalesce_diff_spans(old_text: &str, raw: Vec<DiffSpan>) -> Vec<DiffSpan> {
@@ -1807,5 +2352,189 @@ mod tests {
             "The global Hadley cell weakens rapidly."
         );
         assert_eq!(idx.paragraphs[4].final_text, "0.18");
+    }
+
+    #[test]
+    fn large_1500_plus_paragraph_anchor_alignment_handles_inserted_and_moved_chapters() {
+        let make_para = |text: &str| format!(r#"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"#);
+
+        let mut old_body = String::new();
+        for i in 0..1600usize {
+            old_body.push_str(&make_para(&format!(
+                "Section item {i:04} steady observation baseline value."
+            )));
+        }
+        let old_doc = wrap_doc(&old_body);
+
+        // Ch1 (0..500), Inserted Ch (100), Ch2 (500..800 with 510 & 720 edited),
+        // Ch4 (1000..1600), Moved Ch3 (800..1000).
+        let mut new_body = String::new();
+        for i in 0..500usize {
+            new_body.push_str(&make_para(&format!(
+                "Section item {i:04} steady observation baseline value."
+            )));
+        }
+        for i in 0..100usize {
+            new_body.push_str(&make_para(&format!(
+                "Inserted chapter paragraph {i:03} newly added context."
+            )));
+        }
+        for i in 500..800usize {
+            if i == 510 || i == 720 {
+                new_body.push_str(&make_para(&format!(
+                    "Section item {i:04} updated observation baseline value."
+                )));
+            } else {
+                new_body.push_str(&make_para(&format!(
+                    "Section item {i:04} steady observation baseline value."
+                )));
+            }
+        }
+        for i in 1000..1600usize {
+            new_body.push_str(&make_para(&format!(
+                "Section item {i:04} steady observation baseline value."
+            )));
+        }
+        for i in 800..1000usize {
+            new_body.push_str(&make_para(&format!(
+                "Section item {i:04} steady observation baseline value."
+            )));
+        }
+        let new_doc = wrap_doc(&new_body);
+
+        let (diffed, rep) =
+            diff_documents(&old_doc, &new_doc, "Reviewer", Some("2026-12-01T00:00:00Z")).unwrap();
+        assert_eq!(rep.paragraphs_unchanged, 1398);
+        assert_eq!(rep.paragraphs_modified, 2);
+        assert_eq!(rep.paragraphs_inserted, 300);
+        assert_eq!(rep.paragraphs_deleted, 200);
+
+        let old_idx = DocumentIndex::parse(&old_doc).unwrap();
+        let new_idx = DocumentIndex::parse(&new_doc).unwrap();
+        let diff_idx = DocumentIndex::parse(&diffed).unwrap();
+
+        let (accepted, _) = accept_all_revisions(&diffed, &diff_idx).unwrap();
+        let acc_idx = DocumentIndex::parse(&accepted).unwrap();
+        let acc_texts: Vec<&str> = acc_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let new_texts: Vec<&str> = new_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert_eq!(acc_texts, new_texts);
+
+        let (rejected, _) =
+            reject_revisions(&diffed, &diff_idx, &RevisionFilter::default(), true).unwrap();
+        let rej_idx = DocumentIndex::parse(&rejected).unwrap();
+        let rej_texts: Vec<&str> = rej_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let old_texts: Vec<&str> = old_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert_eq!(rej_texts, old_texts);
+    }
+
+    #[test]
+    fn long_900_word_paragraph_retains_word_level_diff_via_myers() {
+        let old_words: Vec<String> = (0..900usize).map(|i| format!("token{i:04}")).collect();
+        let mut new_words = old_words.clone();
+        // Scattered single-word edits near ends and middle so mid_m * mid_n >> 250_000.
+        new_words[5] = "revisedA".to_string();
+        new_words[450] = "revisedB".to_string();
+        new_words[895] = "revisedC".to_string();
+
+        let old_text = old_words.join(" ");
+        let new_text = new_words.join(" ");
+        let old_doc = wrap_doc(&format!(r#"<w:p><w:r><w:t>{old_text}</w:t></w:r></w:p>"#));
+        let new_doc = wrap_doc(&format!(r#"<w:p><w:r><w:t>{new_text}</w:t></w:r></w:p>"#));
+
+        let (diffed, rep) =
+            diff_documents(&old_doc, &new_doc, "Editor", Some("2026-12-01T00:00:00Z")).unwrap();
+        assert_eq!(rep.paragraphs_modified, 1);
+        assert_eq!(rep.deletions, 3);
+        assert_eq!(rep.insertions, 3);
+
+        let diff_idx = DocumentIndex::parse(&diffed).unwrap();
+        let revs = crate::accept::list_revisions(&diffed, &diff_idx);
+        assert_eq!(revs.len(), 6);
+        assert!(revs.iter().all(|r| r.text.len() < 32));
+
+        let (accepted, _) = accept_all_revisions(&diffed, &diff_idx).unwrap();
+        let acc_idx = DocumentIndex::parse(&accepted).unwrap();
+        assert_eq!(acc_idx.paragraphs[0].final_text, new_text);
+
+        let (rejected, _) =
+            reject_revisions(&diffed, &diff_idx, &RevisionFilter::default(), true).unwrap();
+        let rej_idx = DocumentIndex::parse(&rejected).unwrap();
+        assert_eq!(rej_idx.paragraphs[0].final_text, old_text);
+    }
+
+    #[test]
+    fn gap_alignment_and_existing_redline_parity() {
+        // Exercise length-ratio short-circuit (3 vs 45 tokens), math compatibility, and Modify pairing.
+        let long_tail: Vec<String> = (0..45usize).map(|i| format!("extra{i:02}")).collect();
+        let long_para = long_tail.join(" ");
+        let old_doc = wrap_doc(concat!(
+            r#"<w:p><w:r><w:t>Anchor start</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Short removed line</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Climate sensitivity depends on cloud feedback.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Anchor end</w:t></w:r></w:p>"#,
+        ));
+        let new_doc = wrap_doc(&format!(
+            concat!(
+                r#"<w:p><w:r><w:t>Anchor start</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>{long}</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Climate sensitivity depends on aerosol feedback.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Anchor end</w:t></w:r></w:p>"#,
+            ),
+            long = long_para
+        ));
+
+        let (diffed, rep) =
+            diff_documents(&old_doc, &new_doc, "Reviewer", Some("2026-12-01T00:00:00Z")).unwrap();
+        assert_eq!(rep.paragraphs_unchanged, 2);
+        assert_eq!(rep.paragraphs_deleted, 1);
+        assert_eq!(rep.paragraphs_inserted, 1);
+        assert_eq!(rep.paragraphs_modified, 1);
+
+        let diff_idx = DocumentIndex::parse(&diffed).unwrap();
+        let (accepted, _) = accept_all_revisions(&diffed, &diff_idx).unwrap();
+        let acc_idx = DocumentIndex::parse(&accepted).unwrap();
+        let acc_texts: Vec<&str> = acc_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert_eq!(
+            acc_texts,
+            vec![
+                "Anchor start",
+                long_para.as_str(),
+                "Climate sensitivity depends on aerosol feedback.",
+                "Anchor end",
+            ]
+        );
+
+        // Parity check for compute_word_diff: multi-word replacement merges whitespace & puts Delete before Insert.
+        let spans = compute_word_diff("alpha beta gamma delta", "alpha one two delta");
+        assert_eq!(spans.len(), 4);
+        assert!(matches!(spans[0], DiffSpan::Equal { .. }));
+        assert!(matches!(spans[1], DiffSpan::Delete { .. }));
+        assert!(matches!(spans[2], DiffSpan::Insert { .. }));
+        assert!(matches!(spans[3], DiffSpan::Equal { .. }));
     }
 }
