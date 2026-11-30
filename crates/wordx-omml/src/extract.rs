@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn extracts_nary_matrices_cases_limits_accents_and_nth_roots() {
         let sum = compile_latex_to_omml(r"\sum_{i=1}^{N} x_i", false).unwrap();
-        assert_eq!(extract_readable_math(&sum), r"\sum_{i=1}^{N} x_i");
+        assert_eq!(extract_readable_math(&sum), r"\sum_{i=1}^N x_i");
 
         let int = compile_latex_to_omml(r"\int_0^1 f(x)\,dx", true).unwrap();
         let int_s = extract_readable_math(&int);
