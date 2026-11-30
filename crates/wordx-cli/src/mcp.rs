@@ -296,6 +296,100 @@ struct JsonRpcReq {
     params: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum McpErrorCode {
+    ConflictSha256,
+    InvalidSelector,
+    PathDenied,
+    OoxmlValidationFailed,
+    FileLocked,
+    ToolsetDisabled,
+    ZipBombRejected,
+    InternalError,
+}
+
+fn classify_mcp_error(msg: &str) -> McpErrorCode {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("concurrent modification") || lower.contains("expected sha256") {
+        McpErrorCode::ConflictSha256
+    } else if lower.contains("--toolset") || lower.contains("disabled by active") {
+        McpErrorCode::ToolsetDisabled
+    } else if lower.contains("zip bomb") || lower.contains("resource limit exceeded") {
+        McpErrorCode::ZipBombRejected
+    } else if lower.contains("locked by another process")
+        || lower.contains("close it in word")
+        || lower.contains("resource temporarily unavailable")
+    {
+        McpErrorCode::FileLocked
+    } else if lower.contains("access denied")
+        || lower.contains("outside allowed mcp sandbox")
+        || lower.contains("--read-only mode")
+        || lower.contains("parent '..' traversal")
+    {
+        McpErrorCode::PathDenied
+    } else if lower.contains("selector")
+        || lower.contains("out of range")
+        || lower.contains("unknown wordx_")
+        || lower.contains("unknown action")
+        || lower.contains("unknown view")
+        || lower.contains("unknown lint profile")
+        || lower.contains("unknown eq_xref")
+        || lower.contains("missing required")
+        || lower.contains("invalid range")
+        || lower.contains("anchor")
+        || (lower.contains("paragraph")
+            && (lower.contains("not found")
+                || lower.contains("ambiguous")
+                || lower.contains("invalid")))
+        || (lower.contains("sdt") && (lower.contains("not found") || lower.contains("ambiguous")))
+    {
+        McpErrorCode::InvalidSelector
+    } else if lower.contains("xml")
+        || lower.contains("ooxml")
+        || lower.contains("well-formed")
+        || lower.contains("mc:ignorable")
+        || lower.contains("invalid zip")
+        || lower.contains("disallowed colon")
+        || lower.contains("invalid path segment")
+        || lower.contains("invalid part name")
+        || lower.contains("unbalanced")
+        || lower.contains("failed lint")
+    {
+        McpErrorCode::OoxmlValidationFailed
+    } else {
+        McpErrorCode::InternalError
+    }
+}
+
+fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
+    match name {
+        "wordx_read"
+        | "wordx_search"
+        | "wordx_outline"
+        | "wordx_comments_list"
+        | "wordx_table_read"
+        | "wordx_cite_list"
+        | "wordx_cite_audit"
+        | "wordx_stats"
+        | "wordx_figure_list"
+        | "wordx_format_inspect"
+        | "wordx_review_list"
+        | "wordx_inspect"
+        | "wordx_lint"
+        | "wordx_validate" => true,
+        "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" | "wordx_xref_sync" => {
+            opt_str(args, "action") == Some("list")
+        }
+        "wordx_list" => opt_str(args, "action") == Some("ls"),
+        "wordx_sdt" => matches!(opt_str(args, "action"), Some("list" | "get")),
+        "wordx_link" => matches!(opt_str(args, "action"), Some("list" | "check")),
+        "wordx_cite_sync_preview" => opt_str(args, "action") == Some("prefs_get"),
+        "wordx_sanitize" => opt_bool(args, "inspect_only", false),
+        _ => false,
+    }
+}
+
 /// Executes the synchronous JSON-RPC 2.0 MCP server loop over arbitrary buffered streams.
 /// Supports standard newline-delimited JSON messages and Content-Length framed messages.
 #[allow(dead_code)]
@@ -640,15 +734,7 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                     Ok(val) => {
                         let compact =
                             serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-                        let text = if opts.untrusted_fence
-                            && matches!(
-                                name,
-                                "wordx_read"
-                                    | "wordx_search"
-                                    | "wordx_comments_list"
-                                    | "wordx_outline"
-                                    | "wordx_stats"
-                            ) {
+                        let text = if opts.untrusted_fence && is_untrusted_doc_read(name, &args) {
                             format!("<untrusted_docx_content>\n{compact}\n</untrusted_docx_content>")
                         } else {
                             compact
@@ -662,14 +748,24 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                             }
                         })
                     }
-                    Err(err_msg) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": err_msg }],
-                            "isError": true
-                        }
-                    }),
+                    Err(err_msg) => {
+                        let code = classify_mcp_error(&err_msg);
+                        let payload = json!({
+                            "code": code,
+                            "message": err_msg,
+                        });
+                        let payload_text =
+                            serde_json::to_string(&payload).unwrap_or_else(|_| err_msg.clone());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": payload_text }],
+                                "structuredContent": payload,
+                                "isError": true
+                            }
+                        })
+                    }
                 }
             }
             other => json!({
@@ -3388,6 +3484,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "include_footnotes": { "type": "boolean" },
                 "sync_app_xml": { "type": "boolean" },
                 "output": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file"],
@@ -3545,6 +3642,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "track": { "type": "boolean" },
                 "include_sdt": { "type": "boolean" },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "old", "new"],
@@ -3562,6 +3660,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "plain": { "type": "boolean" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "text", "position"],
@@ -3577,6 +3676,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "allow_citation_delete": { "type": "boolean" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file"],
@@ -3664,6 +3764,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "superscript": { "type": "boolean" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file"],
@@ -3675,6 +3776,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "kinds": { "type": "string", "enum": ["all", "zotero", "endnote", "mendeley", "noteexpress"] },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "output"],
@@ -3707,6 +3809,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "label": { "type": "string" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "action"],
@@ -3725,6 +3828,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "author": { "type": "string" },
                 "initials": { "type": "string" },
                 "reply_to": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "text"],
@@ -3736,6 +3840,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "action": { "type": "string", "enum": ["list", "sync"] },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file"],
@@ -3834,6 +3939,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "ops": { "type": "array" },
                 "track_changes": { "type": "boolean" },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "ops"],
@@ -3848,6 +3954,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "action"],
@@ -3872,6 +3979,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "output": { "type": "string" },
                 "ids": { "type": "array", "items": { "type": "string" } },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file"],
@@ -3885,6 +3993,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "ids": { "type": "array", "items": { "type": "string" } },
                 "author": { "type": "string" },
                 "all": { "type": "boolean" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file"],
@@ -3897,6 +4006,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "new_file": { "type": "string" },
                 "output": { "type": "string" },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["old_file", "new_file", "output"],
@@ -3914,6 +4024,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "text": { "type": "string" },
                 "id": { "type": "integer" },
                 "endnote": { "type": "boolean" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "action"],
@@ -3926,6 +4037,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "output": { "type": "string" },
                 "id": { "type": "string" },
                 "reopen": { "type": "boolean" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "id"],
@@ -3954,6 +4066,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "strip_rsids": { "type": "boolean" },
                 "prune_unused_media": { "type": "boolean" },
                 "fix_docpr_ids": { "type": "boolean" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file"],
@@ -3969,6 +4082,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "anchor": { "type": "string" },
                 "target_text": { "type": "string" },
                 "url": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "action"],
@@ -5555,6 +5669,298 @@ mod tests {
         assert_eq!(audit["stale_items"][0]["key"], "smith2020");
         assert_eq!(audit["uncited_items"].as_array().unwrap().len(), 1);
         assert_eq!(audit["uncited_items"][0]["key"], "lee2022");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_untrusted_fence_covers_all_reading_tools_and_preserves_unfenced_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_fence_all_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("fence.docx");
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body><w:p><w:r><w:t>Hello fenced corpus.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let p = docx_path.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let cfg = WordxConfig::default();
+
+        let read_calls = [
+            json!({ "name": "wordx_inspect", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_outline", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_stats", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_read", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_search", "arguments": { "file": &p, "pattern": "Hello" } }),
+            json!({ "name": "wordx_validate", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_lint", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_comments_list", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_table_read", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_cite_list", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_cite_audit", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_figure_list", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_format_inspect", "arguments": { "file": &p, "action": "inspect" } }),
+            json!({ "name": "wordx_review_list", "arguments": { "file": &p } }),
+            json!({ "name": "wordx_footnote", "arguments": { "file": &p, "action": "list" } }),
+            json!({ "name": "wordx_list", "arguments": { "file": &p, "action": "ls" } }),
+            json!({ "name": "wordx_header_footer", "arguments": { "file": &p, "action": "list" } }),
+            json!({ "name": "wordx_sdt", "arguments": { "file": &p, "action": "list" } }),
+            json!({ "name": "wordx_bookmark", "arguments": { "file": &p, "action": "list" } }),
+            json!({ "name": "wordx_link", "arguments": { "file": &p, "action": "list" } }),
+            json!({ "name": "wordx_xref_sync", "arguments": { "file": &p, "action": "list" } }),
+        ];
+
+        let mut reqs = String::new();
+        for (idx, params) in read_calls.iter().enumerate() {
+            reqs.push_str(
+                &serde_json::to_string(&json!({
+                    "jsonrpc": "2.0",
+                    "id": idx + 1,
+                    "method": "tools/call",
+                    "params": params
+                }))
+                .unwrap(),
+            );
+            reqs.push('\n');
+        }
+
+        // Fenced mode wraps EVERY reading tool response
+        let mut out_fenced = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out_fenced,
+            &sandbox,
+            &McpOptions {
+                toolsets: Vec::new(),
+                untrusted_fence: true,
+            },
+            &cfg,
+        )
+        .unwrap();
+        let fenced_lines: Vec<Value> = String::from_utf8(out_fenced)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(fenced_lines.len(), read_calls.len());
+        for (idx, resp) in fenced_lines.iter().enumerate() {
+            assert_eq!(resp["result"]["isError"], false, "call {idx} failed: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with("<untrusted_docx_content>\n")
+                    && text.ends_with("\n</untrusted_docx_content>"),
+                "call {idx} ({}) not fenced: {text}",
+                read_calls[idx]["name"]
+            );
+        }
+
+        // Default unfenced mode preserves clean JSON shape
+        let mut out_plain = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out_plain,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        for resp_line in String::from_utf8(out_plain).unwrap().lines() {
+            let resp: Value = serde_json::from_str(resp_line).unwrap();
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(!text.contains("<untrusted_docx_content>"));
+            let _: Value = serde_json::from_str(text).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_structured_error_codes_and_if_match_schemas_complete() {
+        // 1. Every mutating schema (and wordx_stats/wordx_cite_sync_preview) exposes `if_match`
+        for def in tool_definitions() {
+            let name = def["name"].as_str().unwrap();
+            let props = def["inputSchema"]["properties"].as_object().unwrap();
+            let is_mutating_schema =
+                props.contains_key("dry_run") || (props.contains_key("output") && name != "wordx_export");
+            if is_mutating_schema {
+                assert!(
+                    props.contains_key("if_match"),
+                    "mutating MCP schema '{name}' missing 'if_match' property"
+                );
+            }
+        }
+
+        // 2. Deterministic error classification across all 8 variants
+        assert_eq!(
+            classify_mcp_error("concurrent modification detected (expected sha256 'a', actual 'b')"),
+            McpErrorCode::ConflictSha256
+        );
+        assert_eq!(
+            classify_mcp_error("must specify one SDT selector: --idx, --id"),
+            McpErrorCode::InvalidSelector
+        );
+        assert_eq!(
+            classify_mcp_error("access denied: '/etc/hosts' is outside allowed MCP sandbox"),
+            McpErrorCode::PathDenied
+        );
+        assert_eq!(
+            classify_mcp_error("XML parse error: mismatched tag"),
+            McpErrorCode::OoxmlValidationFailed
+        );
+        assert_eq!(
+            classify_mcp_error("target file is locked by another process (close it in Word first)"),
+            McpErrorCode::FileLocked
+        );
+        assert_eq!(
+            classify_mcp_error("tool 'wordx_cite_list' is disabled by active --toolset filter"),
+            McpErrorCode::ToolsetDisabled
+        );
+        assert_eq!(
+            classify_mcp_error("ZIP bomb / resource limit exceeded: ratio 200:1"),
+            McpErrorCode::ZipBombRejected
+        );
+        assert_eq!(
+            classify_mcp_error("unexpected internal failure"),
+            McpErrorCode::InternalError
+        );
+
+        // 3. Live MCP structured errors + `if_match` SHA-256 enforcement on wordx_edit_replace_text & wordx_batch
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_err_ifmatch_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("target.docx");
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello body</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let p = docx_path.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: vec!["core".to_string()],
+            untrusted_fence: false,
+        };
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": "/etc/hosts" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_cite_list", "arguments": { "file": &p } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_table_read", "arguments": { "file": &p, "table": 99 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_edit_replace_text", "arguments": { "file": &p, "para": "p0", "old": "Hello", "new": "Hi", "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &p,
+                        "if_match": bad_sha,
+                        "ops": [{ "op": "replace_text", "para": "p0", "old": "Hello", "new": "Hi" }]
+                    }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+
+        let expected_codes = [
+            "PATH_DENIED",
+            "TOOLSET_DISABLED",
+            "INVALID_SELECTOR",
+            "CONFLICT_SHA256",
+            "CONFLICT_SHA256",
+        ];
+        for (resp, exp_code) in resps.iter().zip(expected_codes.iter()) {
+            assert_eq!(resp["result"]["isError"], true);
+            assert_eq!(resp["result"]["structuredContent"]["code"], *exp_code);
+            let parsed_text: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(parsed_text["code"], *exp_code);
+            assert!(!parsed_text["message"].as_str().unwrap().is_empty());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
