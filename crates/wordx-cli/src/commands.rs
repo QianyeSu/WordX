@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use quick_xml::Reader;
@@ -19,12 +19,14 @@ use wordx_pkg::{
 };
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
-    LintProfile, LintSeverity, RichMode, StatsOptions, StatsView, TextboxReplaceReport,
+    LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
+    MergeReport, ReviewError, RichMode, StatsOptions, StatsView, TextboxReplaceReport,
     TextboxSelector, compute_document_stats, extract_inline_outline_lvl, find_duplicate_docpr_ids,
-    infer_heading_level_from_name, lint_document_with_styles, list_textboxes, parse_comments,
-    parse_comments_full, parse_styles_heading_levels, read_textbox, replace_textbox_text,
-    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
+    infer_heading_level_from_name, lint_document_with_styles, list_textboxes, merge_packages,
+    parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
+    replace_textbox_text, strip_comment_entries_from_content_types,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml, sync_app_xml_stats,
+    validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, scan_paragraphs_streaming,
@@ -2441,6 +2443,156 @@ pub fn cmd_textbox_replace_text(
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+struct PkgReadStore<'a>(&'a DocxPackage);
+
+impl MergePackageRead for PkgReadStore<'_> {
+    fn has_part(&self, name: &str) -> bool {
+        self.0.has_part(name)
+    }
+
+    fn part_names(&self) -> Vec<String> {
+        self.0.part_names()
+    }
+
+    fn read_part_string(&self, name: &str) -> Result<String, ReviewError> {
+        self.0
+            .read_part_string(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+
+    fn read_part_bytes(&self, name: &str) -> Result<Vec<u8>, ReviewError> {
+        self.0
+            .read_part_bytes(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+}
+
+struct PkgWriteStore<'a>(&'a mut DocxPackage);
+
+impl MergePackageRead for PkgWriteStore<'_> {
+    fn has_part(&self, name: &str) -> bool {
+        self.0.has_part(name)
+    }
+
+    fn part_names(&self) -> Vec<String> {
+        self.0.part_names()
+    }
+
+    fn read_part_string(&self, name: &str) -> Result<String, ReviewError> {
+        self.0
+            .read_part_string(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+
+    fn read_part_bytes(&self, name: &str) -> Result<Vec<u8>, ReviewError> {
+        self.0
+            .read_part_bytes(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+}
+
+impl MergePackageWrite for PkgWriteStore<'_> {
+    fn set_part_string(&mut self, name: &str, content: &str) {
+        self.0.set_part_string(name, content);
+    }
+
+    fn set_part_bytes(&mut self, name: &str, data: Vec<u8>) {
+        self.0.set_part_bytes(name, data);
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MergeCliReport {
+    #[serde(flatten)]
+    pub report: MergeReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_merge(
+    base_pkg: &mut DocxPackage,
+    part_paths: &[PathBuf],
+    break_raw: &str,
+    preserve_styles: bool,
+) -> Result<MergeReport, String> {
+    if part_paths.is_empty() {
+        return Err("at least one part .docx path is required".to_string());
+    }
+    let break_kind = MergeBreakKind::parse(break_raw).map_err(|e| e.to_string())?;
+    let mut opened_parts = Vec::with_capacity(part_paths.len());
+    for p in part_paths {
+        opened_parts.push(DocxPackage::open(p).map_err(|e| e.to_string())?);
+    }
+    let stores: Vec<PkgReadStore<'_>> = opened_parts.iter().map(PkgReadStore).collect();
+    let refs: Vec<&PkgReadStore<'_>> = stores.iter().collect();
+    let mut base_store = PkgWriteStore(base_pkg);
+    merge_packages(
+        &mut base_store,
+        &refs,
+        &MergeOptions {
+            break_kind,
+            preserve_styles,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_merge(
+    base: &Path,
+    parts: &[PathBuf],
+    output: &Path,
+    break_raw: &str,
+    preserve_styles: bool,
+    force: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    if !commit.dry_run && output.exists() && !force {
+        return Err(format!(
+            "destination '{}' already exists (pass --force to overwrite)",
+            output.display()
+        ));
+    }
+    let dry_run = commit.dry_run;
+    let mut base_pkg = DocxPackage::open(base).map_err(|e| e.to_string())?;
+    let rep = apply_merge(&mut base_pkg, parts, break_raw, preserve_styles)?;
+    let save_rep = commit_package(&mut base_pkg, base, output, false, commit)?;
+    let out = MergeCliReport {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let tail = out
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!(
+            "{prefix} Merged {} part(s) (break={}, rels={}, media={}, num={}, bm={}, docPr={}, styles_imported={}, styles_remapped={}, notes={}){tail}",
+            out.report.parts_merged,
+            out.report.break_kind,
+            out.report.total_rels_remapped,
+            out.report.total_media_copied,
+            out.report.total_numbering_remapped,
+            out.report.total_bookmarks_remapped,
+            out.report.total_doc_pr_remapped,
+            out.report.total_styles_imported,
+            out.report.total_styles_remapped,
+            out.report.total_notes_remapped,
         );
     }
     Ok(())

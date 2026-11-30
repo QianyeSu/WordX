@@ -73,15 +73,15 @@ pub struct MediaAuditReport {
     pub orphaned_media_rels: Vec<(String, String, String)>,
 }
 
-struct ScannedAttr<'a> {
-    name: &'a str,
-    ws_start: usize,
-    val_start: usize,
-    val_end: usize,
-    attr_end: usize,
+pub(crate) struct ScannedAttr<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) ws_start: usize,
+    pub(crate) val_start: usize,
+    pub(crate) val_end: usize,
+    pub(crate) attr_end: usize,
 }
 
-fn scan_tag_attributes(tag: &str) -> Vec<ScannedAttr<'_>> {
+pub(crate) fn scan_tag_attributes(tag: &str) -> Vec<ScannedAttr<'_>> {
     let bytes = tag.as_bytes();
     let mut attrs = Vec::new();
     if !tag.starts_with('<') || !tag.ends_with('>') {

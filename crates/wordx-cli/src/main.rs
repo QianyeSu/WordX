@@ -20,8 +20,8 @@ use cite_cmds::{
 use clap::{Parser, Subcommand};
 use commands::{
     CommitOptions, ReadFormat, ReadView, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
-    cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_new, cmd_outline, cmd_read, cmd_stats,
-    cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_validate,
+    cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new, cmd_outline, cmd_read,
+    cmd_stats, cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_validate,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -269,6 +269,28 @@ enum Commands {
         output: PathBuf,
         #[arg(long)]
         author: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Concatenate multiple .docx documents onto a base .docx with ID, style, and media remapping
+    Merge {
+        base: PathBuf,
+        #[arg(required = true, num_args = 1..)]
+        parts: Vec<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long = "break", default_value = "page")]
+        break_kind: String,
+        #[arg(long)]
+        preserve_styles: bool,
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -3715,6 +3737,27 @@ fn main() {
             &new,
             &output,
             author.as_deref().unwrap_or(&cfg.author),
+            make_commit(dry_run, word_sync, &cfg, if_match),
+            json,
+        ),
+        Commands::Merge {
+            base,
+            parts,
+            output,
+            break_kind,
+            preserve_styles,
+            force,
+            dry_run,
+            word_sync,
+            if_match,
+            json,
+        } => cmd_merge(
+            &base,
+            &parts,
+            &output,
+            &break_kind,
+            preserve_styles,
+            force,
             make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),
