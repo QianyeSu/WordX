@@ -10,13 +10,15 @@ pub mod zotero_db;
 use thiserror::Error;
 
 pub use backend::{
-    BibEntry, CitationBackend, CitationInsertMode, EndnoteTempBuilder, ZoteroLiveBuilder,
-    ZoteroPlaceholderBackend, build_zotero_bib_field_xml, generate_citation_id,
+    BibEntry, CitationBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,
+    ResolvedCitationItem, ZoteroLiveBuilder, ZoteroPlaceholderBackend, build_zotero_bib_field_xml,
+    generate_citation_id, resolved_item_to_citation_item,
 };
 pub use bib_file::{BibFileBackend, parse_bibtex, parse_ris};
 pub use bib_sync::{
     MutateCitationResult, PreviewCiteStyle, SyncPreviewItem, SyncPreviewReport,
-    ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards, mutate_zotero_citation_items,
+    ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards, format_author_year_items,
+    mutate_zotero_citation_items, mutate_zotero_citation_items_with_specs,
     sync_zotero_citation_previews,
 };
 pub use custom_props::{

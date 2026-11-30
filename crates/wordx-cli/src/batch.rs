@@ -14,8 +14,9 @@ use wordx_review::{
 use wordx_span::DocumentIndex;
 
 use crate::cite_cmds::{
-    apply_cite_bib_init, apply_cite_edit, apply_cite_inject, apply_cite_sync_preview,
-    parse_citation_mode, parse_preview_cite_style,
+    apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_inject_with_specs,
+    apply_cite_sync_preview, build_inject_item_specs, parse_citation_mode,
+    parse_preview_cite_style, resolve_inject_display_and_locator_label,
 };
 use crate::commands::{
     CommitOptions, commit_package, parse_unlink_scope, resolve_part_path,
@@ -206,9 +207,24 @@ pub enum BatchOp {
         anchor: Option<String>,
         #[serde(default)]
         after: Option<String>,
+        #[serde(default)]
         keys: Vec<String>,
         #[serde(default)]
         label: Option<String>,
+        #[serde(default)]
+        display: Option<String>,
+        #[serde(default)]
+        locator: Option<String>,
+        #[serde(default)]
+        locator_label: Option<String>,
+        #[serde(default)]
+        prefix: Option<String>,
+        #[serde(default)]
+        suffix: Option<String>,
+        #[serde(default, alias = "suppress-author")]
+        suppress_author: bool,
+        #[serde(default)]
+        item_specs: Option<serde_json::Value>,
         #[serde(default)]
         mode: Option<String>,
         #[serde(default)]
@@ -424,6 +440,20 @@ pub enum BatchOp {
         append_keys: Vec<String>,
         #[serde(default)]
         remove_keys: Vec<String>,
+        #[serde(default)]
+        locator: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        prefix: Option<String>,
+        #[serde(default)]
+        suffix: Option<String>,
+        #[serde(default, alias = "suppress-author")]
+        suppress_author: bool,
+        #[serde(default)]
+        item_specs: Option<serde_json::Value>,
+        #[serde(default)]
+        update_attrs: Option<serde_json::Value>,
         #[serde(default)]
         db: Option<PathBuf>,
         #[serde(default)]
@@ -1020,6 +1050,13 @@ pub fn execute_batch_script(
                 after,
                 keys,
                 label,
+                display,
+                locator,
+                locator_label,
+                prefix,
+                suffix,
+                suppress_author,
+                item_specs,
                 mode,
                 db,
                 bib,
@@ -1034,13 +1071,34 @@ pub fn execute_batch_script(
                         .map_err(|e| format!("op[{step_idx}] cite_inject: {e}"))?,
                     None => wordx_cite::CitationInsertMode::Live,
                 };
-                let rep = apply_cite_inject(
+                let (display_override, eff_loc_label) = resolve_inject_display_and_locator_label(
+                    display.as_deref(),
+                    label.as_deref(),
+                    locator.as_deref(),
+                    locator_label.as_deref(),
+                );
+                let item_specs_str = item_specs.as_ref().and_then(|v| match v {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    other => serde_json::to_string(other).ok(),
+                });
+                let (eff_keys, specs) = build_inject_item_specs(
+                    &keys,
+                    locator.as_deref(),
+                    eff_loc_label.as_deref(),
+                    prefix.as_deref(),
+                    suffix.as_deref(),
+                    suppress_author,
+                    item_specs_str.as_deref(),
+                )
+                .map_err(|e| format!("op[{step_idx}] cite_inject: {e}"))?;
+                let rep = apply_cite_inject_with_specs(
                     &mut pkg,
                     para.as_deref(),
                     anchor.as_deref(),
                     after.as_deref(),
-                    &keys,
-                    label.as_deref(),
+                    &eff_keys,
+                    display_override.as_deref(),
+                    &specs,
                     parsed_mode,
                     db.as_deref(),
                     config_zotero_db,
@@ -1422,14 +1480,36 @@ pub fn execute_batch_script(
                 field,
                 append_keys,
                 remove_keys,
+                locator,
+                label,
+                prefix,
+                suffix,
+                suppress_author,
+                item_specs,
+                update_attrs,
                 db,
                 bib,
             } => {
-                let rep = apply_cite_edit(
+                let item_specs_str = item_specs.as_ref().and_then(|v| match v {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    other => serde_json::to_string(other).ok(),
+                });
+                let update_attrs_str = update_attrs.as_ref().and_then(|v| match v {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    other => serde_json::to_string(other).ok(),
+                });
+                let rep = apply_cite_edit_with_specs(
                     &mut pkg,
                     &field,
                     &append_keys,
                     &remove_keys,
+                    locator.as_deref(),
+                    label.as_deref(),
+                    prefix.as_deref(),
+                    suffix.as_deref(),
+                    suppress_author,
+                    item_specs_str.as_deref(),
+                    update_attrs_str.as_deref(),
                     db.as_deref(),
                     config_zotero_db,
                     bib.as_deref(),

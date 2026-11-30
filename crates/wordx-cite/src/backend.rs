@@ -36,6 +36,98 @@ pub enum CitationInsertMode {
     EndnoteTemp,
 }
 
+/// Per-item CSL citation attributes (`locator`, `label`, `prefix`, `suffix`, `suppress-author`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CitationItemSpec {
+    pub key: String,
+    #[serde(default)]
+    pub locator: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub suffix: Option<String>,
+    #[serde(default, rename = "suppress-author", alias = "suppress_author")]
+    pub suppress_author: bool,
+}
+
+/// A resolved bibliographic entry paired with optional per-item CSL citation attributes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedCitationItem {
+    pub entry: BibEntry,
+    #[serde(default)]
+    pub spec: CitationItemSpec,
+}
+
+/// Converts a `ResolvedCitationItem` into a CSL `citationItems[]` JSON object,
+/// omitting unset optional attributes (`locator`, `label`, `prefix`, `suffix`, `suppress-author`).
+pub fn resolved_item_to_citation_item(item: &ResolvedCitationItem, fallback_id: usize) -> Value {
+    let e = &item.entry;
+    let item_id = e
+        .csl_json
+        .get("id")
+        .cloned()
+        .unwrap_or_else(|| json!(fallback_id));
+    let mut item_data = e.csl_json.clone();
+    if let Some(obj) = item_data.as_object_mut() {
+        obj.entry("id".to_string()).or_insert_with(|| item_id.clone());
+    }
+
+    let mut map = serde_json::Map::new();
+    map.insert("id".to_string(), item_id);
+    map.insert("uris".to_string(), json!([e.uri]));
+    map.insert("itemData".to_string(), item_data);
+
+    if let Some(loc) = item
+        .spec
+        .locator
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("locator".to_string(), json!(loc));
+        let lbl = item
+            .spec
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("page");
+        map.insert("label".to_string(), json!(lbl));
+    } else if let Some(lbl) = item
+        .spec
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        map.insert("label".to_string(), json!(lbl));
+    }
+
+    if let Some(pfx) = item
+        .spec
+        .prefix
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        map.insert("prefix".to_string(), json!(pfx));
+    }
+    if let Some(sfx) = item
+        .spec
+        .suffix
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        map.insert("suffix".to_string(), json!(sfx));
+    }
+    if item.spec.suppress_author {
+        map.insert("suppress-author".to_string(), json!(true));
+    }
+
+    Value::Object(map)
+}
+
 /// Normalized bibliographic entry returned by any citation backend (Zotero SQLite,
 /// Zotero Local API, EndNote library, etc.).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,7 +212,33 @@ impl ZoteroLiveBuilder {
         superscript: bool,
         style: &RunStyle,
     ) -> Result<String, CiteError> {
-        if entries.is_empty() {
+        let resolved: Vec<ResolvedCitationItem> = entries
+            .iter()
+            .map(|e| ResolvedCitationItem {
+                entry: e.clone(),
+                spec: CitationItemSpec {
+                    key: e.key.clone(),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        Self::build_field_xml_with_specs(
+            citation_id,
+            &resolved,
+            display_text,
+            superscript,
+            style,
+        )
+    }
+
+    pub fn build_field_xml_with_specs(
+        citation_id: &str,
+        items_with_specs: &[ResolvedCitationItem],
+        display_text: &str,
+        superscript: bool,
+        style: &RunStyle,
+    ) -> Result<String, CiteError> {
+        if items_with_specs.is_empty() {
             return Err(CiteError::EmptyEntries);
         }
 
@@ -130,25 +248,10 @@ impl ZoteroLiveBuilder {
             display_text.to_string()
         };
 
-        let items: Vec<Value> = entries
+        let items: Vec<Value> = items_with_specs
             .iter()
             .enumerate()
-            .map(|(i, e)| {
-                let item_id = e
-                    .csl_json
-                    .get("id")
-                    .cloned()
-                    .unwrap_or_else(|| json!(i + 1));
-                let mut item_data = e.csl_json.clone();
-                if let Some(obj) = item_data.as_object_mut() {
-                    obj.entry("id".to_string()).or_insert_with(|| item_id.clone());
-                }
-                json!({
-                    "id": item_id,
-                    "uris": [e.uri],
-                    "itemData": item_data,
-                })
-            })
+            .map(|(i, item)| resolved_item_to_citation_item(item, i + 1))
             .collect();
 
         let payload = json!({
@@ -311,5 +414,68 @@ mod tests {
         let parsed: Value = serde_json::from_str(json_part).unwrap();
         assert_eq!(parsed["citationItems"][0]["id"], 777);
         assert_eq!(parsed["citationItems"][0]["itemData"]["id"], 777);
+        assert!(parsed["citationItems"][0].get("locator").is_none());
+        assert!(parsed["citationItems"][0].get("suppress-author").is_none());
+    }
+
+    #[test]
+    fn serializes_rich_csl_item_specs_only_when_set() {
+        let entry1 = BibEntry {
+            key: "K1".to_string(),
+            uri: "http://zotero.org/users/99/items/K1".to_string(),
+            title: "Paper One".to_string(),
+            first_author: "Chemke".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({ "id": 10, "type": "article-journal", "title": "Paper One" }),
+        };
+        let entry2 = BibEntry {
+            key: "K2".to_string(),
+            uri: "http://zotero.org/users/99/items/K2".to_string(),
+            title: "Paper Two".to_string(),
+            first_author: "Hu".to_string(),
+            year: "2018".to_string(),
+            csl_json: json!({ "id": 20, "type": "article-journal", "title": "Paper Two" }),
+        };
+        let items = vec![
+            ResolvedCitationItem {
+                entry: entry1,
+                spec: CitationItemSpec {
+                    key: "K1".to_string(),
+                    locator: Some("12".to_string()),
+                    label: None, // defaults to "page"
+                    prefix: Some("see ".to_string()),
+                    suffix: Some("; cf. Fig. 2".to_string()),
+                    suppress_author: true,
+                },
+            },
+            ResolvedCitationItem {
+                entry: entry2,
+                spec: CitationItemSpec::default(),
+            },
+        ];
+
+        let xml = ZoteroLiveBuilder::build_field_xml_with_specs(
+            "cidRich1",
+            &items,
+            "(see 2024, p. 12; cf. Fig. 2; Hu, 2018)",
+            false,
+            &RunStyle::default(),
+        )
+        .unwrap();
+        let json_part = xml.split("CSL_CITATION ").nth(1).unwrap().split("</w:instrText>").next().unwrap().trim().replace("&quot;", "\"");
+        let parsed: Value = serde_json::from_str(&json_part).unwrap();
+        let c0 = &parsed["citationItems"][0];
+        assert_eq!(c0["locator"], "12");
+        assert_eq!(c0["label"], "page");
+        assert_eq!(c0["prefix"], "see ");
+        assert_eq!(c0["suffix"], "; cf. Fig. 2");
+        assert_eq!(c0["suppress-author"], true);
+
+        let c1 = &parsed["citationItems"][1];
+        assert!(c1.get("locator").is_none());
+        assert!(c1.get("label").is_none());
+        assert!(c1.get("prefix").is_none());
+        assert!(c1.get("suffix").is_none());
+        assert!(c1.get("suppress-author").is_none());
     }
 }
