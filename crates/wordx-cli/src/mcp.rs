@@ -7670,7 +7670,7 @@ mod tests {
                 "params": {
                     "name": "wordx_cite_inject",
                     "arguments": {
-                        "file": &p, "after": "Body text",
+                        "file": &p, "anchor": "Body text",
                         "keys": ["smith2024b", "smith2024a", "zhang2024"],
                         "bib": &bib_s, "superscript": false
                     }
