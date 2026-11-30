@@ -19,7 +19,7 @@ use cite_cmds::{
 use clap::{Parser, Subcommand};
 use commands::{
     CommitOptions, ReadFormat, ReadView, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
-    cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_outline, cmd_read, cmd_stats,
+    cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_new, cmd_outline, cmd_read, cmd_stats,
     cmd_validate,
 };
 use config::WordxConfig;
@@ -70,6 +70,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Create a new minimal valid .docx file from embedded OOXML presets
+    New {
+        file: PathBuf,
+        #[arg(long, default_value = "blank")]
+        preset: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long, default_value = "a4")]
+        paper: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect package structure, namespaces, citations, math, and revision stats
     Inspect {
         file: PathBuf,
@@ -2045,6 +2061,23 @@ fn main() {
     let cfg = WordxConfig::load();
 
     let result = match cli.command {
+        Commands::New {
+            file,
+            preset,
+            title,
+            author,
+            paper,
+            force,
+            json,
+        } => cmd_new(
+            &file,
+            &preset,
+            &paper,
+            title.as_deref(),
+            author.as_deref(),
+            force,
+            json,
+        ),
         Commands::Inspect { file, json } => cmd_inspect(&file, json),
         Commands::Outline { file, part, json } => cmd_outline(&file, part.as_deref(), json),
         Commands::Stats {

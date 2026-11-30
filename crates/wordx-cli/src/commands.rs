@@ -13,7 +13,10 @@ use wordx_cite::{
     validate_citations,
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
-use wordx_pkg::{DocxPackage, SaveOptions, SaveReport, resolve_rel_target_checked};
+use wordx_pkg::{
+    DocxPackage, NewDocOptions, NewDocPreset, PaperPreset, SaveOptions, SaveReport, create_new_docx,
+    resolve_rel_target_checked,
+};
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, LintIssue, LintProfile,
     LintSeverity, StatsOptions, StatsView, compute_document_stats, extract_inline_outline_lvl,
@@ -2001,6 +2004,67 @@ pub fn cmd_locate(
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct NewCliReport {
+    pub path: String,
+    pub preset: String,
+    pub paper: String,
+    pub bytes_written: usize,
+}
+
+pub fn apply_new(
+    dest: &Path,
+    preset_raw: &str,
+    paper_raw: &str,
+    title: Option<&str>,
+    author: Option<&str>,
+    force: bool,
+) -> Result<NewCliReport, String> {
+    let preset = NewDocPreset::parse(preset_raw).map_err(|e| e.to_string())?;
+    let paper = PaperPreset::parse(paper_raw).map_err(|e| e.to_string())?;
+    let rep = create_new_docx(
+        dest,
+        &NewDocOptions {
+            preset,
+            paper,
+            title: title.map(str::to_string),
+            author: author.map(str::to_string),
+            force,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(NewCliReport {
+        path: rep.path.display().to_string(),
+        preset: rep.preset,
+        paper: rep.paper,
+        bytes_written: rep.bytes_written,
+    })
+}
+
+pub fn cmd_new(
+    file: &Path,
+    preset_raw: &str,
+    paper_raw: &str,
+    title: Option<&str>,
+    author: Option<&str>,
+    force: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_new(file, preset_raw, paper_raw, title, author, force)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "[OK] Created {} (preset={}, paper={}, {} bytes)",
+            rep.path, rep.preset, rep.paper, rep.bytes_written
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2430,5 +2494,45 @@ mod tests {
         assert!(joined.contains("../../../secret.txt"), "{joined}");
         assert!(joined.contains("../outside.xml"), "{joined}");
         assert!(!joined.contains("https://example.org"), "{joined}");
+    }
+
+    #[test]
+    fn new_command_scaffolds_valid_docx_passing_validate_and_academic_lint() {
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_new_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (preset, paper) in [
+            ("blank", "a4"),
+            ("academic-en", "letter"),
+            ("academic-zh", "a4"),
+            ("nature", "a4"),
+            ("cover-letter", "letter"),
+        ] {
+            let path = dir.join(format!("{preset}_{paper}.docx"));
+            let rep = apply_new(
+                &path,
+                preset,
+                paper,
+                Some("Sample Title"),
+                Some("Author One"),
+                false,
+            )
+            .unwrap();
+            assert_eq!(rep.preset, preset);
+            assert_eq!(rep.paper, paper);
+
+            let val = build_validate_report(&path).unwrap();
+            assert!(val.ok, "validate failed for {preset}: {:?}", val.part_errors);
+
+            let pkg = DocxPackage::open(&path).unwrap();
+            let issues = build_lint_issues(&pkg, LintProfile::Academic).unwrap();
+            assert!(
+                issues.is_empty(),
+                "unexpected academic lint issues for {preset}: {issues:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
