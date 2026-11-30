@@ -1,12 +1,4 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordx-wordmark-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/wordx-wordmark.svg" />
-    <img src="docs/assets/wordx-wordmark.svg" alt="wordx wordmark" height="40" />
-  </picture>
-</p>
-
-<p align="center">
   <img src="docs/assets/wordx-logo.svg" alt="wordx cobalt emblem" width="128" height="128" />
 </p>
 
@@ -156,7 +148,8 @@ A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/
 cargo test --release --workspace
 cargo build --release -p wordx-cli
 
-# macOS Zero-SSD-TBW RAM disk build
+# macOS Zero-SSD-TBW RAM disk build (fast incremental & release)
+./tools/with_ramdisk.sh cargo test --profile fast-test --workspace
 ./tools/with_ramdisk.sh cargo test --release --workspace
 ./tools/with_ramdisk.sh cargo build --release -p wordx-cli
 ```
