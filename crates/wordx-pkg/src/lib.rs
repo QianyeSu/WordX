@@ -33,6 +33,32 @@ pub enum PkgError {
     FileLocked(String),
     #[error("concurrent modification detected (expected sha256 '{expected}', actual '{actual}')")]
     ConcurrentModification { expected: String, actual: String },
+    #[error("ZIP bomb / resource limit exceeded: {0}")]
+    ZipBombLimitExceeded(String),
+}
+
+/// Resource and ZIP-bomb protection limits enforced when opening or reading `.docx` archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageLimits {
+    /// Maximum number of ZIP entries allowed in the archive.
+    pub max_entries: usize,
+    /// Maximum uncompressed byte size allowed for any single ZIP entry.
+    pub max_part_bytes: u64,
+    /// Maximum total declared uncompressed bytes across all entries in the archive.
+    pub max_total_uncompressed_bytes: u64,
+    /// Maximum allowed `uncompressed / compressed` ratio for entries larger than 1 MiB.
+    pub max_compression_ratio: u64,
+}
+
+impl Default for PackageLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 16_384,
+            max_part_bytes: 128 * 1024 * 1024,
+            max_total_uncompressed_bytes: 512 * 1024 * 1024,
+            max_compression_ratio: 100,
+        }
+    }
 }
 
 /// Options controlling atomic save behavior.
@@ -83,6 +109,7 @@ pub struct DocxPackage {
     entry_index: HashMap<String, usize>,
     modified_parts: BTreeMap<String, Vec<u8>>,
     removed_parts: BTreeSet<String>,
+    limits: PackageLimits,
 }
 
 /// Normalizes ZIP entry paths to forward slashes (`/`), preventing Windows backslash corruption.
@@ -90,7 +117,10 @@ pub fn normalize_part_name(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
-fn read_raw_cd_entry_names<R: Read + Seek>(reader: &mut R) -> Result<Vec<String>, PkgError> {
+fn read_raw_cd_entry_names<R: Read + Seek>(
+    reader: &mut R,
+    limits: &PackageLimits,
+) -> Result<Vec<String>, PkgError> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     if file_len < 22 {
         return Ok(Vec::new());
@@ -151,11 +181,18 @@ fn read_raw_cd_entry_names<R: Read + Seek>(reader: &mut R) -> Result<Vec<String>
         }
     }
 
-    if cd_size == 0
-        || cd_offset.saturating_add(cd_size) > file_len
-        || cd_size > 256 * 1024 * 1024
-    {
+    if cd_size == 0 || cd_offset.saturating_add(cd_size) > file_len {
         return Ok(Vec::new());
+    }
+    const MAX_CD_BYTES: u64 = 32 * 1024 * 1024;
+    let max_cd_for_limits = (limits.max_entries as u64)
+        .saturating_mul(4096)
+        .max(1024 * 1024)
+        .min(MAX_CD_BYTES);
+    if cd_size > max_cd_for_limits {
+        return Err(PkgError::ZipBombLimitExceeded(format!(
+            "central directory size {cd_size} bytes exceeds limit {max_cd_for_limits} bytes"
+        )));
     }
 
     reader.seek(SeekFrom::Start(cd_offset))?;
@@ -167,6 +204,12 @@ fn read_raw_cd_entry_names<R: Read + Seek>(reader: &mut R) -> Result<Vec<String>
     while cursor + 46 <= cd_buf.len() {
         if cd_buf[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
+        }
+        if names.len() >= limits.max_entries {
+            return Err(PkgError::ZipBombLimitExceeded(format!(
+                "archive entry count exceeds max_entries={}",
+                limits.max_entries
+            )));
         }
         let fname_len = u16::from_le_bytes([cd_buf[cursor + 28], cd_buf[cursor + 29]]) as usize;
         let extra_len = u16::from_le_bytes([cd_buf[cursor + 30], cd_buf[cursor + 31]]) as usize;
@@ -185,29 +228,94 @@ fn read_raw_cd_entry_names<R: Read + Seek>(reader: &mut R) -> Result<Vec<String>
 
 fn build_entry_index<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
+    limits: &PackageLimits,
 ) -> Result<(Vec<String>, HashMap<String, usize>), PkgError> {
+    const RATIO_MIN_BYTES: u64 = 1024 * 1024;
     let len = archive.len();
+    if len > limits.max_entries {
+        return Err(PkgError::ZipBombLimitExceeded(format!(
+            "archive has {len} entries, exceeding max_entries={}",
+            limits.max_entries
+        )));
+    }
     let mut original_order = Vec::with_capacity(len);
     let mut entry_index = HashMap::with_capacity(len);
+    let mut total_uncompressed = 0u64;
     for i in 0..len {
         let raw_file = archive.by_index_raw(i)?;
+        let uncompressed = raw_file.size();
+        let compressed = raw_file.compressed_size();
         let norm = normalize_part_name(raw_file.name());
+
+        if uncompressed > limits.max_part_bytes {
+            return Err(PkgError::ZipBombLimitExceeded(format!(
+                "part '{norm}' declares {uncompressed} bytes, exceeding max_part_bytes={}",
+                limits.max_part_bytes
+            )));
+        }
+        total_uncompressed = total_uncompressed.saturating_add(uncompressed);
+        if total_uncompressed > limits.max_total_uncompressed_bytes {
+            return Err(PkgError::ZipBombLimitExceeded(format!(
+                "archive total uncompressed size {total_uncompressed} bytes exceeds max_total_uncompressed_bytes={}",
+                limits.max_total_uncompressed_bytes
+            )));
+        }
+        if uncompressed > RATIO_MIN_BYTES
+            && (compressed == 0 || uncompressed / compressed > limits.max_compression_ratio)
+        {
+            return Err(PkgError::ZipBombLimitExceeded(format!(
+                "part '{norm}' compression ratio ({uncompressed}:{compressed}) exceeds max_compression_ratio={}:1",
+                limits.max_compression_ratio
+            )));
+        }
+
         entry_index.entry(norm.clone()).or_insert(i);
         original_order.push(norm);
     }
     Ok((original_order, entry_index))
 }
 
+fn read_bounded_zip_entry<R: Read>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    part_name: &str,
+    max_part_bytes: u64,
+) -> Result<Vec<u8>, PkgError> {
+    let declared = entry.size();
+    if declared > max_part_bytes {
+        return Err(PkgError::ZipBombLimitExceeded(format!(
+            "part '{part_name}' declares {declared} bytes, exceeding max_part_bytes={max_part_bytes}"
+        )));
+    }
+    let init_cap = declared.min(1024 * 1024) as usize;
+    let mut buf = Vec::with_capacity(init_cap);
+    let limit = max_part_bytes.saturating_add(1);
+    entry.by_ref().take(limit).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_part_bytes {
+        return Err(PkgError::ZipBombLimitExceeded(format!(
+            "part '{part_name}' decompressed beyond max_part_bytes={max_part_bytes}"
+        )));
+    }
+    Ok(buf)
+}
+
 impl DocxPackage {
-    /// Opens a `.docx` file from disk, indexing its Central Directory without
-    /// loading the archive or decompressing media entries into memory.
+    /// Opens a `.docx` file from disk using default [`PackageLimits`], indexing its
+    /// Central Directory without decompressing media entries into memory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PkgError> {
+        Self::open_with_limits(path, PackageLimits::default())
+    }
+
+    /// Opens a `.docx` file from disk while enforcing custom [`PackageLimits`].
+    pub fn open_with_limits(
+        path: impl AsRef<Path>,
+        limits: PackageLimits,
+    ) -> Result<Self, PkgError> {
         let path = path.as_ref().to_path_buf();
         let mut file = BufReader::new(fs::File::open(&path)?);
-        let raw_entry_names = read_raw_cd_entry_names(&mut file)?;
+        let raw_entry_names = read_raw_cd_entry_names(&mut file, &limits)?;
         file.seek(SeekFrom::Start(0))?;
         let mut archive = ZipArchive::new(file)?;
-        let (original_order, entry_index) = build_entry_index(&mut archive)?;
+        let (original_order, entry_index) = build_entry_index(&mut archive, &limits)?;
         drop(archive);
         Ok(Self {
             source: PackageSource::File(path),
@@ -216,16 +324,25 @@ impl DocxPackage {
             entry_index,
             modified_parts: BTreeMap::new(),
             removed_parts: BTreeSet::new(),
+            limits,
         })
     }
 
-    /// Loads a `.docx` container from raw ZIP bytes.
+    /// Loads a `.docx` container from raw ZIP bytes using default [`PackageLimits`].
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, PkgError> {
+        Self::from_bytes_with_limits(bytes, PackageLimits::default())
+    }
+
+    /// Loads a `.docx` container from raw ZIP bytes while enforcing custom [`PackageLimits`].
+    pub fn from_bytes_with_limits(
+        bytes: Vec<u8>,
+        limits: PackageLimits,
+    ) -> Result<Self, PkgError> {
         let mut cursor = Cursor::new(&bytes);
-        let raw_entry_names = read_raw_cd_entry_names(&mut cursor)?;
+        let raw_entry_names = read_raw_cd_entry_names(&mut cursor, &limits)?;
         cursor.set_position(0);
         let mut archive = ZipArchive::new(cursor)?;
-        let (original_order, entry_index) = build_entry_index(&mut archive)?;
+        let (original_order, entry_index) = build_entry_index(&mut archive, &limits)?;
         drop(archive);
         Ok(Self {
             source: PackageSource::Bytes(bytes),
@@ -234,6 +351,7 @@ impl DocxPackage {
             entry_index,
             modified_parts: BTreeMap::new(),
             removed_parts: BTreeSet::new(),
+            limits,
         })
     }
 
@@ -279,16 +397,12 @@ impl DocxPackage {
             PackageSource::File(path) => {
                 let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
                 let mut file = archive.by_index(idx)?;
-                let mut buf = Vec::with_capacity(file.size() as usize);
-                file.read_to_end(&mut buf)?;
-                Ok(buf)
+                read_bounded_zip_entry(&mut file, &norm, self.limits.max_part_bytes)
             }
             PackageSource::Bytes(bytes) => {
                 let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
                 let mut file = archive.by_index(idx)?;
-                let mut buf = Vec::with_capacity(file.size() as usize);
-                file.read_to_end(&mut buf)?;
-                Ok(buf)
+                read_bounded_zip_entry(&mut file, &norm, self.limits.max_part_bytes)
             }
         }
     }
@@ -432,8 +546,7 @@ impl DocxPackage {
                 // Normalize backslash entry names into valid forward-slash ZIP paths.
                 drop(raw_file);
                 let mut entry = archive.by_index(i)?;
-                let mut buf = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut buf)?;
+                let buf = read_bounded_zip_entry(&mut entry, &norm, self.limits.max_part_bytes)?;
                 let opts = SimpleFileOptions::default().compression_method(entry.compression());
                 writer.start_file(&norm, opts)?;
                 writer.write_all(&buf)?;
@@ -881,5 +994,135 @@ mod tests {
             pkg.duplicate_zip_entries(),
             vec![("word/media/slash.png".to_string(), 2)]
         );
+    }
+
+    #[test]
+    fn zip_bomb_limits_reject_excess_entries_oversized_parts_high_ratio_and_deceptive_streams() {
+        // 1. Normal archive passes default limits.
+        let valid_bytes = build_sample_docx_bytes(&[(
+            "word/styles.xml",
+            b"<w:styles/>",
+            CompressionMethod::Deflated,
+        )]);
+        assert!(DocxPackage::from_bytes(valid_bytes.clone()).is_ok());
+
+        // 2. max_entries enforcement (2 entries in valid_bytes > max_entries = 1).
+        let err_entries = DocxPackage::from_bytes_with_limits(
+            valid_bytes,
+            PackageLimits {
+                max_entries: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_entries, PkgError::ZipBombLimitExceeded(_)));
+
+        // 3. max_part_bytes and max_total_uncompressed_bytes enforcement.
+        let medium = vec![b'x'; 2048];
+        let med_zip = build_sample_docx_bytes(&[
+            ("word/a.txt", &medium, CompressionMethod::Stored),
+            ("word/b.txt", &medium, CompressionMethod::Stored),
+        ]);
+        let err_part = DocxPackage::from_bytes_with_limits(
+            med_zip.clone(),
+            PackageLimits {
+                max_part_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_part, PkgError::ZipBombLimitExceeded(_)));
+
+        let err_total = DocxPackage::from_bytes_with_limits(
+            med_zip.clone(),
+            PackageLimits {
+                max_part_bytes: 4096,
+                max_total_uncompressed_bytes: 3000,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_total, PkgError::ZipBombLimitExceeded(_)));
+
+        // 4. High compression ratio (>100:1 on >1 MiB entry) rejected BEFORE decompression by default limits.
+        let zeros_2mib = vec![0u8; 2 * 1024 * 1024];
+        let bomb_bytes = build_sample_docx_bytes(&[(
+            "word/bomb.bin",
+            &zeros_2mib,
+            CompressionMethod::Deflated,
+        )]);
+        let err_ratio = DocxPackage::from_bytes(bomb_bytes.clone()).unwrap_err();
+        assert!(matches!(err_ratio, PkgError::ZipBombLimitExceeded(_)));
+
+        // 5. Custom open_with_limits from disk succeeds when explicitly raised.
+        let base_dir =
+            std::env::temp_dir().join(format!("wordx_pkg_limits_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+        let bomb_path = base_dir.join("high_ratio.docx");
+        fs::write(&bomb_path, &bomb_bytes).unwrap();
+        assert!(matches!(
+            DocxPackage::open(&bomb_path),
+            Err(PkgError::ZipBombLimitExceeded(_))
+        ));
+        let relaxed = DocxPackage::open_with_limits(
+            &bomb_path,
+            PackageLimits {
+                max_compression_ratio: 5000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(relaxed.part_size("word/bomb.bin").unwrap(), 2 * 1024 * 1024);
+        let _ = fs::remove_dir_all(&base_dir);
+
+        // 6. Deceptive ZIP claiming tiny declared size while decompressing past max_part_bytes
+        //    is halted cleanly at max_part_bytes + 1 by bounded streaming read.
+        let stream_data = vec![b'Z'; 4099];
+        let mut deceptive = build_sample_docx_bytes(&[(
+            "word/deceptive.txt",
+            &stream_data,
+            CompressionMethod::Deflated,
+        )]);
+        let name = b"word/deceptive.txt";
+        let fake_len = 64u32.to_le_bytes();
+        let mut patched_lfh = false;
+        let mut patched_cd = false;
+        for i in 0..deceptive.len().saturating_sub(46 + name.len()) {
+            if deceptive[i..i + 4] == [0x50, 0x4b, 0x03, 0x04]
+                && deceptive.get(i + 30..i + 30 + name.len()) == Some(name.as_slice())
+            {
+                assert_eq!(
+                    u32::from_le_bytes(deceptive[i + 22..i + 26].try_into().unwrap()),
+                    4099
+                );
+                deceptive[i + 22..i + 26].copy_from_slice(&fake_len);
+                patched_lfh = true;
+            }
+            if deceptive[i..i + 4] == [0x50, 0x4b, 0x01, 0x02]
+                && deceptive.get(i + 46..i + 46 + name.len()) == Some(name.as_slice())
+            {
+                assert_eq!(
+                    u32::from_le_bytes(deceptive[i + 24..i + 28].try_into().unwrap()),
+                    4099
+                );
+                deceptive[i + 24..i + 28].copy_from_slice(&fake_len);
+                patched_cd = true;
+            }
+        }
+        assert!(patched_lfh && patched_cd);
+
+        let pkg_deceptive = DocxPackage::from_bytes_with_limits(
+            deceptive,
+            PackageLimits {
+                max_part_bytes: 1024,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let err_stream = pkg_deceptive
+            .read_part_bytes("word/deceptive.txt")
+            .unwrap_err();
+        assert!(matches!(err_stream, PkgError::ZipBombLimitExceeded(_)));
     }
 }
