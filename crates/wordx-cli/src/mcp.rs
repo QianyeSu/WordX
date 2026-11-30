@@ -25,10 +25,10 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
-    apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_inject_with_specs,
-    apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_sync_preview, build_inject_item_specs,
-    parse_citation_mode, parse_preview_cite_style, resolve_inject_display_and_locator_label,
-    search_citations_data,
+    apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs,
+    apply_cite_inject_with_specs, apply_cite_prefs_get, apply_cite_prefs_set,
+    apply_cite_sync_preview, build_inject_item_specs, parse_citation_mode,
+    parse_preview_cite_style, resolve_inject_display_and_locator_label, search_citations_data,
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_new,
@@ -196,6 +196,7 @@ fn parse_allowed_toolsets(raw: &[String]) -> Result<Option<BTreeSet<String>>, St
 fn tool_group(name: &str) -> &'static str {
     match name {
         "wordx_cite_list"
+        | "wordx_cite_audit"
         | "wordx_cite_db_info"
         | "wordx_cite_search"
         | "wordx_cite_inject"
@@ -479,6 +480,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         | "wordx_comments_list"
         | "wordx_table_read"
         | "wordx_cite_list"
+        | "wordx_cite_audit"
         | "wordx_cite_db_info"
         | "wordx_cite_search"
         | "wordx_figure_list"
@@ -1143,6 +1145,27 @@ fn dispatch_tool(
                 bib_file.as_deref(),
             )?;
             Ok(json!({ "source": source, "hits": hits }))
+        }
+        "wordx_cite_audit" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let explicit_db = match opt_str(args, "db") {
+                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                None => None,
+            };
+            let bib_file = match opt_str(args, "bib") {
+                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                None => None,
+            };
+            let collection = opt_str(args, "collection");
+            let cached = doc_cache.get_or_load(&file)?;
+            let rep = apply_cite_audit(
+                &cached.pkg,
+                explicit_db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                bib_file.as_deref(),
+                collection,
+            )?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "wordx_figure_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -3471,6 +3494,17 @@ fn build_tool_definitions() -> Vec<Value> {
             &["query"],
         ),
         tool_def(
+            "wordx_cite_audit",
+            "Deep cross-part citation integrity audit: duplicate citationIDs, orphan fldChars, Track Changes hazards, ZOTERO_PREF_* checks, and missing/stale/uncited reference items (read-only).",
+            json!({
+                "file": { "type": "string" },
+                "db": { "type": "string" },
+                "bib": { "type": "string" },
+                "collection": { "type": "string" }
+            }),
+            &["file"],
+        ),
+        tool_def(
             "wordx_figure_list",
             "List DrawingML figures with paragraph index, rId, media target, and dimensions.",
             json!({ "file": { "type": "string" } }),
@@ -4138,7 +4172,7 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 46);
+        assert_eq!(tools.len(), 47);
         assert!(tools.len() <= 50);
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -5372,6 +5406,155 @@ mod tests {
         assert_eq!(val["ok"], true);
         let r4: Value = serde_json::from_str(lines[3]).unwrap();
         assert_eq!(r4["result"]["isError"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_audit_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_cite_audit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("manuscript.docx");
+        let bib_path = dir.join("refs.bib");
+
+        fs::write(
+            &bib_path,
+            concat!(
+                "@article{smith2020,\n",
+                "  author = {Smith, Alice},\n",
+                "  title = {Updated Climate Title},\n",
+                "  year = {2020}\n",
+                "}\n",
+                "@article{lee2022,\n",
+                "  author = {Lee, Bob},\n",
+                "  title = {Uncited Study},\n",
+                "  year = {2022}\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let stale_entry = wordx_cite::BibEntry {
+            key: "smith2020".to_string(),
+            uri: "urn:wordx:bibtex:smith2020".to_string(),
+            title: "Stale Title".to_string(),
+            first_author: "Smith".to_string(),
+            year: "2019".to_string(),
+            csl_json: json!({
+                "id": "smith2020",
+                "type": "article-journal",
+                "title": "Stale Title",
+                "issued": { "date-parts": [[2019]] }
+            }),
+        };
+        let missing_entry = wordx_cite::BibEntry {
+            key: "missing2021".to_string(),
+            uri: "urn:wordx:bibtex:missing2021".to_string(),
+            title: "Missing Paper".to_string(),
+            first_author: "Doe".to_string(),
+            year: "2021".to_string(),
+            csl_json: json!({
+                "id": "missing2021",
+                "type": "article-journal",
+                "title": "Missing Paper",
+                "issued": { "date-parts": [[2021]] }
+            }),
+        };
+
+        let f_doc = wordx_cite::ZoteroLiveBuilder::build_field_xml(
+            "dupCid99",
+            &[stale_entry],
+            "(Smith, 2019)",
+            false,
+        )
+        .unwrap();
+        let f_fn = wordx_cite::ZoteroLiveBuilder::build_field_xml(
+            "dupCid99",
+            &[missing_entry],
+            "(Doe, 2021)",
+            false,
+        )
+        .unwrap();
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p>{}</w:p>"#,
+                    r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#
+                ),
+                f_doc
+            ),
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p>{f_fn}</w:p></w:footnote></w:footnotes>"#
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        // Read-only sandbox must allow wordx_cite_audit
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        let req = format!(
+            "{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_audit",
+                    "arguments": {
+                        "file": docx_path.display().to_string(),
+                        "bib": bib_path.display().to_string()
+                    }
+                }
+            }))
+            .unwrap()
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(req.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        let line = out_str.lines().next().unwrap();
+        let resp: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(resp["result"]["isError"], false);
+
+        let audit: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(audit["is_clean"], false);
+        assert_eq!(audit["duplicate_citation_ids"].as_array().unwrap().len(), 1);
+        assert_eq!(audit["orphan_fld_chars"].as_array().unwrap().len(), 1);
+        assert_eq!(audit["missing_items"].as_array().unwrap().len(), 1);
+        assert_eq!(audit["missing_items"][0]["key"], "missing2021");
+        assert_eq!(audit["stale_items"].as_array().unwrap().len(), 1);
+        assert_eq!(audit["stale_items"][0]["key"], "smith2020");
+        assert_eq!(audit["uncited_items"].as_array().unwrap().len(), 1);
+        assert_eq!(audit["uncited_items"][0]["key"], "lee2022");
 
         let _ = fs::remove_dir_all(&dir);
     }

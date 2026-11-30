@@ -57,6 +57,16 @@ pub struct TableSpan {
     pub cols: usize,
 }
 
+/// Unmatched or duplicate `<w:fldChar>` encountered while pairing complex fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanFldChar {
+    /// One of `"unclosed_begin"`, `"stray_separate"`, `"duplicate_separate"`, or `"unmatched_end"`.
+    pub kind: String,
+    pub fld_char_type: String,
+    pub run_span: ByteSpan,
+    pub para_idx: Option<usize>,
+}
+
 /// Metadata for a complex Word field (`begin` .. `separate` .. `end`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldSpan {
@@ -126,6 +136,8 @@ pub struct DocumentIndex {
     pub paragraphs: Vec<ParagraphSpan>,
     pub tables: Vec<TableSpan>,
     pub fields: Vec<FieldSpan>,
+    #[serde(default)]
+    pub orphan_fld_chars: Vec<OrphanFldChar>,
     pub simple_fields_count: usize,
     pub sdt_citation_spans: Vec<ByteSpan>,
     pub math_spans: Vec<MathSpan>,
@@ -267,6 +279,7 @@ impl DocumentIndex {
         let mut paragraphs = Vec::new();
         let mut tables = Vec::new();
         let mut fields = Vec::new();
+        let mut orphan_fld_chars = Vec::new();
         let mut simple_fields_count = 0usize;
         let mut sdt_citation_spans = Vec::new();
         let mut math_spans = Vec::new();
@@ -1001,8 +1014,25 @@ impl DocumentIndex {
                                         in_revision: ins_depth > 0 || del_depth > 0,
                                     });
                                 } else if r.is_fld_char_separate {
+                                    let para_idx = p_stack.last().map(|p| p.index);
                                     if let Some(active_f) = field_stack.last_mut() {
-                                        active_f.separate_run_span = Some(run_span);
+                                        if active_f.separate_run_span.is_some() {
+                                            orphan_fld_chars.push(OrphanFldChar {
+                                                kind: "duplicate_separate".to_string(),
+                                                fld_char_type: "separate".to_string(),
+                                                run_span,
+                                                para_idx,
+                                            });
+                                        } else {
+                                            active_f.separate_run_span = Some(run_span);
+                                        }
+                                    } else {
+                                        orphan_fld_chars.push(OrphanFldChar {
+                                            kind: "stray_separate".to_string(),
+                                            fld_char_type: "separate".to_string(),
+                                            run_span,
+                                            para_idx,
+                                        });
                                     }
                                 } else if r.is_fld_char_end {
                                     if let Some(active_f) = field_stack.pop() {
@@ -1022,6 +1052,13 @@ impl DocumentIndex {
                                             display_text: active_f.display_text,
                                             balanced: true,
                                             in_revision: active_f.in_revision,
+                                        });
+                                    } else {
+                                        orphan_fld_chars.push(OrphanFldChar {
+                                            kind: "unmatched_end".to_string(),
+                                            fld_char_type: "end".to_string(),
+                                            run_span,
+                                            para_idx: p_stack.last().map(|p| p.index),
                                         });
                                     }
                                 }
@@ -1131,6 +1168,12 @@ impl DocumentIndex {
             let end = active_f
                 .separate_run_span
                 .map_or(active_f.begin_run_span.end, |s| s.end);
+            orphan_fld_chars.push(OrphanFldChar {
+                kind: "unclosed_begin".to_string(),
+                fld_char_type: "begin".to_string(),
+                run_span: active_f.begin_run_span,
+                para_idx: active_f.para_idx,
+            });
             fields.push(FieldSpan {
                 index: active_f.index,
                 begin_run_span: active_f.begin_run_span,
@@ -1164,6 +1207,7 @@ impl DocumentIndex {
         paragraphs.sort_by_key(|p| p.index);
         tables.sort_by_key(|t| t.index);
         fields.sort_by_key(|f| f.index);
+        orphan_fld_chars.sort_by_key(|o| o.run_span.start);
         math_spans.sort_by_key(|m| m.index);
 
         let mut missing_ignorable_prefixes = Vec::new();
@@ -1183,6 +1227,7 @@ impl DocumentIndex {
             paragraphs,
             tables,
             fields,
+            orphan_fld_chars,
             simple_fields_count,
             sdt_citation_spans,
             math_spans,

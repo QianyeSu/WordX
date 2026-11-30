@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod backend;
 pub mod bib_file;
 pub mod bib_sync;
@@ -9,6 +10,11 @@ pub mod zotero_db;
 
 use thiserror::Error;
 
+pub use audit::{
+    AuditFieldError, AuditOrphanFldChar, AuditPrefIssue, AuditTrackHazard, CitationLocation,
+    CiteAuditReport, DuplicateCitationId, MissingCitedItem, StaleCitedItem, UncitedLibraryItem,
+    audit_citations_in_parts,
+};
 pub use backend::{
     BibEntry, CitationBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,
     ResolvedCitationItem, ZoteroLiveBuilder, ZoteroPlaceholderBackend, build_zotero_bib_field_xml,
