@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 460" width="1200" height="460" role="img" aria-label="wordx terminal and live manuscript showcase">
+  <defs>
+    <linearGradient id="darkStudioBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141518"/>
+      <stop offset="100%" stop-color="#0b0b0c"/>
+    </linearGradient>
+    <linearGradient id="cobaltAccentBar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1E4E8C"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Dark editorial studio frame -->
+  <rect x="1" y="1" width="1198" height="458" rx="12" fill="url(#darkStudioBg)" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5"/>
+
+  <!-- Top window bar -->
+  <rect x="1" y="1" width="1198" height="44" rx="12" fill="#18191d"/>
+  <rect x="1" y="33" width="1198" height="12" fill="#18191d"/>
+  <line x1="1" y1="45" x2="1199" y2="45" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1"/>
+  <circle cx="24" cy="23" r="5" fill="#3B82F6"/>
+  <circle cx="42" cy="23" r="5" fill="#ffffff" fill-opacity="0.18"/>
+  <circle cx="60" cy="23" r="5" fill="#ffffff" fill-opacity="0.18"/>
+  <text x="82" y="27" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="600" fill="#f2f1ee">wordx v0.1.0 — Surgical Byte-Span Workflow</text>
+  <rect x="1032" y="12" width="144" height="22" rx="4" fill="#1E4E8C" fill-opacity="0.45" stroke="#3B82F6" stroke-opacity="0.5" stroke-width="1"/>
+  <text x="1104" y="27" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="11.5" font-weight="600" fill="#93C5FD">ROOT IDENTICAL</text>
+
+  <!-- Left Pane: Terminal -->
+  <rect x="28" y="68" width="564" height="308" rx="8" fill="#0f1012" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1.2"/>
+  <text x="48" y="96" font-family="Menlo, Monaco, monospace" font-size="12" font-weight="600" fill="#60A5FA">TERMINAL · CLI &amp; MCP</text>
+  <line x1="48" y1="108" x2="572" y2="108" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
+
+  <text x="48" y="138" font-family="Menlo, Monaco, monospace" font-size="13" fill="#93C5FD">$ wordx outline paper.docx --json</text>
+  <text x="48" y="162" font-family="Menlo, Monaco, monospace" font-size="12" fill="#a1a1a8">  3 sections · 184 paras · 4 figures · SHA-256 9f4c...e18a</text>
+
+  <text x="48" y="198" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">$ wordx edit replace-text paper.docx --para id:1A2B3C4D \</text>
+  <text x="48" y="220" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">    --old "weak trend" --new "eddy $\Delta\psi$ (*p* &lt; 0.01)" --track</text>
+
+  <text x="48" y="256" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">$ wordx cite inject paper.docx --anchor "Hadley" --keys PBII6ZPB</text>
+  <text x="48" y="280" font-family="Menlo, Monaco, monospace" font-size="12" fill="#a1a1a8">  zotero.sqlite (mode=ro) -&gt; ADDIN ZOTERO_ITEM CSL_CITATION</text>
+
+  <text x="48" y="316" font-family="Menlo, Monaco, monospace" font-size="13" fill="#93C5FD">$ wordx validate paper.docx --profile nature --json</text>
+  <rect x="48" y="330" width="236" height="28" rx="4" fill="#143224" stroke="#4cc38a" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="62" y="349" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="600" fill="#4cc38a">ok: true · part_errors: []</text>
+
+  <!-- Right Pane: Crisp Manuscript Card -->
+  <rect x="612" y="68" width="560" height="308" rx="8" fill="#faf9f6" stroke="#ffffff" stroke-opacity="0.2" stroke-width="1.2"/>
+  <rect x="612" y="68" width="560" height="4" rx="2" fill="url(#cobaltAccentBar)"/>
+  <text x="640" y="100" font-family="Menlo, Monaco, monospace" font-size="12" font-weight="600" fill="#1E4E8C">WORD CANVAS · document.xml</text>
+  <text x="1144" y="100" text-anchor="end" font-family="Menlo, Monaco, monospace" font-size="11.5" fill="#55555a">w14:paraId=1A2B3C4D</text>
+  <line x1="640" y1="112" x2="1144" y2="112" stroke="#111113" stroke-opacity="0.10" stroke-width="1"/>
+
+  <!-- Manuscript body lines -->
+  <text x="640" y="148" font-family="Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#111113">1. Hadley Cell Meridional Overturning</text>
+
+  <text x="640" y="186" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">The winter overturning circulation exhibits a robust</text>
+
+  <!-- Simulated Track Changes ins highlight + OMML math + italic p + Zotero [1] -->
+  <rect x="640" y="204" width="308" height="28" rx="4" fill="#DBEAFE" stroke="#3B82F6" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="652" y="223" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="600" fill="#1E4E8C">&lt;w:ins&gt; eddy Δψ (p &lt; 0.01) &lt;/w:ins&gt;</text>
+  <text x="958" y="223" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">across 400-700 hPa</text>
+
+  <text x="640" y="260" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">consistent with tropopause scaling</text>
+  <rect x="880" y="242" width="34" height="24" rx="4" fill="#EFF6FF" stroke="#2B579A" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="897" y="259" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="700" fill="#1E4E8C">[1]</text>
+  <text x="922" y="260" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">in CMIP6 ensembles.</text>
+
+  <line x1="640" y1="292" x2="1144" y2="292" stroke="#111113" stroke-opacity="0.10" stroke-width="1"/>
+  <text x="640" y="320" font-family="Menlo, Monaco, monospace" font-size="12" font-weight="600" fill="#1E4E8C">[1] Frierson, D. M. W. et al. J. Clim. 20 (2007)</text>
+  <text x="640" y="346" font-family="Menlo, Monaco, monospace" font-size="12" fill="#55555a">Native &lt;m:oMath&gt; outside &lt;w:ins&gt; · ADDIN ZOTERO_BIBL synced</text>
+
+  <!-- Bottom Metric Strip -->
+  <rect x="28" y="394" width="1144" height="44" rx="6" fill="#18191d" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1"/>
+  <text x="600" y="421" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="13" font-weight="600" fill="#f2f1ee">5.4 MB binary  ·  8.48 MiB RSS on 40 MiB .docx  ·  40 MCP tools  ·  0 runtime deps</text>
+</svg>
