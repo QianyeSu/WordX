@@ -9,6 +9,7 @@ const R_FONTS: &str = r#"<w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambri
 enum MathRunStyle {
     Italic,
     Plain,
+    NormalText,
     Bold,
     BoldItalic,
 }
@@ -29,6 +30,7 @@ enum Expr {
     Frac {
         num: Box<Expr>,
         den: Box<Expr>,
+        no_bar: bool,
     },
     Sup {
         base: Box<Expr>,
@@ -60,6 +62,11 @@ enum Expr {
         deg: Option<Box<Expr>>,
         inner: Box<Expr>,
     },
+    GroupChr {
+        chr: &'static str,
+        pos: &'static str,
+        inner: Box<Expr>,
+    },
     Nary {
         chr: &'static str,
         lim_loc: NaryLimLoc,
@@ -77,8 +84,13 @@ enum Expr {
     },
     Matrix {
         rows: Vec<Vec<Expr>>,
-        left_align: bool,
+        default_align: &'static str,
+        col_aligns: Vec<&'static str>,
     },
+    EqArr {
+        lines: Vec<Expr>,
+    },
+    Aln,
 }
 
 fn starts_with_command(s: &str, cmd: &str) -> bool {
@@ -290,14 +302,59 @@ impl<'a> Parser<'a> {
         Ok(rows)
     }
 
+    fn parse_aligned_lines(&mut self, env_name: &str) -> Result<Vec<Expr>, OmmlError> {
+        let mut lines: Vec<Expr> = Vec::new();
+        let mut cur_line: Vec<Expr> = Vec::new();
+
+        loop {
+            self.skip_ws();
+            let r = self.rest();
+            if r.is_empty() {
+                return Err(OmmlError::UnclosedDelimiter);
+            }
+            if starts_with_command(r, "end") {
+                self.pos += r"\end".len();
+                let end_name = self.read_brace_text()?;
+                if end_name.trim() != env_name {
+                    return Err(OmmlError::UnclosedDelimiter);
+                }
+                if !cur_line.is_empty() {
+                    lines.push(collapse_seq(cur_line));
+                }
+                break;
+            }
+            if self.peek() == Some('&') {
+                self.bump();
+                cur_line.push(Expr::Aln);
+                continue;
+            }
+            if r.starts_with(r"\\") {
+                self.pos += 2;
+                self.skip_ws();
+                if self.peek() == Some('[') {
+                    self.bump();
+                    while let Some(c) = self.bump() {
+                        if c == ']' {
+                            break;
+                        }
+                    }
+                }
+                lines.push(collapse_seq(std::mem::take(&mut cur_line)));
+                continue;
+            }
+            cur_line.push(self.parse_scripted()?);
+        }
+
+        Ok(lines)
+    }
+
     fn parse_scripted(&mut self) -> Result<Expr, OmmlError> {
         let mut base = self.parse_atom()?;
         if matches!(
             base,
-            Expr::Nary { .. } | Expr::LimLow { .. } | Expr::LimUpp { .. }
+            Expr::Nary { .. } | Expr::LimLow { .. } | Expr::LimUpp { .. } | Expr::GroupChr { .. }
         ) {
-            // Nary/Lim operators already consumed their _sub/^sup limits directly.
-            // Still allow trailing primes or scripts if attached later? No, return directly.
+            // Nary/Lim/Brace operators already consumed their _sub/^sup limits directly.
             return Ok(base);
         }
 
@@ -502,6 +559,20 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Frac {
                     num: Box::new(num),
                     den: Box::new(den),
+                    no_bar: false,
+                })
+            }
+            "binom" | "dbinom" | "tbinom" => {
+                let num = self.parse_group()?;
+                let den = self.parse_group()?;
+                Ok(Expr::Delim {
+                    beg: "(".to_string(),
+                    end: ")".to_string(),
+                    inner: Box::new(Expr::Frac {
+                        num: Box::new(num),
+                        den: Box::new(den),
+                        no_bar: true,
+                    }),
                 })
             }
             "mathrm" | "operatorname" => {
@@ -512,7 +583,7 @@ impl<'a> Parser<'a> {
                 let txt = self.read_brace_text()?;
                 Ok(Expr::Run {
                     text: txt,
-                    style: MathRunStyle::Plain,
+                    style: MathRunStyle::NormalText,
                 })
             }
             "mathbf" => {
@@ -581,6 +652,50 @@ impl<'a> Parser<'a> {
                     lim: Box::new(lim),
                 })
             }
+            "overbrace" => {
+                let inner = self.parse_group()?;
+                let (sub, sup) = self.parse_optional_sub_sup()?;
+                let grp = Expr::GroupChr {
+                    chr: "⏞",
+                    pos: "top",
+                    inner: Box::new(inner),
+                };
+                Ok(wrap_lim_low_upp(grp, sub, sup))
+            }
+            "underbrace" => {
+                let inner = self.parse_group()?;
+                let (sub, sup) = self.parse_optional_sub_sup()?;
+                let grp = Expr::GroupChr {
+                    chr: "⏟",
+                    pos: "bot",
+                    inner: Box::new(inner),
+                };
+                Ok(wrap_lim_low_upp(grp, sub, sup))
+            }
+            "xrightarrow" | "xleftarrow" => {
+                self.skip_ws();
+                let sub = if self.peek() == Some('[') {
+                    self.bump();
+                    Some(self.parse_seq_until_bracket()?)
+                } else {
+                    None
+                };
+                let sup_raw = self.parse_group()?;
+                let sup = if is_empty_expr(&sup_raw) {
+                    None
+                } else {
+                    Some(sup_raw)
+                };
+                let arrow = Expr::Run {
+                    text: if cmd == "xrightarrow" {
+                        "→".to_string()
+                    } else {
+                        "←".to_string()
+                    },
+                    style: MathRunStyle::Plain,
+                };
+                Ok(wrap_lim_low_upp(arrow, sub, sup))
+            }
             "sqrt" => {
                 self.skip_ws();
                 let deg = if self.peek() == Some('[') {
@@ -612,6 +727,23 @@ impl<'a> Parser<'a> {
             "begin" => {
                 let env_raw = self.read_brace_text()?;
                 let env = env_raw.trim();
+                match env {
+                    "aligned" | "align*" | "align" => {
+                        let lines = self.parse_aligned_lines(env)?;
+                        return Ok(Expr::EqArr { lines });
+                    }
+                    "array" => {
+                        let spec = self.read_brace_text()?;
+                        let col_aligns = parse_array_col_spec(&spec);
+                        let rows = self.parse_matrix_rows(env)?;
+                        return Ok(Expr::Matrix {
+                            rows,
+                            default_align: "center",
+                            col_aligns,
+                        });
+                    }
+                    _ => {}
+                }
                 let (delim, left_align) = match env {
                     "matrix" => (None, false),
                     "pmatrix" => (Some(("(".to_string(), ")".to_string())), false),
@@ -623,7 +755,11 @@ impl<'a> Parser<'a> {
                     other => return Err(OmmlError::UnsupportedCommand(format!("begin{{{other}}}"))),
                 };
                 let rows = self.parse_matrix_rows(env)?;
-                let mat = Expr::Matrix { rows, left_align };
+                let mat = Expr::Matrix {
+                    rows,
+                    default_align: if left_align { "left" } else { "center" },
+                    col_aligns: Vec::new(),
+                };
                 Ok(match delim {
                     Some((beg, end)) => Expr::Delim {
                         beg,
@@ -720,6 +856,48 @@ fn collapse_seq(items: Vec<Expr>) -> Expr {
     }
 }
 
+fn is_empty_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Seq(items) => items.iter().all(is_empty_expr),
+        Expr::Run { text, .. } => text.is_empty(),
+        _ => false,
+    }
+}
+
+fn wrap_lim_low_upp(base: Expr, sub: Option<Expr>, sup: Option<Expr>) -> Expr {
+    match (sub, sup) {
+        (Some(s), Some(p)) => Expr::LimUpp {
+            base: Box::new(Expr::LimLow {
+                base: Box::new(base),
+                lim: Box::new(s),
+            }),
+            lim: Box::new(p),
+        },
+        (Some(s), None) => Expr::LimLow {
+            base: Box::new(base),
+            lim: Box::new(s),
+        },
+        (None, Some(p)) => Expr::LimUpp {
+            base: Box::new(base),
+            lim: Box::new(p),
+        },
+        (None, None) => base,
+    }
+}
+
+fn parse_array_col_spec(spec: &str) -> Vec<&'static str> {
+    let mut aligns = Vec::new();
+    for ch in spec.chars() {
+        match ch {
+            'l' => aligns.push("left"),
+            'c' => aligns.push("center"),
+            'r' => aligns.push("right"),
+            _ => {}
+        }
+    }
+    aligns
+}
+
 fn apply_run_style(expr: Expr, new_style: MathRunStyle) -> Expr {
     match expr {
         Expr::Run { text, .. } => Expr::Run {
@@ -732,7 +910,90 @@ fn apply_run_style(expr: Expr, new_style: MathRunStyle) -> Expr {
                 .map(|x| apply_run_style(x, new_style))
                 .collect(),
         ),
-        other => other,
+        Expr::Frac { num, den, no_bar } => Expr::Frac {
+            num: Box::new(apply_run_style(*num, new_style)),
+            den: Box::new(apply_run_style(*den, new_style)),
+            no_bar,
+        },
+        Expr::Sup { base, sup } => Expr::Sup {
+            base: Box::new(apply_run_style(*base, new_style)),
+            sup: Box::new(apply_run_style(*sup, new_style)),
+        },
+        Expr::Sub { base, sub } => Expr::Sub {
+            base: Box::new(apply_run_style(*base, new_style)),
+            sub: Box::new(apply_run_style(*sub, new_style)),
+        },
+        Expr::SubSup { base, sub, sup } => Expr::SubSup {
+            base: Box::new(apply_run_style(*base, new_style)),
+            sub: Box::new(apply_run_style(*sub, new_style)),
+            sup: Box::new(apply_run_style(*sup, new_style)),
+        },
+        Expr::Delim { beg, end, inner } => Expr::Delim {
+            beg,
+            end,
+            inner: Box::new(apply_run_style(*inner, new_style)),
+        },
+        Expr::Bar { pos, inner } => Expr::Bar {
+            pos,
+            inner: Box::new(apply_run_style(*inner, new_style)),
+        },
+        Expr::Acc { chr, inner } => Expr::Acc {
+            chr,
+            inner: Box::new(apply_run_style(*inner, new_style)),
+        },
+        Expr::Rad { deg, inner } => Expr::Rad {
+            deg: deg.map(|d| Box::new(apply_run_style(*d, new_style))),
+            inner: Box::new(apply_run_style(*inner, new_style)),
+        },
+        Expr::GroupChr { chr, pos, inner } => Expr::GroupChr {
+            chr,
+            pos,
+            inner: Box::new(apply_run_style(*inner, new_style)),
+        },
+        Expr::Nary {
+            chr,
+            lim_loc,
+            sub,
+            sup,
+            body,
+        } => Expr::Nary {
+            chr,
+            lim_loc,
+            sub: sub.map(|s| Box::new(apply_run_style(*s, new_style))),
+            sup: sup.map(|p| Box::new(apply_run_style(*p, new_style))),
+            body: Box::new(apply_run_style(*body, new_style)),
+        },
+        Expr::LimLow { base, lim } => Expr::LimLow {
+            base: Box::new(apply_run_style(*base, new_style)),
+            lim: Box::new(apply_run_style(*lim, new_style)),
+        },
+        Expr::LimUpp { base, lim } => Expr::LimUpp {
+            base: Box::new(apply_run_style(*base, new_style)),
+            lim: Box::new(apply_run_style(*lim, new_style)),
+        },
+        Expr::Matrix {
+            rows,
+            default_align,
+            col_aligns,
+        } => Expr::Matrix {
+            rows: rows
+                .into_iter()
+                .map(|r| {
+                    r.into_iter()
+                        .map(|c| apply_run_style(c, new_style))
+                        .collect()
+                })
+                .collect(),
+            default_align,
+            col_aligns,
+        },
+        Expr::EqArr { lines } => Expr::EqArr {
+            lines: lines
+                .into_iter()
+                .map(|l| apply_run_style(l, new_style))
+                .collect(),
+        },
+        Expr::Aln => Expr::Aln,
     }
 }
 
@@ -930,12 +1191,30 @@ fn emit_expr(expr: &Expr) -> String {
             let mut out = String::new();
             let mut acc_text = String::new();
             let mut acc_style: Option<MathRunStyle> = None;
+            let mut pending_aln = false;
 
-            let flush = |out: &mut String, text: &mut String, st: &mut Option<MathRunStyle>| {
+            let flush = |out: &mut String,
+                         text: &mut String,
+                         st: &mut Option<MathRunStyle>,
+                         aln: &mut bool| {
                 if !text.is_empty() {
-                    out.push_str(&emit_run_styled(text, st.unwrap_or(MathRunStyle::Italic)));
+                    out.push_str(&emit_run_styled_with_aln(
+                        text,
+                        st.unwrap_or(MathRunStyle::Italic),
+                        *aln,
+                    ));
                     text.clear();
                     *st = None;
+                    *aln = false;
+                }
+            };
+
+            let flush_empty_aln = |out: &mut String, aln: &mut bool| {
+                if *aln {
+                    out.push_str(&format!(
+                        "<m:r><m:rPr><m:aln/></m:rPr>{R_FONTS}<m:t/></m:r>"
+                    ));
+                    *aln = false;
                 }
             };
 
@@ -949,7 +1228,7 @@ fn emit_expr(expr: &Expr) -> String {
                             if s == *style {
                                 acc_text.push_str(text);
                             } else {
-                                flush(&mut out, &mut acc_text, &mut acc_style);
+                                flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
                                 acc_text.push_str(text);
                                 acc_style = Some(*style);
                             }
@@ -958,13 +1237,20 @@ fn emit_expr(expr: &Expr) -> String {
                             acc_style = Some(*style);
                         }
                     }
+                    Expr::Aln => {
+                        flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
+                        flush_empty_aln(&mut out, &mut pending_aln);
+                        pending_aln = true;
+                    }
                     other => {
-                        flush(&mut out, &mut acc_text, &mut acc_style);
+                        flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
+                        flush_empty_aln(&mut out, &mut pending_aln);
                         out.push_str(&emit_expr(other));
                     }
                 }
             }
-            flush(&mut out, &mut acc_text, &mut acc_style);
+            flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
+            flush_empty_aln(&mut out, &mut pending_aln);
             out
         }
         Expr::Run { text, style } => {
@@ -974,11 +1260,18 @@ fn emit_expr(expr: &Expr) -> String {
                 emit_run_styled(text, *style)
             }
         }
-        Expr::Frac { num, den } => format!(
-            "<m:f><m:fPr>{CTRL_PR}</m:fPr><m:num>{}</m:num><m:den>{}</m:den></m:f>",
-            emit_expr(num),
-            emit_expr(den)
-        ),
+        Expr::Frac { num, den, no_bar } => {
+            let fpr = if *no_bar {
+                format!(r#"<m:fPr><m:type m:val="noBar"/>{CTRL_PR}</m:fPr>"#)
+            } else {
+                format!("<m:fPr>{CTRL_PR}</m:fPr>")
+            };
+            format!(
+                "<m:f>{fpr}<m:num>{}</m:num><m:den>{}</m:den></m:f>",
+                emit_expr(num),
+                emit_expr(den)
+            )
+        }
         Expr::Sup { base, sup } => format!(
             "<m:sSup><m:sSupPr>{CTRL_PR}</m:sSupPr><m:e>{}</m:e><m:sup>{}</m:sup></m:sSup>",
             emit_expr(base),
@@ -1025,6 +1318,13 @@ fn emit_expr(expr: &Expr) -> String {
                 emit_expr(inner)
             ),
         },
+        Expr::GroupChr { chr, pos, inner } => {
+            let esc_chr = escape_xml_attr(chr);
+            format!(
+                r#"<m:groupChr><m:groupChrPr><m:chr m:val="{esc_chr}"/><m:pos m:val="{pos}"/>{CTRL_PR}</m:groupChrPr><m:e>{}</m:e></m:groupChr>"#,
+                emit_expr(inner)
+            )
+        }
         Expr::Nary {
             chr,
             lim_loc,
@@ -1070,9 +1370,42 @@ fn emit_expr(expr: &Expr) -> String {
             emit_expr(base),
             emit_expr(lim)
         ),
-        Expr::Matrix { rows, left_align } => {
-            let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-            let jc = if *left_align { "left" } else { "center" };
+        Expr::Matrix {
+            rows,
+            default_align,
+            col_aligns,
+        } => {
+            let col_count = rows
+                .iter()
+                .map(|r| r.len())
+                .max()
+                .unwrap_or(0)
+                .max(col_aligns.len())
+                .max(1);
+            let mut mcs_xml = String::new();
+            if col_aligns.is_empty() {
+                mcs_xml.push_str(&format!(
+                    r#"<m:mc><m:mcPr><m:count m:val="{col_count}"/><m:mcJc m:val="{default_align}"/></m:mcPr></m:mc>"#
+                ));
+            } else {
+                let mut cur_jc = col_aligns.first().copied().unwrap_or(default_align);
+                let mut cur_count = 1usize;
+                for col_idx in 1..col_count {
+                    let jc = col_aligns.get(col_idx).copied().unwrap_or(default_align);
+                    if jc == cur_jc {
+                        cur_count += 1;
+                    } else {
+                        mcs_xml.push_str(&format!(
+                            r#"<m:mc><m:mcPr><m:count m:val="{cur_count}"/><m:mcJc m:val="{cur_jc}"/></m:mcPr></m:mc>"#
+                        ));
+                        cur_jc = jc;
+                        cur_count = 1;
+                    }
+                }
+                mcs_xml.push_str(&format!(
+                    r#"<m:mc><m:mcPr><m:count m:val="{cur_count}"/><m:mcJc m:val="{cur_jc}"/></m:mcPr></m:mc>"#
+                ));
+            }
             let mut mr_xml = String::new();
             for row in rows {
                 mr_xml.push_str("<m:mr>");
@@ -1084,27 +1417,48 @@ fn emit_expr(expr: &Expr) -> String {
                 mr_xml.push_str("</m:mr>");
             }
             format!(
-                r#"<m:m><m:mPr><m:plcHide m:val="1"/>{CTRL_PR}<m:mcs><m:mc><m:mcPr><m:count m:val="{col_count}"/><m:mcJc m:val="{jc}"/></m:mcPr></m:mc></m:mcs></m:mPr>{mr_xml}</m:m>"#
+                r#"<m:m><m:mPr><m:plcHide m:val="1"/><m:mcs>{mcs_xml}</m:mcs>{CTRL_PR}</m:mPr>{mr_xml}</m:m>"#
             )
         }
+        Expr::EqArr { lines } => {
+            let mut e_xml = String::new();
+            for line in lines {
+                e_xml.push_str("<m:e>");
+                e_xml.push_str(&emit_expr(line));
+                e_xml.push_str("</m:e>");
+            }
+            format!("<m:eqArr><m:eqArrPr>{CTRL_PR}</m:eqArrPr>{e_xml}</m:eqArr>")
+        }
+        Expr::Aln => format!("<m:r><m:rPr><m:aln/></m:rPr>{R_FONTS}<m:t/></m:r>"),
     }
 }
 
 fn emit_run_styled(text: &str, style: MathRunStyle) -> String {
-    let sty = match style {
-        MathRunStyle::Italic => "",
-        MathRunStyle::Plain => r#"<m:rPr><m:sty m:val="p"/></m:rPr>"#,
-        MathRunStyle::Bold => r#"<m:rPr><m:sty m:val="b"/></m:rPr>"#,
-        MathRunStyle::BoldItalic => r#"<m:rPr><m:sty m:val="bi"/></m:rPr>"#,
+    emit_run_styled_with_aln(text, style, false)
+}
+
+fn emit_run_styled_with_aln(text: &str, style: MathRunStyle, aln: bool) -> String {
+    let aln_xml = if aln { "<m:aln/>" } else { "" };
+    let rpr = match (style, aln) {
+        (MathRunStyle::Italic, false) => String::new(),
+        (MathRunStyle::Italic, true) => "<m:rPr><m:aln/></m:rPr>".to_string(),
+        (MathRunStyle::Plain, _) => format!(r#"<m:rPr><m:sty m:val="p"/>{aln_xml}</m:rPr>"#),
+        (MathRunStyle::NormalText, _) => format!(r#"<m:rPr><m:nor/>{aln_xml}</m:rPr>"#),
+        (MathRunStyle::Bold, _) => format!(r#"<m:rPr><m:sty m:val="b"/>{aln_xml}</m:rPr>"#),
+        (MathRunStyle::BoldItalic, _) => {
+            format!(r#"<m:rPr><m:sty m:val="bi"/>{aln_xml}</m:rPr>"#)
+        }
     };
-    let space_attr = if text.starts_with(char::is_whitespace) || text.ends_with(char::is_whitespace)
+    let space_attr = if text.starts_with(char::is_whitespace)
+        || text.ends_with(char::is_whitespace)
+        || (style == MathRunStyle::NormalText && text.chars().any(char::is_whitespace))
     {
         r#" xml:space="preserve""#
     } else {
         ""
     };
     format!(
-        "<m:r>{sty}{R_FONTS}<m:t{space_attr}>{}</m:t></m:r>",
+        "<m:r>{rpr}{R_FONTS}<m:t{space_attr}>{}</m:t></m:r>",
         escape_xml_text(text)
     )
 }
@@ -1261,5 +1615,82 @@ mod tests {
         assert!(alpha.contains(r#"<m:sty m:val="b"/>"#));
         assert!(alpha.contains(r#"<m:sty m:val="bi"/>"#));
         assert!(lint_omml(&alpha).is_empty());
+    }
+
+    #[test]
+    fn compiles_aligned_array_overbrace_xrightarrow_binom_and_recursive_styles() {
+        let aligned = compile_latex_to_omml(
+            r"\begin{aligned} a &= b + 1 \\ c &= d \end{aligned}",
+            true,
+        )
+        .unwrap();
+        assert!(aligned.contains("<m:eqArr>"));
+        assert!(aligned.contains(r#"<m:rPr><m:sty m:val="p"/><m:aln/></m:rPr>"#));
+        assert!(!aligned.contains("<m:e><m:aln/>"));
+        assert_eq!(aligned.matches("<m:e>").count(), 2);
+        assert!(lint_omml(&aligned).is_empty());
+
+        let align_star = compile_latex_to_omml(
+            r"\begin{align*} x &= 1 \\ y &= \frac{1}{2} \end{align*}",
+            true,
+        )
+        .unwrap();
+        assert!(align_star.contains("<m:eqArr>"));
+        assert!(!align_star.contains("<m:e><m:aln/>"));
+        assert_eq!(align_star.matches("<m:aln/>").count(), 2);
+        assert!(lint_omml(&align_star).is_empty());
+
+        let arr = compile_latex_to_omml(
+            r"\begin{array}{lcr} a & b & c \\ 1 & 2 & 3 \end{array}",
+            true,
+        )
+        .unwrap();
+        assert!(arr.contains("<m:m>"));
+        assert!(arr.contains(r#"<m:mcJc m:val="left"/>"#));
+        assert!(arr.contains(r#"<m:mcJc m:val="center"/>"#));
+        assert!(arr.contains(r#"<m:mcJc m:val="right"/>"#));
+        assert!(arr.find("<m:mcs>").unwrap() < arr.find("<m:ctrlPr>").unwrap());
+        assert_eq!(arr.matches("<m:mr>").count(), 2);
+        assert!(lint_omml(&arr).is_empty());
+
+        let ob = compile_latex_to_omml(r"\overbrace{a+b}^{n}", false).unwrap();
+        assert!(ob.contains("<m:limUpp>"));
+        assert!(ob.contains("<m:groupChr>"));
+        assert!(ob.contains(r#"<m:chr m:val="⏞"/>"#));
+        assert!(ob.contains(r#"<m:pos m:val="top"/>"#));
+
+        let ub = compile_latex_to_omml(r"\underbrace{x+y}_{k}", false).unwrap();
+        assert!(ub.contains("<m:limLow>"));
+        assert!(ub.contains("<m:groupChr>"));
+        assert!(ub.contains(r#"<m:chr m:val="⏟"/>"#));
+        assert!(ub.contains(r#"<m:pos m:val="bot"/>"#));
+
+        let xra = compile_latex_to_omml(r"\xrightarrow[n\to\infty]{f}", false).unwrap();
+        assert!(xra.contains("<m:limUpp>"));
+        assert!(xra.contains("<m:limLow>"));
+        assert!(xra.contains("<m:t>→</m:t>"));
+
+        let xla = compile_latex_to_omml(r"\xleftarrow{g}", false).unwrap();
+        assert!(xla.contains("<m:limUpp>"));
+        assert!(xla.contains("<m:t>←</m:t>"));
+
+        let binom = compile_latex_to_omml(r"\binom{n}{k}", false).unwrap();
+        assert!(binom.contains(r#"<m:begChr m:val="("/>"#));
+        assert!(binom.contains(r#"<m:endChr m:val=")"/>"#));
+        assert!(binom.contains(r#"<m:type m:val="noBar"/>"#));
+        assert!(lint_omml(&binom).is_empty());
+
+        let txt =
+            compile_latex_to_omml(r"\text{for all } x + \textrm{if} + \mbox{end}", false).unwrap();
+        assert!(txt.contains(r#"<m:rPr><m:nor/></m:rPr>"#));
+        assert!(txt.contains(r#"<m:t xml:space="preserve">for all </m:t>"#));
+
+        let nested =
+            compile_latex_to_omml(r"\mathrm{\frac{d}{dt}} + \mathbf{\left(x_i\right)}", false)
+                .unwrap();
+        assert!(!nested.contains("<m:nor/>"));
+        assert!(nested.contains(r#"<m:sty m:val="p"/>"#));
+        assert!(nested.contains(r#"<m:sty m:val="b"/>"#));
+        assert!(lint_omml(&nested).is_empty());
     }
 }
