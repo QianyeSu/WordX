@@ -52,8 +52,9 @@ use crate::review_cmds::{
 };
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_delete_row, apply_table_insert_row, apply_table_link,
-    apply_table_merge, apply_table_reorder, apply_table_split, apply_table_style, apply_table_sync,
-    apply_table_widths, parse_u32_list,
+    apply_table_merge, apply_table_props, apply_table_reorder, apply_table_split,
+    apply_table_style_with_opts, apply_table_sync, apply_table_widths, build_table_props_spec,
+    parse_u32_list, parse_usize_list,
 };
 
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
@@ -1113,7 +1114,15 @@ fn dispatch_tool(
                 "style" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
                     let preset = opt_str(args, "preset").unwrap_or("three-line");
-                    let rep = apply_table_style(&mut pkg, table, preset)?;
+                    let repeat_header = opt_bool(args, "repeat_header", true);
+                    let cant_split = opt_bool(args, "cant_split", true);
+                    let rep = apply_table_style_with_opts(
+                        &mut pkg,
+                        table,
+                        preset,
+                        repeat_header,
+                        cant_split,
+                    )?;
                     let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -1233,6 +1242,60 @@ fn dispatch_tool(
                         return Err("missing 'widths' (array of positive integers or comma-separated string)".to_string());
                     };
                     let rep = apply_table_widths(&mut pkg, table, &widths, percent)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "props" => {
+                    let table = opt_usize(args, "table").unwrap_or(0);
+                    let parse_indices_arg = |field: &str| -> Result<Option<Vec<usize>>, String> {
+                        if let Some(arr) = args.get(field).and_then(|v| v.as_array()) {
+                            let mut out = Vec::with_capacity(arr.len());
+                            for v in arr {
+                                let n = v.as_u64().ok_or_else(|| {
+                                    format!("{field} array entries must be non-negative integers")
+                                })?;
+                                out.push(usize::try_from(n).map_err(|_| format!("{field} overflow"))?);
+                            }
+                            Ok(Some(out))
+                        } else if let Some(raw) = opt_str(args, field) {
+                            Ok(Some(parse_usize_list(raw, field)?))
+                        } else {
+                            Ok(None)
+                        }
+                    };
+                    let rows = parse_indices_arg("rows")?;
+                    let cols = parse_indices_arg("cols")?;
+                    let opt_u32_arg = |field: &str| -> Result<Option<u32>, String> {
+                        match args.get(field) {
+                            None => Ok(None),
+                            Some(v) => {
+                                let n = v.as_u64().ok_or_else(|| {
+                                    format!("{field} must be a non-negative integer")
+                                })?;
+                                u32::try_from(n)
+                                    .map(Some)
+                                    .map_err(|_| format!("{field} overflow"))
+                            }
+                        }
+                    };
+                    let spec = build_table_props_spec(
+                        rows,
+                        cols,
+                        args.get("tbl_header").and_then(|v| v.as_bool()),
+                        args.get("cant_split").and_then(|v| v.as_bool()),
+                        opt_str(args, "shading"),
+                        opt_str(args, "v_align"),
+                        opt_u32_arg("margin")?,
+                        opt_u32_arg("margin_top")?,
+                        opt_u32_arg("margin_bottom")?,
+                        opt_u32_arg("margin_left")?,
+                        opt_u32_arg("margin_right")?,
+                    )?;
+                    let rep = apply_table_props(&mut pkg, table, &spec)?;
                     let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -2739,38 +2802,60 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_table_edit",
-            "Modify table cells, insert/append/delete rows, merge/split cells, set column widths, apply three-line style, sync/reorder/link table xrefs, or toggle checkboxes.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "merge", "split", "widths", "style", "sync", "reorder", "link", "checkbox"] },
-                "table": { "type": "integer" },
-                "row": { "type": "integer" },
-                "before_row": { "type": "integer" },
-                "col": { "type": "integer" },
-                "r1": { "type": "integer" },
-                "c1": { "type": "integer" },
-                "r2": { "type": "integer" },
-                "c2": { "type": "integer" },
-                "widths": { "type": ["array", "string"] },
-                "percent": { "type": "boolean" },
-                "text": { "type": "string" },
-                "cells": { "type": "array", "items": { "type": "string" } },
-                "preset": { "type": "string" },
-                "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
-                "order": { "type": "string" },
-                "delete": { "type": "string" },
-                "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
-                "chapter": { "type": "string" },
-                "custom_label": { "type": "string" },
-                "label": { "type": "string" },
-                "checked": { "type": "boolean" },
-                "markup": { "type": "boolean" },
-                "track": { "type": "boolean" },
-                "author": { "type": "string" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
+            "Modify table cells, insert/append/delete rows, merge/split cells, set column widths, set row/cell props, apply three-line style, sync/reorder/link table xrefs, or toggle checkboxes.",
+            {
+                let mut m = match json!({
+                    "file": { "type": "string" },
+                    "output": { "type": "string" },
+                    "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "merge", "split", "widths", "props", "style", "sync", "reorder", "link", "checkbox"] },
+                    "table": { "type": "integer" },
+                    "row": { "type": "integer" },
+                    "before_row": { "type": "integer" },
+                    "col": { "type": "integer" },
+                    "r1": { "type": "integer" },
+                    "c1": { "type": "integer" },
+                    "r2": { "type": "integer" },
+                    "c2": { "type": "integer" },
+                    "widths": { "type": ["array", "string"] },
+                    "percent": { "type": "boolean" },
+                    "rows": { "type": ["array", "string"] },
+                    "cols": { "type": ["array", "string"] },
+                    "tbl_header": { "type": "boolean" },
+                    "cant_split": { "type": "boolean" },
+                    "repeat_header": { "type": "boolean" },
+                    "shading": { "type": "string" },
+                    "v_align": { "type": "string", "enum": ["top", "center", "bottom"] }
+                }) {
+                    Value::Object(map) => map,
+                    _ => unreachable!(),
+                };
+                if let Value::Object(extra) = json!({
+                    "margin": { "type": "integer", "minimum": 0 },
+                    "margin_top": { "type": "integer", "minimum": 0 },
+                    "margin_bottom": { "type": "integer", "minimum": 0 },
+                    "margin_left": { "type": "integer", "minimum": 0 },
+                    "margin_right": { "type": "integer", "minimum": 0 },
+                    "text": { "type": "string" },
+                    "cells": { "type": "array", "items": { "type": "string" } },
+                    "preset": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
+                    "order": { "type": "string" },
+                    "delete": { "type": "string" },
+                    "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
+                    "chapter": { "type": "string" },
+                    "custom_label": { "type": "string" },
+                    "label": { "type": "string" },
+                    "checked": { "type": "boolean" },
+                    "markup": { "type": "boolean" },
+                    "track": { "type": "boolean" },
+                    "author": { "type": "string" },
+                    "if_match": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                }) {
+                    m.extend(extra);
+                }
+                Value::Object(m)
+            },
             &["file", "action"],
         ),
         tool_def(

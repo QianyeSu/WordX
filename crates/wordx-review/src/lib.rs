@@ -92,8 +92,9 @@ pub use lint::{
 };
 pub use rich::{RichMode, compile_inline_xml};
 pub use table_edit::{
-    table_append_row, table_delete_row, table_insert_row, table_merge_cells, table_set_cell,
-    table_set_col_widths, table_split_cell, table_style_three_line, toggle_checkbox,
+    CellMarginsSpec, CellVAlign, TablePropsSpec, table_append_row, table_delete_row,
+    table_insert_row, table_merge_cells, table_set_cell, table_set_col_widths, table_set_props,
+    table_split_cell, table_style_three_line, table_style_three_line_with_opts, toggle_checkbox,
 };
 pub use track::TrackChangeBuilder;
 
