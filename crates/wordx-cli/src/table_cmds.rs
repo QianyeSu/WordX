@@ -399,14 +399,6 @@ pub fn cmd_table_insert_row(
     Ok(())
 }
 
-pub fn apply_table_delete_row(
-    pkg: &mut DocxPackage,
-    table_idx: usize,
-    row_idx: usize,
-) -> Result<EditReport, String> {
-    apply_table_delete_row_with_opts(pkg, table_idx, row_idx, false)
-}
-
 pub fn apply_table_delete_row_with_opts(
     pkg: &mut DocxPackage,
     table_idx: usize,

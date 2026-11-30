@@ -178,33 +178,6 @@ pub fn cmd_footnote_add(
     Ok(())
 }
 
-pub fn apply_footnote_delete(
-    pkg: &mut DocxPackage,
-    id: u64,
-    endnote: bool,
-) -> Result<(), String> {
-    let kind = if endnote {
-        NoteKind::Endnote
-    } else {
-        NoteKind::Footnote
-    };
-    if !pkg.has_part(kind.part_path()) {
-        return Err(format!("document has no {}", kind.part_path()));
-    }
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let notes_xml = pkg
-        .read_part_string(kind.part_path())
-        .map_err(|e| e.to_string())?;
-pub fn apply_footnote_delete(
-    pkg: &mut DocxPackage,
-    id: u64,
-    endnote: bool,
-) -> Result<(), String> {
-    apply_footnote_delete_with_opts(pkg, id, endnote, false)
-}
-
 pub fn apply_footnote_delete_with_opts(
     pkg: &mut DocxPackage,
     id: u64,
