@@ -2,10 +2,11 @@ use std::path::Path;
 
 use serde::Serialize;
 use wordx_cite::{
-    BibEntry, BibFileBackend, CitationInsertMode, CitationItemSpec, CustomXmlCiteMetadata,
-    EndnoteTempBuilder, MutateCitationResult, PreviewCiteStyle, ResolvedCitationItem,
-    SyncPreviewReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
-    ZoteroSqliteBackend, build_zotero_bib_field_xml, ensure_custom_props_in_content_types,
+    BibEntry, BibFileBackend, CitationInsertMode, CitationItemSpec, CiteAuditReport,
+    CustomXmlCiteMetadata, EndnoteTempBuilder, MutateCitationResult, PreviewCiteStyle,
+    ResolvedCitationItem, SyncPreviewReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
+    ZoteroPrefs, ZoteroPrefsPatch, ZoteroSqliteBackend, audit_citations_in_parts,
+    build_zotero_bib_field_xml, ensure_custom_props_in_content_types,
     ensure_custom_props_in_root_rels, ensure_zotero_prefs, format_author_year_items,
     generate_citation_id, inspect_custom_xml_zotero_metadata, mark_zotero_has_bibliography,
     mutate_zotero_citation_items_with_specs, read_zotero_prefs, resolved_item_to_citation_item,
@@ -1280,5 +1281,224 @@ pub fn cmd_cite_prefs_set(
                 .unwrap_or_default()
         );
     }
+    Ok(())
+}
+
+pub fn collect_citation_audit_parts(pkg: &DocxPackage) -> Result<Vec<(String, String)>, String> {
+    let mut part_names = Vec::new();
+    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if pkg.has_part(fixed) {
+            part_names.push(fixed.to_string());
+        }
+    }
+    let mut extras: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|n| {
+            (n.starts_with("word/header") || n.starts_with("word/footer"))
+                && n.ends_with(".xml")
+                && !n.contains("_rels")
+        })
+        .collect();
+    extras.sort();
+    extras.dedup();
+    part_names.extend(extras);
+
+    let mut out = Vec::with_capacity(part_names.len());
+    for name in part_names {
+        let xml = pkg.read_part_string(&name).map_err(|e| e.to_string())?;
+        out.push((name, xml));
+    }
+    Ok(out)
+}
+
+pub fn apply_cite_audit(
+    pkg: &DocxPackage,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    collection: Option<&str>,
+) -> Result<CiteAuditReport, String> {
+    if bib_file.is_some() && explicit_db.is_some() {
+        return Err("specify either --db or --bib, not both".to_string());
+    }
+    if bib_file.is_some() && collection.is_some() {
+        return Err(
+            "--collection can only be used with a Zotero SQLite database (not --bib)".to_string(),
+        );
+    }
+
+    let part_pairs = collect_citation_audit_parts(pkg)?;
+    let parts_ref: Vec<(&str, &str)> = part_pairs
+        .iter()
+        .map(|(name, xml)| (name.as_str(), xml.as_str()))
+        .collect();
+
+    let custom_xml = if pkg.has_part("docProps/custom.xml") {
+        Some(
+            pkg.read_part_string("docProps/custom.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let (library_entries, uncited_scope_entries) = if let Some(bib_path) = bib_file {
+        let backend = BibFileBackend::open(bib_path).map_err(|e| e.to_string())?;
+        let entries = backend.entries().to_vec();
+        (Some(entries.clone()), Some(entries))
+    } else if explicit_db.is_some() || collection.is_some() {
+        let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
+            .map_err(|e| e.to_string())?;
+        let all = backend.all_citable_entries().map_err(|e| e.to_string())?;
+        let col_entries = match collection {
+            Some(col) => Some(backend.collection_entries(col).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        (Some(all), col_entries)
+    } else {
+        (None, None)
+    };
+
+    audit_citations_in_parts(
+        &parts_ref,
+        custom_xml.as_deref(),
+        library_entries.as_deref(),
+        uncited_scope_entries.as_deref(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn cmd_cite_audit(
+    path: &Path,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    collection: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_cite_audit(&pkg, explicit_db, config_override, bib_file, collection)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let status = if rep.is_clean { "[OK]" } else { "[WARN]" };
+    println!(
+        "{status} Citation audit scanned {} part(s): {} citation(s), {} bibliography(ies), {} unique cited item(s), {} issue(s).",
+        rep.parts_scanned.len(),
+        rep.total_citations,
+        rep.total_bibliographies,
+        rep.unique_cited_items,
+        rep.issue_count
+    );
+    if rep.prefs_present {
+        println!(
+            "  Zotero Prefs: present (style={})",
+            rep.style_id.as_deref().unwrap_or("(unset)")
+        );
+    }
+    if rep.library_checked {
+        println!(
+            "  Library     : checked {} entry(ies){}",
+            rep.library_entry_count,
+            if rep.uncited_checked {
+                format!(", uncited scope={} entry(ies)", rep.uncited_scope_count)
+            } else {
+                String::new()
+            }
+        );
+    }
+
+    if !rep.orphan_fld_chars.is_empty() {
+        println!("  Orphan <w:fldChar> ({}):", rep.orphan_fld_chars.len());
+        for o in &rep.orphan_fld_chars {
+            let loc = o.para_idx.map(|p| format!("p{p}")).unwrap_or_else(|| "doc".to_string());
+            println!("    - {} ({loc}, byte {}): {}", o.part, o.byte_offset, o.kind);
+        }
+    }
+    if !rep.field_errors.is_empty() {
+        println!("  Field/Payload Errors ({}):", rep.field_errors.len());
+        for e in &rep.field_errors {
+            let loc = e.para_idx.map(|p| format!("p{p}")).unwrap_or_else(|| "doc".to_string());
+            println!(
+                "    - {} ({loc}, field {} {:?}): {} | {}",
+                e.part, e.field_index, e.kind, e.message, e.snippet
+            );
+        }
+    }
+    if !rep.duplicate_citation_ids.is_empty() {
+        println!(
+            "  Duplicate Zotero citationIDs ({}):",
+            rep.duplicate_citation_ids.len()
+        );
+        for d in &rep.duplicate_citation_ids {
+            let locs: Vec<String> = d
+                .locations
+                .iter()
+                .map(|l| {
+                    let p = l.para_idx.map(|idx| format!("p{idx}")).unwrap_or_else(|| "?".to_string());
+                    format!("{}:{p}", l.part)
+                })
+                .collect();
+            println!(
+                "    - '{}' ({}x): {}",
+                d.citation_id,
+                d.count,
+                locs.join(", ")
+            );
+        }
+    }
+    if !rep.track_changes_hazards.is_empty() {
+        println!(
+            "  Track Changes Hazards ({}):",
+            rep.track_changes_hazards.len()
+        );
+        for h in &rep.track_changes_hazards {
+            let loc = h.para_idx.map(|p| format!("p{p}")).unwrap_or_else(|| "doc".to_string());
+            println!(
+                "    - {} ({loc}, manager={}): {} | {}",
+                h.part, h.manager, h.reason, h.snippet
+            );
+        }
+    }
+    if !rep.preference_issues.is_empty() {
+        println!("  Zotero Preference Issues ({}):", rep.preference_issues.len());
+        for p in &rep.preference_issues {
+            println!("    - [{}] {}", p.kind, p.message);
+        }
+    }
+    if !rep.missing_items.is_empty() {
+        println!("  Missing Cited Items ({}):", rep.missing_items.len());
+        for m in &rep.missing_items {
+            println!(
+                "    - [{}] {} ({} citation site(s))",
+                m.key,
+                m.title.as_deref().unwrap_or(&m.uri),
+                m.locations.len()
+            );
+        }
+    }
+    if !rep.stale_items.is_empty() {
+        println!("  Stale Cited Items ({}):", rep.stale_items.len());
+        for s in &rep.stale_items {
+            println!("    - [{}] {}", s.key, s.reasons.join("; "));
+        }
+    }
+    if !rep.uncited_items.is_empty() {
+        println!("  Uncited Reference Items ({}):", rep.uncited_items.len());
+        for u in &rep.uncited_items {
+            println!(
+                "    - [{}] {} ({}) - {}",
+                u.key, u.first_author, u.year, u.title
+            );
+        }
+    }
+
     Ok(())
 }

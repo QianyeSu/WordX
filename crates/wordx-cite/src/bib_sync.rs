@@ -105,7 +105,7 @@ pub fn detect_zotero_track_changes_hazards(
     hazards
 }
 
-fn contains_revision_tag(xml_fragment: &str) -> bool {
+pub(crate) fn contains_revision_tag(xml_fragment: &str) -> bool {
     let mut reader = Reader::from_str(xml_fragment);
     loop {
         match reader.read_event() {

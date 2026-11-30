@@ -13,8 +13,9 @@ mod table_cmds;
 use std::path::PathBuf;
 
 use cite_cmds::{
-    cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_inject, cmd_cite_prefs_get,
-    cmd_cite_prefs_set, cmd_cite_search, cmd_cite_sync_preview, parse_citation_mode,
+    cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_inject,
+    cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_search, cmd_cite_sync_preview,
+    parse_citation_mode,
 };
 use clap::{Parser, Subcommand};
 use commands::{
@@ -983,6 +984,21 @@ enum CiteCmd {
     /// Validate every citation payload (Zotero JSON escapes, EndNote XML, field balance)
     Validate {
         file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deep cross-part citation audit (duplicates, orphan fldChars, Track Changes, prefs, missing/stale/uncited)
+    Audit {
+        file: PathBuf,
+        /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// External `.bib` or `.ris` reference file (mutually exclusive with `--db` / `--collection`)
+        #[arg(long)]
+        bib: Option<PathBuf>,
+        /// Zotero collection name or key for uncited-item audit
+        #[arg(long)]
+        collection: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -3037,6 +3053,20 @@ fn main() {
         Commands::Cite { action } => match action {
             CiteCmd::List { file, json } => cmd_cite_list(&file, json),
             CiteCmd::Validate { file, json } => cmd_validate(&file, json),
+            CiteCmd::Audit {
+                file,
+                db,
+                bib,
+                collection,
+                json,
+            } => cmd_cite_audit(
+                &file,
+                db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                bib.as_deref(),
+                collection.as_deref(),
+                json,
+            ),
             CiteCmd::Unlink {
                 file,
                 output,

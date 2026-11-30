@@ -497,6 +497,116 @@ impl ZoteroSqliteBackend {
         Ok(entries)
     }
 
+    /// Returns all non-deleted citable items (excluding attachments, notes, and annotations).
+    pub fn all_citable_entries(&self) -> Result<Vec<BibEntry>, CiteError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.itemID
+             FROM items i
+             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+             LEFT JOIN deletedItems di ON i.itemID = di.itemID
+             WHERE di.itemID IS NULL
+               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+             ORDER BY i.dateModified DESC, i.itemID ASC",
+        )?;
+        let ids: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.load_bib_entry(id)?);
+        }
+        Ok(out)
+    }
+
+    /// Returns all non-deleted citable items belonging to a Zotero collection
+    /// (matched by collection key or case-insensitive name, including subcollections).
+    pub fn collection_entries(
+        &self,
+        collection_name_or_key: &str,
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        let needle = collection_name_or_key.trim();
+        if needle.is_empty() {
+            return Err(CiteError::BibParse(
+                "collection name or key cannot be empty".to_string(),
+            ));
+        }
+
+        let has_collections: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collections')
+             AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collectionItems')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_collections {
+            return Err(CiteError::BibParse(format!(
+                "Zotero database does not contain collections tables (cannot resolve '{needle}')"
+            )));
+        }
+
+        let has_deleted_cols: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='deletedCollections')",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let deleted_root_clause = if has_deleted_cols {
+            " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = c.collectionID)"
+        } else {
+            ""
+        };
+        let deleted_child_clause = if has_deleted_cols {
+            " WHERE NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = child.collectionID)"
+        } else {
+            ""
+        };
+
+        let root_sql = format!(
+            "SELECT c.collectionID
+             FROM collections c
+             WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){deleted_root_clause}"
+        );
+        let mut root_stmt = self.conn.prepare(&root_sql)?;
+        let has_match = root_stmt.exists(params![needle])?;
+        if !has_match {
+            return Err(CiteError::BibParse(format!(
+                "Zotero collection not found: {needle}"
+            )));
+        }
+
+        let items_sql = format!(
+            "WITH RECURSIVE target_cols(collectionID) AS (
+                 SELECT c.collectionID
+                 FROM collections c
+                 WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){deleted_root_clause}
+                 UNION
+                 SELECT child.collectionID
+                 FROM collections child
+                 JOIN target_cols parent ON child.parentCollectionID = parent.collectionID{deleted_child_clause}
+             )
+             SELECT i.itemID
+             FROM items i
+             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+             LEFT JOIN deletedItems di ON i.itemID = di.itemID
+             WHERE i.itemID IN (
+                 SELECT ci.itemID
+                 FROM collectionItems ci
+                 JOIN target_cols tc ON ci.collectionID = tc.collectionID
+             )
+               AND di.itemID IS NULL
+               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+             ORDER BY i.dateModified DESC, i.itemID ASC"
+        );
+        let mut stmt = self.conn.prepare(&items_sql)?;
+        let ids: Vec<i64> = stmt
+            .query_map(params![needle], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.load_bib_entry(id)?);
+        }
+        Ok(out)
+    }
+
     /// Searches Zotero items across key, title, creators, date, journal, and DOI.
     pub fn search_entries(&self, query: &str, limit: usize) -> Result<Vec<BibEntry>, CiteError> {
         let tokens: Vec<String> = query
@@ -1298,6 +1408,68 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         let bulk_hit = backend.search_entries("Author1777 2022", 10).unwrap();
         assert_eq!(bulk_hit.len(), 1);
         assert_eq!(bulk_hit[0].key, "BULK1777");
+
+        drop(backend);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_citable_and_collection_entries_filter_deleted_and_resolve_subcollections() {
+        let dir = env::temp_dir().join(format!("wordx_zotero_cols_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("zotero.sqlite");
+        create_sample_zotero_db(&db_file);
+
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE collections (
+                    collectionID INTEGER PRIMARY KEY,
+                    collectionName TEXT NOT NULL,
+                    parentCollectionID INTEGER,
+                    key TEXT NOT NULL
+                );
+                CREATE TABLE deletedCollections (
+                    collectionID INTEGER PRIMARY KEY
+                );
+                CREATE TABLE collectionItems (
+                    collectionID INTEGER NOT NULL,
+                    itemID INTEGER NOT NULL
+                );
+                INSERT INTO items VALUES (13, 1, '2026-03-04T00:00:00Z', '2026-03-04T00:00:00Z', 'SUBCOL13');
+                INSERT INTO itemDataValues VALUES (90, 'Subcollection Paper'), (91, '2025');
+                INSERT INTO itemData VALUES (13, 1, 90), (13, 2, 91);
+
+                INSERT INTO collections VALUES
+                    (1, 'Hadley Paper', NULL, 'COLROOT1'),
+                    (2, 'Subfigures', 1, 'COLSUB02'),
+                    (3, 'Trashed Col', NULL, 'COLDEL03');
+                INSERT INTO deletedCollections VALUES (3);
+                INSERT INTO collectionItems VALUES (1, 10), (2, 13), (3, 11);
+                ",
+            )
+            .unwrap();
+        }
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "cols").unwrap();
+
+        let all = backend.all_citable_entries().unwrap();
+        let all_keys: Vec<&str> = all.iter().map(|e| e.key.as_str()).collect();
+        // 10 (ABCD1234), 13 (SUBCOL13) — excludes 12 (ATTACH01) and 11 (DELETED1)
+        assert_eq!(all_keys, vec!["SUBCOL13", "ABCD1234"]);
+
+        let by_name = backend.collection_entries("hadley paper").unwrap();
+        let col_keys: Vec<&str> = by_name.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(col_keys, vec!["SUBCOL13", "ABCD1234"]);
+
+        let by_key = backend.collection_entries("COLSUB02").unwrap();
+        assert_eq!(by_key.len(), 1);
+        assert_eq!(by_key[0].key, "SUBCOL13");
+
+        let err = backend.collection_entries("Trashed Col").unwrap_err();
+        assert!(err.to_string().contains("not found"));
 
         drop(backend);
         let _ = fs::remove_dir_all(&dir);

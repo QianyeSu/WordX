@@ -9,8 +9,8 @@ pub mod table;
 use thiserror::Error;
 
 pub use index::{
-    BookmarkSpan, ByteSpan, CommentRef, DocumentIndex, FieldSpan, MathSpan, ParagraphSpan,
-    RevisionStats, TableSpan,
+    BookmarkSpan, ByteSpan, CommentRef, DocumentIndex, FieldSpan, MathSpan, OrphanFldChar,
+    ParagraphSpan, RevisionStats, TableSpan,
 };
 pub use patch::{PatchOp, PatchSet, verify_well_formed_xml};
 pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};
@@ -197,5 +197,36 @@ mod tests {
         patches.replace(idx.paragraphs[0].span, r#"<w:p w14:paraId="1A2B3C4D"><w:r><w:t>Updated Header</w:t></w:r></w:p>"#);
         let updated = patches.apply(hdr).unwrap();
         assert!(updated.contains("Updated Header"));
+    }
+
+    #[test]
+    fn tracks_orphan_and_duplicate_fld_chars() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"</w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.fields.len(), 2);
+        assert!(idx.fields[0].balanced);
+        assert!(!idx.fields[1].balanced);
+        let kinds: Vec<&str> = idx.orphan_fld_chars.iter().map(|o| o.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "stray_separate",
+                "unmatched_end",
+                "duplicate_separate",
+                "unclosed_begin"
+            ]
+        );
     }
 }
