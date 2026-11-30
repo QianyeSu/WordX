@@ -1,4 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Deref;
+use std::sync::OnceLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -10,6 +12,39 @@ use wordx_span::{
 };
 
 use crate::{EditOptions, ReviewError, TrackChangeBuilder};
+
+enum CachedRegex {
+    Static(&'static Regex),
+    Owned(Regex),
+}
+
+impl Deref for CachedRegex {
+    type Target = Regex;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(re) => re,
+            Self::Owned(re) => re,
+        }
+    }
+}
+
+fn fig_table_compound_after_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:[a-zA-Z]+(?:[–-][a-zA-Z]+)?|\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）])?\s*(?:[–~～,、，]|-|至|到|\bto\b|\band\b|和|与|及|&)\s*(?:(?i:and)\s+|和\s*)?(?:[Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)",
+        )
+        .unwrap()
+    })
+}
+
+fn eq_trailing_paren_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^([\(（])\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)\s*([\)）])$").unwrap()
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Core label, numbering mode, and options
@@ -81,8 +116,9 @@ impl LabelKey {
             s = &s[1..];
         }
 
-        let chap_sep_re = Regex::new(r"^([A-Za-z]+|\d+)([-–\.])(\d+)$")
-            .map_err(|e| ReviewError::Edit(e.to_string()))?;
+        static CHAP_SEP_RE: OnceLock<Regex> = OnceLock::new();
+        let chap_sep_re =
+            CHAP_SEP_RE.get_or_init(|| Regex::new(r"^([A-Za-z]+|\d+)([-–\.])(\d+)$").unwrap());
         if let Some(caps) = chap_sep_re.captures(s) {
             let ch = caps.get(1).unwrap().as_str();
             let sep = caps.get(2).unwrap().as_str().chars().next().unwrap();
@@ -95,8 +131,9 @@ impl LabelKey {
             return Ok(Self::chaptered(ch, sep, seq));
         }
 
-        let alpha_digits_re = Regex::new(r"^([A-Za-z]+)(\d+)$")
-            .map_err(|e| ReviewError::Edit(e.to_string()))?;
+        static ALPHA_DIGITS_RE: OnceLock<Regex> = OnceLock::new();
+        let alpha_digits_re =
+            ALPHA_DIGITS_RE.get_or_init(|| Regex::new(r"^([A-Za-z]+)(\d+)$").unwrap());
         if let Some(caps) = alpha_digits_re.captures(s) {
             let ch = caps.get(1).unwrap().as_str();
             let seq = caps
@@ -560,10 +597,13 @@ fn rewrite_flat_number_expr(
         ""
     };
 
-    let single_re = Regex::new(
-        r"^[Ss]?(\d+)((?:\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）]|[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?)$",
-    )
-    .ok()?;
+    static SINGLE_RE: OnceLock<Regex> = OnceLock::new();
+    let single_re = SINGLE_RE.get_or_init(|| {
+        Regex::new(
+            r"^[Ss]?(\d+)((?:\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）]|[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?)$",
+        )
+        .unwrap()
+    });
     if let Some(caps) = single_re.captures(trimmed) {
         let old_n = caps.get(1)?.as_str().parse::<usize>().ok()?;
         let suffix = caps.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -581,8 +621,10 @@ fn rewrite_flat_number_expr(
         };
     }
 
-    let token_re =
-        Regex::new(r"[Ss]?(\d+)\s*(?:[–~～\-]|至|到|\bto\b)\s*[Ss]?(\d+)|[Ss]?(\d+)").ok()?;
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(r"[Ss]?(\d+)\s*(?:[–~～\-]|至|到|\bto\b)\s*[Ss]?(\d+)|[Ss]?(\d+)").unwrap()
+    });
     let mut expanded = Vec::new();
     for caps in token_re.captures_iter(trimmed) {
         if let (Some(a), Some(b)) = (caps.get(1), caps.get(2)) {
@@ -647,10 +689,13 @@ fn rewrite_chapter_label_expr(
         ""
     };
 
-    let single_re = Regex::new(
-        r"^[Ss]?([A-Za-z]+|\d+)([-–\.])(\d+)((?:\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）]|[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?)$",
-    )
-    .ok()?;
+    static SINGLE_RE: OnceLock<Regex> = OnceLock::new();
+    let single_re = SINGLE_RE.get_or_init(|| {
+        Regex::new(
+            r"^[Ss]?([A-Za-z]+|\d+)([-–\.])(\d+)((?:\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）]|[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?)$",
+        )
+        .unwrap()
+    });
     if let Some(caps) = single_re.captures(trimmed) {
         let ch = caps.get(1)?.as_str();
         let sep = caps.get(2)?.as_str().chars().next()?;
@@ -678,10 +723,13 @@ fn rewrite_chapter_label_expr(
     }
 
     // Compound chapter expression: e.g. "1-1至1-3", "1-1–1-3", "1-1, 1-2, and 2-1"
-    let pair_re = Regex::new(
-        r"([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)\s*(?:[–~～]|-|至|到|\bto\b)\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)|([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)",
-    )
-    .ok()?;
+    static PAIR_RE: OnceLock<Regex> = OnceLock::new();
+    let pair_re = PAIR_RE.get_or_init(|| {
+        Regex::new(
+            r"([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)\s*(?:[–~～]|-|至|到|\bto\b)\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)|([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)",
+        )
+        .unwrap()
+    });
 
     let mut expanded: Vec<LabelKey> = Vec::new();
     let mut had_any_token = false;
@@ -803,7 +851,8 @@ fn format_label_for_display_change(
     mode: NumberingMode,
 ) -> String {
     if mode == NumberingMode::Chapter && new_lbl.chapter.is_some() {
-        let ch_re = Regex::new(r"([A-Za-z]+|\d+)([-–\.])(\d+)").unwrap();
+        static CH_RE: OnceLock<Regex> = OnceLock::new();
+        let ch_re = CH_RE.get_or_init(|| Regex::new(r"([A-Za-z]+|\d+)([-–\.])(\d+)").unwrap());
         if let Some(m) = ch_re.find_iter(old_display).last() {
             let caps = ch_re.captures(m.as_str()).unwrap();
             let orig_sep = caps.get(2).unwrap().as_str().chars().next().unwrap_or('-');
@@ -822,23 +871,26 @@ fn format_label_for_display_change(
 // Figure cross-reference engine
 // ---------------------------------------------------------------------------
 
-fn build_figure_caption_regex(custom_label: Option<&str>) -> Result<Regex, ReviewError> {
-    let core = custom_label
-        .map(custom_core_regex_fragment)
-        .unwrap_or_else(|| r"(?i:Figures?|Figs?\.?)|图".to_string());
+fn build_figure_caption_regex(custom_label: Option<&str>) -> Result<CachedRegex, ReviewError> {
+    if custom_label.is_none() {
+        static RE: OnceLock<Regex> = OnceLock::new();
+        return Ok(CachedRegex::Static(RE.get_or_init(|| {
+            Regex::new(
+                r"^((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?((?i:Figures?|Figs?\.?)|图)\s*([Ss])?((?:[A-Za-z]+|\d+)[-–\.]\d+|\d+)",
+            )
+            .unwrap()
+        })));
+    }
+    let core = custom_core_regex_fragment(custom_label.unwrap());
     let pat = format!(
         r"^((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?({core})\s*([Ss])?((?:[A-Za-z]+|\d+)[-–\.]\d+|\d+)"
     );
-    Regex::new(&pat).map_err(|e| ReviewError::Edit(e.to_string()))
+    Regex::new(&pat)
+        .map(CachedRegex::Owned)
+        .map_err(|e| ReviewError::Edit(e.to_string()))
 }
 
-fn build_figure_prose_regex(
-    custom_label: Option<&str>,
-    chapter_mode: bool,
-) -> Result<Regex, ReviewError> {
-    let core = custom_label
-        .map(custom_core_regex_fragment)
-        .unwrap_or_else(|| r"(?i:Figures?|Figs?\.?)|图".to_string());
+fn compile_figure_prose_regex(core: &str, chapter_mode: bool) -> Result<Regex, ReviewError> {
     let num_pat = if chapter_mode {
         let single_ch = r"[Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+(?:\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）]|[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?";
         format!(
@@ -856,13 +908,23 @@ fn build_figure_prose_regex(
     Regex::new(&pat).map_err(|e| ReviewError::Edit(e.to_string()))
 }
 
-fn build_figure_single_link_regex(
+fn build_figure_prose_regex(
     custom_label: Option<&str>,
     chapter_mode: bool,
-) -> Result<Regex, ReviewError> {
-    let core = custom_label
-        .map(custom_core_regex_fragment)
-        .unwrap_or_else(|| r"(?i:Figures?|Figs?\.?)|图".to_string());
+) -> Result<CachedRegex, ReviewError> {
+    if custom_label.is_none() {
+        static CH_RE: OnceLock<Regex> = OnceLock::new();
+        static FL_RE: OnceLock<Regex> = OnceLock::new();
+        let slot = if chapter_mode { &CH_RE } else { &FL_RE };
+        return Ok(CachedRegex::Static(slot.get_or_init(|| {
+            compile_figure_prose_regex(r"(?i:Figures?|Figs?\.?)|图", chapter_mode).unwrap()
+        })));
+    }
+    let core = custom_core_regex_fragment(custom_label.unwrap());
+    compile_figure_prose_regex(&core, chapter_mode).map(CachedRegex::Owned)
+}
+
+fn compile_figure_single_link_regex(core: &str, chapter_mode: bool) -> Result<Regex, ReviewError> {
     let id_pat = if chapter_mode {
         r"([Ss]?)((?:[A-Za-z]+|\d+)[-–\.]\d+)"
     } else {
@@ -872,6 +934,22 @@ fn build_figure_single_link_regex(
         r"((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?({core})(\s*){id_pat}"
     );
     Regex::new(&pat).map_err(|e| ReviewError::Edit(e.to_string()))
+}
+
+fn build_figure_single_link_regex(
+    custom_label: Option<&str>,
+    chapter_mode: bool,
+) -> Result<CachedRegex, ReviewError> {
+    if custom_label.is_none() {
+        static CH_RE: OnceLock<Regex> = OnceLock::new();
+        static FL_RE: OnceLock<Regex> = OnceLock::new();
+        let slot = if chapter_mode { &CH_RE } else { &FL_RE };
+        return Ok(CachedRegex::Static(slot.get_or_init(|| {
+            compile_figure_single_link_regex(r"(?i:Figures?|Figs?\.?)|图", chapter_mode).unwrap()
+        })));
+    }
+    let core = custom_core_regex_fragment(custom_label.unwrap());
+    compile_figure_single_link_regex(&core, chapter_mode).map(CachedRegex::Owned)
 }
 
 fn parse_figure_caption_key(
@@ -1204,6 +1282,13 @@ pub fn sync_figures_auto_with_opts(
     // 2. Single-pass collision-free plain-text rewrite across captions & prose
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
         if para_inside_toc_field(&index, p_idx) {
+            continue;
+        }
+        let final_text = para.final_text.trim();
+        if final_text.is_empty()
+            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+            || !ref_re.is_match(final_text)
+        {
             continue;
         }
         let style = extract_para_style_template(para.span.slice(doc_xml));
@@ -1586,10 +1671,7 @@ pub fn link_figure_xrefs_with_opts(
     let cap_re = build_figure_caption_regex(xref_opts.custom_label.as_deref())?;
     let prose_single_re =
         build_figure_single_link_regex(xref_opts.custom_label.as_deref(), mode == NumberingMode::Chapter)?;
-    let compound_after_re = Regex::new(
-        r"^(?:[a-zA-Z]+(?:[–-][a-zA-Z]+)?|\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）])?\s*(?:[–~～,、，]|-|至|到|\bto\b|\band\b|和|与|及|&)\s*(?:(?i:and)\s+|和\s*)?(?:[Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)",
-    )
-    .map_err(|e| ReviewError::Edit(e.to_string()))?;
+    let compound_after_re = fig_table_compound_after_regex();
 
     let mut patches = PatchSet::new();
     let mut captions_linked = 0usize;
@@ -1600,14 +1682,14 @@ pub fn link_figure_xrefs_with_opts(
         if para_inside_toc_field(&index, p_idx) {
             continue;
         }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
         if caption_para_set.contains(&p_idx) {
             if let Some(blk) = blocks.iter().find(|b| b.caption_para == p_idx) {
                 if blk.seq_field_idx.is_some() {
                     continue;
                 }
+                let style = extract_para_style_template(para.span.slice(doc_xml));
+                let clusters = extract_editable_clusters(doc_xml, para.span)?;
                 if let Some(first_cluster) = clusters.first() {
                     if first_cluster.runs.is_empty() {
                         continue;
@@ -1656,6 +1738,16 @@ pub fn link_figure_xrefs_with_opts(
             }
             continue;
         }
+
+        let final_text = para.final_text.trim();
+        if final_text.is_empty()
+            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+            || !prose_single_re.is_match(final_text)
+        {
+            continue;
+        }
+        let style = extract_para_style_template(para.span.slice(doc_xml));
+        let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -1901,56 +1993,55 @@ fn find_adjacent_unclaimed_table(
     None
 }
 
-fn build_table_caption_regex(custom_label: Option<&str>) -> Result<Regex, ReviewError> {
-    let core = custom_label
-        .map(custom_core_regex_fragment)
-        .unwrap_or_else(|| r"(?i:Tables?|Tabs?\.?)|表".to_string());
+fn build_table_caption_regex(custom_label: Option<&str>) -> Result<CachedRegex, ReviewError> {
+    if custom_label.is_none() {
+        static RE: OnceLock<Regex> = OnceLock::new();
+        return Ok(CachedRegex::Static(RE.get_or_init(|| {
+            Regex::new(
+                r"^((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?((?i:Tables?|Tabs?\.?)|表)\s*([Ss])?((?:[A-Za-z]+|\d+)[-–\.]\d+|\d+)",
+            )
+            .unwrap()
+        })));
+    }
+    let core = custom_core_regex_fragment(custom_label.unwrap());
     let pat = format!(
         r"^((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?({core})\s*([Ss])?((?:[A-Za-z]+|\d+)[-–\.]\d+|\d+)"
     );
-    Regex::new(&pat).map_err(|e| ReviewError::Edit(e.to_string()))
+    Regex::new(&pat)
+        .map(CachedRegex::Owned)
+        .map_err(|e| ReviewError::Edit(e.to_string()))
 }
 
 fn build_table_prose_regex(
     custom_label: Option<&str>,
     chapter_mode: bool,
-) -> Result<Regex, ReviewError> {
-    let core = custom_label
-        .map(custom_core_regex_fragment)
-        .unwrap_or_else(|| r"(?i:Tables?|Tabs?\.?)|表".to_string());
-    let num_pat = if chapter_mode {
-        let single_ch = r"[Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+(?:\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）]|[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?";
-        format!(
-            r"(?:{single_ch})(?:\s*(?:[–~～,、，]|-|至|到|\bto\b|\band\b|和|与|及|&)\s*(?:(?i:and)\s+|和\s*)?(?:{single_ch}))*"
-        )
-    } else {
-        let single_fl = r"[Ss]?\d+(?:\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）]|[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?";
-        format!(
-            r"(?:{single_fl})(?:\s*(?:[–~～,、，]|-|至|到|\bto\b|\band\b|和|与|及|&)\s*(?:(?i:and)\s+|和\s*)?(?:{single_fl}))*"
-        )
-    };
-    let pat = format!(
-        r"((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?({core})(\s*)({num_pat})"
-    );
-    Regex::new(&pat).map_err(|e| ReviewError::Edit(e.to_string()))
+) -> Result<CachedRegex, ReviewError> {
+    if custom_label.is_none() {
+        static CH_RE: OnceLock<Regex> = OnceLock::new();
+        static FL_RE: OnceLock<Regex> = OnceLock::new();
+        let slot = if chapter_mode { &CH_RE } else { &FL_RE };
+        return Ok(CachedRegex::Static(slot.get_or_init(|| {
+            compile_figure_prose_regex(r"(?i:Tables?|Tabs?\.?)|表", chapter_mode).unwrap()
+        })));
+    }
+    let core = custom_core_regex_fragment(custom_label.unwrap());
+    compile_figure_prose_regex(&core, chapter_mode).map(CachedRegex::Owned)
 }
 
 fn build_table_single_link_regex(
     custom_label: Option<&str>,
     chapter_mode: bool,
-) -> Result<Regex, ReviewError> {
-    let core = custom_label
-        .map(custom_core_regex_fragment)
-        .unwrap_or_else(|| r"(?i:Tables?|Tabs?\.?)|表".to_string());
-    let id_pat = if chapter_mode {
-        r"([Ss]?)((?:[A-Za-z]+|\d+)[-–\.]\d+)"
-    } else {
-        r"([Ss]?)(\d+)"
-    };
-    let pat = format!(
-        r"((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?({core})(\s*){id_pat}"
-    );
-    Regex::new(&pat).map_err(|e| ReviewError::Edit(e.to_string()))
+) -> Result<CachedRegex, ReviewError> {
+    if custom_label.is_none() {
+        static CH_RE: OnceLock<Regex> = OnceLock::new();
+        static FL_RE: OnceLock<Regex> = OnceLock::new();
+        let slot = if chapter_mode { &CH_RE } else { &FL_RE };
+        return Ok(CachedRegex::Static(slot.get_or_init(|| {
+            compile_figure_single_link_regex(r"(?i:Tables?|Tabs?\.?)|表", chapter_mode).unwrap()
+        })));
+    }
+    let core = custom_core_regex_fragment(custom_label.unwrap());
+    compile_figure_single_link_regex(&core, chapter_mode).map(CachedRegex::Owned)
 }
 
 /// Detects table caption paragraphs (and adjacent `<w:tbl>` blocks + bilingual pairs).
@@ -2225,6 +2316,13 @@ pub fn sync_tables_auto_with_opts(
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
         if para_inside_toc_field(&index, p_idx) {
+            continue;
+        }
+        let final_text = para.final_text.trim();
+        if final_text.is_empty()
+            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+            || !ref_re.is_match(final_text)
+        {
             continue;
         }
         let style = extract_para_style_template(para.span.slice(doc_xml));
@@ -2503,10 +2601,7 @@ pub fn link_table_xrefs_with_opts(
     let cap_re = build_table_caption_regex(xref_opts.custom_label.as_deref())?;
     let prose_single_re =
         build_table_single_link_regex(xref_opts.custom_label.as_deref(), mode == NumberingMode::Chapter)?;
-    let compound_after_re = Regex::new(
-        r"^(?:[a-zA-Z]+(?:[–-][a-zA-Z]+)?|\s*[\(（][a-zA-Z]+(?:[–—-][a-zA-Z]+)?[\)）])?\s*(?:[–~～,、，]|-|至|到|\bto\b|\band\b|和|与|及|&)\s*(?:(?i:and)\s+|和\s*)?(?:[Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)",
-    )
-    .map_err(|e| ReviewError::Edit(e.to_string()))?;
+    let compound_after_re = fig_table_compound_after_regex();
 
     let mut patches = PatchSet::new();
     let mut captions_linked = 0usize;
@@ -2517,14 +2612,14 @@ pub fn link_table_xrefs_with_opts(
         if para_inside_toc_field(&index, p_idx) {
             continue;
         }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
         if caption_para_set.contains(&p_idx) {
             if let Some(blk) = blocks.iter().find(|b| b.caption_para == p_idx) {
                 if blk.seq_field_idx.is_some() {
                     continue;
                 }
+                let style = extract_para_style_template(para.span.slice(doc_xml));
+                let clusters = extract_editable_clusters(doc_xml, para.span)?;
                 if let Some(first_cluster) = clusters.first() {
                     if first_cluster.runs.is_empty() {
                         continue;
@@ -2572,6 +2667,16 @@ pub fn link_table_xrefs_with_opts(
             }
             continue;
         }
+
+        let final_text = para.final_text.trim();
+        if final_text.is_empty()
+            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+            || !prose_single_re.is_match(final_text)
+        {
+            continue;
+        }
+        let style = extract_para_style_template(para.span.slice(doc_xml));
+        let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -2724,8 +2829,14 @@ fn find_eq_arr_label(doc_xml: &str, para_span: ByteSpan) -> Option<(LabelKey, By
     let mut d_stack: Vec<(bool, char, char)> = Vec::new();
     let mut tokens: Vec<MathTextTok> = Vec::new();
 
-    let id_re = Regex::new(r"^([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)$").ok()?;
-    let hash_id_re = Regex::new(r"^#\s*[\(（]\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)\s*[\)）]\s*$").ok()?;
+    static ID_RE: OnceLock<Regex> = OnceLock::new();
+    let id_re =
+        ID_RE.get_or_init(|| Regex::new(r"^([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)$").unwrap());
+    static HASH_ID_RE: OnceLock<Regex> = OnceLock::new();
+    let hash_id_re = HASH_ID_RE.get_or_init(|| {
+        Regex::new(r"^#\s*[\(（]\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)\s*[\)）]\s*$")
+            .unwrap()
+    });
 
     let extract_from_tokens = |toks: &[MathTextTok]| -> Option<(LabelKey, ByteSpan)> {
         if toks.is_empty() {
@@ -2924,14 +3035,17 @@ fn find_eq_arr_label(doc_xml: &str, para_span: ByteSpan) -> Option<(LabelKey, By
     None
 }
 
-fn build_eq_caption_regex() -> Result<Regex, ReviewError> {
-    Regex::new(
-        r"^((?i:Equations?|Eqns?\.?|Eqs?\.?)|公式|方程|等式|式)\s*([\(（]?)([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)([\)）]?)",
-    )
-    .map_err(|e| ReviewError::Edit(e.to_string()))
+fn build_eq_caption_regex() -> Result<&'static Regex, ReviewError> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    Ok(RE.get_or_init(|| {
+        Regex::new(
+            r"^((?i:Equations?|Eqns?\.?|Eqs?\.?)|公式|方程|等式|式)\s*([\(（]?)([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)([\)）]?)",
+        )
+        .unwrap()
+    }))
 }
 
-fn build_eq_prose_regex(chapter_mode: bool) -> Result<Regex, ReviewError> {
+fn compile_eq_prose_regex(chapter_mode: bool) -> Regex {
     let core = r"(?i:Equations?|Eqns?\.?|Eqs?\.?)|公式|方程|等式|式";
     let num_pat = if chapter_mode {
         let one = r"(?:[\(（]\s*[Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+(?:[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?\s*[\)）]|[Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+(?:[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?)";
@@ -2945,17 +3059,31 @@ fn build_eq_prose_regex(chapter_mode: bool) -> Result<Regex, ReviewError> {
         )
     };
     let pat = format!(r"({core})(\s*)({num_pat})");
-    Regex::new(&pat).map_err(|e| ReviewError::Edit(e.to_string()))
+    Regex::new(&pat).unwrap()
 }
 
-fn build_eq_single_link_regex(chapter_mode: bool) -> Result<Regex, ReviewError> {
+fn build_eq_prose_regex(chapter_mode: bool) -> Result<&'static Regex, ReviewError> {
+    static CH_RE: OnceLock<Regex> = OnceLock::new();
+    static FL_RE: OnceLock<Regex> = OnceLock::new();
+    let slot = if chapter_mode { &CH_RE } else { &FL_RE };
+    Ok(slot.get_or_init(|| compile_eq_prose_regex(chapter_mode)))
+}
+
+fn compile_eq_single_link_regex(chapter_mode: bool) -> Regex {
     let id_pat = if chapter_mode {
         r"([\(（]?)([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)((?:[a-zA-Z]+)?[\)）]?)"
     } else {
         r"([\(（]?)([Ss]?\d+)((?:[a-zA-Z]+)?[\)）]?)"
     };
     let pat = format!(r"((?i:Equations?|Eqns?\.?|Eqs?\.?)|公式|方程|等式|式)(\s*){id_pat}");
-    Regex::new(&pat).map_err(|e| ReviewError::Edit(e.to_string()))
+    Regex::new(&pat).unwrap()
+}
+
+fn build_eq_single_link_regex(chapter_mode: bool) -> Result<&'static Regex, ReviewError> {
+    static CH_RE: OnceLock<Regex> = OnceLock::new();
+    static FL_RE: OnceLock<Regex> = OnceLock::new();
+    let slot = if chapter_mode { &CH_RE } else { &FL_RE };
+    Ok(slot.get_or_init(|| compile_eq_single_link_regex(chapter_mode)))
 }
 
 /// Detects numbered display `<m:eqArr>` `#(n)` / `#(1-2)` equations and caption equations in document order.
@@ -2965,9 +3093,7 @@ pub fn detect_equation_blocks_with_opts(
     _opts: &XrefOptions,
 ) -> Result<Vec<EquationBlock>, ReviewError> {
     let cap_re = build_eq_caption_regex()?;
-    let trailing_paren_re =
-        Regex::new(r"^([\(（])\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)\s*([\)）])$")
-            .map_err(|e| ReviewError::Edit(e.to_string()))?;
+    let trailing_paren_re = eq_trailing_paren_regex();
 
     let mut blocks = Vec::new();
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
@@ -3117,9 +3243,7 @@ pub fn sync_equations_auto_with_opts(
     }
 
     let ref_re = build_eq_prose_regex(mode == NumberingMode::Chapter)?;
-    let trailing_cap_re =
-        Regex::new(r"^([\(（])\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)\s*([\)）])$")
-            .map_err(|e| ReviewError::Edit(e.to_string()))?;
+    let trailing_cap_re = eq_trailing_paren_regex();
 
     let caption_para_map: HashMap<usize, &EquationBlock> =
         blocks.iter().map(|b| (b.para_idx, b)).collect();
@@ -3223,13 +3347,21 @@ pub fn sync_equations_auto_with_opts(
         if para_inside_toc_field(&index, p_idx) {
             continue;
         }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let final_text = para.final_text.trim();
         let is_plain_trailing_cap = caption_para_map.get(&p_idx).is_some_and(|b| {
             b.kind == EquationKind::Caption
                 && b.seq_field_idx.is_none()
-                && trailing_cap_re.is_match(para.final_text.trim())
+                && trailing_cap_re.is_match(final_text)
         });
+        if !is_plain_trailing_cap
+            && (final_text.is_empty()
+                || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+                || !ref_re.is_match(final_text))
+        {
+            continue;
+        }
+        let style = extract_para_style_template(para.span.slice(doc_xml));
+        let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -3381,10 +3513,13 @@ fn rewrite_equation_expr_with_mode(
         ('(', ')')
     };
 
-    let single_paren_re = Regex::new(
-        r"^[\(（]\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)([a-zA-Z]+(?:[–-][a-zA-Z]+)?)?\s*[\)）]$",
-    )
-    .ok()?;
+    static SINGLE_PAREN_RE: OnceLock<Regex> = OnceLock::new();
+    let single_paren_re = SINGLE_PAREN_RE.get_or_init(|| {
+        Regex::new(
+            r"^[\(（]\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)([a-zA-Z]+(?:[–-][a-zA-Z]+)?)?\s*[\)）]$",
+        )
+        .unwrap()
+    });
     if let Some(caps) = single_paren_re.captures(trimmed) {
         let raw_id = caps.get(1)?.as_str();
         let suffix = caps.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -3420,7 +3555,9 @@ fn rewrite_equation_expr_with_mode(
     }
 
     if mode != NumberingMode::Chapter {
-        let single_plain_re = Regex::new(r"^[Ss]?(\d+)([a-zA-Z]+(?:[–-][a-zA-Z]+)?)?$").ok()?;
+        static SINGLE_PLAIN_RE: OnceLock<Regex> = OnceLock::new();
+        let single_plain_re = SINGLE_PLAIN_RE
+            .get_or_init(|| Regex::new(r"^[Ss]?(\d+)([a-zA-Z]+(?:[–-][a-zA-Z]+)?)?$").unwrap());
         if let Some(caps) = single_plain_re.captures(trimmed) {
             let old_n = caps.get(1)?.as_str().parse::<usize>().ok()?;
             let suffix = caps.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -3438,8 +3575,11 @@ fn rewrite_equation_expr_with_mode(
             };
         }
     } else {
-        let single_plain_ch_re =
-            Regex::new(r"^[Ss]?([A-Za-z]+|\d+)([-–\.])(\d+)([a-zA-Z]+(?:[–-][a-zA-Z]+)?)?$").ok()?;
+        static SINGLE_PLAIN_CH_RE: OnceLock<Regex> = OnceLock::new();
+        let single_plain_ch_re = SINGLE_PLAIN_CH_RE.get_or_init(|| {
+            Regex::new(r"^[Ss]?([A-Za-z]+|\d+)([-–\.])(\d+)([a-zA-Z]+(?:[–-][a-zA-Z]+)?)?$")
+                .unwrap()
+        });
         if let Some(caps) = single_plain_ch_re.captures(trimmed) {
             let key = LabelKey::chaptered(
                 caps.get(1)?.as_str(),
@@ -3488,10 +3628,13 @@ fn rewrite_equation_expr_with_mode(
     let use_cn = is_chinese && !trimmed.contains("and");
 
     if mode == NumberingMode::Chapter {
-        let pair_re = Regex::new(
-            r"[\(（]?([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)[\)）]?\s*(?:[–~～]|-|至|到|\bto\b)\s*[\(（]?([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)[\)）]?|[\(（]?([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)[\)）]?",
-        )
-        .ok()?;
+        static PAIR_RE: OnceLock<Regex> = OnceLock::new();
+        let pair_re = PAIR_RE.get_or_init(|| {
+            Regex::new(
+                r"[\(（]?([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)[\)）]?\s*(?:[–~～]|-|至|到|\bto\b)\s*[\(（]?([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)[\)）]?|[\(（]?([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+)[\)）]?",
+            )
+            .unwrap()
+        });
         let mut expanded = Vec::new();
         for caps in pair_re.captures_iter(trimmed) {
             if let (Some(a), Some(b)) = (caps.get(1), caps.get(2)) {
@@ -3542,10 +3685,13 @@ fn rewrite_equation_expr_with_mode(
         return Some(format_eq_mapped_chapter(&mapped, paren_style, range_sep, use_cn));
     }
 
-    let token_re = Regex::new(
-        r"[\(（]?[Ss]?(\d+)[\)）]?\s*(?:[–~～\-]|至|到|\bto\b)\s*[\(（]?[Ss]?(\d+)[\)）]?|[\(（]?[Ss]?(\d+)[\)）]?",
-    )
-    .ok()?;
+    static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
+    let token_re = TOKEN_RE.get_or_init(|| {
+        Regex::new(
+            r"[\(（]?[Ss]?(\d+)[\)）]?\s*(?:[–~～\-]|至|到|\bto\b)\s*[\(（]?[Ss]?(\d+)[\)）]?|[\(（]?[Ss]?(\d+)[\)）]?",
+        )
+        .unwrap()
+    });
     let mut expanded = Vec::new();
     for caps in token_re.captures_iter(trimmed) {
         if let (Some(a), Some(b)) = (caps.get(1), caps.get(2)) {
@@ -3731,14 +3877,15 @@ pub fn link_equation_xrefs_with_opts(
     }
 
     let cap_prefix_re = build_eq_caption_regex()?;
-    let trailing_paren_re =
-        Regex::new(r"^([\(（])\s*([Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)\s*([\)）])$")
-            .map_err(|e| ReviewError::Edit(e.to_string()))?;
+    let trailing_paren_re = eq_trailing_paren_regex();
     let prose_single_re = build_eq_single_link_regex(mode == NumberingMode::Chapter)?;
-    let compound_after_re = Regex::new(
-        r"^(?:[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?\s*(?:[–~～,、，]|-|至|到|\bto\b|\band\b|和|与|及|&)\s*(?:(?i:and)\s+|和\s*)?[\(（]?(?:[Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)",
-    )
-    .map_err(|e| ReviewError::Edit(e.to_string()))?;
+    static EQ_COMPOUND_AFTER_RE: OnceLock<Regex> = OnceLock::new();
+    let compound_after_re = EQ_COMPOUND_AFTER_RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:[a-zA-Z]+(?:[–-][a-zA-Z]+)?)?\s*(?:[–~～,、，]|-|至|到|\bto\b|\band\b|和|与|及|&)\s*(?:(?i:and)\s+|和\s*)?[\(（]?(?:[Ss]?(?:[A-Za-z]+|\d+)[-–\.]\d+|[Ss]?\d+)",
+        )
+        .unwrap()
+    });
 
     let mut patches = PatchSet::new();
     let mut equations_linked = 0usize;
@@ -3749,8 +3896,6 @@ pub fn link_equation_xrefs_with_opts(
         if para_inside_toc_field(&index, p_idx) {
             continue;
         }
-        let style = extract_para_style_template(para.span.slice(doc_xml));
-        let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
         if eq_para_set.contains(&p_idx) {
             let blk = blocks.iter().find(|b| b.para_idx == p_idx).unwrap();
@@ -3787,6 +3932,8 @@ pub fn link_equation_xrefs_with_opts(
                     if blk.seq_field_idx.is_some() {
                         continue;
                     }
+                    let style = extract_para_style_template(para.span.slice(doc_xml));
+                    let clusters = extract_editable_clusters(doc_xml, para.span)?;
                     let bm_name = eq_to_bm[&blk_key.norm_key()].clone();
                     if let Some(first_cluster) = clusters.first() {
                         let hay = &first_cluster.combined_text;
@@ -3873,6 +4020,16 @@ pub fn link_equation_xrefs_with_opts(
             }
             continue;
         }
+
+        let final_text = para.final_text.trim();
+        if final_text.is_empty()
+            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+            || !prose_single_re.is_match(final_text)
+        {
+            continue;
+        }
+        let style = extract_para_style_template(para.span.slice(doc_xml));
+        let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
         for cluster in clusters {
             if cluster.runs.is_empty() {
@@ -4028,7 +4185,9 @@ pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), Revi
     }
 
     let mut bm_to_label: HashMap<String, LabelKey> = HashMap::new();
-    let lead_num_re = Regex::new(r"([A-Za-z]+|\d+)([-–\.])(\d+)|(\d+)").unwrap();
+    static LEAD_NUM_RE: OnceLock<Regex> = OnceLock::new();
+    let lead_num_re = LEAD_NUM_RE
+        .get_or_init(|| Regex::new(r"([A-Za-z]+|\d+)([-–\.])(\d+)|(\d+)").unwrap());
     for bm in &index.bookmarks {
         let mut resolved = None;
         for f in &index.fields {
@@ -4397,7 +4556,8 @@ fn build_field_display_replacement(
 }
 
 fn replace_last_number(display: &str, new_n: usize) -> String {
-    let re = Regex::new(r"\d+").unwrap();
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\d+").unwrap());
     if let Some(m) = re.find_iter(display).last() {
         format!("{}{new_n}{}", &display[..m.start()], &display[m.end()..])
     } else {
@@ -5050,5 +5210,73 @@ mod tests {
                 .0,
             ftr
         );
+    }
+
+    #[test]
+    fn prefilter_and_cached_regexes_preserve_parity_across_split_runs_and_custom_labels() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>Filler paragraph without digits or labels.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Filler with 2024 digits only.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Fig. 2 | Second caption first.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Table 3 | Out-of-order table.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Eq. (5) | Out-of-order eq.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Compare Fig. </w:t></w:r><w:r><w:t>2</w:t></w:r><w:r><w:t xml:space="preserve">, Table </w:t></w:r><w:r><w:t>3</w:t></w:r><w:r><w:t xml:space="preserve">, and Eq. (</w:t></w:r><w:r><w:t>5)</w:t></w:r><w:r><w:t>.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Scheme 9 | Custom label caption.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>See Scheme 9 for synthesis.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let opts = default_opts(false);
+        let xref_opts = XrefOptions::default();
+
+        let (doc, f_rep) =
+            sync_figures_auto_with_opts(doc, FigureScope::Main, &opts, &xref_opts).unwrap();
+        assert_eq!(f_rep.figures_detected, 1);
+
+        let (doc, t_rep) =
+            sync_tables_auto_with_opts(&doc, TableScope::Main, &opts, &xref_opts).unwrap();
+        assert_eq!(t_rep.tables_detected, 1);
+
+        let (doc, e_rep) = sync_equations_auto_with_opts(&doc, &opts, &xref_opts).unwrap();
+        assert_eq!(e_rep.equations_detected, 1);
+        verify_well_formed_xml(&doc).unwrap();
+        let synced_idx = DocumentIndex::parse(&doc).unwrap();
+        assert_eq!(synced_idx.paragraphs[2].final_text, "Fig. 1 | Second caption first.");
+        assert_eq!(synced_idx.paragraphs[3].final_text, "Table 1 | Out-of-order table.");
+        assert_eq!(synced_idx.paragraphs[4].final_text, "Eq. (1) | Out-of-order eq.");
+        assert_eq!(
+            synced_idx.paragraphs[5].final_text,
+            "Compare Fig. 1, Table 1, and Eq. (1)."
+        );
+
+        let (doc, lf) = link_figure_xrefs_with_opts(&doc, FigureScope::Main, &xref_opts).unwrap();
+        assert_eq!(lf.captions_linked, 1);
+        assert_eq!(lf.prose_refs_linked, 1);
+        let (doc, lt) = link_table_xrefs_with_opts(&doc, TableScope::Main, &xref_opts).unwrap();
+        assert_eq!(lt.captions_linked, 1);
+        assert_eq!(lt.prose_refs_linked, 1);
+        let (doc, le) = link_equation_xrefs_with_opts(&doc, &xref_opts).unwrap();
+        assert_eq!(le.equations_linked, 1);
+        assert_eq!(le.prose_refs_linked, 1);
+
+        let scheme_opts = XrefOptions {
+            custom_label: Some("Scheme".to_string()),
+            ..Default::default()
+        };
+        let (doc, ls) =
+            sync_figures_auto_with_opts(&doc, FigureScope::Main, &opts, &scheme_opts).unwrap();
+        assert_eq!(ls.figures_detected, 1);
+        let scheme_idx = DocumentIndex::parse(&doc).unwrap();
+        assert_eq!(scheme_idx.paragraphs[6].final_text, "Scheme 1 | Custom label caption.");
+        assert_eq!(scheme_idx.paragraphs[7].final_text, "See Scheme 1 for synthesis.");
+        let (doc, ll) =
+            link_figure_xrefs_with_opts(&doc, FigureScope::Main, &scheme_opts).unwrap();
+        verify_well_formed_xml(&doc).unwrap();
+        assert_eq!(ll.captions_linked, 1);
+        assert_eq!(ll.prose_refs_linked, 1);
+        assert!(doc.contains("Filler paragraph without digits or labels."));
+        assert!(doc.contains("Filler with 2024 digits only."));
     }
 }

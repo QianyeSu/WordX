@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -410,6 +411,21 @@ pub fn lint_document(
     lint_document_with_styles(xml, None, index, profile)
 }
 
+fn year_hyphen_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b(1\d{3}|20\d{2})-(1\d{3}|20\d{2})\b").unwrap())
+}
+
+fn ascii_neg_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:^|[^A-Za-z0-9_−–-])(-\d+(?:\.\d+)?)").unwrap())
+}
+
+fn upper_p_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bP\s*[<=]\s*0\.\d+").unwrap())
+}
+
 /// Runs deterministic structural, citation, math, spacing, cross-platform font drift
 /// (including optional `word/styles.xml`), and academic typography checks across
 /// `word/document.xml` without re-scanning `xml`.
@@ -484,9 +500,9 @@ pub fn lint_document_with_styles(
     }
 
     if matches!(profile, LintProfile::Academic | LintProfile::Nature) {
-        let re_year_hyphen = Regex::new(r"\b(1\d{3}|20\d{2})-(1\d{3}|20\d{2})\b").unwrap();
-        let re_ascii_neg = Regex::new(r"(?:^|[^A-Za-z0-9_−–-])(-\d+(?:\.\d+)?)").unwrap();
-        let re_upper_p = Regex::new(r"\bP\s*[<=]\s*0\.\d+").unwrap();
+        let re_year_hyphen = year_hyphen_regex();
+        let re_ascii_neg = ascii_neg_regex();
+        let re_upper_p = upper_p_regex();
 
         for p in &index.paragraphs {
             let text = p.final_text.trim();
@@ -521,36 +537,40 @@ pub fn lint_document_with_styles(
             }
 
             // W005: ASCII hyphen in year ranges or negative numbers.
-            if let Some(m) = re_year_hyphen.find(text) {
-                issues.push(LintIssue {
-                    code: "W005".to_string(),
-                    severity: LintSeverity::Warning,
-                    para_idx: Some(p.index),
-                    message: "ASCII hyphen '-' in year range; use En-dash '–' (U+2013)".to_string(),
-                    snippet: m.as_str().to_string(),
-                });
-            }
-            if let Some(cap) = re_ascii_neg.captures(text) {
-                if let Some(m) = cap.get(1) {
+            if text.contains('-') {
+                if let Some(m) = re_year_hyphen.find(text) {
                     issues.push(LintIssue {
                         code: "W005".to_string(),
                         severity: LintSeverity::Warning,
                         para_idx: Some(p.index),
-                        message: "ASCII hyphen '-' used for negative number; use Minus Sign '−' (U+2212)".to_string(),
+                        message: "ASCII hyphen '-' in year range; use En-dash '–' (U+2013)".to_string(),
                         snippet: m.as_str().to_string(),
                     });
+                }
+                if let Some(cap) = re_ascii_neg.captures(text) {
+                    if let Some(m) = cap.get(1) {
+                        issues.push(LintIssue {
+                            code: "W005".to_string(),
+                            severity: LintSeverity::Warning,
+                            para_idx: Some(p.index),
+                            message: "ASCII hyphen '-' used for negative number; use Minus Sign '−' (U+2212)".to_string(),
+                            snippet: m.as_str().to_string(),
+                        });
+                    }
                 }
             }
 
             // W006: Uppercase P < 0.05 / P = 0.01 statistical p-value.
-            if let Some(m) = re_upper_p.find(text) {
-                issues.push(LintIssue {
-                    code: "W006".to_string(),
-                    severity: LintSeverity::Warning,
-                    para_idx: Some(p.index),
-                    message: "uppercase 'P' used in probability expression; use lowercase italic 'p'".to_string(),
-                    snippet: m.as_str().to_string(),
-                });
+            if text.contains('P') {
+                if let Some(m) = re_upper_p.find(text) {
+                    issues.push(LintIssue {
+                        code: "W006".to_string(),
+                        severity: LintSeverity::Warning,
+                        para_idx: Some(p.index),
+                        message: "uppercase 'P' used in probability expression; use lowercase italic 'p'".to_string(),
+                        snippet: m.as_str().to_string(),
+                    });
+                }
             }
         }
 
@@ -669,5 +689,20 @@ mod tests {
         let idx_good = DocumentIndex::parse(good_cjk).unwrap();
         let issues_good = lint_document(good_cjk, &idx_good, LintProfile::Academic);
         assert!(!issues_good.iter().any(|i| i.code == "CJK_LAYOUT_DRIFT"));
+    }
+
+    #[test]
+    fn lint_academic_prechecks_and_cached_regexes_work() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Clean academic sentence with 1990–2020 and −3.5 and p &lt; 0.01.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>From 1990-2020 the trend was -2.5 (P &lt; 0.05).</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document(doc, &idx, LintProfile::Academic);
+        assert!(issues.iter().all(|i| i.para_idx == Some(1)));
+        assert_eq!(issues.iter().filter(|i| i.code == "W005").count(), 2);
+        assert_eq!(issues.iter().filter(|i| i.code == "W006").count(), 1);
     }
 }
