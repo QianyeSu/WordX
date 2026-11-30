@@ -4,7 +4,7 @@ use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     AcceptReport, DiffReport, RejectReport, RevisionFilter, accept_revisions, diff_documents,
-    list_revisions, reject_revisions, resolve_comment,
+    list_revisions, reject_all_revisions, reject_revisions, resolve_comment,
 };
 use wordx_span::DocumentIndex;
 
@@ -122,10 +122,23 @@ pub fn apply_review_reject(
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let (updated, rep) =
-        reject_revisions(&doc_xml, &idx, &filter, reject_all).map_err(|e| e.to_string())?;
+    let (updated, rep) = if reject_all && filter.is_empty() {
+        reject_all_revisions(&doc_xml, &idx)
+    } else {
+        reject_revisions(&doc_xml, &idx, &filter, reject_all)
+    }
+    .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     Ok(rep)
+}
+
+pub fn cmd_review_reject_all(
+    input: &Path,
+    output: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    cmd_review_reject(input, output, Vec::new(), None, true, commit, json_out)
 }
 
 #[allow(clippy::too_many_arguments)]
