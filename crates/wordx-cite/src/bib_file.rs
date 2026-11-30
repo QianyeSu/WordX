@@ -134,38 +134,73 @@ impl CitationBackend for BibFileBackend {
 }
 
 fn entry_matches_tokens(entry: &BibEntry, tokens: &[String]) -> bool {
-    let journal = entry
+    tokens
+        .iter()
+        .all(|tok| entry_matches_single_token(entry, tok.as_str()))
+}
+
+fn entry_matches_single_token(entry: &BibEntry, tok_lower: &str) -> bool {
+    if contains_ci(&entry.key, tok_lower)
+        || contains_ci(&entry.first_author, tok_lower)
+        || contains_ci(&entry.year, tok_lower)
+        || contains_ci(&entry.title, tok_lower)
+    {
+        return true;
+    }
+
+    if let Some(journal) = entry
         .csl_json
         .get("container-title")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let doi = entry
-        .csl_json
-        .get("DOI")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let authors_blob = entry
-        .csl_json
-        .get("author")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| {
-                    let fam = p.get("family").and_then(|x| x.as_str()).unwrap_or("");
-                    let giv = p.get("given").and_then(|x| x.as_str()).unwrap_or("");
-                    let lit = p.get("literal").and_then(|x| x.as_str()).unwrap_or("");
-                    Some(format!("{fam} {giv} {lit}"))
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-    let haystack = format!(
-        "{} {} {} {} {} {} {}",
-        entry.key, entry.first_author, authors_blob, entry.year, entry.title, journal, doi
-    )
-    .to_lowercase();
-    tokens.iter().all(|tok| haystack.contains(tok.as_str()))
+    {
+        if contains_ci(journal, tok_lower) {
+            return true;
+        }
+    }
+
+    if let Some(doi) = entry.csl_json.get("DOI").and_then(|v| v.as_str()) {
+        if contains_ci(doi, tok_lower) {
+            return true;
+        }
+    }
+
+    if let Some(authors) = entry.csl_json.get("author").and_then(|v| v.as_array()) {
+        for p in authors {
+            for field in ["family", "given", "literal"] {
+                if let Some(s) = p.get(field).and_then(|x| x.as_str()) {
+                    if contains_ci(s, tok_lower) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    'outer: for (start, _) in haystack.char_indices() {
+        let mut h_chars = haystack[start..].chars().flat_map(|c| c.to_lowercase());
+        for n_ch in needle_lower.chars() {
+            match h_chars.next() {
+                Some(h_ch) if h_ch == n_ch => {}
+                _ => continue 'outer,
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Parses a BibTeX `.bib` document into normalized [`BibEntry`] records.
@@ -791,5 +826,58 @@ ER  -
         let exact = backend.get_by_keys(&["Kim2026"]).unwrap();
         assert_eq!(exact[0].title, "Hadley shift");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bib_and_ris_search_parity_unicode_and_multi_token() {
+        let dir = std::env::temp_dir();
+        let bib_path = dir.join("wordx_test_bib_parity_issue18.bib");
+        let ris_path = dir.join("wordx_test_ris_parity_issue18.ris");
+
+        fs::write(
+            &bib_path,
+            concat!(
+                "@article{Mueller2024,\n",
+                "  author={M\\\"uller, Hans and Li, Wei},\n",
+                "  title={50\\%_growth in climate models},\n",
+                "  journal={Nature Climate Change},\n",
+                "  year={2024},\n",
+                "  doi={10.1038/s41558-024-0001}\n",
+                "}\n",
+                "@article{MuellerReal2024,\n",
+                "  author={Müller, Hans},\n",
+                "  title={气候变化下的Électricité分析},\n",
+                "  journal={Science},\n",
+                "  year={2024}\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            &ris_path,
+            "TY  - JOUR\nID  - R1\nAU  - Müller, Hans\nTI  - 气候变化下的Électricité分析\nJO  - Science\nPY  - 2024\nER  -\n",
+        )
+        .unwrap();
+
+        let bib_backend = BibFileBackend::open(&bib_path).unwrap();
+        let ris_backend = BibFileBackend::open(&ris_path).unwrap();
+
+        let bib_hits = bib_backend.search_entries("müller 气候 électricité 2024", 10);
+        let ris_hits = ris_backend.search_entries("müller 气候 électricité 2024", 10);
+        assert_eq!(bib_hits.len(), 1);
+        assert_eq!(ris_hits.len(), 1);
+        assert_eq!(bib_hits[0].key, "MuellerReal2024");
+        assert_eq!(ris_hits[0].key, "R1");
+
+        // Non-matching multi-token AND must return empty
+        assert!(bib_backend.search_entries("Müller Nature 2024", 10).is_empty());
+        // DOI + journal + given name multi-token matching
+        let doi_hits = bib_backend.search_entries("Wei 10.1038 climate", 10);
+        assert_eq!(doi_hits.len(), 1);
+        assert_eq!(doi_hits[0].key, "Mueller2024");
+
+        let _ = fs::remove_file(&bib_path);
+        let _ = fs::remove_file(&ris_path);
     }
 }
