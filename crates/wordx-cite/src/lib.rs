@@ -4,6 +4,7 @@ pub mod bib_file;
 pub mod bib_sync;
 pub mod custom_props;
 pub mod detect;
+pub mod repair;
 pub mod unlink;
 pub mod validate;
 pub mod zotero_db;
@@ -35,6 +36,11 @@ pub use custom_props::{
 };
 pub use detect::{
     CitationKind, DetectedCitation, classify_instr, detect_citations, extract_zotero_metadata,
+};
+pub use repair::{
+    CiteRepairReport, CiteRepairResult, NormalizedDisplayRun, ReassignedCitationId,
+    RepairedRtfEscape, RepairedZoteroPrefs, repair_citations_in_parts,
+    sanitize_zotero_json_rtf_escapes,
 };
 pub use unlink::{UnlinkReport, UnlinkScope, unlink_citations};
 pub use validate::{CitationErrorItem, CitationValidationReport, validate_citations};

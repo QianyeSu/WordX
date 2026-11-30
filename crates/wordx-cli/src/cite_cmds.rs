@@ -3,14 +3,14 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_cite::{
     BibEntry, BibFileBackend, CitationInsertMode, CitationItemSpec, CiteAuditReport,
-    CustomXmlCiteMetadata, EndnoteTempBuilder, MutateCitationResult, PreviewCiteStyle,
-    ResolvedCitationItem, SyncPreviewReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
-    ZoteroPrefs, ZoteroPrefsPatch, ZoteroSqliteBackend, audit_citations_in_parts,
-    build_zotero_bib_field_xml, ensure_custom_props_in_content_types,
+    CiteRepairReport, CustomXmlCiteMetadata, EndnoteTempBuilder, MutateCitationResult,
+    PreviewCiteStyle, ResolvedCitationItem, SyncPreviewReport, ZoteroLiveBuilder,
+    ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSqliteBackend,
+    audit_citations_in_parts, build_zotero_bib_field_xml, ensure_custom_props_in_content_types,
     ensure_custom_props_in_root_rels, ensure_zotero_prefs, format_author_year_items,
     generate_citation_id, inspect_custom_xml_zotero_metadata, mark_zotero_has_bibliography,
-    mutate_zotero_citation_items_with_specs, read_zotero_prefs, resolved_item_to_citation_item,
-    sync_zotero_citation_previews, write_zotero_prefs,
+    mutate_zotero_citation_items_with_specs, read_zotero_prefs, repair_citations_in_parts,
+    resolved_item_to_citation_item, sync_zotero_citation_previews, write_zotero_prefs,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
@@ -1500,5 +1500,113 @@ pub fn cmd_cite_audit(
         }
     }
 
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CiteRepairCliReport {
+    pub report: CiteRepairReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_cite_repair(pkg: &mut DocxPackage) -> Result<CiteRepairReport, String> {
+    let part_pairs = collect_citation_audit_parts(pkg)?;
+    let parts_ref: Vec<(&str, &str)> = part_pairs
+        .iter()
+        .map(|(name, xml)| (name.as_str(), xml.as_str()))
+        .collect();
+    let custom_xml = if pkg.has_part("docProps/custom.xml") {
+        Some(
+            pkg.read_part_string("docProps/custom.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let res = repair_citations_in_parts(&parts_ref, custom_xml.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    for (part_name, updated_xml) in &res.updated_parts {
+        pkg.set_part_string(part_name, updated_xml);
+    }
+
+    if let Some(ref updated_custom) = res.updated_custom_xml {
+        pkg.set_part_string("docProps/custom.xml", updated_custom);
+        if res.custom_xml_created {
+            if pkg.has_part("_rels/.rels") {
+                let rels = pkg.read_part_string("_rels/.rels").map_err(|e| e.to_string())?;
+                let (new_rels, rel_changed) =
+                    ensure_custom_props_in_root_rels(&rels).map_err(|e| e.to_string())?;
+                if rel_changed {
+                    pkg.set_part_string("_rels/.rels", &new_rels);
+                }
+            }
+            if pkg.has_part("[Content_Types].xml") {
+                let ct = pkg
+                    .read_part_string("[Content_Types].xml")
+                    .map_err(|e| e.to_string())?;
+                let (new_ct, ct_changed) =
+                    ensure_custom_props_in_content_types(&ct).map_err(|e| e.to_string())?;
+                if ct_changed {
+                    pkg.set_part_string("[Content_Types].xml", &new_ct);
+                }
+            }
+        }
+    }
+
+    Ok(res.report)
+}
+
+pub fn cmd_cite_repair(
+    input: &Path,
+    output: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let has_if_match = commit.expected_sha256.is_some();
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let report = apply_cite_repair(&mut pkg)?;
+    let save_rep = if report.repairs_applied > 0 || output.is_some() || has_if_match {
+        commit_package(&mut pkg, input, dest, false, commit)?
+    } else {
+        None
+    };
+
+    let cli_rep = CiteRepairCliReport {
+        report,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let r = &cli_rep.report;
+        println!(
+            "{prefix} Citation repair scanned {} part(s), applied {} repair(s) (rtf_escapes={}, reassigned_ids={}, display_runs={}, prefs_repaired={}){}",
+            r.parts_scanned.len(),
+            r.repairs_applied,
+            r.rtf_escapes_repaired.len(),
+            r.citation_ids_reassigned.len(),
+            r.display_runs_normalized.len(),
+            r.prefs_repaired.is_some(),
+            cli_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+        for w in &r.warnings {
+            println!("  [WARNING] {w}");
+        }
+    }
     Ok(())
 }
