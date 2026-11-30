@@ -7556,22 +7556,24 @@ mod tests {
             .collect();
         assert_eq!(resps.len(), 3);
 
-        let before: Vec<Value> =
+        let before: Value =
             serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert!(before.iter().any(|i| i["code"] == "SUB001"));
-        assert!(before.iter().any(|i| i["code"] == "SUB004"));
+        let before_items = before["items"].as_array().unwrap();
+        assert!(before_items.iter().any(|i| i["code"] == "SUB001"));
+        assert!(before_items.iter().any(|i| i["code"] == "SUB004"));
 
         let san: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(san["report"]["hidden_runs_stripped"], 1);
 
-        let after: Vec<Value> =
+        let after: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
+        let after_items = after["items"].as_array().unwrap();
         assert!(
-            !after.iter().any(|i| i["code"].as_str().unwrap_or("").starts_with("SUB")),
+            !after_items.iter().any(|i| i["code"].as_str().unwrap_or("").starts_with("SUB")),
             "expected zero SUB* issues after sanitize, got {after:?}"
         );
 
