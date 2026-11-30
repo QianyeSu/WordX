@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -363,8 +364,8 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                 "result": {}
             }),
             "tools/list" => {
-                let tools: Vec<Value> = tool_definitions()
-                    .into_iter()
+                let tools: Vec<&Value> = tool_definitions()
+                    .iter()
                     .filter(|t| {
                         let Some(allowed) = &allowed_toolsets else {
                             return true;
@@ -2857,7 +2858,12 @@ fn tool_def(name: &str, description: &str, properties: Value, required: &[&str])
     })
 }
 
-pub fn tool_definitions() -> Vec<Value> {
+pub fn tool_definitions() -> &'static [Value] {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS.get_or_init(build_tool_definitions)
+}
+
+fn build_tool_definitions() -> Vec<Value> {
     vec![
         tool_def(
             "wordx_inspect",
@@ -4182,5 +4188,14 @@ mod tests {
         assert_eq!(lrest["paragraphs_updated"], 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tool_definitions_returns_cached_singleton_slice() {
+        let first = tool_definitions();
+        let second = tool_definitions();
+        assert!(!first.is_empty());
+        assert_eq!(first.len(), second.len());
+        assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
     }
 }
