@@ -2694,14 +2694,13 @@ mod tests {
         );
         assert!(orphan_err.is_err());
 
-        // Disable row 1 cleanly -> leaves row 0 as contiguous header.
-        let (d2, _) = table_set_props(
+        // Disable row 1 cleanly -> leaves row 0 as contiguous header, then enable cantSplit on all rows.
+        let (d2_hdr, _) = table_set_props(
             &d1,
             0,
             &TablePropsSpec {
                 rows: Some(vec![1]),
                 tbl_header: Some(false),
-                cant_split: Some(true),
                 cell_margins: Some(CellMarginsSpec {
                     top: Some(80),
                     bottom: Some(80),
@@ -2712,7 +2711,16 @@ mod tests {
             },
         )
         .unwrap();
-        // Verify CT_TrPr order: cantSplit < trHeight < tblHeader
+        let (d2, _) = table_set_props(
+            &d2_hdr,
+            0,
+            &TablePropsSpec {
+                cant_split: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Verify CT_TrPr order on row 0: cantSplit < trHeight < tblHeader
         assert!(d2.find("<w:cantSplit/>").unwrap() < d2.find("<w:trHeight").unwrap());
         assert!(d2.find("<w:trHeight").unwrap() < d2.find("<w:tblHeader/>").unwrap());
         // Verify CT_TblPr order: tblW < tblCellMar < tblLook
