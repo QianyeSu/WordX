@@ -44,6 +44,60 @@ pub struct SanitizeReport {
     pub pruned_rels: usize,
     #[serde(default)]
     pub docpr_ids_reassigned: usize,
+    #[serde(default)]
+    pub macros_stripped: Vec<String>,
+    #[serde(default)]
+    pub external_templates_stripped: usize,
+    #[serde(default)]
+    pub tracking_links_stripped: usize,
+    #[serde(default)]
+    pub dangerous_rels_stripped: usize,
+}
+
+/// Category of an active security threat detected by [`audit_package_security`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityThreatKind {
+    DangerousRelUri,
+    ExternalTemplate,
+    ExternalTrackingLink,
+    MacroOrActiveX,
+}
+
+/// A single active security finding inside a `.docx` package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityFinding {
+    pub kind: SecurityThreatKind,
+    pub part: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub detail: String,
+}
+
+/// Summary of active security threats detected across package parts, relationships, and `settings.xml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityAuditReport {
+    pub is_clean: bool,
+    pub dangerous_rel_uris: usize,
+    pub external_templates: usize,
+    pub external_tracking_links: usize,
+    pub macro_or_activex_parts: usize,
+    pub findings: Vec<SecurityFinding>,
+}
+
+/// Result of stripping dangerous, template, tracking-link, or macro relationships from a `.rels` XML part.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecurityRelStripResult {
+    pub updated_xml: String,
+    pub removed_template_rels: usize,
+    pub removed_tracking_rels: usize,
+    pub removed_dangerous_rels: usize,
+    pub removed_macro_rels: usize,
+    pub removed_tracking_rids: BTreeSet<String>,
+    pub removed_hyperlink_rids: BTreeSet<String>,
+    pub removed_control_rids: BTreeSet<String>,
 }
 
 /// A duplicate `<wp:docPr id="..."/>` identifier found across document parts.
@@ -930,6 +984,673 @@ pub fn prune_content_type_overrides_for_parts(
     })
 }
 
+fn normalize_archive_path(raw: &str) -> String {
+    raw.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+/// Classifies dangerous relationship target URI schemes (`javascript:`, `vbscript:`, `data:`,
+/// `file:`, `smb:`) or UNC network share paths (`\\server\share` / `//server/share`).
+pub fn classify_dangerous_rel_uri(target: &str) -> Option<&'static str> {
+    let trimmed = target.trim();
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Some("UNC network share");
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    for (prefix, label) in [
+        ("javascript:", "javascript:"),
+        ("vbscript:", "vbscript:"),
+        ("data:", "data:"),
+        ("file:", "file:"),
+        ("smb:", "smb:"),
+    ] {
+        if cleaned.starts_with(prefix) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `part_name` corresponds to a VBA macro, ActiveX control, attached toolbar,
+/// or binary OLE macro payload.
+pub fn is_macro_or_activex_part(part_name: &str) -> bool {
+    let norm = normalize_archive_path(part_name).to_ascii_lowercase();
+    let base = norm.rsplit('/').next().unwrap_or(&norm);
+    base == "vbaproject.bin"
+        || base == "vbadata.xml"
+        || norm.starts_with("activex/")
+        || norm.contains("/activex/")
+        || base.starts_with("attachedtoolbars")
+        || ((norm.starts_with("embeddings/") || norm.contains("/embeddings/"))
+            && base.ends_with(".bin"))
+}
+
+fn is_attached_template_rel_type(rel_type: &str) -> bool {
+    rel_type
+        .trim()
+        .to_ascii_lowercase()
+        .ends_with("/attachedtemplate")
+}
+
+fn is_image_rel_type(rel_type: &str) -> bool {
+    rel_type.trim().to_ascii_lowercase().ends_with("/image")
+}
+
+fn is_hyperlink_rel_type(rel_type: &str) -> bool {
+    rel_type.trim().to_ascii_lowercase().ends_with("/hyperlink")
+}
+
+fn is_macro_rel_type(rel_type: &str) -> bool {
+    let lower = rel_type.trim().to_ascii_lowercase();
+    lower.ends_with("/vbaproject")
+        || lower.ends_with("/attachedtoolbars")
+        || lower.ends_with("/activex")
+        || lower.ends_with("/control")
+}
+
+struct ParsedRel<'a> {
+    id: &'a str,
+    rel_type: &'a str,
+    target: &'a str,
+    is_external: bool,
+}
+
+fn extract_rel_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, String, bool) {
+    let mut id = String::new();
+    let mut rel_type = String::new();
+    let mut target = String::new();
+    let mut is_external = false;
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"Id" => id = String::from_utf8_lossy(&attr.value).trim().to_string(),
+            b"Type" => rel_type = String::from_utf8_lossy(&attr.value).trim().to_string(),
+            b"Target" => target = String::from_utf8_lossy(&attr.value).trim().to_string(),
+            b"TargetMode" => {
+                is_external = String::from_utf8_lossy(&attr.value)
+                    .trim()
+                    .eq_ignore_ascii_case("External");
+            }
+            _ => {}
+        }
+    }
+    (id, rel_type, target, is_external)
+}
+
+/// Audits package parts, `[Content_Types].xml`, `word/settings.xml`, `*.rels`, and XML parts for
+/// active security threats (`javascript:`/`vbscript:`/`data:`/`file:`/`smb:`/UNC relationships,
+/// `<w:attachedTemplate>`, external tracking-pixel image links, and VBA/ActiveX/OLE macro parts).
+pub fn audit_package_security(
+    part_names: &[String],
+    xml_parts: &[(&str, &str)],
+    rels_parts: &[(&str, &str)],
+) -> Result<SecurityAuditReport, ReviewError> {
+    let mut findings: Vec<SecurityFinding> = Vec::new();
+
+    for name in part_names {
+        let norm = normalize_archive_path(name);
+        if is_macro_or_activex_part(&norm) {
+            findings.push(SecurityFinding {
+                kind: SecurityThreatKind::MacroOrActiveX,
+                part: norm.clone(),
+                rel_id: None,
+                target: None,
+                detail: format!("macro/ActiveX/OLE binary part '{norm}' present in package"),
+            });
+        }
+    }
+
+    // Map (rels_path, id) -> (rel_type, target, is_external)
+    let mut external_rel_by_owner: BTreeMap<String, BTreeMap<String, (String, String)>> =
+        BTreeMap::new();
+    let mut settings_rels: BTreeMap<String, String> = BTreeMap::new();
+    let mut flagged_tracking_rels: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for &(rels_path, rels_xml) in rels_parts {
+        let owner_part = source_part_for_rels(rels_path).unwrap_or_default();
+        let mut reader = Reader::from_str(rels_xml);
+        loop {
+            match reader
+                .read_event()
+                .map_err(|e| ReviewError::Xml(e.to_string()))?
+            {
+                Event::Eof => break,
+                Event::Start(ref e) | Event::Empty(ref e)
+                    if e.local_name().as_ref() == b"Relationship" =>
+                {
+                    let (id, rel_type, target, is_external) = extract_rel_attrs(e);
+                    let rel = ParsedRel {
+                        id: &id,
+                        rel_type: &rel_type,
+                        target: &target,
+                        is_external,
+                    };
+
+                    if rels_path == "word/_rels/settings.xml.rels"
+                        && is_attached_template_rel_type(rel.rel_type)
+                    {
+                        settings_rels.insert(rel.id.to_string(), rel.target.to_string());
+                    }
+
+                    if let Some(scheme) = classify_dangerous_rel_uri(rel.target) {
+                        findings.push(SecurityFinding {
+                            kind: SecurityThreatKind::DangerousRelUri,
+                            part: rels_path.to_string(),
+                            rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
+                            target: Some(rel.target.to_string()),
+                            detail: format!(
+                                "dangerous URI scheme/path ({scheme}) in relationship '{}'",
+                                rel.id
+                            ),
+                        });
+                    }
+
+                    if is_attached_template_rel_type(rel.rel_type)
+                        && rels_path != "word/_rels/settings.xml.rels"
+                    {
+                        findings.push(SecurityFinding {
+                            kind: SecurityThreatKind::ExternalTemplate,
+                            part: rels_path.to_string(),
+                            rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
+                            target: Some(rel.target.to_string()),
+                            detail: format!("attachedTemplate relationship '{}'", rel.id),
+                        });
+                    }
+
+                    let points_to_macro = !rel.is_external
+                        && is_macro_or_activex_part(&resolve_rel_target(&owner_part, rel.target));
+                    if is_macro_rel_type(rel.rel_type) || points_to_macro {
+                        findings.push(SecurityFinding {
+                            kind: SecurityThreatKind::MacroOrActiveX,
+                            part: rels_path.to_string(),
+                            rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
+                            target: Some(rel.target.to_string()),
+                            detail: format!("macro/ActiveX relationship '{}'", rel.id),
+                        });
+                    }
+
+                    if rel.is_external {
+                        external_rel_by_owner
+                            .entry(owner_part.clone())
+                            .or_default()
+                            .insert(
+                                rel.id.to_string(),
+                                (rel.rel_type.to_string(), rel.target.to_string()),
+                            );
+                        if is_image_rel_type(rel.rel_type) {
+                            flagged_tracking_rels
+                                .insert((owner_part.clone(), rel.id.to_string()));
+                            findings.push(SecurityFinding {
+                                kind: SecurityThreatKind::ExternalTrackingLink,
+                                part: rels_path.to_string(),
+                                rel_id: (!rel.id.is_empty()).then(|| rel.id.to_string()),
+                                target: Some(rel.target.to_string()),
+                                detail: format!(
+                                    "external image relationship '{}' (potential tracking pixel)",
+                                    rel.id
+                                ),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut saw_settings_template_rids: BTreeSet<String> = BTreeSet::new();
+    for &(part_name, xml) in xml_parts {
+        let norm = normalize_archive_path(part_name);
+        let mut reader = Reader::from_str(xml);
+        loop {
+            match reader
+                .read_event()
+                .map_err(|e| ReviewError::Xml(e.to_string()))?
+            {
+                Event::Eof => break,
+                Event::Start(ref e) | Event::Empty(ref e) => {
+                    let lname = e.local_name();
+                    if norm == "[Content_Types].xml" {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"ContentType" {
+                                let ct = String::from_utf8_lossy(&attr.value);
+                                let lower = ct.to_ascii_lowercase();
+                                if lower.contains("vbaproject")
+                                    || lower.contains("activex")
+                                    || lower.contains("macroenabled")
+                                {
+                                    findings.push(SecurityFinding {
+                                        kind: SecurityThreatKind::MacroOrActiveX,
+                                        part: norm.clone(),
+                                        rel_id: None,
+                                        target: Some(ct.into_owned()),
+                                        detail: "macro-enabled or ActiveX ContentType declared"
+                                            .to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    } else if norm == "word/settings.xml" && lname.as_ref() == b"attachedTemplate" {
+                        let r_id = e.attributes().flatten().find_map(|a| {
+                            (a.key.as_ref() == b"r:id")
+                                .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                        });
+                        if let Some(ref id) = r_id {
+                            saw_settings_template_rids.insert(id.clone());
+                        }
+                        let target = r_id.as_ref().and_then(|id| settings_rels.get(id).cloned());
+                        findings.push(SecurityFinding {
+                            kind: SecurityThreatKind::ExternalTemplate,
+                            part: norm.clone(),
+                            rel_id: r_id,
+                            target,
+                            detail: "<w:attachedTemplate> declared in word/settings.xml"
+                                .to_string(),
+                        });
+                    } else if matches!(lname.as_ref(), b"blip" | b"imagedata") {
+                        let ext_rels = external_rel_by_owner.get(&norm);
+                        for attr in e.attributes().flatten() {
+                            let key = String::from_utf8_lossy(attr.key.as_ref());
+                            let val = String::from_utf8_lossy(&attr.value).trim().to_string();
+                            if val.is_empty() {
+                                continue;
+                            }
+                            let is_rlink = key == "r:link";
+                            let is_ext_img = ext_rels.is_some_and(|m| m.contains_key(&val));
+                            if (is_rlink || (is_ext_img && matches!(key.as_ref(), "r:embed" | "r:id" | "o:relid")))
+                                && !flagged_tracking_rels.contains(&(norm.clone(), val.clone()))
+                            {
+                                flagged_tracking_rels.insert((norm.clone(), val.clone()));
+                                let target = ext_rels
+                                    .and_then(|m| m.get(&val))
+                                    .map(|(_, tgt)| tgt.clone());
+                                findings.push(SecurityFinding {
+                                    kind: SecurityThreatKind::ExternalTrackingLink,
+                                    part: norm.clone(),
+                                    rel_id: Some(val),
+                                    target,
+                                    detail: format!(
+                                        "external image/tracking-pixel attribute '{key}' in <{}>",
+                                        String::from_utf8_lossy(e.name().as_ref())
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (rid, tgt) in &settings_rels {
+        if !saw_settings_template_rids.contains(rid) {
+            findings.push(SecurityFinding {
+                kind: SecurityThreatKind::ExternalTemplate,
+                part: "word/_rels/settings.xml.rels".to_string(),
+                rel_id: Some(rid.clone()),
+                target: Some(tgt.clone()),
+                detail: format!("attachedTemplate relationship '{rid}'"),
+            });
+        }
+    }
+
+    let mut dangerous_rel_uris = 0usize;
+    let mut external_templates = 0usize;
+    let mut external_tracking_links = 0usize;
+    let mut macro_or_activex_parts = 0usize;
+    for f in &findings {
+        match f.kind {
+            SecurityThreatKind::DangerousRelUri => dangerous_rel_uris += 1,
+            SecurityThreatKind::ExternalTemplate => external_templates += 1,
+            SecurityThreatKind::ExternalTrackingLink => external_tracking_links += 1,
+            SecurityThreatKind::MacroOrActiveX => macro_or_activex_parts += 1,
+        }
+    }
+
+    Ok(SecurityAuditReport {
+        is_clean: findings.is_empty(),
+        dangerous_rel_uris,
+        external_templates,
+        external_tracking_links,
+        macro_or_activex_parts,
+        findings,
+    })
+}
+
+/// Strips `<w:attachedTemplate>` elements from `word/settings.xml` via `PatchSet`.
+pub fn strip_external_template_in_settings(
+    settings_xml: &str,
+) -> Result<(String, usize), ReviewError> {
+    strip_tags_by_local_name_matching(settings_xml, b"attachedTemplate", |_| true)
+}
+
+/// Strips matching security-sensitive `<Relationship>` tags from a `.rels` part via `PatchSet`,
+/// returning removed IDs grouped by target kind so referencing XML parts can also be cleaned cleanly.
+pub fn strip_security_rels_in_xml(
+    rels_xml: &str,
+    owner_part: &str,
+    strip_macros: bool,
+    strip_external_templates: bool,
+    strip_tracking_links: bool,
+) -> Result<SecurityRelStripResult, ReviewError> {
+    let mut reader = Reader::from_str(rels_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut out = SecurityRelStripResult::default();
+    let mut pending_start: Option<(usize, u8, String)> = None;
+
+    // Kind tag constants: 1=template, 2=tracking, 3=dangerous, 4=macro
+    let classify_rel = |id: &str, rel_type: &str, target: &str, is_external: bool| -> Option<u8> {
+        if strip_external_templates && is_attached_template_rel_type(rel_type) {
+            return Some(1);
+        }
+        let points_to_macro =
+            !is_external && is_macro_or_activex_part(&resolve_rel_target(owner_part, target));
+        if strip_macros && (is_macro_rel_type(rel_type) || points_to_macro) {
+            return Some(4);
+        }
+        if strip_tracking_links && is_external && is_image_rel_type(rel_type) {
+            return Some(2);
+        }
+        if strip_tracking_links && classify_dangerous_rel_uri(target).is_some() {
+            return Some(3);
+        }
+        let _ = id;
+        None
+    };
+
+    let mut record_removal = |kind: u8, id: String, rel_type: &str| {
+        match kind {
+            1 => out.removed_template_rels += 1,
+            2 => {
+                out.removed_tracking_rels += 1;
+                if !id.is_empty() {
+                    out.removed_tracking_rids.insert(id);
+                }
+            }
+            3 => {
+                out.removed_dangerous_rels += 1;
+                if !id.is_empty() {
+                    if is_image_rel_type(rel_type) {
+                        out.removed_tracking_rids.insert(id);
+                    } else if is_hyperlink_rel_type(rel_type) {
+                        out.removed_hyperlink_rids.insert(id);
+                    }
+                }
+            }
+            4 => {
+                out.removed_macro_rels += 1;
+                if !id.is_empty() {
+                    out.removed_control_rids.insert(id);
+                }
+            }
+            _ => {}
+        }
+    };
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) if e.local_name().as_ref() == b"Relationship" => {
+                let (id, rel_type, target, is_external) = extract_rel_attrs(e);
+                if let Some(kind) = classify_rel(&id, &rel_type, &target, is_external) {
+                    patches.delete(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                    record_removal(kind, id, &rel_type);
+                }
+            }
+            Event::Start(ref e) if e.local_name().as_ref() == b"Relationship" => {
+                let (id, rel_type, target, is_external) = extract_rel_attrs(e);
+                if let Some(kind) = classify_rel(&id, &rel_type, &target, is_external) {
+                    pending_start = Some((ev_start, kind, format!("{id}\0{rel_type}")));
+                }
+            }
+            Event::End(ref e) if e.local_name().as_ref() == b"Relationship" => {
+                if let Some((start, kind, meta)) = pending_start.take() {
+                    patches.delete(ByteSpan { start, end: ev_end });
+                    let (id, rel_type) = meta.split_once('\0').unwrap_or(("", ""));
+                    record_removal(kind, id.to_string(), rel_type);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out.updated_xml = if patches.is_empty() {
+        rels_xml.to_string()
+    } else {
+        patches.apply(rels_xml)?
+    };
+    Ok(out)
+}
+
+/// Strips `r:link` / external tracking-pixel attributes from `<a:blip>` and `<v:imagedata>`,
+/// unwraps `<w:hyperlink>` tags whose dangerous relationships were stripped (preserving inner runs),
+/// and strips `<w:control>` tags pointing to stripped ActiveX relationships via `PatchSet`.
+pub fn strip_security_refs_in_xml(
+    xml: &str,
+    tracking_rids: &BTreeSet<String>,
+    dangerous_hyperlink_rids: &BTreeSet<String>,
+    control_rids: &BTreeSet<String>,
+    strip_r_link: bool,
+) -> Result<(String, usize, usize), ReviewError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut tracking_refs_stripped = 0usize;
+    let mut other_refs_stripped = 0usize;
+    let mut hyperlink_unwrap_stack: Vec<bool> = Vec::new();
+    let mut pending_control_start: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let lname = e.local_name();
+                if lname.as_ref() == b"hyperlink" {
+                    let r_id = e.attributes().flatten().find_map(|a| {
+                        (a.key.as_ref() == b"r:id")
+                            .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                    });
+                    let unwrap = r_id
+                        .as_deref()
+                        .is_some_and(|id| dangerous_hyperlink_rids.contains(id));
+                    if unwrap {
+                        patches.delete(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                        other_refs_stripped += 1;
+                    }
+                    hyperlink_unwrap_stack.push(unwrap);
+                } else if lname.as_ref() == b"control" && !control_rids.is_empty() {
+                    let r_id = e.attributes().flatten().find_map(|a| {
+                        (a.key.as_ref() == b"r:id")
+                            .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                    });
+                    if r_id.as_deref().is_some_and(|id| control_rids.contains(id)) {
+                        pending_control_start = Some(ev_start);
+                    }
+                } else if matches!(lname.as_ref(), b"blip" | b"imagedata") {
+                    let tag = &xml[ev_start..ev_end];
+                    for attr in scan_tag_attributes(tag) {
+                        let val = &tag[attr.val_start..attr.val_end];
+                        let remove = (strip_r_link && attr.name == "r:link")
+                            || (matches!(attr.name, "r:embed" | "r:id" | "o:relid")
+                                && tracking_rids.contains(val.trim()));
+                        if remove {
+                            patches.delete(ByteSpan {
+                                start: ev_start + attr.ws_start,
+                                end: ev_start + attr.attr_end,
+                            });
+                            tracking_refs_stripped += 1;
+                        }
+                    }
+                }
+            }
+            Event::Empty(ref e) => {
+                let lname = e.local_name();
+                if lname.as_ref() == b"hyperlink" {
+                    let r_id = e.attributes().flatten().find_map(|a| {
+                        (a.key.as_ref() == b"r:id")
+                            .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                    });
+                    if r_id
+                        .as_deref()
+                        .is_some_and(|id| dangerous_hyperlink_rids.contains(id))
+                    {
+                        patches.delete(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                        other_refs_stripped += 1;
+                    }
+                } else if lname.as_ref() == b"control" && !control_rids.is_empty() {
+                    let r_id = e.attributes().flatten().find_map(|a| {
+                        (a.key.as_ref() == b"r:id")
+                            .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                    });
+                    if r_id.as_deref().is_some_and(|id| control_rids.contains(id)) {
+                        patches.delete(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                        other_refs_stripped += 1;
+                    }
+                } else if matches!(lname.as_ref(), b"blip" | b"imagedata") {
+                    let tag = &xml[ev_start..ev_end];
+                    for attr in scan_tag_attributes(tag) {
+                        let val = &tag[attr.val_start..attr.val_end];
+                        let remove = (strip_r_link && attr.name == "r:link")
+                            || (matches!(attr.name, "r:embed" | "r:id" | "o:relid")
+                                && tracking_rids.contains(val.trim()));
+                        if remove {
+                            patches.delete(ByteSpan {
+                                start: ev_start + attr.ws_start,
+                                end: ev_start + attr.attr_end,
+                            });
+                            tracking_refs_stripped += 1;
+                        }
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let lname = e.local_name();
+                if lname.as_ref() == b"hyperlink" {
+                    if hyperlink_unwrap_stack.pop() == Some(true) {
+                        patches.delete(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    }
+                } else if lname.as_ref() == b"control" {
+                    if let Some(start) = pending_control_start.take() {
+                        patches.delete(ByteSpan { start, end: ev_end });
+                        other_refs_stripped += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let updated = if patches.is_empty() {
+        xml.to_string()
+    } else {
+        patches.apply(xml)?
+    };
+    Ok((updated, tracking_refs_stripped, other_refs_stripped))
+}
+
+/// Normalizes macro-enabled WordprocessingML `ContentType` attributes and strips macro `<Override>`/`<Default>`
+/// entries in `[Content_Types].xml` via `PatchSet`.
+pub fn normalize_macro_enabled_content_types(ct_xml: &str) -> Result<(String, usize), ReviewError> {
+    let mut reader = Reader::from_str(ct_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut changed = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) | Event::Start(ref e) => {
+                let lname = e.local_name();
+                if !matches!(lname.as_ref(), b"Override" | b"Default") {
+                    continue;
+                }
+                let tag = &ct_xml[ev_start..ev_end];
+                for attr in scan_tag_attributes(tag) {
+                    if attr.name != "ContentType" {
+                        continue;
+                    }
+                    let val = &tag[attr.val_start..attr.val_end];
+                    let lower = val.to_ascii_lowercase();
+                    if lower.contains("vbaproject") || lower.contains("activex") {
+                        patches.delete(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                        changed += 1;
+                        break;
+                    } else if val.eq_ignore_ascii_case(
+                        "application/vnd.ms-word.document.macroEnabled.main+xml",
+                    ) {
+                        patches.replace(
+                            ByteSpan {
+                                start: ev_start + attr.val_start,
+                                end: ev_start + attr.val_end,
+                            },
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml".to_string(),
+                        );
+                        changed += 1;
+                    } else if val.eq_ignore_ascii_case(
+                        "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+                    ) {
+                        patches.replace(
+                            ByteSpan {
+                                start: ev_start + attr.val_start,
+                                end: ev_start + attr.val_end,
+                            },
+                            "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml".to_string(),
+                        );
+                        changed += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let updated = if patches.is_empty() {
+        ct_xml.to_string()
+    } else {
+        patches.apply(ct_xml)?
+    };
+    Ok((updated, changed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1881,103 @@ mod tests {
         assert_eq!(removed_ct, 1);
         assert!(!pruned_ct.contains("orphan_rel.png"));
         assert!(pruned_ct.contains("/word/document.xml"));
+    }
+
+    #[test]
+    fn audits_and_strips_dangerous_uris_templates_tracking_links_and_macros() {
+        let parts = vec![
+            "[Content_Types].xml".to_string(),
+            "word/document.xml".to_string(),
+            "word/settings.xml".to_string(),
+            "word/_rels/document.xml.rels".to_string(),
+            "word/_rels/settings.xml.rels".to_string(),
+            "word/vbaProject.bin".to_string(),
+            "word/activeX/activeX1.xml".to_string(),
+        ];
+        let ct_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/>"#,
+            r#"<Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>"#,
+            r#"</Types>"#
+        );
+        let settings_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:attachedTemplate r:id="rId1"/><w:zoom w:percent="100"/></w:settings>"#
+        );
+        let settings_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="https://evil.example/evil.dotm" TargetMode="External"/></Relationships>"#;
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+            r#"<w:body><w:p><w:hyperlink r:id="rId1"><w:r><w:t>Click</w:t></w:r></w:hyperlink><w:r><a:blip r:link="rId2"/></w:r><w:control r:id="rId4"/></w:p></w:body></w:document>"#
+        );
+        let doc_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="javascript:alert(1)" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://tracker.example/p.png" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="\\\\fileserver\\share\\doc.docx" TargetMode="External"/>"#,
+            r#"<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/control" Target="activeX/activeX1.xml"/>"#,
+            r#"</Relationships>"#
+        );
+
+        let audit = audit_package_security(
+            &parts,
+            &[
+                ("[Content_Types].xml", ct_xml),
+                ("word/settings.xml", settings_xml),
+                ("word/document.xml", doc_xml),
+            ],
+            &[
+                ("word/_rels/settings.xml.rels", settings_rels),
+                ("word/_rels/document.xml.rels", doc_rels),
+            ],
+        )
+        .unwrap();
+        assert!(!audit.is_clean);
+        assert_eq!(audit.dangerous_rel_uris, 2);
+        assert_eq!(audit.external_templates, 1);
+        assert_eq!(audit.external_tracking_links, 1);
+        assert!(audit.macro_or_activex_parts >= 4);
+
+        let (clean_settings, tmpl_removed) =
+            strip_external_template_in_settings(settings_xml).unwrap();
+        assert_eq!(tmpl_removed, 1);
+        assert!(!clean_settings.contains("attachedTemplate"));
+        assert!(clean_settings.contains("w:zoom"));
+
+        let s_rel_res =
+            strip_security_rels_in_xml(settings_rels, "word/settings.xml", true, true, true)
+                .unwrap();
+        assert_eq!(s_rel_res.removed_template_rels, 1);
+        assert!(!s_rel_res.updated_xml.contains("evil.dotm"));
+
+        let d_rel_res =
+            strip_security_rels_in_xml(doc_rels, "word/document.xml", true, true, true).unwrap();
+        assert_eq!(d_rel_res.removed_dangerous_rels, 2);
+        assert_eq!(d_rel_res.removed_tracking_rels, 1);
+        assert_eq!(d_rel_res.removed_macro_rels, 1);
+
+        let (clean_doc, track_stripped, other_stripped) = strip_security_refs_in_xml(
+            doc_xml,
+            &d_rel_res.removed_tracking_rids,
+            &d_rel_res.removed_hyperlink_rids,
+            &d_rel_res.removed_control_rids,
+            true,
+        )
+        .unwrap();
+        assert_eq!(track_stripped, 1);
+        assert_eq!(other_stripped, 2);
+        assert!(!clean_doc.contains("r:link"));
+        assert!(!clean_doc.contains("w:hyperlink"));
+        assert!(!clean_doc.contains("w:control"));
+        assert!(clean_doc.contains("<w:t>Click</w:t>"));
+
+        let (clean_ct, ct_changes) = normalize_macro_enabled_content_types(ct_xml).unwrap();
+        assert_eq!(ct_changes, 2);
+        assert!(!clean_ct.contains("macroEnabled"));
+        assert!(!clean_ct.contains("vbaProject"));
+        assert!(clean_ct.contains("wordprocessingml.document.main+xml"));
     }
 }

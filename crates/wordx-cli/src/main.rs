@@ -321,6 +321,12 @@ enum Commands {
         #[arg(long)]
         fix_docpr_ids: bool,
         #[arg(long)]
+        strip_macros: bool,
+        #[arg(long)]
+        strip_external_templates: bool,
+        #[arg(long)]
+        strip_tracking_links: bool,
+        #[arg(long)]
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
@@ -3888,6 +3894,9 @@ fn main() {
             strip_rsids,
             prune_unused_media,
             fix_docpr_ids,
+            strip_macros,
+            strip_external_templates,
+            strip_tracking_links,
             dry_run,
             word_sync,
             if_match,
@@ -3900,6 +3909,9 @@ fn main() {
             strip_rsids,
             prune_unused_media,
             fix_docpr_ids,
+            strip_macros,
+            strip_external_templates,
+            strip_tracking_links,
             make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),
