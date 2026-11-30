@@ -1,14 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordx_cite::{ZoteroSqliteBackend, detect_citations, unlink_citations};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
-use wordx_pkg::DocxPackage;
+use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
     AddListOptions, AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot,
     IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind,
@@ -304,6 +305,212 @@ pub fn run_mcp_server<R: BufRead, W: Write>(
     run_mcp_server_with_opts(reader, writer, sandbox, &McpOptions::default(), cfg)
 }
 
+const MAX_CACHE_DOCS: usize = 4;
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DocFingerprint {
+    len: u64,
+    mtime_nanos: u128,
+    sha256: String,
+}
+
+impl DocFingerprint {
+    fn from_path(path: &Path) -> Result<Self, String> {
+        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        let len = meta.len();
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let sha256 = sha256_file_hex(path).map_err(|e| e.to_string())?;
+        Ok(Self {
+            len,
+            mtime_nanos,
+            sha256,
+        })
+    }
+}
+
+struct CachedDoc {
+    canonical_path: PathBuf,
+    fingerprint: DocFingerprint,
+    pkg: DocxPackage,
+    doc_xml: String,
+    doc_index: DocumentIndex,
+    approx_bytes: usize,
+    inspect_report: OnceLock<Value>,
+    validate_report: OnceLock<Value>,
+}
+
+fn canonical_cache_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn estimate_cached_doc_bytes(pkg: &DocxPackage, doc_xml: &str, idx: &DocumentIndex) -> usize {
+    let idx_bytes: usize = idx
+        .paragraphs
+        .iter()
+        .map(|p| p.plain_text.len() + p.final_text.len() + p.original_text.len() + 256)
+        .sum();
+    doc_xml
+        .len()
+        .saturating_add(idx_bytes)
+        .saturating_add(pkg.part_names().len().saturating_mul(128))
+        .saturating_add(1024)
+}
+
+struct McpDocCache {
+    max_docs: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    entries: VecDeque<Arc<CachedDoc>>,
+    #[allow(dead_code)]
+    hits: usize,
+    #[allow(dead_code)]
+    misses: usize,
+    #[allow(dead_code)]
+    evictions: usize,
+}
+
+impl McpDocCache {
+    fn new() -> Self {
+        Self::with_limits(MAX_CACHE_DOCS, MAX_CACHE_BYTES)
+    }
+
+    fn with_limits(max_docs: usize, max_bytes: usize) -> Self {
+        Self {
+            max_docs,
+            max_bytes,
+            total_bytes: 0,
+            entries: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    fn invalidate_path(&mut self, path: &Path) {
+        let canon = canonical_cache_path(path);
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].canonical_path == canon || self.entries[idx].canonical_path == path
+            {
+                if let Some(removed) = self.entries.remove(idx) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn get_or_load(&mut self, path: &Path) -> Result<Arc<CachedDoc>, String> {
+        let canon = canonical_cache_path(path);
+        let fp = DocFingerprint::from_path(&canon)?;
+
+        if let Some(pos) = self.entries.iter().position(|e| e.canonical_path == canon) {
+            if self.entries[pos].fingerprint == fp {
+                let entry = self.entries.remove(pos).unwrap();
+                self.entries.push_back(Arc::clone(&entry));
+                self.hits += 1;
+                return Ok(entry);
+            }
+            if let Some(stale) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(stale.approx_bytes);
+            }
+        }
+
+        self.misses += 1;
+        let pkg = DocxPackage::open(&canon).map_err(|e| e.to_string())?;
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let doc_index = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        let approx_bytes = estimate_cached_doc_bytes(&pkg, &doc_xml, &doc_index);
+        let entry = Arc::new(CachedDoc {
+            canonical_path: canon,
+            fingerprint: fp,
+            pkg,
+            doc_xml,
+            doc_index,
+            approx_bytes,
+            inspect_report: OnceLock::new(),
+            validate_report: OnceLock::new(),
+        });
+
+        if self.max_docs > 0 && approx_bytes <= self.max_bytes {
+            while !self.entries.is_empty()
+                && (self.entries.len() >= self.max_docs
+                    || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes)
+            {
+                if let Some(evicted) = self.entries.pop_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+                    self.evictions += 1;
+                }
+            }
+            self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+            self.entries.push_back(Arc::clone(&entry));
+        }
+
+        Ok(entry)
+    }
+}
+
+fn tool_is_mutating(name: &str, args: &Value) -> bool {
+    match name {
+        "wordx_inspect"
+        | "wordx_outline"
+        | "wordx_read"
+        | "wordx_search"
+        | "wordx_validate"
+        | "wordx_lint"
+        | "wordx_comments_list"
+        | "wordx_table_read"
+        | "wordx_cite_list"
+        | "wordx_cite_db_info"
+        | "wordx_cite_search"
+        | "wordx_figure_list"
+        | "wordx_format_inspect"
+        | "wordx_math_render"
+        | "wordx_review_list"
+        | "wordx_diff" => false,
+        "wordx_stats" => opt_bool(args, "sync_app_xml", false),
+        "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" => {
+            opt_str(args, "action") != Some("list")
+        }
+        "wordx_list" => opt_str(args, "action") != Some("ls"),
+        "wordx_sdt" => !matches!(opt_str(args, "action"), Some("list" | "get")),
+        "wordx_link" => !matches!(opt_str(args, "action"), Some("list" | "check")),
+        "wordx_sanitize" => opt_bool(args, "inspect_only", false),
+        _ => true,
+    }
+}
+
+fn invalidate_cache_after_tool(cache: &mut McpDocCache, name: &str, args: &Value) {
+    if !tool_is_mutating(name, args) || opt_bool(args, "dry_run", false) {
+        return;
+    }
+    if name == "wordx_batch" {
+        cache.clear();
+        return;
+    }
+    for key in ["file", "output"] {
+        if let Some(p) = opt_str(args, key) {
+            cache.invalidate_path(Path::new(p));
+        }
+    }
+}
+
 pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
@@ -312,8 +519,22 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
     cfg: &WordxConfig,
 ) -> Result<(), String> {
     let allowed_toolsets = parse_allowed_toolsets(&opts.toolsets)?;
+    let mut doc_cache = McpDocCache::new();
     loop {
-        let Some(raw_msg) = read_next_mcp_message(&mut reader)? else {
+        let Some(raw_msg) = (match read_next_mcp_message(&mut reader) {
+            Ok(msg) => msg,
+            Err(err_msg) => {
+                let _ = write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32600, "message": &err_msg }
+                    }),
+                );
+                return Err(err_msg);
+            }
+        }) else {
             break;
         };
 
@@ -405,7 +626,9 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                         "tool '{name}' is disabled by active --toolset filter"
                     ))
                 } else {
-                    dispatch_tool(name, &args, sandbox, cfg)
+                    let out = dispatch_tool(name, &args, sandbox, cfg, &mut doc_cache);
+                    invalidate_cache_after_tool(&mut doc_cache, name, &args);
+                    out
                 };
 
                 match res {
@@ -456,16 +679,50 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
-    let mut line = String::new();
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    buf.clear();
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
+        let avail = reader
+            .fill_buf()
             .map_err(|e| format!("MCP stdin read error: {e}"))?;
+        if avail.is_empty() {
+            return Ok(buf.len());
+        }
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(format!(
+                    "MCP message exceeds maximum size of {max_bytes} bytes"
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(buf.len());
+        }
+        let chunk_len = avail.len();
+        if buf.len().saturating_add(chunk_len) > max_bytes {
+            return Err(format!(
+                "MCP message exceeds maximum size of {max_bytes} bytes"
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(chunk_len);
+    }
+}
+
+fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
+    let mut raw_line = Vec::new();
+    loop {
+        let n = read_bounded_line(reader, &mut raw_line, MAX_MCP_MESSAGE_BYTES)?;
         if n == 0 {
             return Ok(None);
         }
+        let line = std::str::from_utf8(&raw_line)
+            .map_err(|e| format!("MCP UTF-8 line error: {e}"))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -478,14 +735,26 @@ fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, S
                 .trim()
                 .parse::<usize>()
                 .map_err(|_| format!("invalid Content-Length header: {trimmed}"))?;
+            if content_len > MAX_MCP_MESSAGE_BYTES {
+                return Err(format!(
+                    "MCP Content-Length {content_len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                ));
+            }
             // Drain remaining headers until blank line
+            let mut header_count = 0usize;
             loop {
-                line.clear();
-                let hn = reader
-                    .read_line(&mut line)
-                    .map_err(|e| format!("MCP header read error: {e}"))?;
-                if hn == 0 || line.trim().is_empty() {
+                let hn = read_bounded_line(reader, &mut raw_line, MAX_HEADER_LINE_BYTES)?;
+                if hn == 0 {
                     break;
+                }
+                let hline = std::str::from_utf8(&raw_line)
+                    .map_err(|e| format!("MCP UTF-8 header error: {e}"))?;
+                if hline.trim().is_empty() {
+                    break;
+                }
+                header_count += 1;
+                if header_count > 64 {
+                    return Err("MCP message has too many headers".to_string());
                 }
             }
             let mut buf = vec![0u8; content_len];
@@ -562,17 +831,24 @@ fn dispatch_tool(
     args: &Value,
     sandbox: &McpSandbox,
     cfg: &WordxConfig,
+    doc_cache: &mut McpDocCache,
 ) -> Result<Value, String> {
     match name {
         "wordx_inspect" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let cached = doc_cache.get_or_load(&file)?;
+            if let Some(val) = cached.inspect_report.get() {
+                return Ok(val.clone());
+            }
             let rep = build_inspect_report(&file)?;
-            serde_json::to_value(rep).map_err(|e| e.to_string())
+            let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
+            let _ = cached.inspect_report.set(val.clone());
+            Ok(val)
         }
         "wordx_outline" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let rep = build_outline_report(&pkg, opt_str(args, "part"))?;
+            let cached = doc_cache.get_or_load(&file)?;
+            let rep = build_outline_report(&cached.pkg, opt_str(args, "part"))?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "wordx_stats" => {
@@ -586,10 +862,9 @@ fn dispatch_tool(
                 include_footnotes: opt_bool(args, "include_footnotes", false),
             };
             let sync_app_xml = opt_bool(args, "sync_app_xml", false);
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let stats = build_stats_report(&pkg, &opts)?;
-
-            let (dry_run, destination) = if sync_app_xml {
+            let (stats, dry_run, destination) = if sync_app_xml {
+                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let stats = build_stats_report(&pkg, &opts)?;
                 let dest_raw = opt_str(args, "output")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| input.clone());
@@ -604,11 +879,14 @@ fn dispatch_tool(
                     mcp_commit_opts(args, cfg, dry_run),
                 )?;
                 (
+                    stats,
                     Some(dry_run),
                     sr.map(|r| r.destination.display().to_string()),
                 )
             } else {
-                (None, None)
+                let cached = doc_cache.get_or_load(&input)?;
+                let stats = build_stats_report(&cached.pkg, &opts)?;
+                (stats, None, None)
             };
 
             let rep = StatsCliReport {
@@ -624,11 +902,21 @@ fn dispatch_tool(
             let view = parse_view(opt_str(args, "view"))?;
             let part_path = resolve_part_path(opt_str(args, "part"));
             let (offset, limit, max_bytes) = parse_pagination_args(args);
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string(&part_path)
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let cached = doc_cache.get_or_load(&file)?;
+            let owned_xml: Option<String>;
+            let owned_idx: Option<DocumentIndex>;
+            let (doc_xml, idx): (&str, &DocumentIndex) = if part_path == "word/document.xml" {
+                (&cached.doc_xml, &cached.doc_index)
+            } else {
+                let part_xml = cached
+                    .pkg
+                    .read_part_string(&part_path)
+                    .map_err(|e| e.to_string())?;
+                let parsed = DocumentIndex::parse(&part_xml).map_err(|e| e.to_string())?;
+                owned_xml = Some(part_xml);
+                owned_idx = Some(parsed);
+                (owned_xml.as_deref().unwrap(), owned_idx.as_ref().unwrap())
+            };
             let (start_p, end_p) = parse_range(opt_str(args, "range"), idx.paragraphs.len())?;
 
             let total = end_p.saturating_sub(start_p);
@@ -645,7 +933,7 @@ fn dispatch_tool(
                     index: p.index,
                     style: p.style.clone(),
                     in_table: p.in_table,
-                    text: render_paragraph_compact(p.span.slice(&doc_xml), view),
+                    text: render_paragraph_compact(p.span.slice(doc_xml), view),
                 };
                 let item_bytes = serde_json::to_string(&item).map(|s| s.len() + 1).unwrap_or(0);
                 if !items.is_empty()
@@ -695,19 +983,30 @@ fn dispatch_tool(
             let view = parse_view(opt_str(args, "view"))?;
             let part_path = resolve_part_path(opt_str(args, "part"));
             let (offset, limit, max_bytes) = parse_pagination_args(args);
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string(&part_path)
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let hits = search_paragraphs(&doc_xml, &idx, pattern, use_regex, view)?;
+            let cached = doc_cache.get_or_load(&file)?;
+            let hits = if part_path == "word/document.xml" {
+                search_paragraphs(&cached.doc_xml, &cached.doc_index, pattern, use_regex, view)?
+            } else {
+                let part_xml = cached
+                    .pkg
+                    .read_part_string(&part_path)
+                    .map_err(|e| e.to_string())?;
+                let idx = DocumentIndex::parse(&part_xml).map_err(|e| e.to_string())?;
+                search_paragraphs(&part_xml, &idx, pattern, use_regex, view)?
+            };
             let paged = paginate_items(hits, offset, limit, max_bytes);
             serde_json::to_value(paged).map_err(|e| e.to_string())
         }
         "wordx_validate" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let cached = doc_cache.get_or_load(&file)?;
+            if let Some(val) = cached.validate_report.get() {
+                return Ok(val.clone());
+            }
             let rep = build_validate_report(&file)?;
-            serde_json::to_value(rep).map_err(|e| e.to_string())
+            let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
+            let _ = cached.validate_report.set(val.clone());
+            Ok(val)
         }
         "wordx_lint" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -719,8 +1018,8 @@ fn dispatch_tool(
                 None => cfg.default_profile,
             };
             let (offset, limit, max_bytes) = parse_pagination_args(args);
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let issues = build_lint_issues(&pkg, profile)?;
+            let cached = doc_cache.get_or_load(&file)?;
+            let issues = build_lint_issues(&cached.pkg, profile)?;
             let paged = paginate_items(issues, offset, limit, max_bytes);
             serde_json::to_value(paged).map_err(|e| e.to_string())
         }
@@ -728,23 +1027,23 @@ fn dispatch_tool(
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let (offset, limit, max_bytes) = parse_pagination_args(args);
             let unresolved_only = opt_bool(args, "unresolved_only", false);
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let mut comments = if pkg.has_part("word/comments.xml") {
-                let cxml = pkg
+            let cached = doc_cache.get_or_load(&file)?;
+            let mut comments = if cached.pkg.has_part("word/comments.xml") {
+                let cxml = cached
+                    .pkg
                     .read_part_string("word/comments.xml")
                     .map_err(|e| e.to_string())?;
-                let doc_xml = pkg
-                    .read_part_string("word/document.xml")
-                    .map_err(|e| e.to_string())?;
-                let ext_xml = if pkg.has_part("word/commentsExtended.xml") {
+                let ext_xml = if cached.pkg.has_part("word/commentsExtended.xml") {
                     Some(
-                        pkg.read_part_string("word/commentsExtended.xml")
+                        cached
+                            .pkg
+                            .read_part_string("word/commentsExtended.xml")
                             .map_err(|e| e.to_string())?,
                     )
                 } else {
                     None
                 };
-                parse_comments_full(&cxml, &doc_xml, ext_xml.as_deref())
+                parse_comments_full(&cxml, &cached.doc_xml, ext_xml.as_deref())
                     .map_err(|e| e.to_string())?
             } else {
                 Vec::new()
@@ -757,17 +1056,15 @@ fn dispatch_tool(
         }
         "wordx_table_read" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let cached = doc_cache.get_or_load(&file)?;
             if let Some(t_idx) = opt_usize(args, "table") {
-                let tbl = idx
+                let tbl = cached
+                    .doc_index
                     .tables
                     .get(t_idx)
                     .ok_or_else(|| format!("table index {t_idx} out of range"))?;
-                let rows = parse_table_structure(&doc_xml, tbl.span).map_err(|e| e.to_string())?;
+                let rows = parse_table_structure(&cached.doc_xml, tbl.span)
+                    .map_err(|e| e.to_string())?;
                 serde_json::to_value(rows).map_err(|e| e.to_string())
             } else {
                 #[derive(Serialize)]
@@ -776,7 +1073,8 @@ fn dispatch_tool(
                     rows: usize,
                     cols: usize,
                 }
-                let list: Vec<TblMeta> = idx
+                let list: Vec<TblMeta> = cached
+                    .doc_index
                     .tables
                     .iter()
                     .map(|t| TblMeta {
@@ -791,12 +1089,8 @@ fn dispatch_tool(
         "wordx_cite_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let (offset, limit, max_bytes) = parse_pagination_args(args);
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let cites = detect_citations(&doc_xml, &idx);
+            let cached = doc_cache.get_or_load(&file)?;
+            let cites = detect_citations(&cached.doc_xml, &cached.doc_index);
             let paged = paginate_items(cites, offset, limit, max_bytes);
             serde_json::to_value(paged).map_err(|e| e.to_string())
         }
@@ -835,42 +1129,41 @@ fn dispatch_tool(
         }
         "wordx_figure_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
+            let cached = doc_cache.get_or_load(&file)?;
+            let rels_xml = cached
+                .pkg
+                .read_part_string("word/_rels/document.xml.rels")
+                .ok();
+            let figs = list_figures(&cached.doc_xml, rels_xml.as_deref())
                 .map_err(|e| e.to_string())?;
-            let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
-            let figs = list_figures(&doc_xml, rels_xml.as_deref()).map_err(|e| e.to_string())?;
             serde_json::to_value(figs).map_err(|e| e.to_string())
         }
         "wordx_format_inspect" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let cached = doc_cache.get_or_load(&file)?;
             let action = opt_str(args, "action").unwrap_or("inspect");
             match action {
                 "inspect" => {
-                    let doc_xml = pkg
-                        .read_part_string("word/document.xml")
-                        .map_err(|e| e.to_string())?;
-                    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
                     let range_tuple = match opt_str(args, "range") {
-                        Some(r) => Some(parse_range(Some(r), idx.paragraphs.len())?),
+                        Some(r) => {
+                            Some(parse_range(Some(r), cached.doc_index.paragraphs.len())?)
+                        }
                         None => None,
                     };
-                    let rep = inspect_formatting(&doc_xml, &idx, range_tuple)
-                        .map_err(|e| e.to_string())?;
+                    let rep =
+                        inspect_formatting(&cached.doc_xml, &cached.doc_index, range_tuple)
+                            .map_err(|e| e.to_string())?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "sections" => {
-                    let doc_xml = pkg
-                        .read_part_string("word/document.xml")
-                        .map_err(|e| e.to_string())?;
-                    let sections = list_sections(&doc_xml).map_err(|e| e.to_string())?;
+                    let sections =
+                        list_sections(&cached.doc_xml).map_err(|e| e.to_string())?;
                     serde_json::to_value(sections).map_err(|e| e.to_string())
                 }
                 "styles" => {
-                    let styles = if pkg.has_part("word/styles.xml") {
-                        let styles_xml = pkg
+                    let styles = if cached.pkg.has_part("word/styles.xml") {
+                        let styles_xml = cached
+                            .pkg
                             .read_part_string("word/styles.xml")
                             .map_err(|e| e.to_string())?;
                         list_styles(&styles_xml).map_err(|e| e.to_string())?
@@ -2148,12 +2441,8 @@ fn dispatch_tool(
         "wordx_review_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let (offset, limit, max_bytes) = parse_pagination_args(args);
-            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let items = list_revisions(&doc_xml, &idx);
+            let cached = doc_cache.get_or_load(&file)?;
+            let items = list_revisions(&cached.doc_xml, &cached.doc_index);
             let paged = paginate_items(items, offset, limit, max_bytes);
             serde_json::to_value(paged).map_err(|e| e.to_string())
         }
@@ -2259,15 +2548,13 @@ fn dispatch_tool(
                     } else {
                         NoteKind::Footnote
                     };
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let items = if pkg.has_part(kind.part_path()) {
-                        let notes_xml = pkg
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let items = if cached.pkg.has_part(kind.part_path()) {
+                        let notes_xml = cached
+                            .pkg
                             .read_part_string(kind.part_path())
                             .map_err(|e| e.to_string())?;
-                        let doc_xml = pkg
-                            .read_part_string("word/document.xml")
-                            .map_err(|e| e.to_string())?;
-                        list_notes(&notes_xml, &doc_xml, kind).map_err(|e| e.to_string())?
+                        list_notes(&notes_xml, &cached.doc_xml, kind).map_err(|e| e.to_string())?
                     } else {
                         Vec::new()
                     };
@@ -2425,17 +2712,17 @@ fn dispatch_tool(
             let action = req_str(args, "action")?;
             match action {
                 "list" => {
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let doc_xml = pkg
-                        .read_part_string("word/document.xml")
-                        .map_err(|e| e.to_string())?;
-                    let rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
-                        pkg.read_part_string("word/_rels/document.xml.rels")
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let rels_xml = if cached.pkg.has_part("word/_rels/document.xml.rels") {
+                        cached
+                            .pkg
+                            .read_part_string("word/_rels/document.xml.rels")
                             .map_err(|e| e.to_string())?
                     } else {
                         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
                     };
-                    let items = list_hyperlinks(&doc_xml, &rels_xml).map_err(|e| e.to_string())?;
+                    let items = list_hyperlinks(&cached.doc_xml, &rels_xml)
+                        .map_err(|e| e.to_string())?;
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
                 "check" => {
@@ -2622,12 +2909,9 @@ fn dispatch_tool(
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             match action {
                 "ls" => {
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let doc_xml = pkg
-                        .read_part_string("word/document.xml")
-                        .map_err(|e| e.to_string())?;
-                    let num_xml = pkg.read_part_string("word/numbering.xml").ok();
-                    let items = list_numbered_paragraphs(&doc_xml, num_xml.as_deref())
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let num_xml = cached.pkg.read_part_string("word/numbering.xml").ok();
+                    let items = list_numbered_paragraphs(&cached.doc_xml, num_xml.as_deref())
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
@@ -2715,8 +2999,8 @@ fn dispatch_tool(
 
             match action {
                 "list" => {
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_header_footer_list(&pkg)?;
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let rep = apply_header_footer_list(&cached.pkg)?;
                     Ok(json!(rep))
                 }
                 "set" => {
@@ -2795,11 +3079,8 @@ fn dispatch_tool(
             let action = req_str(args, "action")?;
             match action {
                 "list" => {
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let doc_xml = pkg
-                        .read_part_string("word/document.xml")
-                        .map_err(|e| e.to_string())?;
-                    let items = sdt_list(&doc_xml).map_err(|e| e.to_string())?;
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let items = sdt_list(&cached.doc_xml).map_err(|e| e.to_string())?;
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
                 "get" => {
@@ -2810,11 +3091,8 @@ fn dispatch_tool(
                         opt_str(args, "alias"),
                     )
                     .map_err(|e| e.to_string())?;
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let doc_xml = pkg
-                        .read_part_string("word/document.xml")
-                        .map_err(|e| e.to_string())?;
-                    let detail = sdt_get(&doc_xml, &selector).map_err(|e| e.to_string())?;
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let detail = sdt_get(&cached.doc_xml, &selector).map_err(|e| e.to_string())?;
                     serde_json::to_value(detail).map_err(|e| e.to_string())
                 }
                 "set" => {
@@ -2859,12 +3137,9 @@ fn dispatch_tool(
             match action {
                 "list" => {
                     let include_internal = opt_bool(args, "all", false);
-                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let doc_xml = pkg
-                        .read_part_string("word/document.xml")
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let items = list_bookmarks(&cached.doc_xml, include_internal)
                         .map_err(|e| e.to_string())?;
-                    let items =
-                        list_bookmarks(&doc_xml, include_internal).map_err(|e| e.to_string())?;
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
                 "add" => {
@@ -4505,6 +4780,171 @@ mod tests {
             serde_json::from_str(r5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(val_out["ok"], true);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_cache_lru_evicts_after_four_docs_respects_byte_cap_and_invalidates_on_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_cache_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_doc = |name: &str, text: &str| {
+            let p = dir.join(name);
+            let mut pkg = DocxPackage::new_minimal_for_test(&format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+            ));
+            pkg.save_atomic(
+                &p,
+                wordx_pkg::SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+            p
+        };
+
+        let p1 = make_doc("d1.docx", "doc one");
+        let p2 = make_doc("d2.docx", "doc two");
+        let p3 = make_doc("d3.docx", "doc three");
+        let p4 = make_doc("d4.docx", "doc four");
+        let p5 = make_doc("d5.docx", "doc five");
+
+        let mut cache = McpDocCache::new();
+        assert!(cache.get_or_load(&p1).unwrap().doc_xml.contains("doc one"));
+        assert!(cache.get_or_load(&p2).unwrap().doc_xml.contains("doc two"));
+        assert!(cache.get_or_load(&p3).unwrap().doc_xml.contains("doc three"));
+        assert!(cache.get_or_load(&p4).unwrap().doc_xml.contains("doc four"));
+        assert_eq!(cache.misses, 4);
+        assert_eq!(cache.entries.len(), MAX_CACHE_DOCS);
+
+        // Hit on d1 promotes d1 to MRU, so loading d5 must evict d2 (LRU)
+        assert!(cache.get_or_load(&p1).unwrap().doc_xml.contains("doc one"));
+        assert_eq!(cache.hits, 1);
+        assert!(cache.get_or_load(&p5).unwrap().doc_xml.contains("doc five"));
+        assert_eq!(cache.evictions, 1);
+        assert_eq!(cache.entries.len(), MAX_CACHE_DOCS);
+        assert_eq!(cache.misses, 5);
+
+        // d1 stays cached (hit), d2 was evicted (miss)
+        let _ = cache.get_or_load(&p1).unwrap();
+        assert_eq!(cache.hits, 2);
+        let _ = cache.get_or_load(&p2).unwrap();
+        assert_eq!(cache.misses, 6);
+        assert_eq!(cache.evictions, 2);
+
+        // Byte-cap eviction test
+        let first_bytes = cache.entries[0].approx_bytes;
+        let mut bounded = McpDocCache::with_limits(4, first_bytes + 1);
+        let _ = bounded.get_or_load(&p1).unwrap();
+        let _ = bounded.get_or_load(&p2).unwrap();
+        assert_eq!(bounded.entries.len(), 1);
+        assert_eq!(bounded.evictions, 1);
+        assert!(bounded.total_bytes <= first_bytes + 1);
+
+        // Server integration: read (miss/cache) -> edit (invalidate) -> read (fresh content)
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p1_str = p1.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": p1_str } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_inspect", "arguments": { "file": p1_str } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_edit_replace_text", "arguments": { "file": p1_str, "para": "p0", "old": "doc one", "new": "doc updated" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": p1_str } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(std::io::Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        let r1_text = lines[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(r1_text.contains("doc one"));
+        let r4_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(r4_text.contains("doc updated"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_framing_rejects_oversized_content_length_and_lines_before_allocation() {
+        let oversized_len = MAX_MCP_MESSAGE_BYTES + 1;
+        let framed_req = format!("Content-Length: {oversized_len}\r\n\r\n");
+        let mut reader = std::io::Cursor::new(framed_req.as_bytes());
+        let err = read_next_mcp_message(&mut reader).unwrap_err();
+        assert!(err.contains("exceeds maximum"), "got: {err}");
+
+        struct BigLineReader {
+            remaining: usize,
+        }
+        impl std::io::Read for BigLineReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b'a');
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+        let mut line_reader = BufReader::new(BigLineReader {
+            remaining: MAX_MCP_MESSAGE_BYTES + 64,
+        });
+        let line_err = read_next_mcp_message(&mut line_reader).unwrap_err();
+        assert!(line_err.contains("exceeds maximum"), "got: {line_err}");
+
+        // End-to-end server emits structured JSON-RPC error before returning Err
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_cap_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let mut out = Vec::new();
+        let res = run_mcp_server_with_opts(
+            std::io::Cursor::new(framed_req.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        );
+        assert!(res.is_err());
+        let resp: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        assert_eq!(resp["error"]["code"], -32600);
+        assert!(resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds maximum"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
