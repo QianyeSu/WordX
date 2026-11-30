@@ -1,18 +1,20 @@
+use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    EditOptions, ParaSelector, RichMode, accept_all_revisions, add_comment_with_range,
-    delete_comment, edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts,
+    AppendMarkdownOptions, AppendMarkdownReport, EditOptions, ParaSelector, RichMode,
+    accept_all_revisions, add_comment_with_range, append_markdown_to_pkg, delete_comment,
+    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts,
     ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments, table_append_row,
     table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::commands::{
-    CommitOptions, PaginatedResult, ReadFormat, ReadView, SearchHitItem, commit_package,
-    resolve_part_path, search_paragraphs_streaming, strip_comments_from_package,
+    CommitOptions, PaginatedResult, PkgWriteStore, ReadFormat, ReadView, SearchHitItem,
+    commit_package, resolve_part_path, search_paragraphs_streaming, strip_comments_from_package,
 };
 
 pub fn cmd_search(
@@ -242,6 +244,90 @@ pub fn cmd_edit_insert(
         println!(
             "[DRY-RUN] Would {} relative to p{} (track={}).",
             rep.action, rep.para_idx, rep.track_changes
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_edit_append_md(
+    pkg: &mut DocxPackage,
+    md_str: Option<&str>,
+    md_file: Option<&Path>,
+    after: Option<&str>,
+    track: bool,
+    author: &str,
+) -> Result<AppendMarkdownReport, String> {
+    let md_content = match (md_str, md_file) {
+        (Some(s), None) => s.to_string(),
+        (None, Some(p)) => fs::read_to_string(p).map_err(|e| e.to_string())?,
+        _ => {
+            return Err("specify exactly one of --md or --md-file".to_string());
+        }
+    };
+    let mut store = PkgWriteStore(pkg);
+    append_markdown_to_pkg(
+        &mut store,
+        &md_content,
+        &AppendMarkdownOptions {
+            after: after.map(str::to_string),
+            track_changes: track,
+            author: author.to_string(),
+            date_iso: None,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_edit_append_md(
+    input: &Path,
+    output: Option<&Path>,
+    md: Option<&str>,
+    md_file: Option<&Path>,
+    after: Option<&str>,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_edit_append_md(&mut pkg, md, md_file, after, track, author)?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    #[derive(Serialize)]
+    struct AppendMdCliOut {
+        #[serde(flatten)]
+        report: AppendMarkdownReport,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = AppendMdCliOut {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let tail = out
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!(
+            "{prefix} Appended Markdown (paras={}, headings={}, lists={}, tables={}, math={}, track={}){tail}",
+            out.report.paragraphs_inserted,
+            out.report.headings_inserted,
+            out.report.lists_inserted,
+            out.report.tables_inserted,
+            out.report.math_blocks_inserted,
+            out.report.track_changes
         );
     }
     Ok(())

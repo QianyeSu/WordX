@@ -2595,7 +2595,7 @@ pub fn cmd_textbox_replace_text(
     Ok(())
 }
 
-struct PkgReadStore<'a>(&'a DocxPackage);
+pub(crate) struct PkgReadStore<'a>(pub(crate) &'a DocxPackage);
 
 impl MergePackageRead for PkgReadStore<'_> {
     fn has_part(&self, name: &str) -> bool {
@@ -2619,7 +2619,7 @@ impl MergePackageRead for PkgReadStore<'_> {
     }
 }
 
-struct PkgWriteStore<'a>(&'a mut DocxPackage);
+pub(crate) struct PkgWriteStore<'a>(pub(crate) &'a mut DocxPackage);
 
 impl MergePackageRead for PkgWriteStore<'_> {
     fn has_part(&self, name: &str) -> bool {
