@@ -13,6 +13,7 @@ pub mod numbering;
 pub mod rich;
 pub mod sanitize;
 pub mod sdt;
+pub mod stats;
 pub mod styles;
 pub mod table_edit;
 pub mod track;
@@ -77,6 +78,11 @@ pub use sanitize::{
 };
 pub use sdt::{
     SdtDetail, SdtInfo, SdtKind, SdtSelector, SdtSetReport, sdt_get, sdt_list, sdt_set,
+};
+pub use stats::{
+    DocStatsReport, SectionStats, StatsOptions, StatsView, compute_document_stats,
+    extract_inline_outline_lvl, infer_heading_level_from_name, is_cjk_ideograph,
+    parse_styles_heading_levels, sync_app_xml_stats,
 };
 pub use styles::{
     StyleDef, StyleSpec, TocKind, apply_paragraph_style, clear_direct_formatting,

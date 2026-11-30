@@ -15,11 +15,12 @@ use wordx_cite::{
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{DocxPackage, SaveOptions, SaveReport};
 use wordx_review::{
-    BookmarkIssue, BrokenHyperlink, DocPrDuplicate, LintIssue, LintProfile, LintSeverity,
-    find_duplicate_docpr_ids, lint_document_with_styles, parse_comments,
-    parse_comments_full, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml, validate_bookmarks,
-    validate_hyperlinks,
+    BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, LintIssue, LintProfile,
+    LintSeverity, StatsOptions, StatsView, compute_document_stats, extract_inline_outline_lvl,
+    find_duplicate_docpr_ids, infer_heading_level_from_name, lint_document_with_styles,
+    parse_comments, parse_comments_full, parse_styles_heading_levels,
+    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
+    strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{DocumentIndex, ensure_track_revisions};
 
@@ -490,172 +491,6 @@ pub struct OutlineReport {
     pub headings: Vec<OutlineHeading>,
 }
 
-fn infer_heading_level_from_name(raw: &str) -> Option<u8> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "title" || trimmed == "标题" {
-        return Some(1);
-    }
-    if lower == "subtitle" || trimmed == "副标题" {
-        return Some(2);
-    }
-    if let Some(rest) = lower.strip_prefix("heading") {
-        let digits = rest.trim();
-        if let Ok(lvl) = digits.parse::<u8>() {
-            if (1..=9).contains(&lvl) {
-                return Some(lvl);
-            }
-        }
-    }
-    if let Some(rest) = trimmed.strip_prefix("标题") {
-        let digits = rest.trim();
-        if let Ok(lvl) = digits.parse::<u8>() {
-            if (1..=9).contains(&lvl) {
-                return Some(lvl);
-            }
-        }
-    }
-    None
-}
-
-fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
-    let mut map = HashMap::new();
-    let mut reader = Reader::from_str(styles_xml);
-    reader.config_mut().trim_text(false);
-
-    let mut cur_id: Option<String> = None;
-    let mut cur_level: Option<u8> = None;
-    let mut cur_name: Option<String> = None;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:style" => {
-                    let mut is_para = true;
-                    let mut style_id = None;
-                    for a in e.attributes().flatten() {
-                        match a.key.as_ref() {
-                            b"w:type" => is_para = a.value.as_ref() == b"paragraph",
-                            b"w:styleId" => {
-                                style_id = Some(String::from_utf8_lossy(&a.value).into_owned());
-                            }
-                            _ => {}
-                        }
-                    }
-                    if is_para {
-                        cur_id = style_id;
-                        cur_level = None;
-                        cur_name = None;
-                    } else {
-                        cur_id = None;
-                    }
-                }
-                b"w:name" if cur_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val" {
-                            cur_name = Some(String::from_utf8_lossy(&a.value).into_owned());
-                        }
-                    }
-                }
-                b"w:outlineLvl" if cur_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val" {
-                            if let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>() {
-                                if v <= 8 {
-                                    cur_level = Some(v + 1);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                b"w:name" if cur_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val" {
-                            cur_name = Some(String::from_utf8_lossy(&a.value).into_owned());
-                        }
-                    }
-                }
-                b"w:outlineLvl" if cur_id.is_some() => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val" {
-                            if let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>() {
-                                if v <= 8 {
-                                    cur_level = Some(v + 1);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:style" => {
-                if let Some(id) = cur_id.take() {
-                    let resolved = cur_level
-                        .or_else(|| cur_name.as_deref().and_then(infer_heading_level_from_name))
-                        .or_else(|| infer_heading_level_from_name(&id));
-                    if let Some(lvl) = resolved {
-                        map.insert(id, lvl);
-                    }
-                }
-                cur_level = None;
-                cur_name = None;
-            }
-            _ => {}
-        }
-    }
-
-    map
-}
-
-fn extract_inline_outline_lvl(para_xml: &str) -> Option<u8> {
-    if !para_xml.contains("outlineLvl") {
-        return None;
-    }
-    let mut reader = Reader::from_str(para_xml);
-    let mut in_ppr = false;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:pPr" => in_ppr = true,
-                b"w:outlineLvl" if in_ppr => {
-                    for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val" {
-                            if let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>() {
-                                if v <= 8 {
-                                    return Some(v + 1);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) if in_ppr && e.name().as_ref() == b"w:outlineLvl" => {
-                for a in e.attributes().flatten() {
-                    if a.key.as_ref() == b"w:val" {
-                        if let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>() {
-                            if v <= 8 {
-                                return Some(v + 1);
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:pPr" => break,
-            _ => {}
-        }
-    }
-    None
-}
-
 pub fn build_outline_report(
     pkg: &DocxPackage,
     part: Option<&str>,
@@ -755,6 +590,162 @@ pub fn build_outline_report(
         section_count: headings.len(),
         headings,
     })
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatsCliReport {
+    #[serde(flatten)]
+    pub stats: DocStatsReport,
+    pub app_xml_synced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+}
+
+pub fn build_stats_report(pkg: &DocxPackage, opts: &StatsOptions) -> Result<DocStatsReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        pkg.read_part_string("word/styles.xml").ok()
+    } else {
+        None
+    };
+    let footnotes_xml = if pkg.has_part("word/footnotes.xml") {
+        pkg.read_part_string("word/footnotes.xml").ok()
+    } else {
+        None
+    };
+    let endnotes_xml = if pkg.has_part("word/endnotes.xml") {
+        pkg.read_part_string("word/endnotes.xml").ok()
+    } else {
+        None
+    };
+    compute_document_stats(
+        &doc_xml,
+        styles_xml.as_deref(),
+        footnotes_xml.as_deref(),
+        endnotes_xml.as_deref(),
+        opts,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn apply_stats_sync_app_xml(
+    pkg: &mut DocxPackage,
+    stats: &DocStatsReport,
+) -> Result<(), String> {
+    let app_xml = if pkg.has_part("docProps/app.xml") {
+        Some(
+            pkg.read_part_string("docProps/app.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let updated = sync_app_xml_stats(app_xml.as_deref(), stats);
+    pkg.set_part_string("docProps/app.xml", &updated);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_stats(
+    input: &Path,
+    output: Option<&Path>,
+    view: StatsView,
+    by_section: bool,
+    exclude_tables: bool,
+    include_footnotes: bool,
+    sync_app_xml: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let opts = StatsOptions {
+        view,
+        by_section,
+        exclude_tables,
+        include_footnotes,
+    };
+    let stats = build_stats_report(&pkg, &opts)?;
+
+    let (dry_run, destination) = if sync_app_xml {
+        apply_stats_sync_app_xml(&mut pkg, &stats)?;
+        let dest = output.unwrap_or(input);
+        let sr = commit_package(&mut pkg, input, dest, false, commit.clone())?;
+        (
+            Some(commit.dry_run),
+            sr.map(|r| r.destination.display().to_string()),
+        )
+    } else {
+        (None, None)
+    };
+
+    let rep = StatsCliReport {
+        stats,
+        app_xml_synced: sync_app_xml,
+        dry_run,
+        destination,
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let s = &rep.stats;
+        println!(
+            "Words: {} (EN={}, CJK={}) | Chars: {} (with spaces: {}) | Reading time: {:.2} min",
+            s.total_words_equivalent,
+            s.en_words,
+            s.cjk_chars,
+            s.chars_no_spaces,
+            s.chars_with_spaces,
+            s.reading_time_minutes
+        );
+        println!(
+            "Structure: {} paragraphs ({} non-empty), {} tables, {} figures, {} equations, {} citations, {} footnotes, {} endnotes",
+            s.paragraphs,
+            s.non_empty_paragraphs,
+            s.tables,
+            s.figures,
+            s.equations,
+            s.citations,
+            s.footnotes,
+            s.endnotes
+        );
+        for sec in &s.sections {
+            println!(
+                "  [H{} | p{}..p{}] {} — words={} (EN={}, CJK={}), tables={}, figures={}",
+                sec.level,
+                sec.start_p_idx,
+                sec.end_p_idx,
+                sec.heading,
+                sec.total_words_equivalent,
+                sec.en_words,
+                sec.cjk_chars,
+                sec.tables,
+                sec.figures
+            );
+        }
+        if rep.app_xml_synced {
+            let prefix = if rep.dry_run == Some(true) {
+                "[DRY-RUN]"
+            } else {
+                "[OK]"
+            };
+            println!(
+                "{prefix} Synced docProps/app.xml stats{}",
+                rep.destination
+                    .as_deref()
+                    .map(|d| format!(" -> {d}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn cmd_outline(path: &Path, part: Option<&str>, json_out: bool) -> Result<(), String> {
@@ -2264,5 +2255,84 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == "unpaired_end" && e.id == "99")
         );
+    }
+
+    #[test]
+    fn stats_command_counts_bilingual_and_syncs_app_xml() {
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_stats_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stats.docx");
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "docProps/app.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Words>0</Words></Properties>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>1. Intro</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>在CMIP6模式中评估</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &path,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let opened = DocxPackage::open(&path).unwrap();
+        let stats = build_stats_report(
+            &opened,
+            &StatsOptions {
+                view: StatsView::Final,
+                by_section: true,
+                exclude_tables: false,
+                include_footnotes: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.en_words, 3); // "1", "Intro", "CMIP6"
+        assert_eq!(stats.cjk_chars, 6);
+        assert_eq!(stats.total_words_equivalent, 9);
+        assert_eq!(stats.sections.len(), 1);
+        assert_eq!(stats.sections[0].heading, "1. Intro");
+
+        cmd_stats(
+            &path,
+            None,
+            StatsView::Final,
+            true,
+            false,
+            false,
+            true,
+            CommitOptions {
+                dry_run: false,
+                word_sync: false,
+                backup: false,
+                expected_sha256: None,
+            },
+            false,
+        )
+        .unwrap();
+
+        let reloaded = DocxPackage::open(&path).unwrap();
+        let app = reloaded.read_part_string("docProps/app.xml").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(app.contains("<Words>9</Words>"));
+        assert!(app.contains("<Paragraphs>2</Paragraphs>"));
     }
 }
