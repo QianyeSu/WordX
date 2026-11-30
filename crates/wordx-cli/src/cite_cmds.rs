@@ -5,12 +5,13 @@ use wordx_cite::{
     BibEntry, BibFileBackend, CitationInsertMode, CitationItemSpec, CiteAuditReport,
     CiteRepairReport, CustomXmlCiteMetadata, EndnoteTempBuilder, MutateCitationResult,
     PreviewCiteStyle, ResolvedCitationItem, SyncPreviewReport, ZoteroLiveBuilder,
-    ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSqliteBackend,
-    audit_citations_in_parts, build_zotero_bib_field_xml, ensure_custom_props_in_content_types,
-    ensure_custom_props_in_root_rels, ensure_zotero_prefs, format_author_year_items,
-    generate_citation_id, inspect_custom_xml_zotero_metadata, mark_zotero_has_bibliography,
-    mutate_zotero_citation_items_with_specs, read_zotero_prefs, repair_citations_in_parts,
-    resolved_item_to_citation_item, sync_zotero_citation_previews, write_zotero_prefs,
+    ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter,
+    ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
+    ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
+    format_author_year_items, generate_citation_id, inspect_custom_xml_zotero_metadata,
+    mark_zotero_has_bibliography, mutate_zotero_citation_items_with_specs, read_zotero_prefs,
+    repair_citations_in_parts, resolved_item_to_citation_item, sync_zotero_citation_previews,
+    write_zotero_prefs,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
@@ -45,22 +46,52 @@ pub fn parse_citation_mode(raw: &str) -> Result<CitationInsertMode, String> {
     }
 }
 
-pub fn search_citations_data(
+pub fn search_citations_data_filtered(
     query: &str,
     limit: usize,
     explicit_db: Option<&Path>,
     config_override: Option<&Path>,
     bib_file: Option<&Path>,
+    filter: &ZoteroSearchFilter,
 ) -> Result<(String, Vec<BibEntry>), String> {
     if let Some(bib_path) = bib_file {
+        if filter.collection.is_some() || !filter.tags.is_empty() {
+            return Err(
+                "--collection and --tag filters require a Zotero SQLite database (not --bib)"
+                    .to_string(),
+            );
+        }
         let backend = BibFileBackend::open(bib_path).map_err(|e| e.to_string())?;
-        let hits = backend.search_entries(query, limit);
+        let pre_limit = if filter.item_types.is_empty() {
+            limit
+        } else {
+            usize::MAX
+        };
+        let mut hits = backend.search_entries(query, pre_limit);
+        if !filter.item_types.is_empty() {
+            let wanted: Vec<String> = filter
+                .item_types
+                .iter()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            hits.retain(|e| {
+                let ty = e
+                    .csl_json
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                wanted.iter().any(|w| w == &ty)
+            });
+            hits.truncate(limit.max(1));
+        }
         return Ok((backend.path().display().to_string(), hits));
     }
     let backend =
         ZoteroSqliteBackend::discover_and_open(explicit_db, config_override).map_err(|e| e.to_string())?;
     let hits = backend
-        .search_entries(query, limit)
+        .search_entries_filtered(query, limit, filter)
         .map_err(|e| e.to_string())?;
     Ok((backend.db_path().display().to_string(), hits))
 }
@@ -101,16 +132,24 @@ pub fn cmd_cite_db_info(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_cite_search(
     query: &str,
     limit: usize,
     explicit_db: Option<&Path>,
     config_override: Option<&Path>,
     bib_file: Option<&Path>,
+    filter: &ZoteroSearchFilter,
     json_out: bool,
 ) -> Result<(), String> {
-    let (source_path, hits) =
-        search_citations_data(query, limit, explicit_db, config_override, bib_file)?;
+    let (source_path, hits) = search_citations_data_filtered(
+        query,
+        limit,
+        explicit_db,
+        config_override,
+        bib_file,
+        filter,
+    )?;
 
     if json_out {
         println!(
@@ -130,8 +169,23 @@ pub fn cmd_cite_search(
                 .get("container-title")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let pmid = entry
+                .csl_json
+                .get("PMID")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let arxiv = entry
+                .csl_json
+                .get("arXiv")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let citekey = entry
+                .csl_json
+                .get("citation-key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             println!(
-                "  [{}] {} ({}) - {}{}{}",
+                "  [{}] {} ({}) - {}{}{}{}{}{}",
                 entry.key,
                 entry.first_author,
                 entry.year,
@@ -145,6 +199,21 @@ pub fn cmd_cite_search(
                     String::new()
                 } else {
                     format!(" doi:{doi}")
+                },
+                if pmid.is_empty() {
+                    String::new()
+                } else {
+                    format!(" pmid:{pmid}")
+                },
+                if arxiv.is_empty() {
+                    String::new()
+                } else {
+                    format!(" arxiv:{arxiv}")
+                },
+                if citekey.is_empty() {
+                    String::new()
+                } else {
+                    format!(" @{citekey}")
                 }
             );
         }
