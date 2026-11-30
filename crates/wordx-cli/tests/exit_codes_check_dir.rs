@@ -97,6 +97,14 @@ fn cli_returns_semantic_exit_codes_0_1_2_3_and_check_dir_scans_bounded() {
 
     let mut strict_pkg = DocxPackage::open(&clean).unwrap();
     strict_pkg.set_part_bytes("word/media/unused.png", vec![0x89, 0x50, 0x4E, 0x47]);
+    let ct_xml = strict_pkg.read_part_string("[Content_Types].xml").unwrap();
+    if !ct_xml.contains(r#"Extension="png""#) {
+        let updated_ct = ct_xml.replace(
+            "</Types>",
+            r#"<Default Extension="png" ContentType="image/png"/></Types>"#,
+        );
+        strict_pkg.set_part_string("[Content_Types].xml", &updated_ct);
+    }
     let strict_doc = dir.join("strict_warn.docx");
     strict_pkg
         .save_atomic(
