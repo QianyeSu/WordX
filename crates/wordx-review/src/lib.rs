@@ -60,9 +60,10 @@ pub use hyperlinks::{
 };
 pub use layout::{
     HeaderFooterKind, HeaderFooterListReport, HeaderFooterRefInfo, HeaderFooterSlot,
-    PageNumberFormat, SectionHeaderFooterInfo, SectionInfo, SectionMargins, SetHeaderFooterResult,
-    SetHeaderFooterSpec, UnlinkHeaderFooterResult, insert_page_break, list_headers_footers,
-    list_sections, set_header_footer, set_section_page_numbers, unlink_header_footer,
+    PageNumberFormat, SectionBreakKind, SectionHeaderFooterInfo, SectionInfo, SectionMargins,
+    SetHeaderFooterResult, SetHeaderFooterSpec, UnlinkHeaderFooterResult, insert_page_break,
+    insert_section_break, list_headers_footers, list_sections, set_header_footer,
+    set_section_page_numbers, unlink_header_footer, update_section_layout,
     wrap_range_as_landscape_section,
 };
 pub use numbering::{

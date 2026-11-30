@@ -6,13 +6,14 @@ use wordx_pkg::DocxPackage;
 use wordx_review::{
     AlignKind, DocGridKind, FormatPreset, HeaderFooterKind, HeaderFooterListReport,
     HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, OrientationKind, PageLayoutSpec,
-    PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, SetHeaderFooterResult,
-    SetHeaderFooterSpec, StyleDef, StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult,
-    apply_paragraph_style, clear_direct_formatting, create_or_update_style, format_page,
-    format_para, format_preset, format_text, insert_page_break, insert_toc_field,
-    inspect_formatting, list_headers_footers, list_sections, list_styles, normalize_color,
-    parse_font_size_pt, parse_length_twips, resolve_style_id, set_header_footer,
-    set_section_page_numbers, unlink_header_footer, wrap_range_as_landscape_section,
+    PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, SectionBreakKind,
+    SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec, TextFormatSpec, TocKind,
+    UnlinkHeaderFooterResult, apply_paragraph_style, clear_direct_formatting,
+    create_or_update_style, format_para, format_preset, format_text, insert_section_break,
+    insert_toc_field, inspect_formatting, list_headers_footers, list_sections, list_styles,
+    normalize_color, parse_font_size_pt, parse_length_twips, resolve_style_id, set_header_footer,
+    set_section_page_numbers, unlink_header_footer, update_section_layout,
+    wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 
@@ -241,6 +242,14 @@ pub fn cmd_format_para(
     Ok(())
 }
 
+pub fn parse_twips_or_length(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if let Ok(twips) = trimmed.parse::<u32>() {
+        return Ok(twips);
+    }
+    parse_length_twips(trimmed).map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_format_page(
     input: &Path,
@@ -256,6 +265,10 @@ pub fn cmd_format_page(
     doc_grid: Option<&str>,
     lines_per_page: Option<u32>,
     chars_per_line: Option<u32>,
+    columns: Option<u32>,
+    col_space: Option<&str>,
+    col_sep: Option<bool>,
+    section: Option<usize>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -277,9 +290,12 @@ pub fn cmd_format_page(
         doc_grid: doc_grid.map(DocGridKind::parse).transpose().map_err(|e| e.to_string())?,
         lines_per_page,
         chars_per_line,
+        columns,
+        col_space_twips: col_space.map(parse_twips_or_length).transpose()?,
+        col_sep,
     };
 
-    let (updated, rep) = format_page(&doc_xml, &spec).map_err(|e| e.to_string())?;
+    let (updated, rep) = update_section_layout(&doc_xml, section, &spec).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
@@ -372,13 +388,64 @@ fn parse_flex_selector(raw: &str) -> Result<ParaSelector, String> {
     }
 }
 
-pub fn apply_format_page_break(pkg: &mut DocxPackage, after: &str) -> Result<(), String> {
+pub fn apply_format_break(pkg: &mut DocxPackage, after: &str, kind: &str) -> Result<(), String> {
     let sel = parse_flex_selector(after)?;
+    let break_kind = SectionBreakKind::parse(kind).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let updated = insert_page_break(&doc_xml, &sel).map_err(|e| e.to_string())?;
+    let updated = insert_section_break(&doc_xml, &sel, break_kind).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
+    Ok(())
+}
+
+pub fn apply_format_page_break(pkg: &mut DocxPackage, after: &str) -> Result<(), String> {
+    apply_format_break(pkg, after, "page")
+}
+
+pub fn cmd_format_break(
+    input: &Path,
+    output: Option<&Path>,
+    after: &str,
+    kind: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    apply_format_break(&mut pkg, after, kind)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct BreakReport {
+        after: String,
+        kind: String,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let rep = BreakReport {
+        after: after.to_string(),
+        kind: SectionBreakKind::parse(kind)
+            .map(|k| k.as_str().to_string())
+            .unwrap_or_else(|_| kind.to_string()),
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let tail = rep
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!("{prefix} Inserted {} break after '{}'{tail}", rep.kind, rep.after);
+    }
     Ok(())
 }
 

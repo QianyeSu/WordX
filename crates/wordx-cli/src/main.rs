@@ -40,10 +40,11 @@ use figure_cmds::{
     cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
 };
 use format_cmds::{
-    cmd_format_clear, cmd_format_inspect, cmd_format_landscape, cmd_format_page,
-    cmd_format_page_break, cmd_format_page_num, cmd_format_para, cmd_format_preset,
-    cmd_format_sections, cmd_format_style_set, cmd_format_styles, cmd_format_text,
-    cmd_format_toc, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
+    cmd_format_break, cmd_format_clear, cmd_format_inspect, cmd_format_landscape,
+    cmd_format_page, cmd_format_page_break, cmd_format_page_num, cmd_format_para,
+    cmd_format_preset, cmd_format_sections, cmd_format_style_set, cmd_format_styles,
+    cmd_format_text, cmd_format_toc, cmd_header_footer_list, cmd_header_footer_set,
+    cmd_header_footer_unlink,
 };
 use wordx_review::HeaderFooterSlot;
 use review_cmds::{
@@ -1709,6 +1710,14 @@ enum FormatCmd {
         lines_per_page: Option<u32>,
         #[arg(long)]
         chars_per_line: Option<u32>,
+        #[arg(long)]
+        columns: Option<u32>,
+        #[arg(long)]
+        col_space: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        col_sep: Option<bool>,
+        #[arg(long)]
+        section: Option<usize>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1746,6 +1755,24 @@ enum FormatCmd {
         file: PathBuf,
         #[arg(long)]
         after: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Insert a page, column, or typed section break (continuous|column|even|odd|page|next-page) after target paragraph
+    Break {
+        file: PathBuf,
+        #[arg(long)]
+        after: String,
+        #[arg(long)]
+        kind: String,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2428,6 +2455,10 @@ fn main() {
                 doc_grid,
                 lines_per_page,
                 chars_per_line,
+                columns,
+                col_space,
+                col_sep,
+                section,
                 output,
                 dry_run,
                 word_sync,
@@ -2447,6 +2478,10 @@ fn main() {
                 doc_grid.as_deref(),
                 lines_per_page,
                 chars_per_line,
+                columns,
+                col_space.as_deref(),
+                col_sep,
+                section,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -2478,6 +2513,23 @@ fn main() {
                 &file,
                 output.as_deref(),
                 &after,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::Break {
+                file,
+                after,
+                kind,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_break(
+                &file,
+                output.as_deref(),
+                &after,
+                &kind,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

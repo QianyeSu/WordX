@@ -15,11 +15,12 @@ use wordx_review::{
     IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind,
     PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TextFormatSpec,
     accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text_with_opts, format_page, format_para, format_preset, format_text,
+    edit_replace_text_with_opts, format_para, format_preset, format_text,
     inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_xrefs,
     normalize_color, parse_comments_full, parse_font_size_pt, parse_length_twips,
     reject_all_revisions, sdt_get, sdt_list, table_append_row, table_set_cell, toggle_checkbox,
+    update_section_layout,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -50,9 +51,9 @@ use crate::figure_cmds::{
     apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
 };
 use crate::format_cmds::{
-    apply_format_clear, apply_format_landscape, apply_format_page_break, apply_format_page_num,
-    apply_format_style_set, apply_format_toc, apply_header_footer_list, apply_header_footer_set,
-    apply_header_footer_unlink, build_para_scope,
+    apply_format_break, apply_format_clear, apply_format_landscape, apply_format_page_break,
+    apply_format_page_num, apply_format_style_set, apply_format_toc, apply_header_footer_list,
+    apply_header_footer_set, apply_header_footer_unlink, build_para_scope, parse_twips_or_length,
 };
 use crate::review_cmds::{
     apply_comments_resolve, apply_diff, apply_review_accept, apply_review_reject,
@@ -2232,8 +2233,25 @@ fn dispatch_tool(
                             .get("chars_per_line")
                             .and_then(|v| v.as_u64())
                             .map(|n| n.min(u32::MAX as u64) as u32),
+                        columns: args
+                            .get("columns")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.min(u32::MAX as u64) as u32),
+                        col_space_twips: match args.get("col_space") {
+                            Some(Value::Number(n)) => n.as_u64().map(|v| v.min(u32::MAX as u64) as u32),
+                            Some(Value::String(s)) => Some(parse_twips_or_length(s)?),
+                            Some(Value::Null) | None => None,
+                            Some(_) => {
+                                return Err("invalid 'col_space' (expected integer twips or length string)".to_string());
+                            }
+                        },
+                        col_sep: args.get("col_sep").and_then(|v| v.as_bool()),
                     };
-                    format_page(&doc_xml, &spec).map_err(|e| e.to_string())?
+                    let section = args
+                        .get("section")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize);
+                    update_section_layout(&doc_xml, section, &spec).map_err(|e| e.to_string())?
                 }
                 "preset" => {
                     let preset = FormatPreset::parse(req_str(args, "preset")?)
@@ -2253,6 +2271,25 @@ fn dispatch_tool(
                     return Ok(json!({
                         "action": "page_break",
                         "after": after,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
+                "break" => {
+                    let after = req_str(args, "after")?;
+                    let kind = req_str(args, "kind")?;
+                    apply_format_break(&mut pkg, after, kind)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "break",
+                        "after": after,
+                        "kind": kind,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }));
@@ -3876,7 +3913,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "landscape", "page_num", "style_set", "clear", "toc"] },
+                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc"] },
                     "all": { "type": "boolean" },
                     "include_tables": { "type": "boolean" },
                     "range": { "type": "string" },
@@ -3925,6 +3962,9 @@ fn build_tool_definitions() -> Vec<Value> {
                     "doc_grid": { "type": "string" },
                     "lines_per_page": { "type": "integer", "minimum": 1 },
                     "chars_per_line": { "type": "integer", "minimum": 1 },
+                    "columns": { "type": "integer", "minimum": 1 },
+                    "col_space": { "type": ["integer", "string"] },
+                    "col_sep": { "type": "boolean" },
                     "preset": { "type": "string" },
                     "section": { "type": "integer", "minimum": 0 },
                     "format": { "type": "string" },
@@ -6160,6 +6200,70 @@ mod tests {
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(a2["is_clean"], true, "expected clean audit after repair: {a2}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_columns_and_section_break_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_cols_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("cols.docx");
+        apply_new(&docx_path, "blank", "a4", Some("Sample Title"), None, true).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p_s = docx_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "break", "after": "p0", "kind": "continuous" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "page", "section": 1, "columns": 2, "col_space": 425, "col_sep": true } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_format_inspect", "arguments": { "file": &p_s, "action": "sections" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p_s } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        for resp in &resps {
+            assert_eq!(resp["result"]["isError"], false, "unexpected error: {resp}");
+        }
+
+        let sections: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let arr = sections.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[1]["section_type"], "continuous");
+        assert_eq!(arr[1]["columns"], 2);
+        assert_eq!(arr[1]["col_space_twips"], 425);
+        assert_eq!(arr[1]["col_sep"], true);
+
+        let val: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }
