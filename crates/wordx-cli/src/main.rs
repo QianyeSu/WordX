@@ -1601,6 +1601,10 @@ enum FormatCmd {
         #[arg(long, action = clap::ArgAction::Set)]
         keep_lines: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
+        page_break_before: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        widow_control: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
         auto_space_cjk: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         kinsoku: Option<bool>,
@@ -2293,6 +2297,8 @@ fn main() {
                 set_style,
                 keep_next,
                 keep_lines,
+                page_break_before,
+                widow_control,
                 auto_space_cjk,
                 kinsoku,
                 overflow_punct,
@@ -2322,6 +2328,8 @@ fn main() {
                 set_style.as_deref(),
                 keep_next,
                 keep_lines,
+                page_break_before,
+                widow_control,
                 auto_space_cjk,
                 kinsoku,
                 overflow_punct,
