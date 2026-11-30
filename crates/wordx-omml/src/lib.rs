@@ -4,8 +4,8 @@ pub mod lint;
 
 use thiserror::Error;
 
-pub use compile::compile_latex_to_omml;
-pub use extract::extract_readable_math;
+pub use compile::{MAX_OMML_DEPTH, compile_latex_to_omml};
+pub use extract::{extract_readable_math, try_extract_readable_math};
 pub use lint::{MathFormatOptions, MathFormatReport, OmmlIssue, lint_omml, normalize_omml_xml};
 
 #[derive(Debug, Error)]
@@ -20,6 +20,10 @@ pub enum OmmlError {
     UnexpectedEnd,
     #[error("unsupported LaTeX command '\\{0}'")]
     UnsupportedCommand(String),
+    #[error("OMML nesting depth exceeds maximum limit of {MAX_OMML_DEPTH}")]
+    NestingLimitExceeded,
+    #[error("OMML XML parse error: {0}")]
+    XmlParse(String),
 }
 
 #[cfg(test)]

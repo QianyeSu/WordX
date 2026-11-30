@@ -1,6 +1,8 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+use crate::{MAX_OMML_DEPTH, OmmlError};
+
 #[derive(Debug, Clone)]
 enum Node {
     Elem {
@@ -29,7 +31,7 @@ fn mark_parent_run_attr(stack: &mut [(String, Vec<(String, String)>, Vec<Node>)]
     }
 }
 
-fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
+fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut stack: Vec<(String, Vec<(String, String)>, Vec<Node>)> = Vec::new();
@@ -43,10 +45,16 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
             Ok(Event::Start(e)) => {
                 if skip_depth > 0 {
                     skip_depth += 1;
+                    if stack.len() + skip_depth + mrpr_depth > MAX_OMML_DEPTH {
+                        return Err(OmmlError::NestingLimitExceeded);
+                    }
                     continue;
                 }
                 if mrpr_depth > 0 {
                     mrpr_depth += 1;
+                    if stack.len() + skip_depth + mrpr_depth > MAX_OMML_DEPTH {
+                        return Err(OmmlError::NestingLimitExceeded);
+                    }
                     if mrpr_depth == 2 && is_nor_attr_enabled(&e) {
                         match e.name().as_ref() {
                             b"m:nor" => mark_parent_run_attr(&mut stack, "m:nor"),
@@ -59,11 +67,20 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
                 let qname = e.name();
                 if matches!(qname.as_ref(), b"w:rPr" | b"m:ctrlPr") {
                     skip_depth = 1;
+                    if stack.len() + skip_depth + mrpr_depth > MAX_OMML_DEPTH {
+                        return Err(OmmlError::NestingLimitExceeded);
+                    }
                     continue;
                 }
                 if qname.as_ref() == b"m:rPr" {
                     mrpr_depth = 1;
+                    if stack.len() + skip_depth + mrpr_depth > MAX_OMML_DEPTH {
+                        return Err(OmmlError::NestingLimitExceeded);
+                    }
                     continue;
+                }
+                if stack.len() >= MAX_OMML_DEPTH {
+                    return Err(OmmlError::NestingLimitExceeded);
                 }
                 let name = String::from_utf8_lossy(qname.as_ref()).into_owned();
                 let attrs = e
@@ -123,7 +140,7 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
                 }
                 let txt = e
                     .unescape()
-                    .map_err(|err| err.to_string())?
+                    .map_err(|err| OmmlError::XmlParse(err.to_string()))?
                     .into_owned();
                 if let Some(parent) = stack.last_mut() {
                     parent.2.push(Node::Text(txt));
@@ -152,7 +169,7 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
                 }
             }
             Ok(_) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(OmmlError::XmlParse(e.to_string())),
         }
     }
     Ok(roots)
@@ -637,23 +654,26 @@ fn render_into(node: &Node, out: &mut String) {
 }
 
 /// Converts an `<m:oMath>` or `<m:oMathPara>` XML fragment into a concise
+/// LaTeX-style string, returning `OmmlError::NestingLimitExceeded` when
+/// element nesting exceeds `MAX_OMML_DEPTH`.
+pub fn try_extract_readable_math(omml_xml: &str) -> Result<String, OmmlError> {
+    let roots = parse_nodes(omml_xml)?;
+    let mut out = String::new();
+    for root in &roots {
+        render_into(root, &mut out);
+    }
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        Ok(out)
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+/// Converts an `<m:oMath>` or `<m:oMathPara>` XML fragment into a concise
 /// LaTeX-style string suitable for AI agent reading.
 pub fn extract_readable_math(omml_xml: &str) -> String {
-    match parse_nodes(omml_xml) {
-        Ok(roots) => {
-            let mut out = String::new();
-            for root in &roots {
-                render_into(root, &mut out);
-            }
-            let trimmed = out.trim();
-            if trimmed.len() == out.len() {
-                out
-            } else {
-                trimmed.to_string()
-            }
-        }
-        Err(_) => String::new(),
-    }
+    try_extract_readable_math(omml_xml).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -757,5 +777,24 @@ mod tests {
 
         let txt = compile_latex_to_omml(r"\text{for all } x + \mathrm{KE}", false).unwrap();
         assert_eq!(extract_readable_math(&txt), r"\text{for all }x+KE");
+    }
+
+    #[test]
+    fn enforces_max_omml_depth_in_extractor() {
+        let mut xml = String::from("<m:oMath>");
+        for _ in 0..=MAX_OMML_DEPTH {
+            xml.push_str("<m:f><m:num>");
+        }
+        xml.push_str("<m:r><m:t>x</m:t></m:r>");
+        for _ in 0..=MAX_OMML_DEPTH {
+            xml.push_str("</m:num><m:den><m:r><m:t>1</m:t></m:r></m:den></m:f>");
+        }
+        xml.push_str("</m:oMath>");
+
+        assert!(matches!(
+            try_extract_readable_math(&xml),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
+        assert_eq!(extract_readable_math(&xml), "");
     }
 }

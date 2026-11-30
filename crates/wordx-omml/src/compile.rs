@@ -119,14 +119,36 @@ fn is_nary_stop_command(s: &str) -> bool {
     false
 }
 
+/// Maximum recursion / nesting depth enforced across LaTeX math compilation and OMML extraction.
+pub const MAX_OMML_DEPTH: usize = 128;
+
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, OmmlError>,
+    ) -> Result<T, OmmlError> {
+        self.depth += 1;
+        if self.depth > MAX_OMML_DEPTH {
+            self.depth -= 1;
+            return Err(OmmlError::NestingLimitExceeded);
+        }
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn rest(&self) -> &'a str {
@@ -154,6 +176,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_seq(&mut self, stop_on_rbrace: bool, stop_on_right: bool) -> Result<Expr, OmmlError> {
+        if stop_on_rbrace || stop_on_right {
+            return self.with_depth(|p| p.parse_seq_inner(stop_on_rbrace, stop_on_right));
+        }
+        self.parse_seq_inner(stop_on_rbrace, stop_on_right)
+    }
+
+    fn parse_seq_inner(
+        &mut self,
+        stop_on_rbrace: bool,
+        stop_on_right: bool,
+    ) -> Result<Expr, OmmlError> {
         let mut items = Vec::new();
         loop {
             self.skip_ws();
@@ -179,6 +212,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_seq_until_bracket(&mut self) -> Result<Expr, OmmlError> {
+        self.with_depth(|p| p.parse_seq_until_bracket_inner())
+    }
+
+    fn parse_seq_until_bracket_inner(&mut self) -> Result<Expr, OmmlError> {
         let mut items = Vec::new();
         let mut bracket_depth = 0usize;
         loop {
@@ -206,6 +243,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_nary_body(&mut self) -> Result<Expr, OmmlError> {
+        self.with_depth(|p| p.parse_nary_body_inner())
+    }
+
+    fn parse_nary_body_inner(&mut self) -> Result<Expr, OmmlError> {
         let mut items = Vec::new();
         let mut paren_depth = 0usize;
         loop {
@@ -247,6 +288,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_matrix_rows(&mut self, env_name: &str) -> Result<Vec<Vec<Expr>>, OmmlError> {
+        self.with_depth(|p| p.parse_matrix_rows_inner(env_name))
+    }
+
+    fn parse_matrix_rows_inner(&mut self, env_name: &str) -> Result<Vec<Vec<Expr>>, OmmlError> {
         let mut rows: Vec<Vec<Expr>> = Vec::new();
         let mut cur_row: Vec<Expr> = Vec::new();
         let mut cur_cell: Vec<Expr> = Vec::new();
@@ -303,6 +348,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_aligned_lines(&mut self, env_name: &str) -> Result<Vec<Expr>, OmmlError> {
+        self.with_depth(|p| p.parse_aligned_lines_inner(env_name))
+    }
+
+    fn parse_aligned_lines_inner(&mut self, env_name: &str) -> Result<Vec<Expr>, OmmlError> {
         let mut lines: Vec<Expr> = Vec::new();
         let mut cur_line: Vec<Expr> = Vec::new();
 
@@ -415,14 +464,14 @@ impl<'a> Parser<'a> {
             self.bump();
             self.parse_seq(true, false)
         } else {
-            self.parse_atom()
+            self.with_depth(|p| p.parse_atom())
         }
     }
 
     fn parse_group(&mut self) -> Result<Expr, OmmlError> {
         self.skip_ws();
         if self.peek() != Some('{') {
-            return self.parse_atom();
+            return self.with_depth(|p| p.parse_atom());
         }
         self.bump();
         self.parse_seq(true, false)
@@ -438,11 +487,17 @@ impl<'a> Parser<'a> {
         }
         self.bump(); // consume '{'
         let mut depth = 1usize;
+        if self.depth + depth > MAX_OMML_DEPTH {
+            return Err(OmmlError::NestingLimitExceeded);
+        }
         let mut out = String::new();
         while let Some(c) = self.bump() {
             match c {
                 '{' => {
                     depth += 1;
+                    if self.depth + depth > MAX_OMML_DEPTH {
+                        return Err(OmmlError::NestingLimitExceeded);
+                    }
                     out.push(c);
                 }
                 '}' => {
@@ -1692,5 +1747,47 @@ mod tests {
         assert!(nested.contains(r#"<m:sty m:val="p"/>"#));
         assert!(nested.contains(r#"<m:sty m:val="b"/>"#));
         assert!(lint_omml(&nested).is_empty());
+    }
+
+    #[test]
+    fn enforces_max_omml_depth_on_nested_latex() {
+        let mut at_limit = String::from("x");
+        for _ in 0..MAX_OMML_DEPTH {
+            at_limit = format!("{{{at_limit}}}");
+        }
+        assert!(compile_latex_to_omml(&at_limit, false).is_ok());
+
+        let too_deep_braces = format!("{{{at_limit}}}");
+        assert!(matches!(
+            compile_latex_to_omml(&too_deep_braces, false),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
+
+        let mut deep_frac = String::from("1");
+        for _ in 0..=MAX_OMML_DEPTH {
+            deep_frac = format!(r"\frac{{{deep_frac}}}{{2}}");
+        }
+        assert!(matches!(
+            compile_latex_to_omml(&deep_frac, false),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
+
+        let mut deep_sqrt = String::from("x");
+        for _ in 0..=MAX_OMML_DEPTH {
+            deep_sqrt = format!(r"\sqrt{{{deep_sqrt}}}");
+        }
+        assert!(matches!(
+            compile_latex_to_omml(&deep_sqrt, false),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
+
+        let mut deep_delim = String::from("x");
+        for _ in 0..=MAX_OMML_DEPTH {
+            deep_delim = format!(r"\left({deep_delim}\right)");
+        }
+        assert!(matches!(
+            compile_latex_to_omml(&deep_delim, false),
+            Err(OmmlError::NestingLimitExceeded)
+        ));
     }
 }
