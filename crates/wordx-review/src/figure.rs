@@ -629,8 +629,10 @@ pub fn renumber_figures(
         opts.resolved_date(),
         index.revision_stats.max_id,
     );
-    let fig_re = Regex::new(r"\b(Figures?|Figs?\.?)(\s+)(\d+)([a-zA-Z]?)\b")
-        .map_err(|e| ReviewError::Edit(e.to_string()))?;
+    let fig_re = Regex::new(
+        r"((?i:Extended\s+Data\s+|ED\s+|Supplementary\s+|Supp\.?\s+|SI\s+)|扩展数据\s*|拓展数据\s*|补充\s*|附)?((?i:Figures?|Figs?\.?)|图)(\s*)([Ss]?)(\d+)([a-zA-Z]?)",
+    )
+    .map_err(|e| ReviewError::Edit(e.to_string()))?;
 
     let mut patches = PatchSet::new();
     let mut changes = Vec::new();
@@ -648,16 +650,44 @@ pub fn renumber_figures(
             let mut local_edits: Vec<(usize, usize, String, String)> = Vec::new();
             for caps in fig_re.captures_iter(hay) {
                 let full = caps.get(0).unwrap();
-                let before_ctx = &hay[..full.start()];
-                let lower_ctx = before_ctx.to_ascii_lowercase();
-                if lower_ctx.ends_with("extended data ")
-                    || lower_ctx.ends_with("supplementary ")
-                    || lower_ctx.ends_with("supp. ")
-                {
+                let extra_prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let prefix = caps.get(2).unwrap().as_str();
+                let space = caps.get(3).unwrap().as_str();
+                let s_marker = caps.get(4).map(|m| m.as_str()).unwrap_or("");
+                let num_match = caps.get(5).unwrap();
+                let panel = caps.get(6).map(|m| m.as_str()).unwrap_or("");
+
+                if !extra_prefix.is_empty() || !s_marker.is_empty() {
                     continue;
                 }
+                if prefix.chars().any(|c| !c.is_ascii()) {
+                    if let Some(prev) = hay[..full.start()].chars().next_back() {
+                        if matches!(
+                            prev,
+                            '试' | '企' | '意' | '妄' | '贪' | '力' | '宏' | '蓝' | '地'
+                                | '拼' | '构' | '抠' | '截' | '草' | '版'
+                        ) {
+                            continue;
+                        }
+                    }
+                } else if let Some(prev) = hay[..full.start()].chars().next_back() {
+                    if prev.is_ascii_alphanumeric() || prev == '_' {
+                        continue;
+                    }
+                }
+                let after = &hay[full.end()..];
+                if let Some(rest) = after.strip_prefix('.') {
+                    let ext_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+                    if (2..=5).contains(&ext_len)
+                        && !matches!(
+                            rest.as_bytes().get(ext_len).copied(),
+                            Some(b'0'..=b'9') | Some(b'A'..=b'Z') | Some(b'a'..=b'z')
+                        )
+                    {
+                        continue;
+                    }
+                }
 
-                let num_match = caps.get(3).unwrap();
                 let Ok(old_num) = num_match.as_str().parse::<usize>() else {
                     continue;
                 };
@@ -665,9 +695,6 @@ pub fn renumber_figures(
                     continue;
                 };
 
-                let prefix = caps.get(1).unwrap().as_str();
-                let space = caps.get(2).unwrap().as_str();
-                let panel = caps.get(4).map(|m| m.as_str()).unwrap_or("");
                 let replacement = format!("{prefix}{space}{new_num}{panel}");
 
                 local_edits.push((

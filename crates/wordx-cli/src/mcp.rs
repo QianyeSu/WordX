@@ -907,7 +907,18 @@ fn dispatch_tool(
                 }
                 "sync" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
-                    let rep = apply_table_sync(&mut pkg, scope, track, author)?;
+                    let numbering = opt_str(args, "numbering");
+                    let chapter = opt_str(args, "chapter");
+                    let custom_label = opt_str(args, "custom_label");
+                    let rep = apply_table_sync(
+                        &mut pkg,
+                        scope,
+                        numbering,
+                        chapter,
+                        custom_label,
+                        track,
+                        author,
+                    )?;
                     let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -922,6 +933,9 @@ fn dispatch_tool(
                         scope,
                         opt_str(args, "order"),
                         opt_str(args, "delete"),
+                        opt_str(args, "numbering"),
+                        opt_str(args, "chapter"),
+                        opt_str(args, "custom_label"),
                         track,
                         author,
                     )?;
@@ -934,7 +948,12 @@ fn dispatch_tool(
                 }
                 "link" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
-                    let rep = apply_table_link(&mut pkg, scope)?;
+                    let rep = apply_table_link(
+                        &mut pkg,
+                        scope,
+                        opt_str(args, "numbering"),
+                        opt_str(args, "custom_label"),
+                    )?;
                     let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -1127,7 +1146,16 @@ fn dispatch_tool(
                     let track = opt_bool(args, "track", false);
                     let author = opt_str(args, "author").unwrap_or(&cfg.author);
                     let scope = opt_str(args, "scope").unwrap_or("main");
-                    let rep = apply_figure_sync(&mut pkg, scope, track, author)?;
+                    let custom_label = opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
+                    let rep = apply_figure_sync(
+                        &mut pkg,
+                        scope,
+                        opt_str(args, "numbering"),
+                        opt_str(args, "chapter"),
+                        custom_label,
+                        track,
+                        author,
+                    )?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -1149,11 +1177,15 @@ fn dispatch_tool(
                     let track = opt_bool(args, "track", false);
                     let author = opt_str(args, "author").unwrap_or(&cfg.author);
                     let scope = opt_str(args, "scope").unwrap_or("main");
+                    let custom_label = opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
                     let rep = apply_figure_reorder(
                         &mut pkg,
                         scope,
                         opt_str(args, "order"),
                         opt_str(args, "delete"),
+                        opt_str(args, "numbering"),
+                        opt_str(args, "chapter"),
+                        custom_label,
                         track,
                         author,
                     )?;
@@ -1176,7 +1208,8 @@ fn dispatch_tool(
                 }
                 "link" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
-                    let rep = apply_figure_link(&mut pkg, scope)?;
+                    let custom_label = opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
+                    let rep = apply_figure_link(&mut pkg, scope, opt_str(args, "numbering"), custom_label)?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -1563,7 +1596,7 @@ fn dispatch_tool(
                 "sync" => {
                     let track = opt_bool(args, "track", false);
                     let author = opt_str(args, "author").unwrap_or(&cfg.author);
-                    let rep = apply_eq_sync(&mut pkg, track, author)?;
+                    let rep = apply_eq_sync(&mut pkg, opt_str(args, "numbering"), track, author)?;
                     let sr = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -1572,7 +1605,7 @@ fn dispatch_tool(
                     }))
                 }
                 "link" => {
-                    let rep = apply_eq_link(&mut pkg)?;
+                    let rep = apply_eq_link(&mut pkg, opt_str(args, "numbering"))?;
                     let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -2129,6 +2162,9 @@ pub fn tool_definitions() -> Vec<Value> {
                 "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
                 "order": { "type": "string" },
                 "delete": { "type": "string" },
+                "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
+                "chapter": { "type": "string" },
+                "custom_label": { "type": "string" },
                 "label": { "type": "string" },
                 "checked": { "type": "boolean" },
                 "markup": { "type": "boolean" },
@@ -2192,6 +2228,9 @@ pub fn tool_definitions() -> Vec<Value> {
                 "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
                 "order": { "type": "string" },
                 "delete": { "type": "string" },
+                "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
+                "chapter": { "type": "string" },
+                "label": { "type": "string" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
                 "dry_run": { "type": "boolean" }
@@ -2299,6 +2338,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "action": { "type": "string", "enum": ["sync", "link"] },
+                "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
                 "dry_run": { "type": "boolean" }

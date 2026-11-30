@@ -3,21 +3,25 @@ use std::path::Path;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     EditOptions, EditReport, EquationSyncReport, LinkEquationXrefReport, LinkTableXrefReport,
-    RichMode, TableReorderReport, TableScope, TableSyncReport, link_equation_xrefs,
-    link_table_xrefs, reorder_tables, sync_equations_auto, sync_tables_auto, table_delete_row,
-    table_insert_row, table_style_three_line,
+    RichMode, TableReorderReport, TableScope, TableSyncReport, link_equation_xrefs_with_opts,
+    link_table_xrefs_with_opts, reorder_tables_by_label, sync_equations_auto_with_opts,
+    sync_tables_auto_with_opts, table_delete_row, table_insert_row, table_style_three_line,
 };
 
 use crate::commands::{CommitOptions, commit_package};
-use crate::figure_cmds::{enable_update_fields_in_settings, parse_usize_list};
+use crate::figure_cmds::{build_xref_opts, enable_update_fields_in_settings, parse_label_list};
 
 pub fn apply_table_sync(
     pkg: &mut DocxPackage,
     scope: &str,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
     track: bool,
     author: &str,
 ) -> Result<TableSyncReport, String> {
     let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
+    let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -28,8 +32,8 @@ pub fn apply_table_sync(
         mode: RichMode::Markup,
         allow_citation_delete: false,
     };
-    let (updated, rep) =
-        sync_tables_auto(&doc_xml, parsed_scope, &opts).map_err(|e| e.to_string())?;
+    let (updated, rep) = sync_tables_auto_with_opts(&doc_xml, parsed_scope, &opts, &xref_opts)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     if rep.native_xrefs_updated > 0 {
         enable_update_fields_in_settings(pkg)?;
@@ -42,6 +46,9 @@ pub fn cmd_table_sync(
     input: &Path,
     output: Option<&Path>,
     scope: &str,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -49,7 +56,7 @@ pub fn cmd_table_sync(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_sync(&mut pkg, scope, track, author)?;
+    let rep = apply_table_sync(&mut pkg, scope, numbering, chapter, custom_label, track, author)?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
     if json_out {
@@ -60,16 +67,23 @@ pub fn cmd_table_sync(
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Synced {:?} table scope: {} table(s), {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
+            "{prefix} Synced {:?} table scope ({}): {} table(s), {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
             rep.scope,
+            rep.numbering_mode,
             rep.tables_detected,
             rep.replacements,
             rep.paragraphs_modified,
             rep.native_xrefs_updated,
             rep.dangling_refs.len()
         );
-        for (old_n, new_n) in &rep.number_mapping {
-            println!("  mapping: {old_n} -> {new_n}");
+        if !rep.label_mapping.is_empty() {
+            for (old_l, new_l) in &rep.label_mapping {
+                println!("  mapping: {old_l} -> {new_l}");
+            }
+        } else {
+            for (old_n, new_n) in &rep.number_mapping {
+                println!("  mapping: {old_n} -> {new_n}");
+            }
         }
         for d in &rep.dangling_refs {
             println!(
@@ -81,22 +95,27 @@ pub fn cmd_table_sync(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_table_reorder(
     pkg: &mut DocxPackage,
     scope: &str,
     order_spec: Option<&str>,
     delete_spec: Option<&str>,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
     track: bool,
     author: &str,
 ) -> Result<TableReorderReport, String> {
     let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
-    let order_vec = parse_usize_list(order_spec, "--order")?;
-    let delete_vec = parse_usize_list(delete_spec, "--delete")?;
+    let order_vec = parse_label_list(order_spec);
+    let delete_vec = parse_label_list(delete_spec);
     if order_vec.is_empty() && delete_vec.is_empty() {
         return Err(
             "specify at least one of --order <comma-list> or --delete <comma-list>".to_string(),
         );
     }
+    let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
     let new_order = if order_vec.is_empty() {
         None
     } else {
@@ -112,9 +131,15 @@ pub fn apply_table_reorder(
         mode: RichMode::Markup,
         allow_citation_delete: false,
     };
-    let (updated, rep) =
-        reorder_tables(&doc_xml, parsed_scope, new_order, &delete_vec, &opts)
-            .map_err(|e| e.to_string())?;
+    let (updated, rep) = reorder_tables_by_label(
+        &doc_xml,
+        parsed_scope,
+        new_order,
+        &delete_vec,
+        &opts,
+        &xref_opts,
+    )
+    .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     if rep.sync.native_xrefs_updated > 0 {
         enable_update_fields_in_settings(pkg)?;
@@ -129,6 +154,9 @@ pub fn cmd_table_reorder(
     scope: &str,
     order_spec: Option<&str>,
     delete_spec: Option<&str>,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -136,7 +164,17 @@ pub fn cmd_table_reorder(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_reorder(&mut pkg, scope, order_spec, delete_spec, track, author)?;
+    let rep = apply_table_reorder(
+        &mut pkg,
+        scope,
+        order_spec,
+        delete_spec,
+        numbering,
+        chapter,
+        custom_label,
+        track,
+        author,
+    )?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
     if json_out {
@@ -147,8 +185,11 @@ pub fn cmd_table_reorder(
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Reordered tables (deleted={:?}, remaining={}, sync replacements={})",
-            rep.deleted, rep.sync.tables_detected, rep.sync.replacements
+            "{prefix} Reordered tables ({}, deleted={:?}, remaining={}, sync replacements={})",
+            rep.sync.numbering_mode,
+            rep.deleted_labels,
+            rep.sync.tables_detected,
+            rep.sync.replacements
         );
         for d in &rep.sync.dangling_refs {
             println!(
@@ -163,27 +204,34 @@ pub fn cmd_table_reorder(
 pub fn apply_table_link(
     pkg: &mut DocxPackage,
     scope: &str,
+    numbering: Option<&str>,
+    custom_label: Option<&str>,
 ) -> Result<LinkTableXrefReport, String> {
     let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
+    let xref_opts = build_xref_opts(numbering, None, custom_label)?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) = link_table_xrefs(&doc_xml, parsed_scope).map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        link_table_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     enable_update_fields_in_settings(pkg)?;
     Ok(rep)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_table_link(
     input: &Path,
     output: Option<&Path>,
     scope: &str,
+    numbering: Option<&str>,
+    custom_label: Option<&str>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_link(&mut pkg, scope)?;
+    let rep = apply_table_link(&mut pkg, scope, numbering, custom_label)?;
     let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
@@ -378,9 +426,11 @@ pub fn cmd_table_delete_row(
 
 pub fn apply_eq_sync(
     pkg: &mut DocxPackage,
+    numbering: Option<&str>,
     track: bool,
     author: &str,
 ) -> Result<EquationSyncReport, String> {
+    let xref_opts = build_xref_opts(numbering, None, None)?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -391,7 +441,8 @@ pub fn apply_eq_sync(
         mode: RichMode::Markup,
         allow_citation_delete: false,
     };
-    let (updated, rep) = sync_equations_auto(&doc_xml, &opts).map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        sync_equations_auto_with_opts(&doc_xml, &opts, &xref_opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     if rep.native_xrefs_updated > 0 {
         enable_update_fields_in_settings(pkg)?;
@@ -402,6 +453,7 @@ pub fn apply_eq_sync(
 pub fn cmd_eq_sync(
     input: &Path,
     output: Option<&Path>,
+    numbering: Option<&str>,
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -409,7 +461,7 @@ pub fn cmd_eq_sync(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_eq_sync(&mut pkg, track, author)?;
+    let rep = apply_eq_sync(&mut pkg, numbering, track, author)?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
     if json_out {
@@ -420,16 +472,23 @@ pub fn cmd_eq_sync(
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Synced {} equation(s): {} eqArr updated, {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
+            "{prefix} Synced {} equation(s) ({}): {} eqArr updated, {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
             rep.equations_detected,
+            rep.numbering_mode,
             rep.eq_arr_updated,
             rep.replacements,
             rep.paragraphs_modified,
             rep.native_xrefs_updated,
             rep.dangling_refs.len()
         );
-        for (old_n, new_n) in &rep.number_mapping {
-            println!("  mapping: ({old_n}) -> ({new_n})");
+        if !rep.label_mapping.is_empty() {
+            for (old_l, new_l) in &rep.label_mapping {
+                println!("  mapping: ({old_l}) -> ({new_l})");
+            }
+        } else {
+            for (old_n, new_n) in &rep.number_mapping {
+                println!("  mapping: ({old_n}) -> ({new_n})");
+            }
         }
         for d in &rep.dangling_refs {
             println!(
@@ -441,11 +500,16 @@ pub fn cmd_eq_sync(
     Ok(())
 }
 
-pub fn apply_eq_link(pkg: &mut DocxPackage) -> Result<LinkEquationXrefReport, String> {
+pub fn apply_eq_link(
+    pkg: &mut DocxPackage,
+    numbering: Option<&str>,
+) -> Result<LinkEquationXrefReport, String> {
+    let xref_opts = build_xref_opts(numbering, None, None)?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) = link_equation_xrefs(&doc_xml).map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        link_equation_xrefs_with_opts(&doc_xml, &xref_opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     enable_update_fields_in_settings(pkg)?;
     Ok(rep)
@@ -454,12 +518,13 @@ pub fn apply_eq_link(pkg: &mut DocxPackage) -> Result<LinkEquationXrefReport, St
 pub fn cmd_eq_link(
     input: &Path,
     output: Option<&Path>,
+    numbering: Option<&str>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_eq_link(&mut pkg)?;
+    let rep = apply_eq_link(&mut pkg, numbering)?;
     let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {

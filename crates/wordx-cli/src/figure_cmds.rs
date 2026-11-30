@@ -6,12 +6,12 @@ use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     EditOptions, FigureReorderReport, FigureScope, FigureSyncReport, LinkXrefReport,
-    ParaSelector, RenumberReport, RenumberRule, RichMode, XrefSyncReport,
-    append_image_relationship, build_inline_drawing_xml, compute_target_emu,
-    ensure_image_content_type, insert_figure_paragraph, link_figure_xrefs, list_figures,
+    NumberingMode, ParaSelector, RenumberReport, RenumberRule, RichMode, XrefOptions,
+    XrefSyncReport, append_image_relationship, build_inline_drawing_xml, compute_target_emu,
+    ensure_image_content_type, insert_figure_paragraph, link_figure_xrefs_with_opts, list_figures,
     list_xrefs, next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions,
-    read_image_info, renumber_figures, reorder_figures, resolve_paragraph, sync_figures_auto,
-    sync_native_xrefs,
+    read_image_info, renumber_figures, reorder_figures_by_label, resolve_paragraph,
+    sync_figures_auto_with_opts, sync_native_xrefs,
 };
 use wordx_span::{DocumentIndex, PatchSet, ensure_update_fields, escape_xml_attr};
 
@@ -508,28 +508,46 @@ pub fn enable_update_fields_in_settings(pkg: &mut DocxPackage) -> Result<(), Str
     Ok(())
 }
 
-pub fn parse_usize_list(spec: Option<&str>, flag: &str) -> Result<Vec<usize>, String> {
+pub fn parse_label_list(spec: Option<&str>) -> Vec<String> {
     let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    let mut out = Vec::new();
-    for item in raw.split(',') {
-        let n = item
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| format!("invalid integer '{item}' in {flag}"))?;
-        out.push(n);
-    }
-    Ok(out)
+    raw.split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn build_xref_opts(
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
+) -> Result<XrefOptions, String> {
+    let mode = match numbering {
+        Some(n) => NumberingMode::parse(n).map_err(|e| e.to_string())?,
+        None => NumberingMode::Auto,
+    };
+    Ok(XrefOptions {
+        numbering: mode,
+        chapter: chapter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        custom_label: custom_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    })
 }
 
 pub fn apply_figure_sync(
     pkg: &mut DocxPackage,
     scope: &str,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
     track: bool,
     author: &str,
 ) -> Result<FigureSyncReport, String> {
     let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+    let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -540,8 +558,8 @@ pub fn apply_figure_sync(
         mode: RichMode::Markup,
         allow_citation_delete: false,
     };
-    let (updated, rep) =
-        sync_figures_auto(&doc_xml, parsed_scope, &opts).map_err(|e| e.to_string())?;
+    let (updated, rep) = sync_figures_auto_with_opts(&doc_xml, parsed_scope, &opts, &xref_opts)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     if rep.native_xrefs_updated > 0 {
         enable_update_fields_in_settings(pkg)?;
@@ -554,6 +572,9 @@ pub fn cmd_figure_sync(
     input: &Path,
     output: Option<&Path>,
     scope: &str,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -561,7 +582,7 @@ pub fn cmd_figure_sync(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_figure_sync(&mut pkg, scope, track, author)?;
+    let rep = apply_figure_sync(&mut pkg, scope, numbering, chapter, custom_label, track, author)?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
     if json_out {
@@ -572,16 +593,23 @@ pub fn cmd_figure_sync(
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Synced {:?} scope: {} figure(s), {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
+            "{prefix} Synced {:?} scope ({}): {} figure(s), {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
             rep.scope,
+            rep.numbering_mode,
             rep.figures_detected,
             rep.replacements,
             rep.paragraphs_modified,
             rep.native_xrefs_updated,
             rep.dangling_refs.len()
         );
-        for (old_n, new_n) in &rep.number_mapping {
-            println!("  mapping: {old_n} -> {new_n}");
+        if !rep.label_mapping.is_empty() {
+            for (old_l, new_l) in &rep.label_mapping {
+                println!("  mapping: {old_l} -> {new_l}");
+            }
+        } else {
+            for (old_n, new_n) in &rep.number_mapping {
+                println!("  mapping: {old_n} -> {new_n}");
+            }
         }
         for d in &rep.dangling_refs {
             println!(
@@ -593,20 +621,25 @@ pub fn cmd_figure_sync(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_figure_reorder(
     pkg: &mut DocxPackage,
     scope: &str,
     order_spec: Option<&str>,
     delete_spec: Option<&str>,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
     track: bool,
     author: &str,
 ) -> Result<FigureReorderReport, String> {
     let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
-    let order_vec = parse_usize_list(order_spec, "--order")?;
-    let delete_vec = parse_usize_list(delete_spec, "--delete")?;
+    let order_vec = parse_label_list(order_spec);
+    let delete_vec = parse_label_list(delete_spec);
     if order_vec.is_empty() && delete_vec.is_empty() {
         return Err("specify at least one of --order <comma-list> or --delete <comma-list>".to_string());
     }
+    let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
     let new_order = if order_vec.is_empty() {
         None
     } else {
@@ -622,9 +655,15 @@ pub fn apply_figure_reorder(
         mode: RichMode::Markup,
         allow_citation_delete: false,
     };
-    let (updated, rep) =
-        reorder_figures(&doc_xml, parsed_scope, new_order, &delete_vec, &opts)
-            .map_err(|e| e.to_string())?;
+    let (updated, rep) = reorder_figures_by_label(
+        &doc_xml,
+        parsed_scope,
+        new_order,
+        &delete_vec,
+        &opts,
+        &xref_opts,
+    )
+    .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     if rep.sync.native_xrefs_updated > 0 {
         enable_update_fields_in_settings(pkg)?;
@@ -639,6 +678,9 @@ pub fn cmd_figure_reorder(
     scope: &str,
     order_spec: Option<&str>,
     delete_spec: Option<&str>,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -646,7 +688,17 @@ pub fn cmd_figure_reorder(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_figure_reorder(&mut pkg, scope, order_spec, delete_spec, track, author)?;
+    let rep = apply_figure_reorder(
+        &mut pkg,
+        scope,
+        order_spec,
+        delete_spec,
+        numbering,
+        chapter,
+        custom_label,
+        track,
+        author,
+    )?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
     if json_out {
@@ -657,8 +709,11 @@ pub fn cmd_figure_reorder(
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Reordered figures (deleted={:?}, remaining={}, sync replacements={})",
-            rep.deleted, rep.sync.figures_detected, rep.sync.replacements
+            "{prefix} Reordered figures ({}, deleted={:?}, remaining={}, sync replacements={})",
+            rep.sync.numbering_mode,
+            rep.deleted_labels,
+            rep.sync.figures_detected,
+            rep.sync.replacements
         );
         for d in &rep.sync.dangling_refs {
             println!(
@@ -670,27 +725,37 @@ pub fn cmd_figure_reorder(
     Ok(())
 }
 
-pub fn apply_figure_link(pkg: &mut DocxPackage, scope: &str) -> Result<LinkXrefReport, String> {
+pub fn apply_figure_link(
+    pkg: &mut DocxPackage,
+    scope: &str,
+    numbering: Option<&str>,
+    custom_label: Option<&str>,
+) -> Result<LinkXrefReport, String> {
     let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+    let xref_opts = build_xref_opts(numbering, None, custom_label)?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) = link_figure_xrefs(&doc_xml, parsed_scope).map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        link_figure_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     enable_update_fields_in_settings(pkg)?;
     Ok(rep)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_figure_link(
     input: &Path,
     output: Option<&Path>,
     scope: &str,
+    numbering: Option<&str>,
+    custom_label: Option<&str>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_figure_link(&mut pkg, scope)?;
+    let rep = apply_figure_link(&mut pkg, scope, numbering, custom_label)?;
     let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {

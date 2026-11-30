@@ -423,11 +423,17 @@ enum TableCmd {
         #[arg(long)]
         word_sync: bool,
     },
-    /// Auto-sync table numbers 1..N across captions and prose mentions
+    /// Auto-sync table numbers 1..N (or chapter-numbered e.g. 表1-2) across captions and prose mentions
     Sync {
         file: PathBuf,
         #[arg(long, default_value = "main")]
         scope: String,
+        #[arg(long)]
+        numbering: Option<String>,
+        #[arg(long)]
+        chapter: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -441,7 +447,7 @@ enum TableCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Physically delete/reorder table+caption blocks and auto-sync all cross-references
+    /// Physically delete/reorder table+caption blocks (e.g. --delete 1-2 or --delete 4) and auto-sync all cross-references
     Reorder {
         file: PathBuf,
         #[arg(long, default_value = "main")]
@@ -450,6 +456,12 @@ enum TableCmd {
         order: Option<String>,
         #[arg(long)]
         delete: Option<String>,
+        #[arg(long)]
+        numbering: Option<String>,
+        #[arg(long)]
+        chapter: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -468,6 +480,10 @@ enum TableCmd {
         file: PathBuf,
         #[arg(long, default_value = "main")]
         scope: String,
+        #[arg(long)]
+        numbering: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -822,11 +838,17 @@ enum FigureCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Auto-sync figure numbers 1..N from current figure order across captions, ranges, lists, and REF/SEQ fields
+    /// Auto-sync figure numbers (supports Fig. 1, fig1, Fig. S1, 图1-2, bilingual captions, ranges & lists)
     Sync {
         file: PathBuf,
         #[arg(long, default_value = "main")]
         scope: String,
+        #[arg(long)]
+        numbering: Option<String>,
+        #[arg(long)]
+        chapter: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -840,7 +862,7 @@ enum FigureCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Physically delete/reorder figure+caption blocks and auto-sync all cross-references 1..K
+    /// Physically delete/reorder figure+caption blocks (e.g. --delete 1-2 or --delete 4) and auto-sync all cross-references
     Reorder {
         file: PathBuf,
         #[arg(long, default_value = "main")]
@@ -849,6 +871,12 @@ enum FigureCmd {
         order: Option<String>,
         #[arg(long)]
         delete: Option<String>,
+        #[arg(long)]
+        numbering: Option<String>,
+        #[arg(long)]
+        chapter: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -867,6 +895,10 @@ enum FigureCmd {
         file: PathBuf,
         #[arg(long, default_value = "main")]
         scope: String,
+        #[arg(long)]
+        numbering: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -902,9 +934,11 @@ enum XrefCmd {
 
 #[derive(Subcommand)]
 enum EqCmd {
-    /// Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions
+    /// Auto-sync equation numbers 1..N (or chapter-numbered e.g. #(1-2) / 式(1-2)) across <m:eqArr> and prose mentions
     Sync {
         file: PathBuf,
+        #[arg(long)]
+        numbering: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -918,9 +952,11 @@ enum EqCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Link equation blocks and prose Eq. (N) mentions into bookmarks + SEQ/REF fields
+    /// Link equation blocks and prose Eq. (N) / 式(1-2) mentions into bookmarks + SEQ/REF fields
     Link {
         file: PathBuf,
+        #[arg(long)]
+        numbering: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1574,6 +1610,9 @@ fn main() {
             TableCmd::Sync {
                 file,
                 scope,
+                numbering,
+                chapter,
+                label,
                 output,
                 track,
                 author,
@@ -1584,6 +1623,9 @@ fn main() {
                 &file,
                 output.as_deref(),
                 &scope,
+                numbering.as_deref(),
+                chapter.as_deref(),
+                label.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 CommitOptions {
@@ -1598,6 +1640,9 @@ fn main() {
                 scope,
                 order,
                 delete,
+                numbering,
+                chapter,
+                label,
                 output,
                 track,
                 author,
@@ -1610,6 +1655,9 @@ fn main() {
                 &scope,
                 order.as_deref(),
                 delete.as_deref(),
+                numbering.as_deref(),
+                chapter.as_deref(),
+                label.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 CommitOptions {
@@ -1622,6 +1670,8 @@ fn main() {
             TableCmd::Link {
                 file,
                 scope,
+                numbering,
+                label,
                 output,
                 dry_run,
                 word_sync,
@@ -1630,6 +1680,8 @@ fn main() {
                 &file,
                 output.as_deref(),
                 &scope,
+                numbering.as_deref(),
+                label.as_deref(),
                 CommitOptions {
                     dry_run,
                     word_sync,
@@ -2043,6 +2095,9 @@ fn main() {
             FigureCmd::Sync {
                 file,
                 scope,
+                numbering,
+                chapter,
+                label,
                 output,
                 track,
                 author,
@@ -2053,6 +2108,9 @@ fn main() {
                 &file,
                 output.as_deref(),
                 &scope,
+                numbering.as_deref(),
+                chapter.as_deref(),
+                label.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 CommitOptions {
@@ -2067,6 +2125,9 @@ fn main() {
                 scope,
                 order,
                 delete,
+                numbering,
+                chapter,
+                label,
                 output,
                 track,
                 author,
@@ -2079,6 +2140,9 @@ fn main() {
                 &scope,
                 order.as_deref(),
                 delete.as_deref(),
+                numbering.as_deref(),
+                chapter.as_deref(),
+                label.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 CommitOptions {
@@ -2091,6 +2155,8 @@ fn main() {
             FigureCmd::Link {
                 file,
                 scope,
+                numbering,
+                label,
                 output,
                 dry_run,
                 word_sync,
@@ -2099,6 +2165,8 @@ fn main() {
                 &file,
                 output.as_deref(),
                 &scope,
+                numbering.as_deref(),
+                label.as_deref(),
                 CommitOptions {
                     dry_run,
                     word_sync,
@@ -2129,6 +2197,7 @@ fn main() {
         Commands::Eq { action } => match action {
             EqCmd::Sync {
                 file,
+                numbering,
                 output,
                 track,
                 author,
@@ -2138,6 +2207,7 @@ fn main() {
             } => cmd_eq_sync(
                 &file,
                 output.as_deref(),
+                numbering.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 CommitOptions {
@@ -2149,6 +2219,7 @@ fn main() {
             ),
             EqCmd::Link {
                 file,
+                numbering,
                 output,
                 dry_run,
                 word_sync,
@@ -2156,6 +2227,7 @@ fn main() {
             } => cmd_eq_link(
                 &file,
                 output.as_deref(),
+                numbering.as_deref(),
                 CommitOptions {
                     dry_run,
                     word_sync,

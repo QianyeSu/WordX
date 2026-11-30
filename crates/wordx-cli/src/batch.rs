@@ -249,6 +249,12 @@ pub enum BatchOp {
         #[serde(default)]
         scope: Option<String>,
         #[serde(default)]
+        numbering: Option<String>,
+        #[serde(default)]
+        chapter: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
         track: Option<bool>,
     },
     FigureReorder {
@@ -258,6 +264,12 @@ pub enum BatchOp {
         order: Option<String>,
         #[serde(default)]
         delete: Option<String>,
+        #[serde(default)]
+        numbering: Option<String>,
+        #[serde(default)]
+        chapter: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
         #[serde(default)]
         track: Option<bool>,
     },
@@ -283,6 +295,12 @@ pub enum BatchOp {
         #[serde(default)]
         scope: Option<String>,
         #[serde(default)]
+        numbering: Option<String>,
+        #[serde(default)]
+        chapter: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
         track: Option<bool>,
     },
     TableReorder {
@@ -293,11 +311,21 @@ pub enum BatchOp {
         #[serde(default)]
         delete: Option<String>,
         #[serde(default)]
+        numbering: Option<String>,
+        #[serde(default)]
+        chapter: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
         track: Option<bool>,
     },
     TableLink {
         #[serde(default)]
         scope: Option<String>,
+        #[serde(default)]
+        numbering: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
     },
     TableStyle {
         #[serde(default)]
@@ -322,9 +350,14 @@ pub enum BatchOp {
     },
     EqSync {
         #[serde(default)]
+        numbering: Option<String>,
+        #[serde(default)]
         track: Option<bool>,
     },
-    EqLink,
+    EqLink {
+        #[serde(default)]
+        numbering: Option<String>,
+    },
     ReviewAccept {
         #[serde(default)]
         ids: Vec<String>,
@@ -928,12 +961,21 @@ pub fn execute_batch_script(
                     rep.replacements
                 ));
             }
-            BatchOp::FigureSync { scope, track } => {
+            BatchOp::FigureSync {
+                scope,
+                numbering,
+                chapter,
+                label,
+                track,
+            } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
                 let rep = apply_figure_sync(
                     &mut pkg,
                     scope.as_deref().unwrap_or("main"),
+                    numbering.as_deref(),
+                    chapter.as_deref(),
+                    label.as_deref(),
                     use_track,
                     &author,
                 )
@@ -949,6 +991,9 @@ pub fn execute_batch_script(
                 scope,
                 order,
                 delete,
+                numbering,
+                chapter,
+                label,
                 track,
             } => {
                 let use_track = track.unwrap_or(default_track);
@@ -958,13 +1003,16 @@ pub fn execute_batch_script(
                     scope.as_deref().unwrap_or("main"),
                     order.as_deref(),
                     delete.as_deref(),
+                    numbering.as_deref(),
+                    chapter.as_deref(),
+                    label.as_deref(),
                     use_track,
                     &author,
                 )
                 .map_err(|e| format!("op[{step_idx}] figure_reorder: {e}"))?;
                 details.push(format!(
                     "figure_reorder (deleted={:?}, remaining={}, sync={})",
-                    rep.deleted, rep.sync.figures_detected, rep.sync.replacements
+                    rep.deleted_labels, rep.sync.figures_detected, rep.sync.replacements
                 ));
             }
             BatchOp::CommentsAdd {
@@ -999,12 +1047,21 @@ pub fn execute_batch_script(
                     !reopen
                 ));
             }
-            BatchOp::TableSync { scope, track } => {
+            BatchOp::TableSync {
+                scope,
+                numbering,
+                chapter,
+                label,
+                track,
+            } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
                 let rep = apply_table_sync(
                     &mut pkg,
                     scope.as_deref().unwrap_or("main"),
+                    numbering.as_deref(),
+                    chapter.as_deref(),
+                    label.as_deref(),
                     use_track,
                     &author,
                 )
@@ -1018,6 +1075,9 @@ pub fn execute_batch_script(
                 scope,
                 order,
                 delete,
+                numbering,
+                chapter,
+                label,
                 track,
             } => {
                 let use_track = track.unwrap_or(default_track);
@@ -1027,18 +1087,30 @@ pub fn execute_batch_script(
                     scope.as_deref().unwrap_or("main"),
                     order.as_deref(),
                     delete.as_deref(),
+                    numbering.as_deref(),
+                    chapter.as_deref(),
+                    label.as_deref(),
                     use_track,
                     &author,
                 )
                 .map_err(|e| format!("op[{step_idx}] table_reorder: {e}"))?;
                 details.push(format!(
                     "table_reorder (deleted={:?}, remaining={}, sync={})",
-                    rep.deleted, rep.sync.tables_detected, rep.sync.replacements
+                    rep.deleted_labels, rep.sync.tables_detected, rep.sync.replacements
                 ));
             }
-            BatchOp::TableLink { scope } => {
-                let rep = apply_table_link(&mut pkg, scope.as_deref().unwrap_or("main"))
-                    .map_err(|e| format!("op[{step_idx}] table_link: {e}"))?;
+            BatchOp::TableLink {
+                scope,
+                numbering,
+                label,
+            } => {
+                let rep = apply_table_link(
+                    &mut pkg,
+                    scope.as_deref().unwrap_or("main"),
+                    numbering.as_deref(),
+                    label.as_deref(),
+                )
+                .map_err(|e| format!("op[{step_idx}] table_link: {e}"))?;
                 details.push(format!(
                     "table_link (captions={}, refs={})",
                     rep.captions_linked, rep.prose_refs_linked
@@ -1081,18 +1153,18 @@ pub fn execute_batch_script(
                     .map_err(|e| format!("op[{step_idx}] table_delete_row: {e}"))?;
                 details.push(format!("table_delete_row t{table} row={row}"));
             }
-            BatchOp::EqSync { track } => {
+            BatchOp::EqSync { numbering, track } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
-                let rep = apply_eq_sync(&mut pkg, use_track, &author)
+                let rep = apply_eq_sync(&mut pkg, numbering.as_deref(), use_track, &author)
                     .map_err(|e| format!("op[{step_idx}] eq_sync: {e}"))?;
                 details.push(format!(
                     "eq_sync ({} eqs, {} replacements)",
                     rep.equations_detected, rep.replacements
                 ));
             }
-            BatchOp::EqLink => {
-                let rep = apply_eq_link(&mut pkg)
+            BatchOp::EqLink { numbering } => {
+                let rep = apply_eq_link(&mut pkg, numbering.as_deref())
                     .map_err(|e| format!("op[{step_idx}] eq_link: {e}"))?;
                 details.push(format!(
                     "eq_link (eqs={}, refs={})",

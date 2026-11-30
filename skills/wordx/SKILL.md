@@ -29,7 +29,7 @@ Use `wordx` (CLI or `wordx mcp` stdio server) whenever reading, editing, formatt
    - Multi-step atomic transaction: `wordx batch paper.docx --script ops.json` (or `wordx_batch`)
    - Tables & checkboxes: `wordx table set-cell | append-row | insert-row | delete-row | style --preset three-line | sync | reorder | link | checkbox` (supports `gridSpan`, `<w14:checkbox>` SDTs, and Unicode checkboxes)
    - Typography & page layout: `wordx format text | para | page | preset` (supports Chinese sizes like `小四`/`五号`)
-   - Figures, Equations & Auto Cross-Refs: `wordx figure replace | insert | renumber | sync | reorder | link`, `wordx table sync | reorder | link`, and `wordx eq sync | link` (`wordx_figure_edit`, `wordx_table_edit`, `wordx_eq_xref`, `wordx_xref_sync`)
+   - Figures, Equations & Auto Cross-Refs: `wordx figure replace | insert | renumber | sync | reorder | link`, `wordx table sync | reorder | link`, and `wordx eq sync | link` (`wordx_figure_edit`, `wordx_table_edit`, `wordx_eq_xref`, `wordx_xref_sync`); supports English (`Fig. 1`, `fig1`, `Fig. S1`, `Fig. 1.2`), Chinese (`图1`, `图1-2`, `附图1`, `表1-2`, `式(1-2)`), bilingual paired captions, `--delete 1-2` chapter-scoped renumbering (`--numbering auto|flat|chapter --chapter 1`), and custom `--label Scheme`
    - Privacy & Visual Export: `wordx sanitize paper.docx -o submit.docx [--anonymize-authors "Author"] [--strip-rsids]`, `wordx export pdf paper.docx -o paper.pdf`, and `wordx export pages paper.docx --out-dir ./pages --dpi 150`
 3. **Citations**:
    - Zotero SQLite (read-only): `wordx cite db-info`, `wordx cite search "Author Year"`, `wordx cite inject ... --keys KEY1`
