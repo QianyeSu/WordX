@@ -38,7 +38,7 @@ pub fn default_zotero_pref_xml(style_id: Option<&str>, session_id: &str) -> Stri
         .map(normalize_style_uri)
         .unwrap_or_else(|| "http://www.zotero.org/styles/nature".to_string());
     format!(
-        r#"<data data-version="3" zotero-version="7.0.0"><session id="{}"/><style id="{}" hasBibliography="1" bibliographyStyleHasBeenSet="1"/><prefs><pref name="fieldType" value="Field"/></prefs></data>"#,
+        r#"<data data-version="3" zotero-version="7.0.0"><session id="{}"/><style id="{}" hasBibliography="0" bibliographyStyleHasBeenSet="1"/><prefs><pref name="fieldType" value="Field"/></prefs></data>"#,
         escape_xml_attr(session_id),
         escape_xml_attr(&style)
     )

@@ -665,7 +665,7 @@ impl ZoteroSqliteBackend {
         }
 
         let mut csl = Map::new();
-        csl.insert("id".to_string(), json!(format!("http://zotero.org/users/{}/items/{key}", self.uri_account_segment())));
+        csl.insert("id".to_string(), json!(item_id));
         csl.insert("type".to_string(), json!(zotero_type_to_csl(&type_name)));
         if !title.is_empty() {
             csl.insert("title".to_string(), json!(title));
@@ -681,7 +681,6 @@ impl ZoteroSqliteBackend {
         insert_opt_str(&mut csl, "publisher-place", fields.get("place"));
         insert_opt_str(&mut csl, "ISBN", fields.get("ISBN"));
         insert_opt_str(&mut csl, "ISSN", fields.get("ISSN"));
-        insert_opt_str(&mut csl, "abstract", fields.get("abstractNote"));
 
         if !authors.is_empty() {
             csl.insert("author".to_string(), Value::Array(authors));

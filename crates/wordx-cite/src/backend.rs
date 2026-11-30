@@ -134,10 +134,19 @@ impl ZoteroLiveBuilder {
             .iter()
             .enumerate()
             .map(|(i, e)| {
+                let item_id = e
+                    .csl_json
+                    .get("id")
+                    .cloned()
+                    .unwrap_or_else(|| json!(i + 1));
+                let mut item_data = e.csl_json.clone();
+                if let Some(obj) = item_data.as_object_mut() {
+                    obj.entry("id".to_string()).or_insert_with(|| item_id.clone());
+                }
                 json!({
-                    "id": i + 1,
+                    "id": item_id,
                     "uris": [e.uri],
-                    "itemData": e.csl_json,
+                    "itemData": item_data,
                 })
             })
             .collect();
@@ -155,20 +164,36 @@ impl ZoteroLiveBuilder {
         });
 
         let json_str = serde_json::to_string(&payload)?;
-        let escaped_instr = escape_xml_text(&format!(" ADDIN ZOTERO_ITEM CSL_CITATION {json_str} "));
+        let full_instr = format!(" ADDIN ZOTERO_ITEM CSL_CITATION {json_str} ");
         let field_rpr = RunBuilder::from_style("", style).build_rpr_xml();
         let display_run = RunBuilder::from_style(display_text, style)
             .superscript(superscript)
             .build_xml();
 
+        // Chunk instruction text at <= 512 chars per <w:instrText> run, matching native Word behavior.
+        let chars: Vec<char> = full_instr.chars().collect();
+        let mut instr_runs = String::new();
+        for chunk in chars.chunks(512) {
+            let s: String = chunk.iter().collect();
+            let escaped = escape_xml_text(&s);
+            let space_attr = if s.starts_with(' ') || s.ends_with(' ') {
+                r#" xml:space="preserve""#
+            } else {
+                ""
+            };
+            instr_runs.push_str(&format!(
+                "<w:r>{field_rpr}<w:instrText{space_attr}>{escaped}</w:instrText></w:r>"
+            ));
+        }
+
         Ok(format!(
             "<w:r>{rpr}<w:fldChar w:fldCharType=\"begin\"/></w:r>\
-             <w:r>{rpr}<w:instrText xml:space=\"preserve\">{instr}</w:instrText></w:r>\
+             {instr_runs}\
              <w:r>{rpr}<w:fldChar w:fldCharType=\"separate\"/></w:r>\
              {display}\
              <w:r>{rpr}<w:fldChar w:fldCharType=\"end\"/></w:r>",
             rpr = field_rpr,
-            instr = escaped_instr,
+            instr_runs = instr_runs,
             display = display_run,
         ))
     }
@@ -234,5 +259,41 @@ impl EndnoteTempBuilder {
     pub fn build_temp_xml_styled(entries: &[BibEntry], style: &RunStyle) -> Result<String, CiteError> {
         let label = Self::format_label(entries)?;
         Ok(RunBuilder::from_style(label, style).build_xml())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_zotero_instr_text_at_512_chars_and_matches_item_ids() {
+        let long_title = "Ocean Circulation ".repeat(40);
+        let entry = BibEntry {
+            key: "ABCD1234".to_string(),
+            uri: "http://zotero.org/users/12345678/items/ABCD1234".to_string(),
+            title: long_title.clone(),
+            first_author: "Frierson".to_string(),
+            year: "2013".to_string(),
+            csl_json: json!({ "id": 777, "type": "article-journal", "title": long_title }),
+        };
+        let xml = ZoteroLiveBuilder::build_field_xml("cidTest1", &[entry], "1", true).unwrap();
+
+        let mut chunks = Vec::new();
+        let mut rest = xml.as_str();
+        while let Some(pos) = rest.find("<w:instrText") {
+            let gt = rest[pos..].find('>').unwrap() + pos + 1;
+            let end = rest[gt..].find("</w:instrText>").unwrap() + gt;
+            let text = &rest[gt..end];
+            assert!(text.chars().count() <= 512 || text.contains("&quot;"));
+            chunks.push(text.to_string());
+            rest = &rest[end + 14..];
+        }
+        assert!(chunks.len() >= 2);
+        let joined = chunks.concat().replace("&quot;", "\"");
+        let json_part = joined.split("CSL_CITATION ").nth(1).unwrap().trim();
+        let parsed: Value = serde_json::from_str(json_part).unwrap();
+        assert_eq!(parsed["citationItems"][0]["id"], 777);
+        assert_eq!(parsed["citationItems"][0]["itemData"]["id"], 777);
     }
 }

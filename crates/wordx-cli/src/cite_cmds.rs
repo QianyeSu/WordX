@@ -271,7 +271,15 @@ pub fn apply_cite_inject(
         let rpr = run.rpr_xml.as_deref().unwrap_or("");
         let (left_text, right_text) = run.text.split_at(offset_in_run);
 
-        let cite_fragment = if let Some(ref mut builder) = tb {
+        // Live Word Zotero fields (<w:fldChar begin..end>) must remain direct <w:p> children
+        // rather than wrapped in <w:ins>, matching native Zotero Word plugin output.
+        let cite_fragment = if mode == CitationInsertMode::Live {
+            if let Some(ref ins) = cluster.ins_wrapper {
+                format!("</w:ins>{raw_cite_xml}{}", ins.open_tag)
+            } else {
+                raw_cite_xml.clone()
+            }
+        } else if let Some(ref mut builder) = tb {
             if cluster.ins_wrapper.is_some() {
                 raw_cite_xml.clone()
             } else {
@@ -306,7 +314,9 @@ pub fn apply_cite_inject(
             .rfind("</w:p>")
             .ok_or_else(|| format!("paragraph p{} missing </w:p>", target_para.index))?;
         let insert_at = target_para.span.start + rel_close;
-        let cite_fragment = if let Some(ref mut builder) = tb {
+        let cite_fragment = if mode == CitationInsertMode::Live {
+            raw_cite_xml
+        } else if let Some(ref mut builder) = tb {
             builder
                 .wrap_insertion(&raw_cite_xml)
                 .map_err(|e| e.to_string())?
