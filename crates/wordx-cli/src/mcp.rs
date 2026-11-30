@@ -28,7 +28,7 @@ use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs,
     apply_cite_inject_targeted, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
-    apply_cite_sync_preview, build_inject_item_specs, parse_citation_mode,
+    apply_cite_sync_preview_with_opts, build_inject_item_specs, parse_citation_mode,
     parse_preview_cite_style, resolve_inject_display_and_locator_label,
     search_citations_data_filtered,
 };
@@ -3408,10 +3408,11 @@ fn dispatch_tool(
                         .unwrap_or_else(|| input.clone());
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
+                    let with_bib = opt_bool(args, "with_bib", false);
                     let mode =
                         parse_preview_cite_style(opt_str(args, "style_mode").unwrap_or("nature"))?;
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_cite_sync_preview(&mut pkg, mode)?;
+                    let rep = apply_cite_sync_preview_with_opts(&mut pkg, mode, with_bib)?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -4523,12 +4524,13 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_sync_preview",
-            "Synchronize Zotero CSL preview text (action=sync), repair broken Zotero RTF escapes/duplicate IDs/display runs/ZOTERO_PREF_* chunks (action=repair), or get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set).",
+            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync, with_bib=true), repair broken Zotero RTF escapes/duplicate IDs/display runs/ZOTERO_PREF_* chunks (action=repair), or get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set).",
             json!({
                 "file": { "type": "string" },
                 "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set", "repair"] },
                 "output": { "type": "string" },
-                "style_mode": { "type": "string", "enum": ["nature", "author-year"] },
+                "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
+                "with_bib": { "type": "boolean" },
                 "style": { "type": "string" },
                 "locale": { "type": "string" },
                 "has_bibliography": { "type": "boolean" },
@@ -7576,6 +7578,186 @@ mod tests {
             !after_items.iter().any(|i| i["code"].as_str().unwrap_or("").starts_with("SUB")),
             "expected zero SUB* issues after sanitize, got {after:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_sync_preview_styles_and_bib_roundtrip() {
+        assert_eq!(tool_definitions().len(), 48);
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_cite_sync_styles_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("manuscript.docx");
+        let bib_path = dir.join("refs.bib");
+
+        fs::write(
+            &bib_path,
+            concat!(
+                "@article{smith2024b,\n",
+                "  author = {Smith, Jane},\n",
+                "  title = {Zonal Winds},\n",
+                "  journal = {J. Climate},\n",
+                "  volume = {37},\n",
+                "  pages = {200-210},\n",
+                "  year = {2024}\n",
+                "}\n",
+                "@article{smith2024a,\n",
+                "  author = {Smith, Jane},\n",
+                "  title = {Arctic Feedback},\n",
+                "  journal = {Nature},\n",
+                "  volume = {630},\n",
+                "  pages = {10-15},\n",
+                "  year = {2024}\n",
+                "}\n",
+                "@article{zhang2024,\n",
+                "  author = {张三 and 李四 and 王五},\n",
+                "  title = {季风环流},\n",
+                "  journal = {气象学报},\n",
+                "  year = {2024}\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Body text</w:t></w:r></w:p><w:p><w:r><w:t>References</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p = docx_path.display().to_string();
+        let bib_s = bib_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_bib_init",
+                    "arguments": { "file": &p, "after": "References" }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &p, "anchor": "Body text",
+                        "keys": ["smith2024b", "smith2024a", "zhang2024"],
+                        "bib": &bib_s, "superscript": false
+                    }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "file": &p, "action": "sync", "style_mode": "gbt7714-numeric", "with_bib": true }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "file": &p, "action": "sync", "style_mode": "ieee", "with_bib": true }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "file": &p, "action": "sync", "style_mode": "gbt7714-author-year", "with_bib": true }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "file": &p, "action": "sync", "style_mode": "apa7", "with_bib": true }
+                }
+            }))
+            .unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 6);
+        for r in &resps {
+            assert_eq!(r["result"]["isError"], false, "{r}");
+        }
+
+        let r3: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r3["report"]["changes"][0]["after"], "[1\u{2013}3]");
+        assert_eq!(r3["report"]["bib_entries_updated"], 3);
+
+        let r4: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r4["report"]["changes"][0]["after"], "[1]\u{2013}[3]");
+        assert_eq!(r4["report"]["bib_entries_updated"], 3);
+
+        let r5: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            r5["report"]["changes"][0]["after"],
+            "(Smith, 2024b; Smith, 2024a; 张三 等, 2024)"
+        );
+        assert_eq!(r5["report"]["bib_entries_updated"], 3);
+
+        let r6: Value =
+            serde_json::from_str(resps[5]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            r6["report"]["changes"][0]["after"],
+            "(Smith, 2024b; Smith, 2024a; 张三 et al., 2024)"
+        );
+        assert_eq!(r6["report"]["bib_entries_updated"], 3);
+
+        let final_pkg = DocxPackage::open(&docx_path).unwrap();
+        let doc_xml = final_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains("Smith, J. (2024a). Arctic Feedback."));
+        assert!(doc_xml.contains("Smith, J. (2024b). Zonal Winds."));
 
         let _ = fs::remove_dir_all(&dir);
     }

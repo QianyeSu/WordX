@@ -14,7 +14,7 @@ use wordx_span::DocumentIndex;
 
 use crate::cite_cmds::{
     apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_inject_with_specs,
-    apply_cite_sync_preview, build_inject_item_specs, parse_citation_mode,
+    apply_cite_sync_preview_with_opts, build_inject_item_specs, parse_citation_mode,
     parse_preview_cite_style, resolve_inject_display_and_locator_label,
 };
 use crate::commands::{
@@ -465,6 +465,8 @@ pub enum BatchOp {
     CiteSyncPreview {
         #[serde(default)]
         style_mode: Option<String>,
+        #[serde(default)]
+        with_bib: bool,
     },
     FormatPageBreak {
         after: String,
@@ -1527,10 +1529,10 @@ pub fn execute_batch_script(
                 cached_doc = None;
                 details.push(format!("cite_edit #{} ({:?})", rep.field_index, rep.item_keys));
             }
-            BatchOp::CiteSyncPreview { style_mode } => {
+            BatchOp::CiteSyncPreview { style_mode, with_bib } => {
                 let mode = parse_preview_cite_style(style_mode.as_deref().unwrap_or("nature"))
                     .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
-                let rep = apply_cite_sync_preview(&mut pkg, mode)
+                let rep = apply_cite_sync_preview_with_opts(&mut pkg, mode, with_bib)
                     .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
                 cached_doc = None;
                 details.push(format!("cite_sync_preview ({} updated)", rep.fields_updated));
