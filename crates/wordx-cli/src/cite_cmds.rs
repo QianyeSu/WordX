@@ -46,23 +46,6 @@ pub fn parse_citation_mode(raw: &str) -> Result<CitationInsertMode, String> {
     }
 }
 
-pub fn search_citations_data(
-    query: &str,
-    limit: usize,
-    explicit_db: Option<&Path>,
-    config_override: Option<&Path>,
-    bib_file: Option<&Path>,
-) -> Result<(String, Vec<BibEntry>), String> {
-    search_citations_data_filtered(
-        query,
-        limit,
-        explicit_db,
-        config_override,
-        bib_file,
-        &ZoteroSearchFilter::default(),
-    )
-}
-
 pub fn search_citations_data_filtered(
     query: &str,
     limit: usize,

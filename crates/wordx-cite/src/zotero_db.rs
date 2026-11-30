@@ -1153,6 +1153,7 @@ pub fn parse_zotero_extra(extra: &str) -> ZoteroExtraMetadata {
             let k_lower = k.to_ascii_lowercase();
             let is_plausible_key = !k.is_empty()
                 && !v.is_empty()
+                && !raw_v.starts_with("//")
                 && k.len() <= 64
                 && !matches!(k_lower.as_str(), "http" | "https" | "ftp" | "mailto")
                 && k.chars()
