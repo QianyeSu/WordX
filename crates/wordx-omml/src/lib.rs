@@ -6,7 +6,7 @@ use thiserror::Error;
 
 pub use compile::compile_latex_to_omml;
 pub use extract::extract_readable_math;
-pub use lint::{OmmlIssue, lint_omml};
+pub use lint::{MathFormatOptions, MathFormatReport, OmmlIssue, lint_omml, normalize_omml_xml};
 
 #[derive(Debug, Error)]
 pub enum OmmlError {

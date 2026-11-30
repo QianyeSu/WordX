@@ -497,6 +497,18 @@ pub fn lint_document_with_styles(
                 snippet: m.span.slice(xml).chars().take(100).collect(),
             });
         }
+        for omml_issue in wordx_omml::lint_omml(m.span.slice(xml)) {
+            if omml_issue.code == "OMML001" {
+                continue;
+            }
+            issues.push(LintIssue {
+                code: omml_issue.code,
+                severity: LintSeverity::Warning,
+                para_idx: m.para_idx,
+                message: omml_issue.message,
+                snippet: omml_issue.snippet,
+            });
+        }
     }
 
     if matches!(profile, LintProfile::Academic | LintProfile::Nature) {
@@ -1039,5 +1051,18 @@ mod tests {
             .map(|i| i.para_idx)
             .collect();
         assert_eq!(pag002_paras, vec![Some(3)]);
+    }
+
+    #[test]
+    fn lint_document_emits_omml002_and_omml003_for_math_runs() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>Equation:</w:t></w:r><m:oMath><m:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><m:t>x-y</m:t></m:r></m:oMath></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document(doc, &idx, LintProfile::Academic);
+        assert!(issues.iter().any(|i| i.code == "OMML002" && i.para_idx == Some(0)));
+        assert!(issues.iter().any(|i| i.code == "OMML003" && i.para_idx == Some(0)));
     }
 }

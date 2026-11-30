@@ -55,9 +55,10 @@ use crate::figure_cmds::{
     apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
 };
 use crate::format_cmds::{
-    apply_format_break, apply_format_clear, apply_format_landscape, apply_format_page_break,
-    apply_format_page_num, apply_format_style_set, apply_format_toc, apply_header_footer_list,
-    apply_header_footer_set, apply_header_footer_unlink, build_para_scope, parse_twips_or_length,
+    apply_format_break, apply_format_clear, apply_format_landscape, apply_format_math,
+    apply_format_page_break, apply_format_page_num, apply_format_style_set, apply_format_toc,
+    apply_header_footer_list, apply_header_footer_set, apply_header_footer_unlink,
+    build_para_scope, parse_twips_or_length,
 };
 use crate::review_cmds::{
     apply_comments_resolve, apply_diff, apply_review_accept, apply_review_reject,
@@ -2589,6 +2590,28 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }));
                 }
+                "math" => {
+                    let font = opt_str(args, "font")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Cambria Math");
+                    let fix_minus = opt_bool(args, "fix_minus", false);
+                    let normalize_sty = opt_bool(args, "normalize_sty", true);
+                    let rep = apply_format_math(&mut pkg, font, fix_minus, normalize_sty)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "math",
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
                 other => return Err(format!("unknown format_apply target '{other}'")),
             };
 
@@ -4162,12 +4185,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_apply",
-            "Apply text/para/page formatting, presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, or TOC fields.",
+            "Apply text/para/page/math formatting, presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, or TOC fields.",
             {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc"] },
+                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "math"] },
                     "all": { "type": "boolean" },
                     "include_tables": { "type": "boolean" },
                     "range": { "type": "string" },
@@ -4226,6 +4249,8 @@ fn build_tool_definitions() -> Vec<Value> {
                     "title_pg": { "type": "boolean" },
                     "kind": { "type": "string" },
                     "title": { "type": "string" },
+                    "fix_minus": { "type": "boolean" },
+                    "normalize_sty": { "type": "boolean" },
                     "if_match": { "type": "string" },
                     "dry_run": { "type": "boolean" }
                 }) {
@@ -6898,6 +6923,104 @@ mod tests {
         // Existing output with force=true and stale if_match must trigger CONFLICT_SHA256.
         assert_eq!(resps[3]["result"]["isError"], true);
         assert_eq!(resps[3]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_lint_and_format_math_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_math_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("math.docx");
+        apply_new(&docx_path, "blank", "a4", Some("Math Test"), None, true).unwrap();
+
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><w:r><w:t>Span 1970–2020:</w:t></w:r>"#,
+                r#"<m:oMath><m:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><m:t>x-y</m:t></m:r><m:r><m:t>-1</m:t></m:r><m:r><m:rPr><m:nor/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>multi-model</m:t></m:r></m:oMath>"#,
+                r#"</w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p_s = docx_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_lint", "arguments": { "file": &p_s, "profile": "academic" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "math", "fix_minus": true } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_lint", "arguments": { "file": &p_s, "profile": "academic" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p_s } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        for resp in &resps {
+            assert_eq!(resp["result"]["isError"], false, "unexpected error: {resp}");
+        }
+
+        let lint_before: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let before_items = lint_before["items"].as_array().unwrap();
+        assert!(before_items.iter().any(|i| i["code"] == "OMML002"));
+        assert!(before_items.iter().any(|i| i["code"] == "OMML003"));
+
+        let fmt_rep: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(fmt_rep["action"], "math");
+        assert_eq!(fmt_rep["report"]["fonts_updated"], 1);
+        assert_eq!(fmt_rep["report"]["fonts_inserted"], 1);
+        assert_eq!(fmt_rep["report"]["sty_normalized"], 1);
+        assert_eq!(fmt_rep["report"]["minus_fixed"], 2);
+
+        let lint_after: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let after_items = lint_after["items"].as_array().unwrap();
+        assert!(!after_items.iter().any(|i| i["code"] == "OMML002"));
+        assert!(!after_items.iter().any(|i| i["code"] == "OMML003"));
+
+        let val: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

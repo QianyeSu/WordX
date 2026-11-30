@@ -41,10 +41,10 @@ use figure_cmds::{
 };
 use format_cmds::{
     cmd_format_break, cmd_format_clear, cmd_format_inspect, cmd_format_landscape,
-    cmd_format_page, cmd_format_page_break, cmd_format_page_num, cmd_format_para,
-    cmd_format_preset, cmd_format_sections, cmd_format_style_set, cmd_format_styles,
-    cmd_format_text, cmd_format_toc, cmd_header_footer_list, cmd_header_footer_set,
-    cmd_header_footer_unlink,
+    cmd_format_math, cmd_format_page, cmd_format_page_break, cmd_format_page_num,
+    cmd_format_para, cmd_format_preset, cmd_format_sections, cmd_format_style_set,
+    cmd_format_styles, cmd_format_text, cmd_format_toc, cmd_header_footer_list,
+    cmd_header_footer_set, cmd_header_footer_unlink,
 };
 use wordx_cite::ZoteroSearchFilter;
 use wordx_review::HeaderFooterSlot;
@@ -1949,6 +1949,26 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Normalize OMML equation fonts (default Cambria Math), <m:sty>, and Unicode U+2212 minus signs
+    Math {
+        file: PathBuf,
+        #[arg(long, default_value = "Cambria Math")]
+        font: String,
+        #[arg(long)]
+        fix_minus: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        normalize_sty: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2749,6 +2769,25 @@ fn main() {
                 &kind,
                 after.as_deref(),
                 title.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::Math {
+                file,
+                font,
+                fix_minus,
+                normalize_sty,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_math(
+                &file,
+                output.as_deref(),
+                &font,
+                fix_minus,
+                normalize_sty,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
