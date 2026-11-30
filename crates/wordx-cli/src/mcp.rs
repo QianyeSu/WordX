@@ -1209,14 +1209,31 @@ fn dispatch_tool(
         }
         "wordx_validate" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let strict = opt_bool(args, "strict", false);
             let cached = doc_cache.get_or_load(&file)?;
-            if let Some(val) = cached.validate_report.get() {
-                return Ok(val.clone());
+            let val = if let Some(v) = cached.validate_report.get() {
+                v.clone()
+            } else {
+                let rep = build_validate_report(&file)?;
+                let v = serde_json::to_value(rep).map_err(|e| e.to_string())?;
+                let _ = cached.validate_report.set(v.clone());
+                v
+            };
+            if strict {
+                let mut out = val;
+                let has_warn = !out["warnings"].as_array().is_some_and(|a| a.is_empty())
+                    || !out["zotero_track_changes_hazards"]
+                        .as_array()
+                        .is_some_and(|a| a.is_empty());
+                if has_warn {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("ok".to_string(), json!(false));
+                    }
+                }
+                Ok(out)
+            } else {
+                Ok(val)
             }
-            let rep = build_validate_report(&file)?;
-            let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
-            let _ = cached.validate_report.set(val.clone());
-            Ok(val)
         }
         "wordx_lint" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -3921,7 +3938,10 @@ fn build_tool_definitions() -> Vec<Value> {
         tool_def(
             "wordx_validate",
             "Validate OOXML well-formedness, mc:Ignorable namespaces, duplicate ZIP entries/docPr IDs, unused media bloat, and all Zotero/EndNote/Mendeley/NoteExpress fields.",
-            json!({ "file": { "type": "string" } }),
+            json!({
+                "file": { "type": "string" },
+                "strict": { "type": "boolean" }
+            }),
             &["file"],
         ),
         tool_def(
