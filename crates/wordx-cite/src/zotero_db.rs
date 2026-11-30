@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::env;
+use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -505,57 +506,105 @@ impl ZoteroSqliteBackend {
             .collect();
         let effective_limit = limit.max(1);
 
-        let mut stmt = self.conn.prepare(
-            "SELECT i.itemID, i.key, it.typeName,
-                    COALESCE((
-                        SELECT group_concat(v.value, ' ')
+        let mut sql_tokens: Vec<&str> = Vec::new();
+        let mut unicode_tokens: Vec<&str> = Vec::new();
+        for tok in &tokens {
+            if can_push_sqlite_like(tok) {
+                sql_tokens.push(tok.as_str());
+            } else {
+                unicode_tokens.push(tok.as_str());
+            }
+        }
+
+        let mut sql = String::from(
+            "SELECT i.itemID, i.key
+             FROM items i
+             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+             LEFT JOIN deletedItems di ON i.itemID = di.itemID
+             WHERE di.itemID IS NULL
+               AND it.typeName NOT IN ('attachment', 'note', 'annotation')",
+        );
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(sql_tokens.len() + 1);
+
+        for tok in &sql_tokens {
+            let pattern = escape_like_pattern(tok);
+            let p_idx = sql_params.len() + 1;
+            sql_params.push(rusqlite::types::Value::Text(pattern));
+            let _ = write!(
+                sql,
+                " AND (
+                    i.key LIKE ?{p_idx} ESCAPE '\\'
+                    OR EXISTS (
+                        SELECT 1
                         FROM itemData idata
                         JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
                         JOIN itemDataValues v ON idata.valueID = v.valueID
                         WHERE idata.itemID = i.itemID
                           AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle')
-                    ), '') AS fields_blob,
-                    COALESCE((
-                        SELECT group_concat(COALESCE(c.firstName, '') || ' ' || COALESCE(c.lastName, ''), ' ')
+                          AND CAST(v.value AS TEXT) LIKE ?{p_idx} ESCAPE '\\'
+                    )
+                    OR EXISTS (
+                        SELECT 1
                         FROM itemCreators ic
                         JOIN creators c ON ic.creatorID = c.creatorID
                         WHERE ic.itemID = i.itemID
-                    ), '') AS creators_blob
-             FROM items i
-             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
-             LEFT JOIN deletedItems di ON i.itemID = di.itemID
-             WHERE di.itemID IS NULL
-               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
-             ORDER BY i.dateModified DESC, i.itemID DESC",
-        )?;
+                          AND (
+                              c.firstName LIKE ?{p_idx} ESCAPE '\\'
+                              OR c.lastName LIKE ?{p_idx} ESCAPE '\\'
+                          )
+                    )
+                )"
+            );
+        }
 
-        let mut matched_ids = Vec::new();
-        let rows = stmt.query_map([], |row| {
-            let id: i64 = row.get(0)?;
-            let key: String = row.get(1)?;
-            let _type_name: String = row.get(2)?;
-            let fields_blob: String = row.get(3)?;
-            let creators_blob: String = row.get(4)?;
-            Ok((id, key, fields_blob, creators_blob))
+        sql.push_str(" ORDER BY i.dateModified DESC, i.itemID DESC");
+        if unicode_tokens.is_empty() {
+            let limit_idx = sql_params.len() + 1;
+            sql_params.push(rusqlite::types::Value::Integer(effective_limit as i64));
+            let _ = write!(sql, " LIMIT ?{limit_idx}");
+        }
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(sql_params.iter()), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
 
-        for row_res in rows {
-            let (id, key, fields_blob, creators_blob) = row_res?;
-            if tokens.is_empty() {
+        let mut matched_ids = Vec::with_capacity(effective_limit.min(64));
+        if unicode_tokens.is_empty() {
+            for row_res in rows {
+                let (id, _) = row_res?;
                 matched_ids.push(id);
-            } else {
-                let haystack = format!(
-                    "{} {} {}",
-                    key.to_lowercase(),
-                    creators_blob.to_lowercase(),
-                    fields_blob.to_lowercase()
-                );
-                if tokens.iter().all(|tok| haystack.contains(tok.as_str())) {
-                    matched_ids.push(id);
-                }
             }
-            if matched_ids.len() >= effective_limit {
-                break;
+        } else {
+            let mut stmt_fields = self.conn.prepare(
+                "SELECT CAST(v.value AS TEXT)
+                 FROM itemData idata
+                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+                 JOIN itemDataValues v ON idata.valueID = v.valueID
+                 WHERE idata.itemID = ?1
+                   AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle')",
+            )?;
+            let mut stmt_creators = self.conn.prepare(
+                "SELECT COALESCE(c.firstName, ''), COALESCE(c.lastName, '')
+                 FROM itemCreators ic
+                 JOIN creators c ON ic.creatorID = c.creatorID
+                 WHERE ic.itemID = ?1",
+            )?;
+
+            for row_res in rows {
+                let (id, key) = row_res?;
+                if item_matches_unicode_tokens(
+                    id,
+                    &key,
+                    &unicode_tokens,
+                    &mut stmt_fields,
+                    &mut stmt_creators,
+                )? {
+                    matched_ids.push(id);
+                    if matched_ids.len() >= effective_limit {
+                        break;
+                    }
+                }
             }
         }
 
@@ -764,6 +813,109 @@ impl CitationBackend for ZoteroSqliteBackend {
             ),
         }
     }
+}
+
+fn can_push_sqlite_like(tok_lower: &str) -> bool {
+    tok_lower.chars().all(|c| {
+        c.is_ascii()
+            || (c.to_uppercase().count() == 1
+                && c.to_uppercase().next() == Some(c)
+                && c.to_lowercase().count() == 1
+                && c.to_lowercase().next() == Some(c))
+    })
+}
+
+fn escape_like_pattern(tok: &str) -> String {
+    let mut out = String::with_capacity(tok.len() + 4);
+    out.push('%');
+    for ch in tok.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    'outer: for (start, _) in haystack.char_indices() {
+        let mut h_chars = haystack[start..].chars().flat_map(|c| c.to_lowercase());
+        for n_ch in needle_lower.chars() {
+            match h_chars.next() {
+                Some(h_ch) if h_ch == n_ch => {}
+                _ => continue 'outer,
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn item_matches_unicode_tokens(
+    item_id: i64,
+    key: &str,
+    tokens: &[&str],
+    stmt_fields: &mut rusqlite::Statement<'_>,
+    stmt_creators: &mut rusqlite::Statement<'_>,
+) -> Result<bool, CiteError> {
+    let mut matched = vec![false; tokens.len()];
+    for (idx, tok) in tokens.iter().enumerate() {
+        if contains_ci(key, tok) {
+            matched[idx] = true;
+        }
+    }
+    if matched.iter().all(|&m| m) {
+        return Ok(true);
+    }
+
+    {
+        let mut rows = stmt_fields.query(params![item_id])?;
+        while let Some(row) = rows.next()? {
+            let val: Option<String> = row.get(0)?;
+            if let Some(ref s) = val {
+                for (idx, tok) in tokens.iter().enumerate() {
+                    if !matched[idx] && contains_ci(s, tok) {
+                        matched[idx] = true;
+                    }
+                }
+                if matched.iter().all(|&m| m) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    {
+        let mut rows = stmt_creators.query(params![item_id])?;
+        while let Some(row) = rows.next()? {
+            let first: String = row.get(0)?;
+            let last: String = row.get(1)?;
+            for (idx, tok) in tokens.iter().enumerate() {
+                if !matched[idx] && (contains_ci(&first, tok) || contains_ci(&last, tok)) {
+                    matched[idx] = true;
+                }
+            }
+            if matched.iter().all(|&m| m) {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(matched.iter().all(|&m| m))
 }
 
 fn read_account_settings(conn: &Connection) -> (Option<String>, Option<String>) {
@@ -998,6 +1150,154 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
 
         let exact = backend.get_by_keys(&["ABCD1234"]).unwrap();
         assert_eq!(exact[0].first_author, "Frierson");
+
+        drop(backend);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_escapes_sqlite_wildcards_and_handles_unicode_ci_and_large_db() {
+        let dir = make_temp_dir("perf_search");
+        let db_file = dir.join("zotero.sqlite");
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
+                INSERT INTO version VALUES ('userdata', 120);
+                CREATE TABLE settings (setting TEXT NOT NULL, key TEXT NOT NULL, value);
+                CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+                INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment');
+                CREATE TABLE items (
+                    itemID INTEGER PRIMARY KEY,
+                    itemTypeID INT NOT NULL,
+                    dateAdded TEXT,
+                    dateModified TEXT,
+                    key TEXT NOT NULL
+                );
+                CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+                INSERT INTO fieldsCombined VALUES
+                    (1, 'title'), (2, 'date'), (3, 'DOI'), (4, 'publicationTitle');
+                CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value);
+                CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);
+                CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);
+                INSERT INTO creatorTypes VALUES (1, 'author');
+                CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);
+                CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);
+                ",
+            )
+            .unwrap();
+
+            let tx = conn.unchecked_transaction().unwrap();
+            {
+                let mut ins_item = tx
+                    .prepare("INSERT INTO items VALUES (?1, ?2, '2025-01-01', ?3, ?4)")
+                    .unwrap();
+                let mut ins_val = tx
+                    .prepare("INSERT INTO itemDataValues VALUES (?1, ?2)")
+                    .unwrap();
+                let mut ins_data = tx
+                    .prepare("INSERT INTO itemData VALUES (?1, ?2, ?3)")
+                    .unwrap();
+                let mut ins_creator = tx
+                    .prepare("INSERT INTO creators VALUES (?1, ?2, ?3, 0)")
+                    .unwrap();
+                let mut ins_ic = tx
+                    .prepare("INSERT INTO itemCreators VALUES (?1, ?2, 1, 0)")
+                    .unwrap();
+
+                // Populate 2,000 bulk items + 1 attachment + 1 deleted
+                for idx in 1..=2000i64 {
+                    let key = format!("BULK{idx:04}");
+                    let mdate = format!("2025-01-{:02}T00:{:02}:00Z", (idx % 28) + 1, idx % 60);
+                    ins_item.execute(params![idx, 1, mdate, key]).unwrap();
+                    let v_base = idx * 10;
+                    ins_val
+                        .execute(params![v_base + 1, format!("Background paper number {idx}")])
+                        .unwrap();
+                    ins_val.execute(params![v_base + 2, "2022"]).unwrap();
+                    ins_data.execute(params![idx, 1, v_base + 1]).unwrap();
+                    ins_data.execute(params![idx, 2, v_base + 2]).unwrap();
+                    ins_creator
+                        .execute(params![idx, "Alex", format!("Author{idx}")])
+                        .unwrap();
+                    ins_ic.execute(params![idx, idx]).unwrap();
+                }
+
+                // Special wildcard-trap items
+                // 2001: literal "50%_growth" and backslash "a\b"
+                ins_item
+                    .execute(params![2001, 1, "2026-03-01T00:00:00Z", "WILD0001"])
+                    .unwrap();
+                ins_val
+                    .execute(params![30001, r"Hadley 50%_growth in a\b basin"])
+                    .unwrap();
+                ins_val.execute(params![30002, "2024"]).unwrap();
+                ins_data.execute(params![2001, 1, 30001]).unwrap();
+                ins_data.execute(params![2001, 2, 30002]).unwrap();
+                ins_creator.execute(params![2001, "Hans", "Müller"]).unwrap();
+                ins_ic.execute(params![2001, 2001]).unwrap();
+
+                // 2002: decoy without literal % or _ ("500Xgrowth", "axb")
+                ins_item
+                    .execute(params![2002, 1, "2026-03-02T00:00:00Z", "DECOY002"])
+                    .unwrap();
+                ins_val
+                    .execute(params![30003, "Hadley 500Xgrowth in axb basin"])
+                    .unwrap();
+                ins_val.execute(params![30004, "2024"]).unwrap();
+                ins_data.execute(params![2002, 1, 30003]).unwrap();
+                ins_data.execute(params![2002, 2, 30004]).unwrap();
+
+                // 2003: CJK + accented Unicode
+                ins_item
+                    .execute(params![2003, 1, "2026-03-03T00:00:00Z", "CJK00003"])
+                    .unwrap();
+                ins_val
+                    .execute(params![30005, "气候变化与热带环流 Électricité"])
+                    .unwrap();
+                ins_val.execute(params![30006, "2025"]).unwrap();
+                ins_data.execute(params![2003, 1, 30005]).unwrap();
+                ins_data.execute(params![2003, 2, 30006]).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "perf").unwrap();
+
+        // Empty query obeys limit and dateModified DESC ordering
+        let latest = backend.search_entries("", 2).unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].key, "CJK00003");
+        assert_eq!(latest[1].key, "DECOY002");
+
+        // Literal wildcard characters % _ \ must NOT act as SQLite wildcards
+        let pct_hits = backend.search_entries("50% 2024", 10).unwrap();
+        assert_eq!(pct_hits.len(), 1);
+        assert_eq!(pct_hits[0].key, "WILD0001");
+
+        let underscore_hits = backend.search_entries("50%_growth", 10).unwrap();
+        assert_eq!(underscore_hits.len(), 1);
+        assert_eq!(underscore_hits[0].key, "WILD0001");
+
+        let slash_hits = backend.search_entries(r"a\b", 10).unwrap();
+        assert_eq!(slash_hits.len(), 1);
+        assert_eq!(slash_hits[0].key, "WILD0001");
+
+        // Non-ASCII accented Unicode case-insensitive search + multi-token AND
+        let umlaut_hits = backend.search_entries("müller 2024", 10).unwrap();
+        assert_eq!(umlaut_hits.len(), 1);
+        assert_eq!(umlaut_hits[0].key, "WILD0001");
+
+        let accent_hits = backend.search_entries("électricité 气候", 10).unwrap();
+        assert_eq!(accent_hits.len(), 1);
+        assert_eq!(accent_hits[0].key, "CJK00003");
+
+        // 2,000-entry multi-token exact lookup
+        let bulk_hit = backend.search_entries("Author1777 2022", 10).unwrap();
+        assert_eq!(bulk_hit.len(), 1);
+        assert_eq!(bulk_hit[0].key, "BULK1777");
 
         drop(backend);
         let _ = fs::remove_dir_all(&dir);
