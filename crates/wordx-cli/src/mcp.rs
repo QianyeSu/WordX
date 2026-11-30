@@ -36,10 +36,11 @@ use crate::cite_cmds::{
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_new,
-    apply_stats_sync_app_xml, apply_textbox_replace, build_inspect_report, build_lint_issues,
-    build_outline_report, build_stats_report, build_validate_report, commit_package,
-    paginate_items, parse_range, parse_unlink_scope, render_paragraph_compact, resolve_part_path,
-    search_paragraphs, strip_comments_from_package,
+    apply_stats_sync_app_xml, apply_textbox_replace, build_inspect_report,
+    build_inspect_report_fast, build_lint_issues, build_outline_report, build_stats_report,
+    build_validate_report, commit_package, paginate_items, parse_range, parse_unlink_scope,
+    render_paragraph_compact, resolve_part_path, search_paragraphs, search_paragraphs_streaming,
+    strip_comments_from_package,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
@@ -515,6 +516,19 @@ impl McpDocCache {
         self.total_bytes = 0;
     }
 
+    fn get_if_fresh(&mut self, path: &Path) -> Option<Arc<CachedDoc>> {
+        let canon = canonical_cache_path(path);
+        let fp = DocFingerprint::from_path(&canon).ok()?;
+        let pos = self.entries.iter().position(|e| e.canonical_path == canon)?;
+        if self.entries[pos].fingerprint == fp {
+            let entry = self.entries.remove(pos).unwrap();
+            self.entries.push_back(Arc::clone(&entry));
+            self.hits += 1;
+            return Some(entry);
+        }
+        None
+    }
+
     fn get_or_load(&mut self, path: &Path) -> Result<Arc<CachedDoc>, String> {
         let canon = canonical_cache_path(path);
         let fp = DocFingerprint::from_path(&canon)?;
@@ -974,6 +988,10 @@ fn dispatch_tool(
         }
         "wordx_inspect" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            if opt_bool(args, "fast", false) {
+                let rep = build_inspect_report_fast(&file)?;
+                return serde_json::to_value(rep).map_err(|e| e.to_string());
+            }
             let cached = doc_cache.get_or_load(&file)?;
             if let Some(val) = cached.inspect_report.get() {
                 return Ok(val.clone());
@@ -1164,16 +1182,22 @@ fn dispatch_tool(
             let view = parse_view(opt_str(args, "view"))?;
             let part_path = resolve_part_path(opt_str(args, "part"));
             let (offset, limit, max_bytes) = parse_pagination_args(args);
-            let cached = doc_cache.get_or_load(&file)?;
             let hits = if part_path == "word/document.xml" {
-                search_paragraphs(&cached.doc_xml, &cached.doc_index, pattern, use_regex, view)?
+                if let Some(cached) = doc_cache.get_if_fresh(&file) {
+                    search_paragraphs(&cached.doc_xml, &cached.doc_index, pattern, use_regex, view)?
+                } else {
+                    let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+                    let part_bytes = pkg
+                        .read_part_bytes(&part_path)
+                        .map_err(|e| e.to_string())?;
+                    search_paragraphs_streaming(&part_bytes, pattern, use_regex, view)?
+                }
             } else {
-                let part_xml = cached
-                    .pkg
-                    .read_part_string(&part_path)
+                let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+                let part_bytes = pkg
+                    .read_part_bytes(&part_path)
                     .map_err(|e| e.to_string())?;
-                let idx = DocumentIndex::parse(&part_xml).map_err(|e| e.to_string())?;
-                search_paragraphs(&part_xml, &idx, pattern, use_regex, view)?
+                search_paragraphs_streaming(&part_bytes, pattern, use_regex, view)?
             };
             let paged = paginate_items(hits, offset, limit, max_bytes);
             serde_json::to_value(paged).map_err(|e| e.to_string())
@@ -3683,8 +3707,11 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_inspect",
-            "Inspect .docx package parts, namespaces, mc:Ignorable integrity, math, citations, and Track Changes stats.",
-            json!({ "file": { "type": "string" } }),
+            "Inspect .docx package parts, namespaces, mc:Ignorable integrity, math, citations, and Track Changes stats (pass fast=true to stream without full DocumentIndex allocation).",
+            json!({
+                "file": { "type": "string" },
+                "fast": { "type": "boolean", "description": "Use streaming scanner without full DocumentIndex construction or citation validation" }
+            }),
             &["file"],
         ),
         tool_def(
@@ -6637,6 +6664,81 @@ mod tests {
                 .unwrap()
                 .contains("Zotero SQLite")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_inspect_fast_and_streaming_search_match_parity() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_stream_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stream.docx");
+        let p = path.display().to_string();
+
+        apply_new(&path, "blank", "a4", Some("Stream"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Intro alpha</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Table needle</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: vec!["core".to_string()],
+            untrusted_fence: false,
+        };
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_inspect", "arguments": { "file": &p, "fast": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_search", "arguments": { "file": &p, "pattern": "needle" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_inspect", "arguments": { "file": &p, "fast": false } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_search", "arguments": { "file": &p, "pattern": "needle" } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+
+        let fast: Value = serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let cold_search: Value = serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let full: Value = serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let warm_search: Value = serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+
+        assert_eq!(fast["fast"], true);
+        assert_eq!(full["fast"], false);
+        assert_eq!(fast["paragraphs"], full["paragraphs"]);
+        assert_eq!(fast["tables"], full["tables"]);
+        assert_eq!(cold_search["items"], warm_search["items"]);
+        assert_eq!(cold_search["items"][0]["para_idx"], 1);
+        assert_eq!(cold_search["items"][0]["in_table"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

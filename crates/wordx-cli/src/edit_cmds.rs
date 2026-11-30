@@ -12,7 +12,7 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::commands::{
     CommitOptions, PaginatedResult, ReadFormat, ReadView, SearchHitItem, commit_package,
-    resolve_part_path, search_paragraphs, strip_comments_from_package,
+    resolve_part_path, search_paragraphs_streaming, strip_comments_from_package,
 };
 
 pub fn cmd_search(
@@ -28,12 +28,11 @@ pub fn cmd_search(
 ) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let part_path = resolve_part_path(part);
-    let doc_xml = pkg
-        .read_part_string(&part_path)
+    let doc_bytes = pkg
+        .read_part_bytes(&part_path)
         .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
-    let all_hits = search_paragraphs(&doc_xml, &idx, pattern, use_regex, view)?;
+    let all_hits = search_paragraphs_streaming(&doc_bytes, pattern, use_regex, view)?;
     let paginated = limit.is_some() || offset.is_some() || max_chars.is_some();
 
     if !paginated {
