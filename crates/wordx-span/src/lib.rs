@@ -10,7 +10,7 @@ use thiserror::Error;
 
 pub use index::{
     BookmarkSpan, ByteSpan, CommentRef, DocumentIndex, FieldSpan, MathSpan, OrphanFldChar,
-    ParagraphSpan, RevisionStats, TableSpan,
+    ParagraphSpan, RevisionStats, TableSpan, TextboxParagraphSpan, TextboxSpan,
 };
 pub use patch::{PatchOp, PatchSet, verify_well_formed_xml};
 pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};

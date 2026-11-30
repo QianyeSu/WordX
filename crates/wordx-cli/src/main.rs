@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand};
 use commands::{
     CommitOptions, ReadFormat, ReadView, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
     cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_new, cmd_outline, cmd_read, cmd_stats,
-    cmd_validate,
+    cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_validate,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -333,6 +333,11 @@ enum Commands {
     Sdt {
         #[command(subcommand)]
         action: SdtCmd,
+    },
+    /// List, read, and update textboxes (<wps:txbx> / <v:textbox>) keeping mc:Choice and mc:Fallback synchronized
+    Textbox {
+        #[command(subcommand)]
+        action: TextboxCmd,
     },
     /// List, add, or delete Word bookmarks (<w:bookmarkStart> / <w:bookmarkEnd>)
     Bookmark {
@@ -2063,6 +2068,70 @@ enum SdtCmd {
 }
 
 #[derive(Subcommand)]
+enum TextboxCmd {
+    /// List textboxes (<wps:txbx> / <v:textbox>) with Choice/Fallback sync status and text preview
+    List {
+        file: PathBuf,
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read paragraphs and full text of a single textbox
+    Read {
+        file: PathBuf,
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
+        idx: Option<usize>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        anchor: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace text inside a textbox while keeping <mc:Choice> and <mc:Fallback> synchronized
+    ReplaceText {
+        file: PathBuf,
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
+        idx: Option<usize>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        anchor: Option<String>,
+        #[arg(long)]
+        old: Option<String>,
+        #[arg(long)]
+        new: String,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        plain: bool,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum BookmarkCmd {
     /// List bookmarks in word/document.xml (excludes internal _GoBack/_Ref* unless --all)
     List {
@@ -3763,6 +3832,61 @@ fn main() {
                 alias.as_deref(),
                 &text,
                 force,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+        },
+        Commands::Textbox { action } => match action {
+            TextboxCmd::List { file, part, json } => cmd_textbox_list(&file, part.as_deref(), json),
+            TextboxCmd::Read {
+                file,
+                part,
+                idx,
+                id,
+                name,
+                anchor,
+                json,
+            } => cmd_textbox_read(
+                &file,
+                part.as_deref(),
+                idx,
+                id.as_deref(),
+                name.as_deref(),
+                anchor.as_deref(),
+                json,
+            ),
+            TextboxCmd::ReplaceText {
+                file,
+                part,
+                idx,
+                id,
+                name,
+                anchor,
+                old,
+                new,
+                all,
+                plain,
+                track,
+                author,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_textbox_replace_text(
+                &file,
+                output.as_deref(),
+                part.as_deref(),
+                idx,
+                id.as_deref(),
+                name.as_deref(),
+                anchor.as_deref(),
+                old.as_deref(),
+                &new,
+                all,
+                plain,
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

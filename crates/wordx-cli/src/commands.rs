@@ -18,10 +18,11 @@ use wordx_pkg::{
     resolve_rel_target_checked,
 };
 use wordx_review::{
-    BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, LintIssue, LintProfile,
-    LintSeverity, StatsOptions, StatsView, compute_document_stats, extract_inline_outline_lvl,
-    find_duplicate_docpr_ids, infer_heading_level_from_name, lint_document_with_styles,
-    parse_comments, parse_comments_full, parse_styles_heading_levels,
+    BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
+    LintProfile, LintSeverity, RichMode, StatsOptions, StatsView, TextboxReplaceReport,
+    TextboxSelector, compute_document_stats, extract_inline_outline_lvl, find_duplicate_docpr_ids,
+    infer_heading_level_from_name, lint_document_with_styles, list_textboxes, parse_comments,
+    parse_comments_full, parse_styles_heading_levels, read_textbox, replace_textbox_text,
     strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
     strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
 };
@@ -945,6 +946,8 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
     let mut out = String::new();
     let mut ins_depth = 0usize;
     let mut del_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut txbx_depth = 0usize;
     let mut in_wt = false;
     let mut in_del_text = false;
     let mut in_instr = false;
@@ -973,6 +976,20 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
         match event {
             Event::Start(ref e) => {
                 let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == b"w:txbxContent" {
+                    txbx_depth += 1;
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
                 if math_depth > 0 {
                     if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
                         math_depth += 1;
@@ -1027,7 +1044,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                 }
             }
             Event::Empty(ref e) => {
-                if math_depth > 0 || in_drawing {
+                if fallback_depth > 0 || txbx_depth > 0 || math_depth > 0 || in_drawing {
                     continue;
                 }
                 match e.name().as_ref() {
@@ -1049,7 +1066,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                 }
             }
             Event::Text(ref e) => {
-                if math_depth > 0 || in_drawing {
+                if fallback_depth > 0 || txbx_depth > 0 || math_depth > 0 || in_drawing {
                     continue;
                 }
                 let Ok(t) = e.unescape() else {
@@ -1077,6 +1094,20 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
             }
             Event::End(ref e) => {
                 let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == b"w:txbxContent" {
+                    txbx_depth = txbx_depth.saturating_sub(1);
+                    continue;
+                }
+                if txbx_depth > 0 {
+                    continue;
+                }
                 if math_depth > 0 {
                     if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
                         math_depth -= 1;
@@ -2065,6 +2096,219 @@ pub fn cmd_new(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Textboxes (<wps:txbx> / <v:textbox> / <w:txbxContent>)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_textbox_list(
+    path: &Path,
+    part: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let part_path = resolve_part_path(part);
+    let doc_xml = pkg
+        .read_part_string(&part_path)
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let items = list_textboxes(&idx);
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else if items.is_empty() {
+        println!("No textboxes found in {part_path}.");
+    } else {
+        for item in items {
+            let mut meta = Vec::new();
+            if let Some(id) = item.id.as_deref() {
+                meta.push(format!("id={id}"));
+            }
+            if let Some(name) = item.name.as_deref() {
+                meta.push(format!("name={name:?}"));
+            }
+            meta.push(format!("choice={}", item.has_choice));
+            meta.push(format!("fallback={}", item.has_fallback));
+            if !item.choice_fallback_in_sync {
+                meta.push("DRIFTED".to_string());
+            }
+            println!(
+                "#{} ({}, paras={}): {}",
+                item.idx,
+                meta.join(", "),
+                item.para_count,
+                item.text_preview
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_textbox_read(
+    path: &Path,
+    part: Option<&str>,
+    idx: Option<usize>,
+    id: Option<&str>,
+    name: Option<&str>,
+    anchor: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let selector = TextboxSelector::from_args(idx, id, name, anchor).map_err(|e| e.to_string())?;
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let part_path = resolve_part_path(part);
+    let doc_xml = pkg
+        .read_part_string(&part_path)
+        .map_err(|e| e.to_string())?;
+    let doc_idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let detail = read_textbox(&doc_idx, &selector).map_err(|e| e.to_string())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())?
+        );
+    } else {
+        let host = detail
+            .host_para_idx
+            .map(|p| format!("p{p}"))
+            .unwrap_or_else(|| "doc".to_string());
+        println!(
+            "#{} ({host}, choice={}, fallback={}, sync={}):\n{}",
+            detail.idx,
+            detail.has_choice,
+            detail.has_fallback,
+            detail.choice_fallback_in_sync,
+            detail.text
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_textbox_replace(
+    pkg: &mut DocxPackage,
+    part_path: &str,
+    selector: &TextboxSelector,
+    old_text: Option<&str>,
+    new_text: &str,
+    replace_all: bool,
+    opts: &EditOptions,
+) -> Result<TextboxReplaceReport, String> {
+    let doc_xml = pkg
+        .read_part_string(part_path)
+        .map_err(|e| e.to_string())?;
+    let doc_idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let (updated, rep) = replace_textbox_text(
+        &doc_xml,
+        &doc_idx,
+        selector,
+        old_text,
+        new_text,
+        replace_all,
+        opts,
+    )
+    .map_err(|e| e.to_string())?;
+    if part_path != "word/document.xml" {
+        let updated_idx = DocumentIndex::parse(&updated).map_err(|e| e.to_string())?;
+        if !updated_idx.ignorable_ok {
+            return Err(format!(
+                "{part_path} failed mc:Ignorable check after textbox edit: {:?}",
+                updated_idx.missing_ignorable_prefixes
+            ));
+        }
+    }
+    pkg.set_part_string(part_path, &updated);
+    Ok(rep)
+}
+
+#[derive(Debug, Serialize)]
+pub struct TextboxReplaceCliReport {
+    #[serde(flatten)]
+    pub report: TextboxReplaceReport,
+    pub part: String,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_textbox_replace_text(
+    input: &Path,
+    output: Option<&Path>,
+    part: Option<&str>,
+    idx: Option<usize>,
+    id: Option<&str>,
+    name: Option<&str>,
+    anchor: Option<&str>,
+    old_text: Option<&str>,
+    new_text: &str,
+    all: bool,
+    plain: bool,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let selector = TextboxSelector::from_args(idx, id, name, anchor).map_err(|e| e.to_string())?;
+    let part_path = resolve_part_path(part);
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: if plain {
+            RichMode::Plain
+        } else {
+            RichMode::Markup
+        },
+        allow_citation_delete: false,
+    };
+
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_textbox_replace(
+        &mut pkg,
+        &part_path,
+        &selector,
+        old_text,
+        new_text,
+        all,
+        &opts,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    let out = TextboxReplaceCliReport {
+        report: rep,
+        part: part_path,
+        dry_run,
+        destination: save_rep.map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated textbox #{} ({} replacements, choice={}, fallback={}, track={}): {:?} -> {:?}{}",
+            out.report.idx,
+            out.report.replacements,
+            out.report.choice_updated,
+            out.report.fallback_updated,
+            out.report.track_changes,
+            out.report.previous_text,
+            out.report.new_text,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2534,5 +2778,107 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn textbox_replace_syncs_choice_and_fallback_and_passes_validate() {
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_textbox_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tb.docx");
+
+        apply_new(&path, "blank", "a4", Some("TB"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap().replace(
+            "</Types>",
+            r#"  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+</Types>"#,
+        );
+        pkg.set_part_string("[Content_Types].xml", &ct);
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap()
+            .replace(
+                "</Relationships>",
+                r#"  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+</Relationships>"#,
+            );
+        pkg.set_part_string("word/_rels/document.xml.rels", &rels);
+        pkg.set_part_string(
+            "word/settings.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:v="urn:schemas-microsoft-com:vml">"#,
+                r#"<w:body><w:p><w:r><mc:AlternateContent>"#,
+                r#"<mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="1" name="Callout"/><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Old Note</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></mc:Choice>"#,
+                r#"<mc:Fallback><w:pict><v:shape id="_x0000_s1025" alt="Callout"><v:textbox><w:txbxContent><w:p><w:r><w:t>Old Note</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>"#,
+                r#"</mc:AlternateContent></w:r></w:p><w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        cmd_textbox_replace_text(
+            &path,
+            None,
+            None,
+            Some(0),
+            None,
+            None,
+            None,
+            Some("Old"),
+            "New",
+            false,
+            true,
+            true,
+            "Reviewer",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let val = build_validate_report(&path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+
+        let pkg2 = DocxPackage::open(&path).unwrap();
+        let doc2 = pkg2.read_part_string("word/document.xml").unwrap();
+        let idx2 = DocumentIndex::parse(&doc2).unwrap();
+        assert_eq!(idx2.textboxes.len(), 1);
+        assert_eq!(idx2.textboxes[0].text, "New Note");
+        assert_eq!(idx2.textboxes[0].fallback_text.as_deref(), Some("New Note"));
+        let settings2 = pkg2.read_part_string("word/settings.xml").unwrap();
+        assert!(settings2.contains("<w:trackRevisions"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_paragraph_compact_skips_mc_fallback_and_nested_txbx_content() {
+        let doc = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:v="urn:schemas-microsoft-com:vml"><w:body>"#,
+            r#"<w:p><w:r><w:t>HostBefore</w:t></w:r><w:r><mc:AlternateContent>"#,
+            r#"<mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="1" name="Callout"/><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>CHOICE_TOKEN callout</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></mc:Choice>"#,
+            r#"<mc:Fallback><w:pict><v:rect><v:textbox><w:txbxContent><w:p><w:r><w:t>FALLBACK_TOKEN callout</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></mc:Fallback>"#,
+            r#"</mc:AlternateContent></w:r></w:p>"#,
+            r#"<w:p><w:r><w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>STANDALONE_VML</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.paragraphs.len(), 4);
+
+        let rendered: Vec<String> = idx
+            .paragraphs
+            .iter()
+            .map(|p| render_paragraph_compact(p.span.slice(doc), ReadView::Final))
+            .collect();
+        assert_eq!(rendered[0], "HostBefore[Figure]");
+        assert_eq!(rendered[1], "CHOICE_TOKEN callout");
+        assert_eq!(rendered[2], "");
+        assert_eq!(rendered[3], "STANDALONE_VML");
+        let joined = rendered.join("\n");
+        assert!(!joined.contains("FALLBACK_TOKEN"), "Fallback leaked: {joined}");
     }
 }
