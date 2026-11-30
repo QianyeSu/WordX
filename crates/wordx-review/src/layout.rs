@@ -10,7 +10,7 @@ use wordx_span::{
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
-use crate::format::AlignKind;
+use crate::format::{AlignKind, FormatReport, PageLayoutSpec, format_page, patch_sect_pr_xml};
 
 /// Page margins (in twips) extracted from a `<w:sectPr>` element.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +37,14 @@ pub struct SectionInfo {
     pub title_pg: bool,
     pub page_num_format: Option<String>,
     pub page_num_start: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col_space_twips: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col_sep: Option<bool>,
 }
 
 /// Supported ECMA-376 `<w:pgNumType w:fmt="..."/>` numbering formats.
@@ -400,9 +408,16 @@ fn parse_section_info(
     let mut title_pg = false;
     let mut page_num_format = None;
     let mut page_num_start = None;
+    let mut section_type = None;
+    let mut columns = None;
+    let mut col_space_twips = None;
+    let mut col_sep = None;
 
     for child in &children {
         match child.name.as_str() {
+            "w:type" => {
+                section_type = attr_str(&child.attrs, "w:val").map(str::to_string);
+            }
             "w:pgSz" => {
                 width_twips = attr_u32(&child.attrs, "w:w");
                 height_twips = attr_u32(&child.attrs, "w:h");
@@ -426,6 +441,12 @@ fn parse_section_info(
             "w:pgNumType" => {
                 page_num_format = attr_str(&child.attrs, "w:fmt").map(str::to_string);
                 page_num_start = attr_u32(&child.attrs, "w:start");
+            }
+            "w:cols" => {
+                columns = attr_u32(&child.attrs, "w:num");
+                col_space_twips = attr_u32(&child.attrs, "w:space");
+                col_sep = attr_str(&child.attrs, "w:sep")
+                    .map(|v| !matches!(v.trim(), "0" | "false" | "off"));
             }
             _ => {}
         }
@@ -451,6 +472,10 @@ fn parse_section_info(
         title_pg,
         page_num_format,
         page_num_start,
+        section_type,
+        columns,
+        col_space_twips,
+        col_sep,
     })
 }
 
@@ -463,6 +488,86 @@ pub fn list_sections(doc_xml: &str) -> Result<Vec<SectionInfo>, ReviewError> {
         out.push(parse_section_info(idx, slot, slot.span.slice(doc_xml))?);
     }
     Ok(out)
+}
+
+/// Break kind supported by `insert_section_break` and `wordx format break`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SectionBreakKind {
+    Continuous,
+    Column,
+    Even,
+    Odd,
+    Page,
+    NextPage,
+}
+
+impl SectionBreakKind {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "continuous" | "cont" => Ok(Self::Continuous),
+            "column" | "col" => Ok(Self::Column),
+            "even" | "evenpage" | "even-page" | "even_page" => Ok(Self::Even),
+            "odd" | "oddpage" | "odd-page" | "odd_page" => Ok(Self::Odd),
+            "page" => Ok(Self::Page),
+            "next-page" | "next_page" | "nextpage" | "next" => Ok(Self::NextPage),
+            other => Err(ReviewError::Edit(format!(
+                "unknown break kind '{other}' (expected continuous|column|even|odd|page|next-page)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Continuous => "continuous",
+            Self::Column => "column",
+            Self::Even => "even",
+            Self::Odd => "odd",
+            Self::Page => "page",
+            Self::NextPage => "next-page",
+        }
+    }
+
+    pub fn as_ooxml_sect_type(self) -> Option<&'static str> {
+        match self {
+            Self::Continuous => Some("continuous"),
+            Self::Even => Some("evenPage"),
+            Self::Odd => Some("oddPage"),
+            Self::NextPage => Some("nextPage"),
+            Self::Column | Self::Page => None,
+        }
+    }
+}
+
+/// Updates page layout properties (`<w:pgSz>`, `<w:pgMar>`, `<w:lnNumType>`, `<w:cols>`,
+/// `<w:docGrid>`) on either a single section (`Some(section_idx)`) or all body sections (`None`).
+pub fn update_section_layout(
+    doc_xml: &str,
+    section_idx: Option<usize>,
+    spec: &PageLayoutSpec,
+) -> Result<(String, FormatReport), ReviewError> {
+    let Some(idx) = section_idx else {
+        return format_page(doc_xml, spec);
+    };
+
+    let slots = find_body_section_slots(doc_xml)?;
+    let slot = slots.get(idx).ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "section index {idx} out of range (0..{})",
+            slots.len()
+        ))
+    })?;
+    let updated_sect = patch_sect_pr_xml(slot.span.slice(doc_xml), spec)?;
+    let mut patches = PatchSet::new();
+    patches.replace(slot.span, updated_sect);
+    let updated = patches.apply(doc_xml)?;
+    Ok((
+        updated,
+        FormatReport {
+            action: "format_page".to_string(),
+            items_updated: 1,
+        },
+    ))
 }
 
 /// Inserts a standalone page-break paragraph (`<w:p><w:r><w:br w:type="page"/></w:r></w:p>`)
@@ -481,6 +586,101 @@ pub fn insert_page_break(doc_xml: &str, after_para: &ParaSelector) -> Result<Str
         para.span.end,
         r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#,
     );
+    Ok(patches.apply(doc_xml)?)
+}
+
+fn build_typed_sect_pr(base_sect_xml: &str, sect_type: Option<&str>) -> Result<String, ReviewError> {
+    let (open_tag, mut children) = parse_sect_children(base_sect_xml)?;
+    if let Some(ty) = sect_type {
+        upsert_sect_child(
+            &mut children,
+            "w:type",
+            vec![("w:val".to_string(), ty.to_string())],
+        );
+    }
+    let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+    Ok(format!("{open_tag}{inner}</w:sectPr>"))
+}
+
+/// Inserts a page, column, or typed section break (`continuous` | `even` | `odd` | `next-page`)
+/// immediately after `after_para`. For section breaks, clones inherited geometry/headers onto
+/// the break `<w:p><w:pPr><w:sectPr>...</w:sectPr></w:pPr></w:p>` ending the preceding section
+/// and sets `<w:type w:val="..."/>` at strict ECMA-376 `CT_SectPr` rank order on the following
+/// section's `<w:sectPr>`.
+pub fn insert_section_break(
+    doc_xml: &str,
+    after_para: &ParaSelector,
+    kind: SectionBreakKind,
+) -> Result<String, ReviewError> {
+    if kind == SectionBreakKind::Page {
+        return insert_page_break(doc_xml, after_para);
+    }
+
+    let index = DocumentIndex::parse(doc_xml)?;
+    let para = resolve_paragraph(&index, after_para)?;
+    if para.in_textbox {
+        return Err(ReviewError::Edit(format!(
+            "cannot insert a {} break after textbox paragraph p{}",
+            kind.as_str(),
+            para.index
+        )));
+    }
+
+    if kind == SectionBreakKind::Column {
+        let mut patches = PatchSet::new();
+        patches.insert_at(
+            para.span.end,
+            r#"<w:p><w:r><w:br w:type="column"/></w:r></w:p>"#,
+        );
+        return Ok(patches.apply(doc_xml)?);
+    }
+
+    let sect_type_val = kind
+        .as_ooxml_sect_type()
+        .expect("non-page/non-column break always maps to OOXML w:type");
+    let after_offset = if let Some(t_idx) = para.table_idx {
+        index
+            .tables
+            .get(t_idx)
+            .map(|t| t.span.end)
+            .unwrap_or(para.span.end)
+    } else {
+        para.span.end
+    };
+
+    let slots = find_body_section_slots(doc_xml)?;
+    let enclosing_slot = slots
+        .iter()
+        .find(|s| s.span.start >= after_offset)
+        .or_else(|| slots.last())
+        .cloned();
+
+    let default_sect = r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="851" w:footer="992" w:gutter="0"/></w:sectPr>"#;
+    let base_sect_xml = enclosing_slot
+        .as_ref()
+        .map(|s| s.span.slice(doc_xml))
+        .unwrap_or(default_sect);
+
+    let prev_sect = build_typed_sect_pr(base_sect_xml, None)?;
+    let next_sect = build_typed_sect_pr(base_sect_xml, Some(sect_type_val))?;
+    let break_para = format!("<w:p><w:pPr>{prev_sect}</w:pPr></w:p>");
+
+    let mut patches = PatchSet::new();
+    if let Some(slot) = enclosing_slot {
+        patches.insert_at(after_offset, break_para);
+        patches.replace(slot.span, next_sect);
+    } else {
+        let (_, body_close_start) = find_body_bounds(doc_xml).ok_or_else(|| {
+            ReviewError::Edit("missing <w:body> container in document XML".to_string())
+        })?;
+        if after_offset == body_close_start {
+            patches.insert_at(after_offset, format!("{break_para}{next_sect}"));
+        } else {
+            patches.insert_at(after_offset, break_para);
+            patches.insert_at(body_close_start, next_sect);
+        }
+    }
+
     Ok(patches.apply(doc_xml)?)
 }
 
@@ -1941,5 +2141,98 @@ mod tests {
         let s_out = f_even.updated_settings_xml.unwrap();
         assert!(s_out.contains("<w:evenAndOddHeaders/>"));
         assert!(s_out.find("<w:evenAndOddHeaders/>").unwrap() < s_out.find("<w:compat/>").unwrap());
+    }
+
+    #[test]
+    fn insert_section_break_handles_all_kinds_and_section_scoped_columns() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:r><w:t>Abstract</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Left col</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Right col</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:headerReference w:type="default" r:id="rId5"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        let d1 = insert_section_break(
+            doc,
+            &ParaSelector::from_args(Some("p0"), None).unwrap(),
+            SectionBreakKind::Continuous,
+        )
+        .unwrap();
+        let sections1 = list_sections(&d1).unwrap();
+        assert_eq!(sections1.len(), 2);
+        assert_eq!(sections1[0].section_type, None);
+        assert_eq!(sections1[1].section_type.as_deref(), Some("continuous"));
+
+        // Verify strict CT_SectPr rank order in section 1: headerReference < type < pgSz < pgMar < docGrid
+        let body_sect_start = d1.rfind("<w:sectPr>").unwrap();
+        let body_sect = &d1[body_sect_start..];
+        assert!(body_sect.find("<w:headerReference").unwrap() < body_sect.find("<w:type").unwrap());
+        assert!(body_sect.find("<w:type").unwrap() < body_sect.find("<w:pgSz").unwrap());
+        assert!(body_sect.find("<w:pgSz").unwrap() < body_sect.find("<w:pgMar").unwrap());
+
+        // Apply 2 columns ONLY to section 1 (leaving section 0 single-column).
+        let (d2, rep) = update_section_layout(
+            &d1,
+            Some(1),
+            &PageLayoutSpec {
+                columns: Some(2),
+                col_space_twips: Some(480),
+                col_sep: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 1);
+        let sections2 = list_sections(&d2).unwrap();
+        assert_eq!(sections2[0].columns, None);
+        assert_eq!(sections2[1].columns, Some(2));
+        assert_eq!(sections2[1].col_space_twips, Some(480));
+        assert_eq!(sections2[1].col_sep, Some(true));
+
+        // Insert a column break after p2 ("Left col", shifted by the inserted break paragraph p1).
+        let d3 = insert_section_break(
+            &d2,
+            &ParaSelector::from_args(None, Some("Left col")).unwrap(),
+            SectionBreakKind::Column,
+        )
+        .unwrap();
+        assert!(d3.contains(r#"<w:p><w:r><w:br w:type="column"/></w:r></w:p>"#));
+
+        // Verify even, odd, page, and next-page section break kinds.
+        let d_even = insert_section_break(
+            doc,
+            &ParaSelector::from_args(Some("p0"), None).unwrap(),
+            SectionBreakKind::Even,
+        )
+        .unwrap();
+        assert_eq!(list_sections(&d_even).unwrap()[1].section_type.as_deref(), Some("evenPage"));
+
+        let d_odd = insert_section_break(
+            doc,
+            &ParaSelector::from_args(Some("p0"), None).unwrap(),
+            SectionBreakKind::Odd,
+        )
+        .unwrap();
+        assert_eq!(list_sections(&d_odd).unwrap()[1].section_type.as_deref(), Some("oddPage"));
+
+        let d_next = insert_section_break(
+            doc,
+            &ParaSelector::from_args(Some("p0"), None).unwrap(),
+            SectionBreakKind::NextPage,
+        )
+        .unwrap();
+        assert_eq!(list_sections(&d_next).unwrap()[1].section_type.as_deref(), Some("nextPage"));
+
+        let d_page = insert_section_break(
+            doc,
+            &ParaSelector::from_args(Some("p0"), None).unwrap(),
+            SectionBreakKind::Page,
+        )
+        .unwrap();
+        assert!(d_page.contains(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#));
+
+        assert!(update_section_layout(&d1, Some(9), &PageLayoutSpec::default()).is_err());
     }
 }

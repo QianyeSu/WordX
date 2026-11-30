@@ -409,6 +409,9 @@ pub struct PageLayoutSpec {
     pub doc_grid: Option<DocGridKind>,
     pub lines_per_page: Option<u32>,
     pub chars_per_line: Option<u32>,
+    pub columns: Option<u32>,
+    pub col_space_twips: Option<u32>,
+    pub col_sep: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +448,12 @@ pub struct PageLayoutSummary {
     pub doc_grid_type: Option<String>,
     pub doc_grid_line_pitch: Option<u32>,
     pub doc_grid_char_space: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub columns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col_space_twips: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub col_sep: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1057,6 +1066,9 @@ fn extract_last_sect_summary(doc_xml: &str) -> Result<Option<PageLayoutSummary>,
         doc_grid_type: None,
         doc_grid_line_pitch: None,
         doc_grid_char_space: None,
+        columns: None,
+        col_space_twips: None,
+        col_sep: None,
     };
 
     for ch in children {
@@ -1089,6 +1101,18 @@ fn extract_last_sect_summary(doc_xml: &str) -> Result<Option<PageLayoutSummary>,
                     .find(|(k, _)| k == "w:restart")
                     .map(|(_, v)| v)
                     .or_else(|| Some("page".to_string()));
+            }
+            "w:cols" => {
+                for (k, v) in ch.attrs {
+                    match k.as_str() {
+                        "w:num" => summary.columns = v.parse().ok(),
+                        "w:space" => summary.col_space_twips = v.parse().ok(),
+                        "w:sep" => {
+                            summary.col_sep = Some(!matches!(v.trim(), "0" | "false" | "off"));
+                        }
+                        _ => {}
+                    }
+                }
             }
             "w:docGrid" => {
                 for (k, v) in ch.attrs {
@@ -1647,7 +1671,7 @@ pub fn format_page(doc_xml: &str, spec: &PageLayoutSpec) -> Result<(String, Form
     ))
 }
 
-fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> Result<String, ReviewError> {
+pub(crate) fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> Result<String, ReviewError> {
     let open_tag = existing_sect
         .find('>')
         .map(|i| existing_sect[..=i].to_string())
@@ -1752,6 +1776,39 @@ fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> Result<Strin
                 upsert_sect_child(&mut children, "w:lnNumType", attrs);
             }
         }
+    }
+
+    if spec.columns.is_some() || spec.col_space_twips.is_some() || spec.col_sep.is_some() {
+        let mut attrs = children
+            .iter()
+            .find(|c| c.name == "w:cols")
+            .map(|c| c.attrs.clone())
+            .unwrap_or_default();
+
+        if let Some(cols) = spec.columns {
+            if cols == 0 {
+                return Err(ReviewError::Edit(
+                    "columns must be greater than zero".to_string(),
+                ));
+            }
+            upsert_attr(&mut attrs, "w:num", &cols.to_string());
+        }
+        if let Some(space) = spec.col_space_twips {
+            upsert_attr(&mut attrs, "w:space", &space.to_string());
+        } else if spec.columns.is_some_and(|c| c > 1)
+            && !attrs.iter().any(|(k, _)| k == "w:space")
+        {
+            // Default 0.5 in (720 twips) inter-column gutter when adding multi-column layout.
+            upsert_attr(&mut attrs, "w:space", "720");
+        }
+        if let Some(sep) = spec.col_sep {
+            if sep {
+                upsert_attr(&mut attrs, "w:sep", "1");
+            } else {
+                attrs.retain(|(k, _)| k != "w:sep");
+            }
+        }
+        upsert_sect_child(&mut children, "w:cols", attrs);
     }
 
     if spec.doc_grid.is_some() || spec.lines_per_page.is_some() || spec.chars_per_line.is_some() {
@@ -2126,5 +2183,56 @@ mod tests {
         assert_eq!(insp.paragraphs[0].keep_next, Some(true));
         assert_eq!(insp.paragraphs[0].page_break_before, Some(true));
         assert_eq!(insp.paragraphs[0].widow_control, Some(false));
+    }
+
+    #[test]
+    fn multi_column_cols_respects_ct_sectpr_order_and_inspect() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Two column body.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440"/><w:pgNumType w:fmt="decimal"/><w:docGrid w:type="lines" w:linePitch="312"/><w:sectPrChange w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let (updated, rep) = format_page(
+            doc,
+            &PageLayoutSpec {
+                columns: Some(2),
+                col_space_twips: Some(425),
+                col_sep: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 1);
+
+        let sect_start = updated.find("<w:sectPr>").unwrap();
+        let sect_end = updated.find("</w:sectPr>").unwrap();
+        let sect = &updated[sect_start..sect_end];
+        let pos = |tag: &str| sect.find(tag).unwrap();
+        assert!(pos("<w:pgNumType") < pos("<w:cols"));
+        assert!(pos("<w:cols") < pos("<w:docGrid"));
+        assert!(pos("<w:docGrid") < pos("<w:sectPrChange"));
+
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        let insp = inspect_formatting(&updated, &idx, None).unwrap();
+        let pg = insp.page_layout.unwrap();
+        assert_eq!(pg.columns, Some(2));
+        assert_eq!(pg.col_space_twips, Some(425));
+        assert_eq!(pg.col_sep, Some(true));
+
+        let (single, _) = format_page(
+            &updated,
+            &PageLayoutSpec {
+                columns: Some(1),
+                col_sep: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let idx2 = DocumentIndex::parse(&single).unwrap();
+        let pg2 = inspect_formatting(&single, &idx2, None).unwrap().page_layout.unwrap();
+        assert_eq!(pg2.columns, Some(1));
+        assert_eq!(pg2.col_space_twips, Some(425));
+        assert_eq!(pg2.col_sep, None);
     }
 }
