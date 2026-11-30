@@ -7,17 +7,19 @@ use serde::Serialize;
 use wordx_bridge::{render_pdf_pages, select_bridge};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AddBookmarkResult, AddHyperlinkResult, AddNoteResult, BrokenHyperlink, DeleteBookmarkResult,
-    ListItemInput, ListKind, MediaAuditReport, MetadataReport, NoteKind, ParaSelector,
-    SanitizeReport, SdtSelector, SdtSetReport, add_bookmark, add_hyperlink, add_list_items,
-    add_note, anonymize_authors_in_xml, audit_media_references, delete_bookmark, delete_note,
-    ensure_notes_in_content_types, ensure_notes_in_rels, fix_duplicate_docpr_ids_in_parts,
-    inspect_metadata, list_bookmarks, list_hyperlinks, list_notes, list_numbered_paragraphs,
-    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, sanitize_app_xml,
-    sanitize_core_xml, sdt_get, sdt_list, sdt_set, strip_rsids_in_xml,
+    AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
+    DeleteBookmarkResult, ListItemInput, ListKind, MediaAuditReport, MetadataReport, NoteKind,
+    ParaSelector, RestartListResult, SanitizeReport, SdtSelector, SdtSetReport, add_bookmark,
+    add_hyperlink, add_list_items_with_opts, add_note, anonymize_authors_in_xml,
+    audit_media_references, delete_bookmark, delete_note, ensure_notes_in_content_types,
+    ensure_notes_in_rels, fix_duplicate_docpr_ids_in_parts, inspect_metadata, list_bookmarks,
+    list_hyperlinks, list_notes, list_numbered_paragraphs, prune_content_type_overrides_for_parts,
+    prune_unused_media_rels_in_xml, restart_list_range, sanitize_app_xml, sanitize_core_xml,
+    sdt_get, sdt_list, sdt_set, strip_rsids_in_xml,
 };
+use wordx_span::DocumentIndex;
 
-use crate::commands::{CommitOptions, commit_package};
+use crate::commands::{CommitOptions, commit_package, parse_range};
 
 pub fn cmd_footnote_list(path: &Path, endnote: bool, json_out: bool) -> Result<(), String> {
     let kind = if endnote {
@@ -980,6 +982,16 @@ pub fn apply_list_add(
     after: Option<&str>,
     items: &[ListItemInput],
 ) -> Result<(wordx_review::AddListResult, ListKind), String> {
+    apply_list_add_with_opts(pkg, kind_raw, after, items, &AddListOptions::default())
+}
+
+pub fn apply_list_add_with_opts(
+    pkg: &mut DocxPackage,
+    kind_raw: &str,
+    after: Option<&str>,
+    items: &[ListItemInput],
+    list_opts: &AddListOptions,
+) -> Result<(wordx_review::AddListResult, ListKind), String> {
     let kind = ListKind::parse(kind_raw).map_err(|e| e.to_string())?;
     let after_sel = after
         .map(str::trim)
@@ -1018,7 +1030,7 @@ pub fn apply_list_add(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
     };
 
-    let res = add_list_items(
+    let res = add_list_items_with_opts(
         &doc_xml,
         existing_numbering.as_deref(),
         &ct_xml,
@@ -1026,6 +1038,7 @@ pub fn apply_list_add(
         after_sel.as_ref(),
         items,
         kind,
+        list_opts,
     )
     .map_err(|e| e.to_string())?;
 
@@ -1045,6 +1058,9 @@ pub fn cmd_list_add(
     after: Option<&str>,
     items_raw: &[String],
     delimiter: &str,
+    num_id: Option<u64>,
+    restart: bool,
+    start: Option<u64>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -1052,7 +1068,12 @@ pub fn cmd_list_add(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let (res, kind) = apply_list_add(&mut pkg, kind_raw, after, &items)?;
+    let list_opts = AddListOptions {
+        num_id,
+        restart,
+        start,
+    };
+    let (res, kind) = apply_list_add_with_opts(&mut pkg, kind_raw, after, &items, &list_opts)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     let rep = ListAddCliReport {
@@ -1078,6 +1099,88 @@ pub fn cmd_list_add(
             rep.kind,
             rep.first_para_idx,
             rep.num_id,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListRestartCliReport {
+    pub new_num_id: u64,
+    pub abstract_num_id: u64,
+    pub start: u64,
+    pub paragraphs_updated: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_list_restart(
+    pkg: &mut DocxPackage,
+    range: &str,
+    start: u64,
+) -> Result<RestartListResult, String> {
+    if !pkg.has_part("word/numbering.xml") {
+        return Err("document has no word/numbering.xml".to_string());
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let (start_p, end_excl) = parse_range(Some(range), idx.paragraphs.len())?;
+    if end_excl <= start_p {
+        return Err(format!("empty or invalid paragraph range '{range}'"));
+    }
+    let numbering_xml = pkg
+        .read_part_string("word/numbering.xml")
+        .map_err(|e| e.to_string())?;
+    let res = restart_list_range(&doc_xml, &numbering_xml, start_p, end_excl - 1, start)
+        .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string("word/numbering.xml", &res.updated_numbering_xml);
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_list_restart(
+    input: &Path,
+    output: Option<&Path>,
+    range: &str,
+    start: u64,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_list_restart(&mut pkg, range, start)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let rep = ListRestartCliReport {
+        new_num_id: res.new_num_id,
+        abstract_num_id: res.abstract_num_id,
+        start: res.start,
+        paragraphs_updated: res.paragraphs_updated,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Restarted {} numbered paragraph(s) at {} with new numId={} (abstractNumId={}){}",
+            rep.paragraphs_updated,
+            rep.start,
+            rep.new_num_id,
+            rep.abstract_num_id,
             rep.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))

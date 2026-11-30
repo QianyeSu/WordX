@@ -65,6 +65,26 @@ pub struct AddListResult {
     pub updated_rels_xml: String,
 }
 
+/// Optional continuation or restart settings for `add_list_items_with_opts`.
+#[derive(Debug, Clone, Default)]
+pub struct AddListOptions {
+    pub num_id: Option<u64>,
+    pub restart: bool,
+    pub start: Option<u64>,
+}
+
+/// Output returned after rebinding a range of existing numbered paragraphs to a fresh
+/// `w:num` carrying `w:startOverride`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestartListResult {
+    pub new_num_id: u64,
+    pub abstract_num_id: u64,
+    pub start: u64,
+    pub paragraphs_updated: usize,
+    pub updated_doc_xml: String,
+    pub updated_numbering_xml: String,
+}
+
 #[derive(Default)]
 struct NumberingLookup {
     num_to_abstract: HashMap<u64, u64>,
@@ -438,13 +458,18 @@ fn build_abstract_num_xml(abs_id: u64, kind: ListKind) -> String {
 fn upsert_numbering_definition(
     existing_numbering_xml: Option<&str>,
     kind: ListKind,
+    start_override: Option<u64>,
 ) -> Result<(String, u64, u64), ReviewError> {
+    let override_xml = start_override
+        .map(|s| format!(r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="{s}"/></w:lvlOverride>"#))
+        .unwrap_or_default();
+
     let Some(xml) = existing_numbering_xml else {
         let abs_id = 0u64;
         let num_id = 1u64;
         let abs_xml = build_abstract_num_xml(abs_id, kind);
         let num_xml = format!(
-            r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="{abs_id}"/></w:num>"#
+            r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="{abs_id}"/>{override_xml}</w:num>"#
         );
         let full = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{abs_xml}{num_xml}</w:numbering>"#
@@ -522,8 +547,9 @@ fn upsert_numbering_definition(
     let abs_id = max_abs_id.map_or(0, |m| m + 1);
     let num_id = max_num_id + 1;
     let abs_xml = build_abstract_num_xml(abs_id, kind);
-    let num_xml =
-        format!(r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="{abs_id}"/></w:num>"#);
+    let num_xml = format!(
+        r#"<w:num w:numId="{num_id}"><w:abstractNumId w:val="{abs_id}"/>{override_xml}</w:num>"#
+    );
 
     let mut patches = PatchSet::new();
     if let Some((span, open_prefix)) = empty_root {
@@ -547,6 +573,105 @@ fn upsert_numbering_definition(
     Ok((updated, abs_id, num_id))
 }
 
+fn append_num_override_in_numbering(
+    numbering_xml: &str,
+    abs_id: u64,
+    start: u64,
+) -> Result<(String, u64), ReviewError> {
+    let mut reader = Reader::from_str(numbering_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut max_num_id: u64 = 0;
+    let mut close_offset: Option<usize> = None;
+    let mut empty_root: Option<(ByteSpan, String)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(format!("invalid numbering.xml: {e}")))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if e.name().as_ref() == b"w:num" => {
+                if let Some(id) = attr_u64(e, b"w:numId") {
+                    max_num_id = max_num_id.max(id);
+                }
+            }
+            Event::Empty(ref e) => match e.name().as_ref() {
+                b"w:numbering" => {
+                    let tag = &numbering_xml[ev_start..ev_end];
+                    let prefix = tag.strip_suffix("/>").unwrap_or(tag).trim_end();
+                    empty_root = Some((
+                        ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        prefix.to_string(),
+                    ));
+                }
+                b"w:num" => {
+                    if let Some(id) = attr_u64(e, b"w:numId") {
+                        max_num_id = max_num_id.max(id);
+                    }
+                }
+                _ => {}
+            },
+            Event::End(ref e) if e.name().as_ref() == b"w:numbering" => {
+                close_offset = Some(ev_start);
+            }
+            _ => {}
+        }
+    }
+
+    let new_num_id = max_num_id + 1;
+    let num_xml = format!(
+        r#"<w:num w:numId="{new_num_id}"><w:abstractNumId w:val="{abs_id}"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="{start}"/></w:lvlOverride></w:num>"#
+    );
+
+    let mut patches = PatchSet::new();
+    if let Some((span, open_prefix)) = empty_root {
+        patches.replace(span, format!("{open_prefix}>{num_xml}</w:numbering>"));
+    } else {
+        let close_pos = close_offset
+            .ok_or_else(|| ReviewError::Xml("missing </w:numbering> in word/numbering.xml".into()))?;
+        patches.insert_at(close_pos, num_xml);
+    }
+
+    let updated = patches.apply(numbering_xml)?;
+    Ok((updated, new_num_id))
+}
+
+fn find_para_num_id(para_xml: &str) -> Option<u64> {
+    let mut reader = Reader::from_str(para_xml);
+    let mut in_ppr = false;
+    let mut in_numpr = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"w:pPr" => in_ppr = true,
+                b"w:numPr" if in_ppr => in_numpr = true,
+                b"w:numId" if in_numpr => return attr_u64(e, b"w:val").filter(|&v| v > 0),
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) if in_numpr && e.name().as_ref() == b"w:numId" => {
+                return attr_u64(e, b"w:val").filter(|&v| v > 0);
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                b"w:numPr" => in_numpr = false,
+                b"w:pPr" => {
+                    in_ppr = false;
+                    in_numpr = false;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Inserts multi-level native Word list items (`<w:numPr>`) into `word/document.xml` via `PatchSet`,
 /// creating or extending `word/numbering.xml` and registering it in `[Content_Types].xml` and
 /// `word/_rels/document.xml.rels`.
@@ -558,6 +683,31 @@ pub fn add_list_items(
     after_para: Option<&ParaSelector>,
     items: &[ListItemInput],
     kind: ListKind,
+) -> Result<AddListResult, ReviewError> {
+    add_list_items_with_opts(
+        doc_xml,
+        numbering_xml,
+        content_types_xml,
+        rels_xml,
+        after_para,
+        items,
+        kind,
+        &AddListOptions::default(),
+    )
+}
+
+/// Inserts native Word list items with continuation (`num_id`) or restart (`restart` / `start`)
+/// `w:startOverride` support.
+#[allow(clippy::too_many_arguments)]
+pub fn add_list_items_with_opts(
+    doc_xml: &str,
+    numbering_xml: Option<&str>,
+    content_types_xml: &str,
+    rels_xml: &str,
+    after_para: Option<&ParaSelector>,
+    items: &[ListItemInput],
+    kind: ListKind,
+    list_opts: &AddListOptions,
 ) -> Result<AddListResult, ReviewError> {
     if items.is_empty() {
         return Err(ReviewError::Edit("list items must not be empty".into()));
@@ -572,20 +722,61 @@ pub fn add_list_items(
     }
 
     let index = DocumentIndex::parse(doc_xml)?;
-    let (insert_offset, first_para_idx, run_style) = if let Some(sel) = after_para {
+    let (insert_offset, first_para_idx, run_style, after_num_id) = if let Some(sel) = after_para {
         let p = resolve_paragraph(&index, sel)?;
-        let tpl = extract_para_style_template(p.span.slice(doc_xml));
-        (p.span.end, p.index + 1, tpl.run_style)
+        let p_xml = p.span.slice(doc_xml);
+        let tpl = extract_para_style_template(p_xml);
+        (p.span.end, p.index + 1, tpl.run_style, find_para_num_id(p_xml))
     } else {
         let off = doc_xml
             .rfind("<w:sectPr")
             .or_else(|| doc_xml.rfind("</w:body>"))
             .ok_or_else(|| ReviewError::Xml("missing <w:sectPr>/<w:body>".into()))?;
-        (off, index.paragraphs.len(), RunStyle::default())
+        (off, index.paragraphs.len(), RunStyle::default(), None)
     };
 
-    let (updated_numbering_xml, abstract_num_id, num_id) =
-        upsert_numbering_definition(numbering_xml, kind)?;
+    let start_override = if list_opts.restart {
+        Some(list_opts.start.unwrap_or(1))
+    } else {
+        list_opts.start
+    };
+
+    let (updated_numbering_xml, abstract_num_id, num_id) = if let Some(target_num_id) = list_opts.num_id {
+        let nxml = numbering_xml.ok_or_else(|| {
+            ReviewError::Edit(format!(
+                "cannot reference numId={target_num_id}: document has no word/numbering.xml"
+            ))
+        })?;
+        let lookup = parse_numbering_lookup(nxml)?;
+        let abs_id = *lookup.num_to_abstract.get(&target_num_id).ok_or_else(|| {
+            ReviewError::Edit(format!(
+                "numId={target_num_id} not found in word/numbering.xml"
+            ))
+        })?;
+        if let Some(start_val) = start_override {
+            let (updated_nxml, new_num_id) =
+                append_num_override_in_numbering(nxml, abs_id, start_val)?;
+            (updated_nxml, abs_id, new_num_id)
+        } else {
+            (nxml.to_string(), abs_id, target_num_id)
+        }
+    } else if list_opts.restart {
+        if let (Some(nxml), Some(anchor_nid)) = (numbering_xml, after_num_id) {
+            let lookup = parse_numbering_lookup(nxml)?;
+            if let Some(&abs_id) = lookup.num_to_abstract.get(&anchor_nid) {
+                let (updated_nxml, new_num_id) =
+                    append_num_override_in_numbering(nxml, abs_id, start_override.unwrap_or(1))?;
+                (updated_nxml, abs_id, new_num_id)
+            } else {
+                upsert_numbering_definition(numbering_xml, kind, start_override)?
+            }
+        } else {
+            upsert_numbering_definition(numbering_xml, kind, start_override)?
+        }
+    } else {
+        upsert_numbering_definition(numbering_xml, kind, start_override)?
+    };
+
     let (updated_content_types_xml, _) = ensure_numbering_in_content_types(content_types_xml)?;
     let (updated_rels_xml, _) = ensure_numbering_in_rels(rels_xml)?;
 
@@ -611,6 +802,195 @@ pub fn add_list_items(
         updated_numbering_xml,
         updated_content_types_xml,
         updated_rels_xml,
+    })
+}
+
+/// Rebinds an existing sequence of numbered paragraphs (`start_para..=end_para_inclusive`) in
+/// `word/document.xml` onto a fresh `<w:num>` pointing to their original `abstractNumId` with
+/// `<w:lvlOverride w:ilvl="0"><w:startOverride w:val="{start}"/></w:lvlOverride>`.
+pub fn restart_list_range(
+    doc_xml: &str,
+    numbering_xml: &str,
+    start_para: usize,
+    end_para_inclusive: usize,
+    start: u64,
+) -> Result<RestartListResult, ReviewError> {
+    if start_para > end_para_inclusive {
+        return Err(ReviewError::Edit(format!(
+            "invalid range p{start_para}..p{end_para_inclusive}"
+        )));
+    }
+    let index = DocumentIndex::parse(doc_xml)?;
+    if end_para_inclusive >= index.paragraphs.len() {
+        return Err(ReviewError::Edit(format!(
+            "range end p{end_para_inclusive} out of bounds (total paragraphs: {})",
+            index.paragraphs.len()
+        )));
+    }
+
+    let lookup = parse_numbering_lookup(numbering_xml)?;
+
+    let mut reader = Reader::from_str(doc_xml);
+    reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
+    let mut next_para_idx = 0usize;
+    let mut para_stack: Vec<(usize, bool, bool)> = Vec::new();
+    let mut num_id_open_start: Option<usize> = None;
+    let mut pending_open_val: Option<u64> = None;
+    let mut found_targets: Vec<(ByteSpan, u64)> = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:p" => {
+                        let idx = next_para_idx;
+                        next_para_idx += 1;
+                        para_stack.push((idx, false, false));
+                    }
+                    b"w:pPr" => {
+                        if let Some(top) = para_stack.last_mut() {
+                            top.1 = true;
+                        }
+                    }
+                    b"w:numPr" => {
+                        if let Some(top) = para_stack.last_mut() {
+                            if top.1 {
+                                top.2 = true;
+                            }
+                        }
+                    }
+                    b"w:numId" => {
+                        if let Some(&(idx, _, true)) = para_stack.last() {
+                            if idx >= start_para && idx <= end_para_inclusive {
+                                if let Some(val) = attr_u64(e, b"w:val").filter(|&v| v > 0) {
+                                    num_id_open_start = Some(ev_start);
+                                    pending_open_val = Some(val);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    b"w:p" => next_para_idx += 1,
+                    b"w:numId" => {
+                        if let Some(&(idx, _, true)) = para_stack.last() {
+                            if idx >= start_para && idx <= end_para_inclusive {
+                                if let Some(val) = attr_u64(e, b"w:val").filter(|&v| v > 0) {
+                                    found_targets.push((
+                                        ByteSpan {
+                                            start: ev_start,
+                                            end: ev_end,
+                                        },
+                                        val,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:numId" => {
+                        if let (Some(st), Some(val)) =
+                            (num_id_open_start.take(), pending_open_val.take())
+                        {
+                            found_targets.push((ByteSpan { start: st, end: ev_end }, val));
+                        }
+                    }
+                    b"w:numPr" => {
+                        if let Some(top) = para_stack.last_mut() {
+                            top.2 = false;
+                        }
+                    }
+                    b"w:pPr" => {
+                        if let Some(top) = para_stack.last_mut() {
+                            top.1 = false;
+                            top.2 = false;
+                        }
+                    }
+                    b"w:p" => {
+                        para_stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if found_targets.is_empty() {
+        return Err(ReviewError::Edit(format!(
+            "no numbered paragraphs found in range p{start_para}..p{end_para_inclusive}"
+        )));
+    }
+
+    let mut target_abs_id: Option<u64> = None;
+    for &(_, old_num_id) in &found_targets {
+        let abs = *lookup.num_to_abstract.get(&old_num_id).ok_or_else(|| {
+            ReviewError::Edit(format!(
+                "numId={old_num_id} referenced in range p{start_para}..p{end_para_inclusive} not found in word/numbering.xml"
+            ))
+        })?;
+        match target_abs_id {
+            None => target_abs_id = Some(abs),
+            Some(prev) if prev == abs => {}
+            Some(prev) => {
+                return Err(ReviewError::Edit(format!(
+                    "range p{start_para}..p{end_para_inclusive} mixes distinct abstractNumId definitions ({prev} and {abs})"
+                )));
+            }
+        }
+    }
+    let abs_id = target_abs_id.unwrap();
+
+    let (updated_numbering_xml, new_num_id) =
+        append_num_override_in_numbering(numbering_xml, abs_id, start)?;
+
+    let mut patches = PatchSet::new();
+    let replacement = format!(r#"<w:numId w:val="{new_num_id}"/>"#);
+    for &(span, _) in &found_targets {
+        patches.replace(span, replacement.clone());
+    }
+    let updated_doc_xml = patches.apply(doc_xml)?;
+
+    Ok(RestartListResult {
+        new_num_id,
+        abstract_num_id: abs_id,
+        start,
+        paragraphs_updated: found_targets.len(),
+        updated_doc_xml,
+        updated_numbering_xml,
     })
 }
 
@@ -708,5 +1088,142 @@ mod tests {
         assert_eq!(listed[3].num_id, 2);
         assert_eq!(listed[3].num_fmt.as_deref(), Some("bullet"));
         assert_eq!(listed[3].text, "Bullet note");
+    }
+
+    #[test]
+    fn list_continuation_restart_and_range_rebind_work() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Intro</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="t" Target="styles.xml"/></Relationships>"#;
+
+        let items1 = vec![
+            ListItemInput {
+                text: "First".into(),
+                level: 0,
+            },
+            ListItemInput {
+                text: "Second".into(),
+                level: 0,
+            },
+        ];
+        let r1 = add_list_items(
+            doc,
+            None,
+            ct,
+            rels,
+            Some(&ParaSelector::Index(0)),
+            &items1,
+            ListKind::Decimal,
+        )
+        .unwrap();
+        assert_eq!(r1.num_id, 1);
+
+        // Missing num_id errors cleanly
+        let err = add_list_items_with_opts(
+            &r1.updated_doc_xml,
+            Some(&r1.updated_numbering_xml),
+            &r1.updated_content_types_xml,
+            &r1.updated_rels_xml,
+            Some(&ParaSelector::Index(2)),
+            &[ListItemInput {
+                text: "Bad".into(),
+                level: 0,
+            }],
+            ListKind::Decimal,
+            &AddListOptions {
+                num_id: Some(99),
+                restart: false,
+                start: None,
+            },
+        );
+        assert!(err.is_err());
+
+        // Continue existing num_id=1
+        let r_cont = add_list_items_with_opts(
+            &r1.updated_doc_xml,
+            Some(&r1.updated_numbering_xml),
+            &r1.updated_content_types_xml,
+            &r1.updated_rels_xml,
+            Some(&ParaSelector::Index(2)),
+            &[ListItemInput {
+                text: "Third".into(),
+                level: 0,
+            }],
+            ListKind::Decimal,
+            &AddListOptions {
+                num_id: Some(1),
+                restart: false,
+                start: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(r_cont.num_id, 1);
+        assert_eq!(r_cont.updated_numbering_xml, r1.updated_numbering_xml);
+
+        // Add restarted items referencing num_id=1 with start=1
+        let r_restarted = add_list_items_with_opts(
+            &r_cont.updated_doc_xml,
+            Some(&r_cont.updated_numbering_xml),
+            &r_cont.updated_content_types_xml,
+            &r_cont.updated_rels_xml,
+            Some(&ParaSelector::Index(3)),
+            &[
+                ListItemInput {
+                    text: "Restart A".into(),
+                    level: 0,
+                },
+                ListItemInput {
+                    text: "Restart B".into(),
+                    level: 0,
+                },
+            ],
+            ListKind::Decimal,
+            &AddListOptions {
+                num_id: Some(1),
+                restart: true,
+                start: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(r_restarted.num_id, 2);
+        assert_eq!(r_restarted.abstract_num_id, 0);
+        verify_well_formed_xml(&r_restarted.updated_numbering_xml).unwrap();
+        verify_well_formed_xml(&r_restarted.updated_doc_xml).unwrap();
+        assert!(
+            r_restarted
+                .updated_numbering_xml
+                .contains(r#"<w:num w:numId="2"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>"#)
+        );
+
+        // Now rebind existing range p2..p3 (previously num_id=1) onto a fresh restarted numId starting at 5
+        let rebound = restart_list_range(
+            &r_restarted.updated_doc_xml,
+            &r_restarted.updated_numbering_xml,
+            2,
+            3,
+            5,
+        )
+        .unwrap();
+        assert_eq!(rebound.new_num_id, 3);
+        assert_eq!(rebound.abstract_num_id, 0);
+        assert_eq!(rebound.start, 5);
+        assert_eq!(rebound.paragraphs_updated, 2);
+        verify_well_formed_xml(&rebound.updated_doc_xml).unwrap();
+        verify_well_formed_xml(&rebound.updated_numbering_xml).unwrap();
+        assert!(
+            rebound
+                .updated_numbering_xml
+                .contains(r#"<w:num w:numId="3"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride></w:num>"#)
+        );
+
+        let listed =
+            list_numbered_paragraphs(&rebound.updated_doc_xml, Some(&rebound.updated_numbering_xml))
+                .unwrap();
+        assert_eq!(listed.len(), 5);
+        assert_eq!(listed[0].num_id, 1); // p1
+        assert_eq!(listed[1].num_id, 3); // p2 (rebound)
+        assert_eq!(listed[2].num_id, 3); // p3 (rebound)
+        assert_eq!(listed[3].num_id, 2); // p4
+        assert_eq!(listed[4].num_id, 2); // p5
     }
 }

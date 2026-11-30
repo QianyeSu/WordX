@@ -40,6 +40,10 @@ pub struct CommentItem {
     pub anchored_text: Option<String>,
     #[serde(default)]
     pub para_id: Option<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    #[serde(default)]
+    pub parent_id: Option<String>,
 }
 
 /// Output returned after inserting a comment or reply across OOXML comment parts.
@@ -50,6 +54,18 @@ pub struct AddCommentResult {
     pub para_id_hex: String,
     pub durable_id_hex: String,
     pub anchored_text: String,
+    pub updated_doc_xml: String,
+    pub updated_comments_xml: String,
+    pub updated_comments_ext_xml: Option<String>,
+    pub updated_comments_ids_xml: Option<String>,
+}
+
+/// Output returned after selectively deleting a comment (and optionally descendant replies).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteCommentResult {
+    pub deleted_ids: Vec<String>,
+    pub reparented_ids: Vec<String>,
+    pub removed_doc_markers: usize,
     pub updated_doc_xml: String,
     pub updated_comments_xml: String,
     pub updated_comments_ext_xml: Option<String>,
@@ -81,6 +97,8 @@ pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewErro
                             para_idx: None,
                             anchored_text: None,
                             para_id: None,
+                            resolved: false,
+                            parent_id: None,
                         };
                         for attr in e.attributes().flatten() {
                             let k = attr.key.as_ref();
@@ -154,6 +172,17 @@ pub fn parse_comments_with_anchors(
     comments_xml: &str,
     doc_xml: &str,
 ) -> Result<Vec<CommentItem>, ReviewError> {
+    parse_comments_full(comments_xml, doc_xml, None)
+}
+
+/// Parses `word/comments.xml`, enriches anchor positions/text from `word/document.xml`, and
+/// optionally joins `word/commentsExtended.xml` by `w15:paraId` against `w14:paraId` to populate
+/// `resolved` (`w15:done="1"`) and `parent_id` (`w15:paraIdParent` resolved to parent comment ID).
+pub fn parse_comments_full(
+    comments_xml: &str,
+    doc_xml: &str,
+    comments_ext_xml: Option<&str>,
+) -> Result<Vec<CommentItem>, ReviewError> {
     let mut items = parse_comments(comments_xml)?;
     let anchors = extract_comment_anchors(doc_xml)?;
     for item in &mut items {
@@ -162,7 +191,75 @@ pub fn parse_comments_with_anchors(
             item.anchored_text = Some(txt.clone());
         }
     }
+
+    if let Some(ext_xml) = comments_ext_xml {
+        let ext_map = parse_comments_ext_map(ext_xml)?;
+        let para_to_id: HashMap<String, String> = items
+            .iter()
+            .filter_map(|c| {
+                c.para_id
+                    .as_ref()
+                    .map(|pid| (pid.to_ascii_uppercase(), c.id.clone()))
+            })
+            .collect();
+        for item in &mut items {
+            if let Some(ref pid) = item.para_id {
+                if let Some((done, parent_pid)) = ext_map.get(&pid.to_ascii_uppercase()) {
+                    item.resolved = *done;
+                    item.parent_id = parent_pid
+                        .as_ref()
+                        .and_then(|pp| para_to_id.get(pp).cloned());
+                }
+            }
+        }
+    }
+
     Ok(items)
+}
+
+/// Maps uppercased `w15:paraId` -> `(done, Option<uppercased w15:paraIdParent>)`.
+fn parse_comments_ext_map(
+    ext_xml: &str,
+) -> Result<HashMap<String, (bool, Option<String>)>, ReviewError> {
+    let mut reader = Reader::from_str(ext_xml);
+    reader.config_mut().trim_text(false);
+    let mut map = HashMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if e.local_name().as_ref() == b"commentEx" =>
+            {
+                let mut para_id: Option<String> = None;
+                let mut parent_id: Option<String> = None;
+                let mut done = false;
+                for attr in e.attributes().flatten() {
+                    let lname = attr.key.local_name();
+                    let val = attr
+                        .unescape_value()
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                    match lname.as_ref() {
+                        b"paraId" => para_id = Some(val.to_ascii_uppercase()),
+                        b"paraIdParent" => {
+                            let clean = val.trim();
+                            if !clean.is_empty() {
+                                parent_id = Some(clean.to_ascii_uppercase());
+                            }
+                        }
+                        b"done" => done = val.trim() == "1" || val.trim().eq_ignore_ascii_case("true"),
+                        _ => {}
+                    }
+                }
+                if let Some(pid) = para_id {
+                    map.insert(pid, (done, parent_id));
+                }
+            }
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+    Ok(map)
 }
 
 fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, String)>, ReviewError> {
@@ -301,8 +398,54 @@ pub fn add_comment(
     reply_to_id: Option<&str>,
     date_iso: Option<&str>,
 ) -> Result<AddCommentResult, ReviewError> {
+    add_comment_with_range(
+        doc_xml,
+        existing_comments_xml,
+        existing_comments_ext_xml,
+        existing_comments_ids_xml,
+        selector,
+        None,
+        target_text,
+        comment_text,
+        author,
+        initials,
+        reply_to_id,
+        date_iso,
+    )
+}
+
+/// Inserts a reviewer comment (or reply) anchored across a single paragraph `selector` or a
+/// multi-paragraph range `selector..end_selector` (and optionally starting at `target_text`).
+#[allow(clippy::too_many_arguments)]
+pub fn add_comment_with_range(
+    doc_xml: &str,
+    existing_comments_xml: Option<&str>,
+    existing_comments_ext_xml: Option<&str>,
+    existing_comments_ids_xml: Option<&str>,
+    selector: &ParaSelector,
+    end_selector: Option<&ParaSelector>,
+    target_text: Option<&str>,
+    comment_text: &str,
+    author: &str,
+    initials: Option<&str>,
+    reply_to_id: Option<&str>,
+    date_iso: Option<&str>,
+) -> Result<AddCommentResult, ReviewError> {
     let index = DocumentIndex::parse(doc_xml)?;
     let para = resolve_paragraph(&index, selector)?;
+    let end_para = if let Some(end_sel) = end_selector {
+        let ep = resolve_paragraph(&index, end_sel)?;
+        if ep.index < para.index {
+            return Err(ReviewError::Edit(format!(
+                "comment end paragraph p{} precedes start paragraph p{}",
+                ep.index, para.index
+            )));
+        }
+        Some(ep)
+    } else {
+        None
+    };
+    let multi_end = end_para.filter(|ep| ep.index > para.index);
 
     let existing_comments = match existing_comments_xml {
         Some(cxml) => parse_comments(cxml)?,
@@ -418,14 +561,18 @@ pub fn add_comment(
         if cluster.ins_wrapper.is_some() {
             rebuilt.push_str("</w:ins>");
         }
-        rebuilt.push_str(&format!(
-            r#"<w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r>"#
-        ));
+        if multi_end.is_none() {
+            rebuilt.push_str(&format!(
+                r#"<w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r>"#
+            ));
+        }
         let mut trailing_reopen: Option<String> = None;
         if let Some(ref ins) = cluster.ins_wrapper {
-            let reopen_tail = crate::track::reopen_ins_tag_with_id(&ins.open_tag, next_rev_id);
-            rebuilt.push_str(&reopen_tail);
-            trailing_reopen = Some(reopen_tail);
+            if !tail.is_empty() {
+                let reopen_tail = crate::track::reopen_ins_tag_with_id(&ins.open_tag, next_rev_id);
+                rebuilt.push_str(&reopen_tail);
+                trailing_reopen = Some(reopen_tail);
+            }
         }
         if !tail.is_empty() {
             rebuilt.push_str(&format!(
@@ -443,7 +590,38 @@ pub fn add_comment(
             trailing_reopen.as_deref(),
         );
         patches.replace(patch_span, rebuilt);
-        anchored_text = mid.to_string();
+        if let Some(ep) = multi_end {
+            insert_comment_end_in_para(doc_xml, ep, comment_id, &mut patches);
+            let tail_paras: Vec<&str> = index.paragraphs[(para.index + 1)..=ep.index]
+                .iter()
+                .map(|p| p.final_text.as_str())
+                .collect();
+            anchored_text = format!("{mid}\n{}", tail_paras.join("\n"));
+        } else {
+            anchored_text = mid.to_string();
+        }
+    } else if let Some(ep) = multi_end {
+        let p_xml = para.span.slice(doc_xml);
+        if p_xml.contains("</w:p>") {
+            let range_start_offset = para.p_pr_end.unwrap_or_else(|| {
+                para.span.start + p_xml.find('>').map(|i| i + 1).unwrap_or(0)
+            });
+            patches.insert_at(
+                range_start_offset,
+                format!(r#"<w:commentRangeStart w:id="{comment_id}"/>"#),
+            );
+        } else {
+            patches.replace(
+                para.span,
+                format!(r#"<w:p><w:commentRangeStart w:id="{comment_id}"/></w:p>"#),
+            );
+        }
+        insert_comment_end_in_para(doc_xml, ep, comment_id, &mut patches);
+        anchored_text = index.paragraphs[para.index..=ep.index]
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
     } else {
         anchored_text = para.final_text.clone();
         let p_xml = para.span.slice(doc_xml);
@@ -686,6 +864,474 @@ pub fn resolve_comment(
     patches.replace(span, rebuilt);
     let updated = patches.apply(comments_ext_xml)?;
     Ok((updated, true))
+}
+
+fn insert_comment_end_in_para(
+    doc_xml: &str,
+    ep: &wordx_span::ParagraphSpan,
+    comment_id: u64,
+    patches: &mut PatchSet,
+) {
+    let ep_xml = ep.span.slice(doc_xml);
+    if let Some(rel_close) = ep_xml.rfind("</w:p>") {
+        patches.insert_at(
+            ep.span.start + rel_close,
+            format!(
+                r#"<w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r>"#
+            ),
+        );
+    } else {
+        patches.replace(
+            ep.span,
+            format!(
+                r#"<w:p><w:commentRangeEnd w:id="{comment_id}"/><w:r><w:commentReference w:id="{comment_id}"/></w:r></w:p>"#
+            ),
+        );
+    }
+}
+
+/// Selectively deletes comment `comment_id` from `word/comments.xml`, optional
+/// `word/commentsExtended.xml` / `word/commentsIds.xml`, and matching `<w:commentRangeStart>`,
+/// `<w:commentRangeEnd>`, and `<w:commentReference>` markers in `word/document.xml` via `PatchSet`.
+///
+/// When `cascade` is `true`, all descendant replies (linked via `w15:paraIdParent`) are also deleted.
+/// When `cascade` is `false`, direct replies are cleanly reparented to the deleted comment's parent
+/// (or promoted to top-level by removing `w15:paraIdParent`).
+pub fn delete_comment(
+    doc_xml: &str,
+    comments_xml: &str,
+    comments_ext_xml: Option<&str>,
+    comments_ids_xml: Option<&str>,
+    comment_id: &str,
+    cascade: bool,
+) -> Result<DeleteCommentResult, ReviewError> {
+    let comments = parse_comments(comments_xml)?;
+    let target = comments
+        .iter()
+        .find(|c| c.id == comment_id)
+        .ok_or_else(|| ReviewError::Edit(format!("comment w:id='{comment_id}' not found")))?;
+
+    let ext_map = match comments_ext_xml {
+        Some(ext) => parse_comments_ext_map(ext)?,
+        None => HashMap::new(),
+    };
+
+    let mut para_to_id: HashMap<String, String> = HashMap::new();
+    let mut id_to_para: HashMap<String, String> = HashMap::new();
+    for c in &comments {
+        if let Some(ref pid) = c.para_id {
+            let up = pid.to_ascii_uppercase();
+            para_to_id.insert(up.clone(), c.id.clone());
+            id_to_para.insert(c.id.clone(), up);
+        }
+    }
+
+    let mut children_by_parent_para: HashMap<String, Vec<String>> = HashMap::new();
+    for (child_pid, (_, parent_pid_opt)) in &ext_map {
+        if let Some(parent_pid) = parent_pid_opt {
+            children_by_parent_para
+                .entry(parent_pid.clone())
+                .or_default()
+                .push(child_pid.clone());
+        }
+    }
+
+    let mut deleted_ids: Vec<String> = Vec::new();
+    let mut deleted_id_set: HashSet<String> = HashSet::new();
+    let mut deleted_para_set: HashSet<String> = HashSet::new();
+    let mut reparent_targets: HashMap<String, Option<String>> = HashMap::new();
+    let mut reparented_ids: Vec<String> = Vec::new();
+
+    if cascade {
+        let mut queue: Vec<String> = vec![comment_id.to_string()];
+        while let Some(cur_id) = queue.pop() {
+            if !deleted_id_set.insert(cur_id.clone()) {
+                continue;
+            }
+            deleted_ids.push(cur_id.clone());
+            if let Some(cur_pid) = id_to_para.get(&cur_id).cloned() {
+                deleted_para_set.insert(cur_pid.clone());
+                if let Some(child_pids) = children_by_parent_para.get(&cur_pid) {
+                    for child_pid in child_pids {
+                        if let Some(child_id) = para_to_id.get(child_pid) {
+                            queue.push(child_id.clone());
+                        } else {
+                            deleted_para_set.insert(child_pid.clone());
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        deleted_ids.push(comment_id.to_string());
+        deleted_id_set.insert(comment_id.to_string());
+        if let Some(ref pid) = target.para_id {
+            let target_pid = pid.to_ascii_uppercase();
+            deleted_para_set.insert(target_pid.clone());
+            let grandparent_pid = ext_map
+                .get(&target_pid)
+                .and_then(|(_, parent)| parent.clone());
+            if let Some(child_pids) = children_by_parent_para.get(&target_pid) {
+                for child_pid in child_pids {
+                    reparent_targets.insert(child_pid.clone(), grandparent_pid.clone());
+                    if let Some(cid) = para_to_id.get(child_pid) {
+                        reparented_ids.push(cid.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let (updated_doc_xml, removed_doc_markers) =
+        delete_comment_markers_in_doc_xml(doc_xml, &deleted_id_set)?;
+    let updated_comments_xml = delete_comments_in_comments_xml(comments_xml, &deleted_id_set)?;
+    let updated_comments_ext_xml = match comments_ext_xml {
+        Some(ext) => Some(update_comments_ext_on_delete(
+            ext,
+            &deleted_para_set,
+            &reparent_targets,
+        )?),
+        None => None,
+    };
+    let updated_comments_ids_xml = match comments_ids_xml {
+        Some(ids) => Some(delete_entries_in_comments_ids_xml(ids, &deleted_para_set)?),
+        None => None,
+    };
+
+    Ok(DeleteCommentResult {
+        deleted_ids,
+        reparented_ids,
+        removed_doc_markers,
+        updated_doc_xml,
+        updated_comments_xml,
+        updated_comments_ext_xml,
+        updated_comments_ids_xml,
+    })
+}
+
+fn delete_comment_markers_in_doc_xml(
+    doc_xml: &str,
+    deleted_ids: &HashSet<String>,
+) -> Result<(String, usize), ReviewError> {
+    let mut reader = Reader::from_str(doc_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut removed = 0usize;
+
+    let mut in_run = false;
+    let mut run_start = 0usize;
+    let mut run_has_other_content = false;
+    let mut run_has_kept_comment_ref = false;
+    let mut run_matched_ref_spans: Vec<ByteSpan> = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => match e.name().as_ref() {
+                b"w:r" => {
+                    in_run = true;
+                    run_start = ev_start;
+                    run_has_other_content = false;
+                    run_has_kept_comment_ref = false;
+                    run_matched_ref_spans.clear();
+                }
+                b"w:t" | b"w:delText" | b"w:instrText" | b"w:fldChar" | b"w:drawing"
+                | b"w:sym" | b"w:tab" | b"w:br" | b"m:oMath"
+                    if in_run =>
+                {
+                    run_has_other_content = true;
+                }
+                _ => {}
+            },
+            Event::Empty(ref e) => match e.name().as_ref() {
+                b"w:commentRangeStart" | b"w:commentRangeEnd" => {
+                    if let Some(id) = attr_val_by_name(e, b"w:id") {
+                        if deleted_ids.contains(&id) {
+                            patches.delete(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                            removed += 1;
+                        }
+                    }
+                }
+                b"w:commentReference" => {
+                    let is_deleted = attr_val_by_name(e, b"w:id")
+                        .is_some_and(|id| deleted_ids.contains(&id));
+                    if is_deleted {
+                        let sp = ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        };
+                        if in_run {
+                            run_matched_ref_spans.push(sp);
+                        } else {
+                            patches.delete(sp);
+                        }
+                        removed += 1;
+                    } else if in_run {
+                        run_has_kept_comment_ref = true;
+                    }
+                }
+                b"w:t" | b"w:fldChar" | b"w:drawing" | b"w:sym" | b"w:tab" | b"w:br"
+                    if in_run =>
+                {
+                    run_has_other_content = true;
+                }
+                _ => {}
+            },
+            Event::End(ref e) if e.name().as_ref() == b"w:r" => {
+                if in_run && !run_matched_ref_spans.is_empty() {
+                    if !run_has_other_content && !run_has_kept_comment_ref {
+                        patches.delete(ByteSpan {
+                            start: run_start,
+                            end: ev_end,
+                        });
+                    } else {
+                        for sp in &run_matched_ref_spans {
+                            patches.delete(*sp);
+                        }
+                    }
+                }
+                in_run = false;
+            }
+            _ => {}
+        }
+    }
+
+    let updated = patches.apply(doc_xml)?;
+    Ok((updated, removed))
+}
+
+fn delete_comments_in_comments_xml(
+    comments_xml: &str,
+    deleted_ids: &HashSet<String>,
+) -> Result<String, ReviewError> {
+    let mut reader = Reader::from_str(comments_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut deleting_start: Option<usize> = None;
+    let mut nested_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if e.name().as_ref() == b"w:comment" {
+                    if deleting_start.is_some() {
+                        nested_depth += 1;
+                    } else if attr_val_by_name(e, b"w:id")
+                        .is_some_and(|id| deleted_ids.contains(&id))
+                    {
+                        deleting_start = Some(ev_start);
+                        nested_depth = 0;
+                    }
+                } else if deleting_start.is_some() {
+                    nested_depth += 1;
+                }
+            }
+            Event::Empty(ref e) => {
+                if e.name().as_ref() == b"w:comment" && deleting_start.is_none() {
+                    if attr_val_by_name(e, b"w:id").is_some_and(|id| deleted_ids.contains(&id)) {
+                        patches.delete(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    }
+                }
+            }
+            Event::End(_) => {
+                if let Some(start) = deleting_start {
+                    if nested_depth == 0 {
+                        patches.delete(ByteSpan { start, end: ev_end });
+                        deleting_start = None;
+                    } else {
+                        nested_depth -= 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(patches.apply(comments_xml)?)
+}
+
+fn update_comments_ext_on_delete(
+    ext_xml: &str,
+    deleted_para_ids: &HashSet<String>,
+    reparent_targets: &HashMap<String, Option<String>>,
+) -> Result<String, ReviewError> {
+    let mut reader = Reader::from_str(ext_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut deleting_start: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) | Event::Start(ref e)
+                if e.local_name().as_ref() == b"commentEx" =>
+            {
+                let is_empty = matches!(ev, Event::Empty(_));
+                let mut para_id: Option<String> = None;
+                let mut attrs: Vec<(String, String)> = Vec::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let v = attr
+                        .unescape_value()
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                    if attr.key.local_name().as_ref() == b"paraId" {
+                        para_id = Some(v.to_ascii_uppercase());
+                    }
+                    attrs.push((k, v));
+                }
+
+                if let Some(ref pid) = para_id {
+                    if deleted_para_ids.contains(pid) {
+                        if is_empty {
+                            patches.delete(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                        } else {
+                            deleting_start = Some(ev_start);
+                        }
+                    } else if let Some(new_parent) = reparent_targets.get(pid) {
+                        let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                        let mut rebuilt = format!("<{qname}");
+                        let mut wrote_parent = false;
+                        for (k, v) in &attrs {
+                            let local = k.rsplit(':').next().unwrap_or(k.as_str());
+                            if local == "paraIdParent" {
+                                if let Some(gp) = new_parent {
+                                    rebuilt.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(gp)));
+                                    wrote_parent = true;
+                                }
+                            } else {
+                                rebuilt.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(v)));
+                            }
+                        }
+                        if !wrote_parent {
+                            if let Some(gp) = new_parent {
+                                rebuilt.push_str(&format!(
+                                    r#" w15:paraIdParent="{}""#,
+                                    escape_xml_attr(gp)
+                                ));
+                            }
+                        }
+                        if is_empty {
+                            rebuilt.push_str("/>");
+                        } else {
+                            rebuilt.push('>');
+                        }
+                        patches.replace(
+                            ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            },
+                            rebuilt,
+                        );
+                    }
+                }
+            }
+            Event::End(ref e) if e.local_name().as_ref() == b"commentEx" => {
+                if let Some(start) = deleting_start.take() {
+                    patches.delete(ByteSpan { start, end: ev_end });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(patches.apply(ext_xml)?)
+}
+
+fn delete_entries_in_comments_ids_xml(
+    ids_xml: &str,
+    deleted_para_ids: &HashSet<String>,
+) -> Result<String, ReviewError> {
+    let mut reader = Reader::from_str(ids_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut deleting_start: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) | Event::Start(ref e)
+                if e.local_name().as_ref() == b"commentId" =>
+            {
+                let is_empty = matches!(ev, Event::Empty(_));
+                let mut para_id: Option<String> = None;
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == b"paraId" {
+                        para_id = Some(
+                            String::from_utf8_lossy(&attr.value)
+                                .trim()
+                                .to_ascii_uppercase(),
+                        );
+                    }
+                }
+                if para_id.is_some_and(|p| deleted_para_ids.contains(&p)) {
+                    if is_empty {
+                        patches.delete(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    } else {
+                        deleting_start = Some(ev_start);
+                    }
+                }
+            }
+            Event::End(ref e) if e.local_name().as_ref() == b"commentId" => {
+                if let Some(start) = deleting_start.take() {
+                    patches.delete(ByteSpan { start, end: ev_end });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(patches.apply(ids_xml)?)
+}
+
+fn attr_val_by_name(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == key {
+            return Some(
+                attr.unescape_value()
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned()),
+            );
+        }
+    }
+    None
 }
 
 /// Ensures `[Content_Types].xml` idempotently declares `/word/comments.xml`,
@@ -1061,5 +1707,179 @@ mod tests {
         let (rels2, rchanged2) = ensure_comments_in_rels(&rels1).unwrap();
         assert!(!rchanged2);
         assert_eq!(rels1, rels2);
+    }
+
+    #[test]
+    fn parse_comments_full_joins_resolved_and_parent_id_and_deletes_selectively() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Alpha beta gamma.</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph.</w:t></w:r></w:p></w:body></w:document>"#;
+
+        // 1. Add parent comment (#1) on p0 ("Alpha")
+        let r1 = add_comment(
+            doc,
+            None,
+            None,
+            None,
+            &ParaSelector::Index(0),
+            Some("Alpha"),
+            "Parent note",
+            "Reviewer 1",
+            None,
+            None,
+            Some("2026-12-01T00:00:00Z"),
+        )
+        .unwrap();
+
+        // 2. Add reply (#2) to #1
+        let r2 = add_comment(
+            &r1.updated_doc_xml,
+            Some(&r1.updated_comments_xml),
+            r1.updated_comments_ext_xml.as_deref(),
+            r1.updated_comments_ids_xml.as_deref(),
+            &ParaSelector::Index(0),
+            Some("Alpha"),
+            "Child reply",
+            "Author",
+            None,
+            Some("1"),
+            Some("2026-12-01T00:05:00Z"),
+        )
+        .unwrap();
+
+        // 3. Add unrelated resolved comment (#3) on p1 ("Second")
+        let r3 = add_comment(
+            &r2.updated_doc_xml,
+            Some(&r2.updated_comments_xml),
+            r2.updated_comments_ext_xml.as_deref(),
+            r2.updated_comments_ids_xml.as_deref(),
+            &ParaSelector::Index(1),
+            Some("Second"),
+            "Keep me",
+            "Reviewer 2",
+            None,
+            None,
+            Some("2026-12-01T00:10:00Z"),
+        )
+        .unwrap();
+        let (ext3, _) = resolve_comment(
+            &r3.updated_comments_xml,
+            r3.updated_comments_ext_xml.as_deref().unwrap(),
+            "3",
+            true,
+        )
+        .unwrap();
+
+        // parse_comments_full joins resolved + parent_id
+        let full = parse_comments_full(
+            &r3.updated_comments_xml,
+            &r3.updated_doc_xml,
+            Some(&ext3),
+        )
+        .unwrap();
+        assert_eq!(full.len(), 3);
+        assert!(!full[0].resolved);
+        assert_eq!(full[0].parent_id, None);
+        assert!(!full[1].resolved);
+        assert_eq!(full[1].parent_id.as_deref(), Some("1"));
+        assert!(full[2].resolved);
+        assert_eq!(full[2].parent_id, None);
+
+        // Non-cascade delete of #1 reparents #2 cleanly (clears paraIdParent) and preserves #2 and #3
+        let del_single = delete_comment(
+            &r3.updated_doc_xml,
+            &r3.updated_comments_xml,
+            Some(&ext3),
+            r3.updated_comments_ids_xml.as_deref(),
+            "1",
+            false,
+        )
+        .unwrap();
+        assert_eq!(del_single.deleted_ids, vec!["1"]);
+        assert_eq!(del_single.reparented_ids, vec!["2"]);
+        assert_eq!(del_single.removed_doc_markers, 3);
+        verify_well_formed_xml(&del_single.updated_doc_xml).unwrap();
+        verify_well_formed_xml(&del_single.updated_comments_xml).unwrap();
+        let ext_single = del_single.updated_comments_ext_xml.as_deref().unwrap();
+        verify_well_formed_xml(ext_single).unwrap();
+        let full_after_single = parse_comments_full(
+            &del_single.updated_comments_xml,
+            &del_single.updated_doc_xml,
+            Some(ext_single),
+        )
+        .unwrap();
+        assert_eq!(full_after_single.len(), 2);
+        assert_eq!(full_after_single[0].id, "2");
+        assert_eq!(full_after_single[0].parent_id, None);
+        assert_eq!(full_after_single[1].id, "3");
+        assert!(full_after_single[1].resolved);
+
+        // Cascade delete of #1 on the original 3-comment doc removes both #1 and #2, keeping #3 intact
+        let del_cascade = delete_comment(
+            &r3.updated_doc_xml,
+            &r3.updated_comments_xml,
+            Some(&ext3),
+            r3.updated_comments_ids_xml.as_deref(),
+            "1",
+            true,
+        )
+        .unwrap();
+        assert_eq!(del_cascade.deleted_ids.len(), 2);
+        assert!(del_cascade.deleted_ids.contains(&"1".to_string()));
+        assert!(del_cascade.deleted_ids.contains(&"2".to_string()));
+        verify_well_formed_xml(&del_cascade.updated_doc_xml).unwrap();
+        verify_well_formed_xml(&del_cascade.updated_comments_xml).unwrap();
+        let ext_casc = del_cascade.updated_comments_ext_xml.as_deref().unwrap();
+        let ids_casc = del_cascade.updated_comments_ids_xml.as_deref().unwrap();
+        verify_well_formed_xml(ext_casc).unwrap();
+        verify_well_formed_xml(ids_casc).unwrap();
+        assert!(!ext_casc.contains(&r1.para_id_hex));
+        assert!(!ext_casc.contains(&r2.para_id_hex));
+        assert!(ext_casc.contains(&r3.para_id_hex));
+        assert!(!ids_casc.contains(&r1.durable_id_hex));
+        assert!(!ids_casc.contains(&r2.durable_id_hex));
+        assert!(ids_casc.contains(&r3.durable_id_hex));
+
+        let full_after_casc = parse_comments_full(
+            &del_cascade.updated_comments_xml,
+            &del_cascade.updated_doc_xml,
+            Some(ext_casc),
+        )
+        .unwrap();
+        assert_eq!(full_after_casc.len(), 1);
+        assert_eq!(full_after_casc[0].id, "3");
+        assert_eq!(full_after_casc[0].anchored_text.as_deref(), Some("Second"));
+    }
+
+    #[test]
+    fn adds_comment_spanning_multiple_paragraphs() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First paragraph.</w:t></w:r></w:p><w:p><w:r><w:t>Second paragraph.</w:t></w:r></w:p></w:body></w:document>"#;
+        let res = add_comment_with_range(
+            doc,
+            None,
+            None,
+            None,
+            &ParaSelector::Index(0),
+            Some(&ParaSelector::Index(1)),
+            None,
+            "Spans both paragraphs.",
+            "Reviewer",
+            None,
+            None,
+            Some("2026-12-01T00:00:00Z"),
+        )
+        .unwrap();
+
+        verify_well_formed_xml(&res.updated_doc_xml).unwrap();
+        assert_eq!(res.anchored_text, "First paragraph.\nSecond paragraph.");
+        let parsed = parse_comments_with_anchors(&res.updated_comments_xml, &res.updated_doc_xml).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].para_idx, Some(0));
+        assert_eq!(
+            parsed[0].anchored_text.as_deref(),
+            Some("First paragraph.Second paragraph.")
+        );
+        let p0_end = res.updated_doc_xml.find("</w:p>").unwrap();
+        assert!(res.updated_doc_xml[..p0_end].contains(r#"<w:commentRangeStart w:id="1"/>"#));
+        assert!(res.updated_doc_xml[p0_end..].contains(r#"<w:commentRangeEnd w:id="1"/>"#));
+        assert!(res.updated_doc_xml[p0_end..].contains(r#"<w:commentReference w:id="1"/>"#));
     }
 }

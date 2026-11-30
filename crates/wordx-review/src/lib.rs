@@ -26,8 +26,9 @@ pub use accept::{
     strip_comment_entries_from_rels, strip_comments_from_document_xml,
 };
 pub use comments::{
-    AddCommentResult, CommentItem, add_comment, ensure_comments_in_content_types,
-    ensure_comments_in_rels, parse_comments, parse_comments_with_anchors, resolve_comment,
+    AddCommentResult, CommentItem, DeleteCommentResult, add_comment, add_comment_with_range,
+    delete_comment, ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments,
+    parse_comments_full, parse_comments_with_anchors, resolve_comment,
 };
 pub use bookmarks::{
     AddBookmarkResult, BookmarkInfo, BookmarkIssue, DeleteBookmarkResult, add_bookmark,
@@ -63,8 +64,9 @@ pub use layout::{
     wrap_range_as_landscape_section,
 };
 pub use numbering::{
-    AddListResult, ListItemInput, ListKind, NumberedParaInfo, add_list_items,
-    ensure_numbering_in_content_types, ensure_numbering_in_rels, list_numbered_paragraphs,
+    AddListOptions, AddListResult, ListItemInput, ListKind, NumberedParaInfo, RestartListResult,
+    add_list_items, add_list_items_with_opts, ensure_numbering_in_content_types,
+    ensure_numbering_in_rels, list_numbered_paragraphs, restart_list_range,
 };
 pub use sanitize::{
     DocPrDuplicate, DocPrFixReport, MediaAuditReport, MetadataReport, SanitizeReport,

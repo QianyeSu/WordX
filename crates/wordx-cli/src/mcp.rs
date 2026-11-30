@@ -9,14 +9,14 @@ use wordx_cite::{ZoteroSqliteBackend, detect_citations, unlink_citations};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec,
-    LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind, PageLayoutSpec,
-    PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TextFormatSpec,
+    AddListOptions, AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot,
+    IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind,
+    PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TextFormatSpec,
     accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
     edit_replace_text_with_opts, format_page, format_para, format_preset, format_text,
     inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_xrefs,
-    normalize_color, parse_comments_with_anchors, parse_font_size_pt, parse_length_twips, sdt_get,
+    normalize_color, parse_comments_full, parse_font_size_pt, parse_length_twips, sdt_get,
     sdt_list, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
@@ -35,11 +35,11 @@ use crate::commands::{
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
     apply_bookmark_add, apply_bookmark_delete, apply_export_pages, apply_export_pdf,
-    apply_footnote_add, apply_footnote_delete, apply_link_add, apply_list_add,
-    apply_sanitize_with_opts, apply_sdt_set, build_link_check_report, inspect_package_metadata,
-    parse_list_items_input,
+    apply_footnote_add, apply_footnote_delete, apply_link_add, apply_list_add_with_opts,
+    apply_list_restart, apply_sanitize_with_opts, apply_sdt_set, build_link_check_report,
+    inspect_package_metadata, parse_list_items_input,
 };
-use crate::edit_cmds::apply_comments_add;
+use crate::edit_cmds::{apply_comments_add_with_range, apply_comments_delete};
 use crate::figure_cmds::{
     apply_figure_insert_with_opts, apply_figure_link, apply_figure_renumber, apply_figure_reorder,
     apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
@@ -206,6 +206,7 @@ fn tool_group(name: &str) -> &'static str {
         "wordx_comments_list"
         | "wordx_comments_add"
         | "wordx_comments_resolve"
+        | "wordx_comments_delete"
         | "wordx_review_list"
         | "wordx_review_accept"
         | "wordx_review_reject"
@@ -679,18 +680,31 @@ fn dispatch_tool(
         "wordx_comments_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let (offset, limit, max_bytes) = parse_pagination_args(args);
+            let unresolved_only = opt_bool(args, "unresolved_only", false);
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let comments = if pkg.has_part("word/comments.xml") {
+            let mut comments = if pkg.has_part("word/comments.xml") {
                 let cxml = pkg
                     .read_part_string("word/comments.xml")
                     .map_err(|e| e.to_string())?;
                 let doc_xml = pkg
                     .read_part_string("word/document.xml")
                     .map_err(|e| e.to_string())?;
-                parse_comments_with_anchors(&cxml, &doc_xml).map_err(|e| e.to_string())?
+                let ext_xml = if pkg.has_part("word/commentsExtended.xml") {
+                    Some(
+                        pkg.read_part_string("word/commentsExtended.xml")
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                parse_comments_full(&cxml, &doc_xml, ext_xml.as_deref())
+                    .map_err(|e| e.to_string())?
             } else {
                 Vec::new()
             };
+            if unresolved_only {
+                comments.retain(|c| !c.resolved);
+            }
             let paged = paginate_items(comments, offset, limit, max_bytes);
             serde_json::to_value(paged).map_err(|e| e.to_string())
         }
@@ -1910,9 +1924,10 @@ fn dispatch_tool(
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let res = apply_comments_add(
+            let res = apply_comments_add_with_range(
                 &mut pkg,
                 opt_str(args, "para"),
+                opt_str(args, "end_para"),
                 opt_str(args, "anchor"),
                 opt_str(args, "target_text"),
                 req_str(args, "text")?,
@@ -2274,6 +2289,32 @@ fn dispatch_tool(
                 "destination": sr.map(|r| r.destination.display().to_string())
             }))
         }
+        "wordx_comments_delete" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let comment_id = req_str(args, "id")?;
+            let cascade = opt_bool(args, "cascade", false);
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let res = apply_comments_delete(&mut pkg, comment_id, cascade)?;
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                mcp_commit_opts(args, cfg, dry_run),
+            )?;
+            Ok(json!({
+                "deleted_ids": res.deleted_ids,
+                "reparented_ids": res.reparented_ids,
+                "removed_doc_markers": res.removed_doc_markers,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
         "wordx_sanitize" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let inspect_only = opt_bool(args, "inspect_only", false);
@@ -2517,9 +2558,19 @@ fn dispatch_tool(
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect();
                     let parsed = parse_list_items_input(&items_raw, "|")?;
+                    let list_opts = AddListOptions {
+                        num_id: opt_usize(args, "num_id").map(|n| n as u64),
+                        restart: opt_bool(args, "restart", false),
+                        start: opt_usize(args, "start").map(|n| n as u64),
+                    };
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let (rep, new_ids) =
-                        apply_list_add(&mut pkg, kind, opt_str(args, "after"), &parsed)?;
+                    let (rep, new_ids) = apply_list_add_with_opts(
+                        &mut pkg,
+                        kind,
+                        opt_str(args, "after"),
+                        &parsed,
+                        &list_opts,
+                    )?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -2534,8 +2585,34 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
                 }
+                "restart" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let range = req_str(args, "range")?;
+                    let start = opt_usize(args, "start").map(|n| n as u64).unwrap_or(1);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_list_restart(&mut pkg, range, start)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "new_num_id": res.new_num_id,
+                        "abstract_num_id": res.abstract_num_id,
+                        "start": res.start,
+                        "paragraphs_updated": res.paragraphs_updated,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
                 other => Err(format!(
-                    "unknown wordx_list action '{other}' (expected ls|add)"
+                    "unknown wordx_list action '{other}' (expected ls|add|restart)"
                 )),
             }
         }
@@ -2849,9 +2926,10 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_comments_list",
-            "List review comments from word/comments.xml with cursor/byte-budget pagination.",
+            "List review comments from word/comments.xml (with resolved status, parent_id, and cursor/byte-budget pagination).",
             json!({
                 "file": { "type": "string" },
+                "unresolved_only": { "type": "boolean" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
@@ -3099,11 +3177,12 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_comments_add",
-            "Add a reviewer comment (or threaded reply) anchored to a paragraph or target substring.",
+            "Add a reviewer comment (or threaded reply) anchored to a paragraph, multi-paragraph range (end_para), or target substring.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "para": { "type": "string" },
+                "end_para": { "type": "string" },
                 "anchor": { "type": "string" },
                 "target_text": { "type": "string" },
                 "text": { "type": "string" },
@@ -3312,6 +3391,19 @@ pub fn tool_definitions() -> Vec<Value> {
             &["file", "id"],
         ),
         tool_def(
+            "wordx_comments_delete",
+            "Selectively delete a comment by ID (optionally cascading to replies) across document/comments XML parts.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "id": { "type": "string" },
+                "cascade": { "type": "boolean" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "id"],
+        ),
+        tool_def(
             "wordx_sanitize",
             "Inspect or strip identifying core.xml/app.xml metadata, anonymize authors, strip rsid attributes, prune unreferenced media/rels, or fix duplicate wp:docPr IDs.",
             json!({
@@ -3396,14 +3488,18 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_list",
-            "List numbered/bulleted paragraphs or insert multi-level Word numbering lists.",
+            "List numbered/bulleted paragraphs, insert multi-level Word lists (with num_id continuation or restart/start), or restart an existing paragraph range.",
             json!({
                 "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["ls", "add"] },
+                "action": { "type": "string", "enum": ["ls", "add", "restart"] },
                 "output": { "type": "string" },
-                "kind": { "type": "string", "enum": ["bullet", "decimal"] },
+                "kind": { "type": "string", "enum": ["bullet", "decimal", "outline"] },
                 "after": { "type": "string" },
                 "items": { "type": "array", "items": { "type": "string" } },
+                "num_id": { "type": "integer", "minimum": 1 },
+                "restart": { "type": "boolean" },
+                "start": { "type": "integer", "minimum": 0 },
+                "range": { "type": "string" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -3520,7 +3616,7 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 43);
+        assert_eq!(tools.len(), 44);
         assert!(tools.len() <= 45);
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -3956,6 +4052,134 @@ mod tests {
             serde_json::from_str(r7["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(val_out["ok"], true);
         assert!(val_out["bookmark_errors"].as_array().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_comments_delete_and_list_continue_restart_roundtrip() {
+        let dir = std::env::temp_dir().join("wordx_mcp_comments_list_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("cl.docx");
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>First section text.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Second section text.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: Vec::new(),
+            untrusted_fence: false,
+        };
+        let path_s = docx_path.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_comments_add", "arguments": { "file": path_s, "para": "p0", "end_para": "p1", "text": "Range note" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_comments_add", "arguments": { "file": path_s, "para": "p0", "reply_to": "1", "text": "Reply note" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_comments_resolve", "arguments": { "file": path_s, "id": "2" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_comments_list", "arguments": { "file": path_s, "unresolved_only": true } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_comments_delete", "arguments": { "file": path_s, "id": "1", "cascade": true } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_list", "arguments": { "file": path_s, "action": "add", "kind": "decimal", "after": "p1", "items": ["Item 1", "Item 2"] } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_list", "arguments": { "file": path_s, "action": "add", "after": "p3", "num_id": 1, "items": ["Item 3"] } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "wordx_list", "arguments": { "file": path_s, "action": "restart", "range": "p3..p4", "start": 1 } }
+            }),
+        );
+
+        let mut output = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
+            .unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 8);
+        for line in &lines {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["result"]["isError"], false, "unexpected error: {v}");
+        }
+
+        let r4: Value = serde_json::from_str(lines[3]).unwrap();
+        let clist: Value =
+            serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(clist["total"], 1);
+        assert_eq!(clist["items"][0]["id"], "1");
+        assert_eq!(clist["items"][0]["resolved"], false);
+
+        let r5: Value = serde_json::from_str(lines[4]).unwrap();
+        let cdel: Value =
+            serde_json::from_str(r5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cdel["deleted_ids"].as_array().unwrap().len(), 2);
+
+        let r8: Value = serde_json::from_str(lines[7]).unwrap();
+        let lrest: Value =
+            serde_json::from_str(r8["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(lrest["new_num_id"], 2);
+        assert_eq!(lrest["paragraphs_updated"], 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

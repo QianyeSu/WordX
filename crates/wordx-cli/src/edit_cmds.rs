@@ -3,8 +3,8 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    EditOptions, ParaSelector, RichMode, accept_all_revisions, add_comment,
-    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts,
+    EditOptions, ParaSelector, RichMode, accept_all_revisions, add_comment_with_range,
+    delete_comment, edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts,
     ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments, table_append_row,
     table_set_cell, toggle_checkbox,
 };
@@ -628,7 +628,47 @@ pub fn apply_comments_add(
     initials: Option<&str>,
     reply_to: Option<&str>,
 ) -> Result<wordx_review::AddCommentResult, String> {
+    apply_comments_add_with_range(
+        pkg,
+        para,
+        None,
+        anchor,
+        target_text,
+        text,
+        author,
+        initials,
+        reply_to,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_comments_add_with_range(
+    pkg: &mut DocxPackage,
+    para: Option<&str>,
+    end_para: Option<&str>,
+    anchor: Option<&str>,
+    target_text: Option<&str>,
+    text: &str,
+    author: &str,
+    initials: Option<&str>,
+    reply_to: Option<&str>,
+) -> Result<wordx_review::AddCommentResult, String> {
     let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+    let end_selector = end_para
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let is_para_token = s.starts_with("id:")
+                || s.starts_with("bm:")
+                || (s.starts_with('p') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit()))
+                || s.chars().all(|c| c.is_ascii_digit());
+            if is_para_token {
+                ParaSelector::from_args(Some(s), None).map_err(|e| e.to_string())
+            } else {
+                ParaSelector::from_args(None, Some(s)).map_err(|e| e.to_string())
+            }
+        })
+        .transpose()?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -657,12 +697,13 @@ pub fn apply_comments_add(
         None
     };
 
-    let res = add_comment(
+    let res = add_comment_with_range(
         &doc_xml,
         existing_comments.as_deref(),
         existing_ext.as_deref(),
         existing_ids.as_deref(),
         &selector,
+        end_selector.as_ref(),
         target_text,
         text,
         author,
@@ -709,6 +750,7 @@ pub fn cmd_comments_add(
     input: &Path,
     output: Option<&Path>,
     para: Option<&str>,
+    end_para: Option<&str>,
     anchor: Option<&str>,
     target_text: Option<&str>,
     text: &str,
@@ -720,9 +762,10 @@ pub fn cmd_comments_add(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let res = apply_comments_add(
+    let res = apply_comments_add_with_range(
         &mut pkg,
         para,
+        end_para,
         anchor,
         target_text,
         text,
@@ -754,6 +797,110 @@ pub fn cmd_comments_add(
             out_rep.para_idx,
             out_rep.para_id_hex,
             out_rep.anchored_text,
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommentDeleteCliReport {
+    pub deleted_ids: Vec<String>,
+    pub reparented_ids: Vec<String>,
+    pub removed_doc_markers: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_comments_delete(
+    pkg: &mut DocxPackage,
+    comment_id: &str,
+    cascade: bool,
+) -> Result<wordx_review::DeleteCommentResult, String> {
+    if !pkg.has_part("word/comments.xml") {
+        return Err("document has no word/comments.xml".to_string());
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let comments_xml = pkg
+        .read_part_string("word/comments.xml")
+        .map_err(|e| e.to_string())?;
+    let comments_ext_xml = if pkg.has_part("word/commentsExtended.xml") {
+        Some(
+            pkg.read_part_string("word/commentsExtended.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let comments_ids_xml = if pkg.has_part("word/commentsIds.xml") {
+        Some(
+            pkg.read_part_string("word/commentsIds.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let res = delete_comment(
+        &doc_xml,
+        &comments_xml,
+        comments_ext_xml.as_deref(),
+        comments_ids_xml.as_deref(),
+        comment_id,
+        cascade,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string("word/comments.xml", &res.updated_comments_xml);
+    if let Some(ref ext_xml) = res.updated_comments_ext_xml {
+        pkg.set_part_string("word/commentsExtended.xml", ext_xml);
+    }
+    if let Some(ref ids_xml) = res.updated_comments_ids_xml {
+        pkg.set_part_string("word/commentsIds.xml", ids_xml);
+    }
+
+    Ok(res)
+}
+
+pub fn cmd_comments_delete(
+    input: &Path,
+    output: Option<&Path>,
+    comment_id: &str,
+    cascade: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_comments_delete(&mut pkg, comment_id, cascade)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let out_rep = CommentDeleteCliReport {
+        deleted_ids: res.deleted_ids,
+        reparented_ids: res.reparented_ids,
+        removed_doc_markers: res.removed_doc_markers,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Deleted comment(s) {:?} (reparented={:?}, doc_markers_removed={}){}",
+            out_rep.deleted_ids,
+            out_rep.reparented_ids,
+            out_rep.removed_doc_markers,
             out_rep
                 .destination
                 .as_deref()
