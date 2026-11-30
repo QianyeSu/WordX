@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod bib_file;
+pub mod bib_sync;
 pub mod custom_props;
 pub mod detect;
 pub mod unlink;
@@ -10,12 +11,17 @@ use thiserror::Error;
 
 pub use backend::{
     BibEntry, CitationBackend, CitationInsertMode, EndnoteTempBuilder, ZoteroLiveBuilder,
-    ZoteroPlaceholderBackend, generate_citation_id,
+    ZoteroPlaceholderBackend, build_zotero_bib_field_xml, generate_citation_id,
 };
 pub use bib_file::{BibFileBackend, parse_bibtex, parse_ris};
+pub use bib_sync::{
+    MutateCitationResult, PreviewCiteStyle, SyncPreviewItem, SyncPreviewReport,
+    ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards, mutate_zotero_citation_items,
+    sync_zotero_citation_previews,
+};
 pub use custom_props::{
     chunk_zotero_pref, default_zotero_pref_xml, ensure_custom_props_in_content_types,
-    ensure_custom_props_in_root_rels, ensure_zotero_prefs,
+    ensure_custom_props_in_root_rels, ensure_zotero_prefs, mark_zotero_has_bibliography,
 };
 pub use detect::{
     CitationKind, DetectedCitation, classify_instr, detect_citations, extract_zotero_metadata,

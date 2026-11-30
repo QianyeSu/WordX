@@ -921,7 +921,7 @@ pub fn detect_figure_blocks_with_opts(
 
     let mut candidates = Vec::new();
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para.in_table || para.in_textbox {
+        if para.in_table || para.in_textbox || para_starts_with_protected_field(index, p_idx) {
             continue;
         }
         let trimmed = para.final_text.trim();
@@ -1203,6 +1203,9 @@ pub fn sync_figures_auto_with_opts(
 
     // 2. Single-pass collision-free plain-text rewrite across captions & prose
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_inside_toc_field(&index, p_idx) {
+            continue;
+        }
         let style = extract_para_style_template(para.span.slice(doc_xml));
         let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
@@ -1594,6 +1597,9 @@ pub fn link_figure_xrefs_with_opts(
     let mut bookmarks_created = Vec::new();
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_inside_toc_field(&index, p_idx) {
+            continue;
+        }
         let style = extract_para_style_template(para.span.slice(doc_xml));
         let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
@@ -1966,7 +1972,7 @@ pub fn detect_table_blocks_with_opts(
 
     let mut candidates = Vec::new();
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
-        if para.in_table || para.in_textbox {
+        if para.in_table || para.in_textbox || para_starts_with_protected_field(index, p_idx) {
             continue;
         }
         let trimmed = para.final_text.trim();
@@ -2218,6 +2224,9 @@ pub fn sync_tables_auto_with_opts(
     }
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_inside_toc_field(&index, p_idx) {
+            continue;
+        }
         let style = extract_para_style_template(para.span.slice(doc_xml));
         let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
@@ -2505,6 +2514,9 @@ pub fn link_table_xrefs_with_opts(
     let mut bookmarks_created = Vec::new();
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_inside_toc_field(&index, p_idx) {
+            continue;
+        }
         let style = extract_para_style_template(para.span.slice(doc_xml));
         let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
@@ -2959,6 +2971,9 @@ pub fn detect_equation_blocks_with_opts(
 
     let mut blocks = Vec::new();
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_starts_with_protected_field(index, p_idx) {
+            continue;
+        }
         let bookmark_name = index
             .bookmarks
             .iter()
@@ -3205,6 +3220,9 @@ pub fn sync_equations_auto_with_opts(
     }
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_inside_toc_field(&index, p_idx) {
+            continue;
+        }
         let style = extract_para_style_template(para.span.slice(doc_xml));
         let clusters = extract_editable_clusters(doc_xml, para.span)?;
         let is_plain_trailing_cap = caption_para_map.get(&p_idx).is_some_and(|b| {
@@ -3728,6 +3746,9 @@ pub fn link_equation_xrefs_with_opts(
     let mut bookmarks_created = Vec::new();
 
     for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_inside_toc_field(&index, p_idx) {
+            continue;
+        }
         let style = extract_para_style_template(para.span.slice(doc_xml));
         let clusters = extract_editable_clusters(doc_xml, para.span)?;
 
@@ -4384,12 +4405,79 @@ fn replace_last_number(display: &str, new_n: usize) -> String {
     }
 }
 
+fn field_keyword(instr: &str) -> Option<String> {
+    instr.split_whitespace().next().map(|s| s.to_ascii_uppercase())
+}
+
+fn is_protected_non_xref_field(instr: &str) -> bool {
+    matches!(
+        field_keyword(instr).as_deref(),
+        Some(
+            "PAGE"
+                | "NUMPAGES"
+                | "SECTIONPAGES"
+                | "STYLEREF"
+                | "TOC"
+                | "TOF"
+                | "LOT"
+                | "PAGEREF"
+                | "DATE"
+                | "TIME"
+                | "AUTHOR"
+                | "TITLE"
+                | "FILENAME"
+                | "HYPERLINK"
+                | "ADDIN"
+        )
+    )
+}
+
+fn para_inside_toc_field(index: &DocumentIndex, para_idx: usize) -> bool {
+    index.fields.iter().any(|f| {
+        matches!(field_keyword(&f.instr_text).as_deref(), Some("TOC" | "TOF" | "LOT"))
+            && f.para_idx.is_some_and(|sp| {
+                let ep = f.end_para_idx.unwrap_or(sp);
+                para_idx >= sp && para_idx <= ep
+            })
+    })
+}
+
+fn para_starts_with_protected_field(index: &DocumentIndex, para_idx: usize) -> bool {
+    let para_text = index.paragraphs[para_idx].final_text.trim_start();
+    index.fields.iter().any(|f| {
+        if !is_protected_non_xref_field(&f.instr_text) {
+            return false;
+        }
+        let spans_para = f.para_idx.is_some_and(|sp| {
+            let ep = f.end_para_idx.unwrap_or(sp);
+            para_idx >= sp && para_idx <= ep
+        });
+        if !spans_para {
+            return false;
+        }
+        if f.end_para_idx > f.para_idx
+            || matches!(
+                field_keyword(&f.instr_text).as_deref(),
+                Some("TOC" | "TOF" | "LOT")
+            )
+        {
+            return true;
+        }
+        let disp = f.display_text.trim();
+        !disp.is_empty() && para_text.starts_with(disp)
+    })
+}
+
 fn parse_seq_identifier(instr: &str) -> Option<String> {
-    let trimmed = instr.trim();
-    let rest = trimmed
-        .strip_prefix("SEQ ")
-        .or_else(|| trimmed.strip_prefix("seq "))?;
-    let id = rest.split_whitespace().next()?.trim();
+    if is_protected_non_xref_field(instr) {
+        return None;
+    }
+    let mut parts = instr.split_whitespace();
+    let kw = parts.next()?;
+    if !kw.eq_ignore_ascii_case("SEQ") {
+        return None;
+    }
+    let id = parts.next()?.trim();
     if id.is_empty() {
         None
     } else {
@@ -4398,17 +4486,15 @@ fn parse_seq_identifier(instr: &str) -> Option<String> {
 }
 
 fn parse_ref_target(instr: &str) -> Option<(String, String)> {
-    let trimmed = instr.trim();
-    if let Some(rest) = trimmed.strip_prefix("REF ").or_else(|| trimmed.strip_prefix("ref ")) {
-        let target = rest.split_whitespace().next()?.trim();
+    let mut parts = instr.split_whitespace();
+    let kw = parts.next()?;
+    if kw.eq_ignore_ascii_case("REF") {
+        let target = parts.next()?.trim();
         if !target.is_empty() {
             return Some(("REF".to_string(), target.to_string()));
         }
-    } else if let Some(rest) = trimmed
-        .strip_prefix("PAGEREF ")
-        .or_else(|| trimmed.strip_prefix("pageref "))
-    {
-        let target = rest.split_whitespace().next()?.trim();
+    } else if kw.eq_ignore_ascii_case("PAGEREF") {
+        let target = parts.next()?.trim();
         if !target.is_empty() {
             return Some(("PAGEREF".to_string(), target.to_string()));
         }
@@ -4850,5 +4936,119 @@ mod tests {
         assert_eq!(s_rep.figures_detected, 1);
         let s_idx = DocumentIndex::parse(&s_out).unwrap();
         assert!(s_idx.paragraphs[0].final_text.contains("与Scheme 1所示"));
+    }
+
+    #[test]
+    fn protects_page_numpages_sectionpages_styleref_and_toc_tof_lot_fields() {
+        let toc_block = concat!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1. Introduction ... 1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \c "Figure" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Fig. 2 | TOF entry ... 4</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> LOT \c "Table" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Table 3 | LOT entry ... 6</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOF \c "Figure" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Fig. 3 | Multi-para TOF</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Fig. 4 | Multi-para TOF second line</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        );
+        let page_fields = concat!(
+            r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>7</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> of </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> NUMPAGES </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>12</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> (sec </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> SECTIONPAGES </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>5</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t>) </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> STYLEREF "Heading 1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Fig. 9 | Running Header</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p>"#,
+        );
+        let eq2 = r#"<m:oMathPara><m:oMath><m:eqArr><m:eqArrPr><m:maxDist m:val="1"/></m:eqArrPr><m:e><m:r><m:t>x=1</m:t></m:r><m:r><m:t>#</m:t></m:r><m:d><m:dPr/><m:e><m:r><m:t>2</m:t></m:r></m:e></m:d></m:e></m:eqArr></m:oMath></m:oMathPara>"#;
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"{toc_block}"#,
+                r#"{page_fields}"#,
+                r#"<w:p><w:r><w:t>Body cites Fig. 2, Table 2, and Eq. (2).</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><w:t/></w:drawing></w:r></w:p><w:p><w:r><w:t>Fig. 2 | Real figure.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Table 2 | Real table.</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:p>{eq2}</w:p>"#,
+                r#"</w:body></w:document>"#
+            ),
+            toc_block = toc_block,
+            page_fields = page_fields,
+            eq2 = eq2,
+        );
+
+        let (native_out, native_rep) = sync_native_xrefs(&doc).unwrap();
+        assert_eq!(native_rep.seq_updated, 0);
+        assert_eq!(native_rep.ref_updated, 0);
+        assert!(native_rep.broken_refs.is_empty());
+        assert_eq!(native_out, doc);
+
+        let (f_out, f_rep) = sync_figures_auto_with_opts(
+            &doc,
+            FigureScope::Main,
+            &default_opts(false),
+            &XrefOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(f_rep.figures_detected, 1);
+        assert!(f_out.contains("Fig. 2 | TOF entry ... 4"));
+        assert!(f_out.contains("Fig. 4 | Multi-para TOF second line"));
+        assert!(f_out.contains("Fig. 9 | Running Header"));
+        assert!(f_out.contains("<w:t>7</w:t>"));
+        assert!(f_out.contains("<w:t>12</w:t>"));
+        assert!(f_out.contains("<w:t>5</w:t>"));
+
+        let (t_out, t_rep) = sync_tables_auto_with_opts(
+            &f_out,
+            TableScope::Main,
+            &default_opts(false),
+            &XrefOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(t_rep.tables_detected, 1);
+        assert!(t_out.contains("Table 3 | LOT entry ... 6"));
+
+        let (e_out, e_rep) =
+            sync_equations_auto_with_opts(&t_out, &default_opts(false), &XrefOptions::default())
+                .unwrap();
+        assert_eq!(e_rep.equations_detected, 1);
+
+        let (lf, lf_rep) =
+            link_figure_xrefs_with_opts(&e_out, FigureScope::Main, &XrefOptions::default()).unwrap();
+        assert_eq!(lf_rep.captions_linked, 1);
+        assert_eq!(lf_rep.prose_refs_linked, 1);
+        let (lt, lt_rep) =
+            link_table_xrefs_with_opts(&lf, TableScope::Main, &XrefOptions::default()).unwrap();
+        assert_eq!(lt_rep.captions_linked, 1);
+        assert_eq!(lt_rep.prose_refs_linked, 1);
+        let (le, le_rep) = link_equation_xrefs_with_opts(&lt, &XrefOptions::default()).unwrap();
+        assert_eq!(le_rep.equations_linked, 1);
+        assert_eq!(le_rep.prose_refs_linked, 1);
+        verify_well_formed_xml(&le).unwrap();
+        assert!(le.contains(r#" TOC \o "1-3" "#));
+        assert!(le.contains(r#" STYLEREF "Heading 1" "#));
+        assert!(le.contains(r#" PAGE "#));
+        assert!(le.contains(r#" NUMPAGES "#));
+        assert!(le.contains(r#" SECTIONPAGES "#));
+
+        // Header and footer parts with PAGE / NUMPAGES / SECTIONPAGES / STYLEREF also stay untouched
+        let hdr = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{page_fields}</w:hdr>"#
+        );
+        let ftr = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{page_fields}</w:ftr>"#
+        );
+        assert_eq!(sync_native_xrefs(&hdr).unwrap().0, hdr);
+        assert_eq!(sync_native_xrefs(&ftr).unwrap().0, ftr);
+        assert_eq!(
+            sync_figures_auto_with_opts(&hdr, FigureScope::Main, &default_opts(false), &XrefOptions::default())
+                .unwrap()
+                .0,
+            hdr
+        );
+        assert_eq!(
+            sync_tables_auto_with_opts(&ftr, TableScope::Main, &default_opts(false), &XrefOptions::default())
+                .unwrap()
+                .0,
+            ftr
+        );
     }
 }

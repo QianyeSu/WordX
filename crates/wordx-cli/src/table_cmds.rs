@@ -1,11 +1,13 @@
 use std::path::Path;
 
+use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     EditOptions, EditReport, EquationSyncReport, LinkEquationXrefReport, LinkTableXrefReport,
     RichMode, TableReorderReport, TableScope, TableSyncReport, link_equation_xrefs_with_opts,
     link_table_xrefs_with_opts, reorder_tables_by_label, sync_equations_auto_with_opts,
-    sync_tables_auto_with_opts, table_delete_row, table_insert_row, table_style_three_line,
+    sync_tables_auto_with_opts, table_delete_row, table_insert_row, table_merge_cells,
+    table_set_col_widths, table_split_cell, table_style_three_line,
 };
 
 use crate::commands::{CommitOptions, commit_package};
@@ -57,7 +59,7 @@ pub fn cmd_table_sync(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_table_sync(&mut pkg, scope, numbering, chapter, custom_label, track, author)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
 
     if json_out {
         println!(
@@ -175,7 +177,7 @@ pub fn cmd_table_reorder(
         track,
         author,
     )?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
 
     if json_out {
         println!(
@@ -232,7 +234,7 @@ pub fn cmd_table_link(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_table_link(&mut pkg, scope, numbering, custom_label)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
 
     if json_out {
         println!(
@@ -462,7 +464,7 @@ pub fn cmd_eq_sync(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_eq_sync(&mut pkg, numbering, track, author)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
 
     if json_out {
         println!(
@@ -525,7 +527,7 @@ pub fn cmd_eq_link(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_eq_link(&mut pkg, numbering)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
 
     if json_out {
         println!(
@@ -537,6 +539,227 @@ pub fn cmd_eq_link(
         println!(
             "{prefix} Linked {} equation(s) and {} prose REF field(s) (updateFields=true)",
             rep.equations_linked, rep.prose_refs_linked
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct TableMergeReport {
+    pub table: usize,
+    pub r1: usize,
+    pub c1: usize,
+    pub r2: usize,
+    pub c2: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_table_merge(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    r1: usize,
+    c1: usize,
+    r2: usize,
+    c2: usize,
+) -> Result<(), String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let updated =
+        table_merge_cells(&doc_xml, table_idx, r1, c1, r2, c2).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_merge(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    r1: usize,
+    c1: usize,
+    r2: usize,
+    c2: usize,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    apply_table_merge(&mut pkg, table_idx, r1, c1, r2, c2)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let rep = TableMergeReport {
+        table: table_idx,
+        r1,
+        c1,
+        r2,
+        c2,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Merged table {table_idx} cells ({r1},{c1})..({r2},{c2}){}",
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct TableSplitReport {
+    pub table: usize,
+    pub row: usize,
+    pub col: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_table_split(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    row: usize,
+    col: usize,
+) -> Result<(), String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let updated = table_split_cell(&doc_xml, table_idx, row, col).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_split(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    row: usize,
+    col: usize,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    apply_table_split(&mut pkg, table_idx, row, col)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let rep = TableSplitReport {
+        table: table_idx,
+        row,
+        col,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Split table {table_idx} cell ({row},{col}){}",
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct TableWidthsReport {
+    pub table: usize,
+    pub widths: Vec<u32>,
+    pub percent: bool,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn parse_u32_list(raw: &str, flag: &str) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = trimmed
+            .parse::<u32>()
+            .map_err(|_| format!("invalid integer '{trimmed}' in {flag}"))?;
+        out.push(val);
+    }
+    if out.is_empty() {
+        return Err(format!("{flag} cannot be empty"));
+    }
+    Ok(out)
+}
+
+pub fn apply_table_widths(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    widths: &[u32],
+    is_percent: bool,
+) -> Result<(), String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let updated = table_set_col_widths(&doc_xml, table_idx, widths, is_percent, 9026)
+        .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_widths(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    widths_raw: &str,
+    is_percent: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let widths = parse_u32_list(widths_raw, "--widths")?;
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    apply_table_widths(&mut pkg, table_idx, &widths, is_percent)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let rep = TableWidthsReport {
+        table: table_idx,
+        widths,
+        percent: is_percent,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated table {table_idx} column widths (percent={is_percent}){}",
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
         );
     }
     Ok(())

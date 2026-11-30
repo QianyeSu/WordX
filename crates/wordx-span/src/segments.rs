@@ -30,6 +30,10 @@ pub struct EditableCluster {
 
 /// Extracts contiguous editable run clusters inside `para_span` with absolute
 /// byte offsets into `doc_xml`.
+///
+/// Spell-check/proofing markers (`<w:proofErr/>`, `<w:noProof/>`) do not break
+/// clusters so split words remain contiguous for text matching and replacement,
+/// while `<mc:Fallback>` branches are skipped.
 pub fn extract_editable_clusters(
     doc_xml: &str,
     para_span: ByteSpan,
@@ -59,6 +63,7 @@ pub fn extract_editable_clusters(
     let mut drawing_depth = 0usize;
     let mut complex_field_depth = 0usize;
     let mut ppr_depth = 0usize;
+    let mut fallback_depth = 0usize;
 
     struct ActiveRun {
         abs_start: usize,
@@ -108,7 +113,15 @@ pub fn extract_editable_clusters(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
                 match qn.as_ref() {
+                    b"w:proofErr" | b"w:noProof" => {}
                     b"w:p" => {
                         p_depth += 1;
                     }
@@ -209,9 +222,13 @@ pub fn extract_editable_clusters(
                 }
             }
             Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
                 let qn = e.name();
                 if p_depth == 1 && ppr_depth == 0 {
                     match qn.as_ref() {
+                        b"w:proofErr" | b"w:noProof" => {}
                         b"w:rPr" => {
                             if let Some(r) = active_run.as_mut() {
                                 r.rpr_xml = Some(para_xml[ev_start..ev_end].to_string());
@@ -252,7 +269,7 @@ pub fn extract_editable_clusters(
                     }
                 }
             }
-            Event::Text(ref e) if in_wt => {
+            Event::Text(ref e) if in_wt && fallback_depth == 0 => {
                 if let Some(r) = active_run.as_mut() {
                     if let Ok(t) = e.unescape() {
                         r.text.push_str(&t);
@@ -261,6 +278,13 @@ pub fn extract_editable_clusters(
             }
             Event::End(ref e) => {
                 let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
                 match qn.as_ref() {
                     b"w:p" => {
                         if p_depth == 1 {
@@ -349,4 +373,42 @@ pub fn extract_editable_clusters(
 
     flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
     Ok(clusters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DocumentIndex, PatchSet};
+
+    #[test]
+    fn prooferr_and_noproof_do_not_split_editable_cluster_and_skip_fallback() {
+        let doc = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">Hadley </w:t></w:r>"#,
+            r#"<w:proofErr w:type="spellStart"/>"#,
+            r#"<w:r><w:rPr><w:noProof/><w:b/></w:rPr><w:t>circu</w:t></w:r>"#,
+            r#"<w:proofErr w:type="spellEnd"/>"#,
+            r#"<w:r><w:t>lation</w:t></w:r>"#,
+            r#"<mc:AlternateContent><mc:Choice Requires="wps"><w:r><w:t> weakens</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t> FALLBACK</w:t></w:r></mc:Fallback></mc:AlternateContent>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let clusters = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].combined_text, "Hadley circulation weakens");
+        assert_eq!(clusters[0].runs.len(), 4);
+
+        // Replacing from run 1 to run 2 absorbs the intervening <w:proofErr w:type="spellEnd"/> cleanly.
+        let mut patches = PatchSet::new();
+        patches.replace(
+            ByteSpan {
+                start: clusters[0].runs[1].run_span.start,
+                end: clusters[0].runs[2].run_span.end,
+            },
+            r#"<w:r><w:t>cell</w:t></w:r>"#,
+        );
+        let updated = patches.apply(doc).unwrap();
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(idx2.paragraphs[0].final_text, "Hadley cell weakens");
+    }
 }

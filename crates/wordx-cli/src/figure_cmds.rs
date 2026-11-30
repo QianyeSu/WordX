@@ -5,13 +5,14 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    EditOptions, FigureReorderReport, FigureScope, FigureSyncReport, LinkXrefReport,
+    EditOptions, FigureReorderReport, FigureScope, FigureSyncReport, ImageFormat, LinkXrefReport,
     NumberingMode, ParaSelector, RenumberReport, RenumberRule, RichMode, XrefOptions,
-    XrefSyncReport, append_image_relationship, build_inline_drawing_xml, compute_target_emu,
-    ensure_image_content_type, insert_figure_paragraph, link_figure_xrefs_with_opts, list_figures,
-    list_xrefs, next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions,
-    read_image_info, renumber_figures, reorder_figures_by_label, resolve_paragraph,
-    sync_figures_auto_with_opts, sync_native_xrefs,
+    XrefSyncReport, append_image_relationship, build_inline_drawing_xml, build_svg_drawing_xml,
+    compute_target_emu, ensure_image_content_type, ensure_svg_content_type,
+    insert_figure_paragraph, link_figure_xrefs_with_opts, list_figures, list_xrefs,
+    next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions, read_image_info,
+    renumber_figures, reorder_figures_by_label, resolve_paragraph, sync_figures_auto_with_opts,
+    sync_native_xrefs,
 };
 use wordx_span::{DocumentIndex, PatchSet, ensure_update_fields, escape_xml_attr};
 
@@ -137,9 +138,12 @@ pub fn apply_figure_replace(
         compute_target_emu(&info, width_cm, height_cm)
     };
 
-    let (ct2, ct_changed) =
+    let (ct2, ct_changed) = if info.format == ImageFormat::Svg {
+        ensure_svg_content_type(&ct_xml).map_err(|e| e.to_string())?
+    } else {
         ensure_image_content_type(&ct_xml, info.format.ext(), info.format.content_type())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+    };
     if ct_changed {
         pkg.set_part_string("[Content_Types].xml", &ct2);
     }
@@ -175,7 +179,25 @@ pub fn apply_figure_replace(
                 append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
             pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
 
-            let updated_doc = if let Some(ref old_rid) = fig.blip_rid {
+            let updated_doc = if info.format == ImageFormat::Svg {
+                let doc_pr_id = next_doc_pr_id_across_parts(&[&doc_xml]);
+                let fig_name = image_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Figure");
+                let svg_drawing = build_svg_drawing_xml(
+                    None,
+                    &new_rid,
+                    cx_emu,
+                    cy_emu,
+                    doc_pr_id,
+                    fig.name.as_deref().unwrap_or(fig_name),
+                    fig.descr.as_deref(),
+                );
+                let mut patches = PatchSet::new();
+                patches.replace(fig.drawing_span, svg_drawing);
+                patches.apply(&doc_xml).map_err(|e| e.to_string())?
+            } else if let Some(ref old_rid) = fig.blip_rid {
                 let d_slice = fig.drawing_span.slice(&doc_xml);
                 let old_attr = format!(r#"r:embed="{}""#, escape_xml_attr(old_rid));
                 let new_attr = format!(r#"r:embed="{}""#, escape_xml_attr(&new_rid));
@@ -253,9 +275,12 @@ pub fn apply_figure_insert(
         None
     };
 
-    let (ct2, ct_changed) =
+    let (ct2, ct_changed) = if info.format == ImageFormat::Svg {
+        ensure_svg_content_type(&ct_xml).map_err(|e| e.to_string())?
+    } else {
         ensure_image_content_type(&ct_xml, info.format.ext(), info.format.content_type())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+    };
     if ct_changed {
         pkg.set_part_string("[Content_Types].xml", &ct2);
     }
@@ -287,7 +312,11 @@ pub fn apply_figure_insert(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Figure");
-    let drawing_xml = build_inline_drawing_xml(&rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr);
+    let drawing_xml = if info.format == ImageFormat::Svg {
+        build_svg_drawing_xml(None, &rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr)
+    } else {
+        build_inline_drawing_xml(&rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr)
+    };
     let (final_doc, inserted_para_idx) =
         insert_figure_paragraph(&doc_xml, &drawing_xml, caption, after_para_idx)
             .map_err(|e| e.to_string())?;
@@ -386,7 +415,7 @@ pub fn cmd_figure_replace(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let mut rep = apply_figure_replace(&mut pkg, figure_idx, image_path, width_cm, height_cm)?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
     rep.dry_run = commit.dry_run;
     rep.destination = save_rep.map(|r| r.destination.display().to_string());
 
@@ -436,7 +465,7 @@ pub fn cmd_figure_insert(
         caption,
         descr,
     )?;
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
     rep.dry_run = commit.dry_run;
     rep.destination = save_rep.map(|r| r.destination.display().to_string());
 
@@ -476,7 +505,7 @@ pub fn cmd_figure_renumber(
     let rule = parse_renumber_rule(from, delta, map_spec)?;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_figure_renumber(&mut pkg, &rule, track, author)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
 
     if json_out {
         println!(
@@ -583,7 +612,7 @@ pub fn cmd_figure_sync(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_figure_sync(&mut pkg, scope, numbering, chapter, custom_label, track, author)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
 
     if json_out {
         println!(
@@ -699,7 +728,7 @@ pub fn cmd_figure_reorder(
         track,
         author,
     )?;
-    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
 
     if json_out {
         println!(
@@ -756,7 +785,7 @@ pub fn cmd_figure_link(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_figure_link(&mut pkg, scope, numbering, custom_label)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
 
     if json_out {
         println!(
@@ -824,7 +853,7 @@ pub fn cmd_xref_sync(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_xref_sync(&mut pkg)?;
-    let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
 
     if json_out {
         println!(

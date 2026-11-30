@@ -13,22 +13,32 @@ use wordx_review::{
 };
 use wordx_span::DocumentIndex;
 
-use crate::cite_cmds::{apply_cite_inject, parse_citation_mode};
+use crate::cite_cmds::{
+    apply_cite_bib_init, apply_cite_edit, apply_cite_inject, apply_cite_sync_preview,
+    parse_citation_mode, parse_preview_cite_style,
+};
 use crate::commands::{
     CommitOptions, commit_package, parse_unlink_scope, resolve_part_path,
     strip_comments_from_package,
 };
-use crate::doc_cmds::{apply_footnote_add, apply_footnote_delete, apply_link_add, apply_sanitize};
+use crate::doc_cmds::{
+    apply_footnote_add, apply_footnote_delete, apply_link_add, apply_list_add, apply_sanitize,
+    parse_list_items_input,
+};
 use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
     apply_figure_insert, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
     apply_figure_sync, parse_renumber_rule,
 };
-use crate::format_cmds::build_para_scope;
+use crate::format_cmds::{
+    apply_format_clear, apply_format_landscape, apply_format_page_break, apply_format_page_num,
+    apply_format_style_set, apply_format_toc, build_para_scope,
+};
 use crate::review_cmds::{apply_comments_resolve, apply_review_accept, apply_review_reject};
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_delete_row, apply_table_insert_row, apply_table_link,
-    apply_table_reorder, apply_table_style, apply_table_sync,
+    apply_table_merge, apply_table_reorder, apply_table_split, apply_table_style, apply_table_sync,
+    apply_table_widths,
 };
 
 #[derive(Debug, Deserialize)]
@@ -402,6 +412,101 @@ pub enum BatchOp {
         #[serde(default)]
         strip_rsids: bool,
     },
+    CiteBibInit {
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        style: Option<String>,
+    },
+    CiteEdit {
+        field: String,
+        #[serde(default)]
+        append_keys: Vec<String>,
+        #[serde(default)]
+        remove_keys: Vec<String>,
+        #[serde(default)]
+        db: Option<PathBuf>,
+        #[serde(default)]
+        bib: Option<PathBuf>,
+    },
+    CiteSyncPreview {
+        #[serde(default)]
+        style_mode: Option<String>,
+    },
+    FormatPageBreak {
+        after: String,
+    },
+    FormatLandscape {
+        range: String,
+    },
+    FormatPageNum {
+        #[serde(default)]
+        section: usize,
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        restart: Option<u32>,
+        #[serde(default)]
+        title_pg: Option<bool>,
+    },
+    FormatStyleSet {
+        style_id: String,
+        #[serde(default)]
+        range: Option<String>,
+        #[serde(default)]
+        font: Option<String>,
+        #[serde(default)]
+        east_asia: Option<String>,
+        #[serde(default)]
+        size: Option<String>,
+        #[serde(default)]
+        bold: Option<bool>,
+        #[serde(default)]
+        italic: Option<bool>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        align: Option<String>,
+    },
+    FormatClear {
+        range: String,
+    },
+    FormatToc {
+        #[serde(default = "default_toc_kind")]
+        kind: String,
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    TableMerge {
+        #[serde(default)]
+        table: usize,
+        r1: usize,
+        c1: usize,
+        r2: usize,
+        c2: usize,
+    },
+    TableSplit {
+        #[serde(default)]
+        table: usize,
+        row: usize,
+        col: usize,
+    },
+    TableWidths {
+        #[serde(default)]
+        table: usize,
+        widths: Vec<u32>,
+        #[serde(default)]
+        percent: bool,
+    },
+    ListAdd {
+        #[serde(default = "default_bullet_kind")]
+        kind: String,
+        #[serde(default)]
+        after: Option<String>,
+        items: Vec<String>,
+    },
 }
 
 fn default_true() -> bool {
@@ -414,6 +519,14 @@ fn default_all_kinds() -> String {
 
 fn default_three_line() -> String {
     "three-line".to_string()
+}
+
+fn default_toc_kind() -> String {
+    "toc".to_string()
+}
+
+fn default_bullet_kind() -> String {
+    "bullet".to_string()
 }
 
 #[derive(Debug, Serialize)]
@@ -1240,14 +1353,140 @@ pub fn execute_batch_script(
                     rep.authors_anonymized, rep.rsids_removed
                 ));
             }
+            BatchOp::CiteBibInit { after, style } => {
+                let rep = apply_cite_bib_init(&mut pkg, after.as_deref(), style.as_deref())
+                    .map_err(|e| format!("op[{step_idx}] cite_bib_init: {e}"))?;
+                details.push(format!("cite_bib_init p{}", rep.para_index));
+            }
+            BatchOp::CiteEdit {
+                field,
+                append_keys,
+                remove_keys,
+                db,
+                bib,
+            } => {
+                let rep = apply_cite_edit(
+                    &mut pkg,
+                    &field,
+                    &append_keys,
+                    &remove_keys,
+                    db.as_deref(),
+                    config_zotero_db,
+                    bib.as_deref(),
+                )
+                .map_err(|e| format!("op[{step_idx}] cite_edit: {e}"))?;
+                details.push(format!("cite_edit #{} ({:?})", rep.field_index, rep.item_keys));
+            }
+            BatchOp::CiteSyncPreview { style_mode } => {
+                let mode = parse_preview_cite_style(style_mode.as_deref().unwrap_or("nature"))
+                    .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
+                let rep = apply_cite_sync_preview(&mut pkg, mode)
+                    .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
+                details.push(format!("cite_sync_preview ({} updated)", rep.fields_updated));
+            }
+            BatchOp::FormatPageBreak { after } => {
+                apply_format_page_break(&mut pkg, &after)
+                    .map_err(|e| format!("op[{step_idx}] format_page_break: {e}"))?;
+                details.push(format!("format_page_break after '{after}'"));
+            }
+            BatchOp::FormatLandscape { range } => {
+                let (s, e) = apply_format_landscape(&mut pkg, &range)
+                    .map_err(|err| format!("op[{step_idx}] format_landscape: {err}"))?;
+                details.push(format!("format_landscape p{s}..p{e}"));
+            }
+            BatchOp::FormatPageNum {
+                section,
+                format,
+                restart,
+                title_pg,
+            } => {
+                apply_format_page_num(&mut pkg, section, format.as_deref(), restart, title_pg)
+                    .map_err(|e| format!("op[{step_idx}] format_page_num: {e}"))?;
+                details.push(format!("format_page_num s{section}"));
+            }
+            BatchOp::FormatStyleSet {
+                style_id,
+                range,
+                font,
+                east_asia,
+                size,
+                bold,
+                italic,
+                color,
+                align,
+            } => {
+                let rep = apply_format_style_set(
+                    &mut pkg,
+                    &style_id,
+                    range.as_deref(),
+                    font.as_deref(),
+                    east_asia.as_deref(),
+                    size.as_deref(),
+                    bold,
+                    italic,
+                    color.as_deref(),
+                    align.as_deref(),
+                )
+                .map_err(|e| format!("op[{step_idx}] format_style_set: {e}"))?;
+                details.push(format!(
+                    "format_style_set '{}' ({} paras)",
+                    rep.resolved_style_id, rep.paragraphs_updated
+                ));
+            }
+            BatchOp::FormatClear { range } => {
+                let cnt = apply_format_clear(&mut pkg, &range)
+                    .map_err(|e| format!("op[{step_idx}] format_clear: {e}"))?;
+                details.push(format!("format_clear ({cnt} paras)"));
+            }
+            BatchOp::FormatToc { kind, after, title } => {
+                let k = apply_format_toc(&mut pkg, &kind, after.as_deref(), title.as_deref())
+                    .map_err(|e| format!("op[{step_idx}] format_toc: {e}"))?;
+                details.push(format!("format_toc {k:?}"));
+            }
+            BatchOp::TableMerge {
+                table,
+                r1,
+                c1,
+                r2,
+                c2,
+            } => {
+                apply_table_merge(&mut pkg, table, r1, c1, r2, c2)
+                    .map_err(|e| format!("op[{step_idx}] table_merge: {e}"))?;
+                details.push(format!("table_merge t{table} ({r1},{c1})..({r2},{c2})"));
+            }
+            BatchOp::TableSplit { table, row, col } => {
+                apply_table_split(&mut pkg, table, row, col)
+                    .map_err(|e| format!("op[{step_idx}] table_split: {e}"))?;
+                details.push(format!("table_split t{table} ({row},{col})"));
+            }
+            BatchOp::TableWidths {
+                table,
+                widths,
+                percent,
+            } => {
+                apply_table_widths(&mut pkg, table, &widths, percent)
+                    .map_err(|e| format!("op[{step_idx}] table_widths: {e}"))?;
+                details.push(format!("table_widths t{table} ({} cols)", widths.len()));
+            }
+            BatchOp::ListAdd { kind, after, items } => {
+                let parsed = parse_list_items_input(&items, "|")
+                    .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;
+                let (rep, _) = apply_list_add(&mut pkg, &kind, after.as_deref(), &parsed)
+                    .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;
+                details.push(format!(
+                    "list_add numId={} ({} items)",
+                    rep.num_id, rep.items_inserted
+                ));
+            }
         }
     }
 
+    let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, track_used, commit)?;
     Ok(BatchSummary {
         ops_executed: details.len(),
         track_changes_enabled: track_used,
-        dry_run: commit.dry_run,
+        dry_run,
         destination: save_rep.as_ref().map(|r| r.destination.display().to_string()),
         raw_copied_entries: save_rep.as_ref().map(|r| r.raw_copied_entries),
         rewritten_entries: save_rep.as_ref().map(|r| r.rewritten_entries),

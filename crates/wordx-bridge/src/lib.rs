@@ -80,7 +80,7 @@ pub(crate) fn absolutize_path(path: &Path) -> PathBuf {
     }
 }
 
-fn move_file_cross_fs(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+pub(crate) fn move_file_cross_fs(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
         Err(_) => {

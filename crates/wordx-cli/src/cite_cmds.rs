@@ -2,14 +2,16 @@ use std::path::Path;
 
 use serde::Serialize;
 use wordx_cite::{
-    BibEntry, BibFileBackend, CitationInsertMode, EndnoteTempBuilder, ZoteroLiveBuilder,
-    ZoteroPlaceholderBackend, ZoteroSqliteBackend, ensure_custom_props_in_content_types,
+    BibEntry, BibFileBackend, CitationInsertMode, EndnoteTempBuilder, MutateCitationResult,
+    PreviewCiteStyle, SyncPreviewReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
+    ZoteroSqliteBackend, build_zotero_bib_field_xml, ensure_custom_props_in_content_types,
     ensure_custom_props_in_root_rels, ensure_zotero_prefs, generate_citation_id,
+    mark_zotero_has_bibliography, mutate_zotero_citation_items, sync_zotero_citation_previews,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
 use wordx_span::{
-    DocumentIndex, PatchSet, escape_xml_text, extract_editable_clusters,
+    DocumentIndex, PatchSet, RunStyle, escape_xml_text, extract_editable_clusters,
     extract_para_style_template, space_preserve_attr,
 };
 
@@ -443,8 +445,9 @@ pub fn cmd_cite_inject(
         author,
     )?;
 
+    let dry_run = commit.dry_run;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
-    rep.dry_run = commit.dry_run;
+    rep.dry_run = dry_run;
     rep.destination = save_rep.map(|r| r.destination.display().to_string());
 
     if json_out {
@@ -463,6 +466,336 @@ pub fn cmd_cite_inject(
         );
         if let Some(ref dest_str) = rep.destination {
             println!("  -> Saved to {dest_str}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CiteBibInitReport {
+    pub para_index: usize,
+    pub custom_props_updated: bool,
+    pub has_bibliography: bool,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+fn parse_flexible_para_selector(raw: &str) -> Result<ParaSelector, String> {
+    let t = raw.trim();
+    let is_para_spec = t.starts_with("id:")
+        || t.starts_with("bm:")
+        || (t.starts_with('p') && t[1..].chars().all(|c| c.is_ascii_digit()) && t.len() > 1)
+        || t.chars().all(|c| c.is_ascii_digit());
+    if is_para_spec {
+        ParaSelector::from_args(Some(t), None).map_err(|e| e.to_string())
+    } else {
+        ParaSelector::from_args(None, Some(t)).map_err(|e| e.to_string())
+    }
+}
+
+pub fn apply_cite_bib_init(
+    pkg: &mut DocxPackage,
+    after: Option<&str>,
+    style_id: Option<&str>,
+) -> Result<CiteBibInitReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+
+    let (insert_offset, para_index, ppr_xml, run_style) = if let Some(after_raw) =
+        after.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let sel = parse_flexible_para_selector(after_raw)?;
+        let target = resolve_paragraph(&idx, &sel).map_err(|e| e.to_string())?;
+        let tpl = extract_para_style_template(target.span.slice(&doc_xml));
+        (
+            target.span.end,
+            target.index + 1,
+            tpl.p_pr_xml,
+            tpl.run_style,
+        )
+    } else {
+        let offset = doc_xml
+            .rfind("<w:sectPr")
+            .or_else(|| doc_xml.rfind("</w:body>"))
+            .ok_or_else(|| "missing <w:sectPr> or </w:body> in word/document.xml".to_string())?;
+        let run_style = idx
+            .paragraphs
+            .last()
+            .map(|p| extract_para_style_template(p.span.slice(&doc_xml)).run_style)
+            .unwrap_or_default();
+        (offset, idx.paragraphs.len(), String::new(), run_style)
+    };
+
+    let bib_field = build_zotero_bib_field_xml(&run_style);
+    let bib_para = format!("<w:p>{ppr_xml}{bib_field}</w:p>");
+    let mut patches = PatchSet::new();
+    patches.insert_at(insert_offset, bib_para);
+    let updated_doc = patches.apply(&doc_xml).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated_doc);
+
+    let had_custom = pkg.has_part("docProps/custom.xml");
+    let existing_custom = if had_custom {
+        Some(
+            pkg.read_part_string("docProps/custom.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let sess = generate_citation_id();
+    let (custom_xml, custom_props_updated) =
+        mark_zotero_has_bibliography(existing_custom.as_deref(), style_id, &sess)
+            .map_err(|e| e.to_string())?;
+    if custom_props_updated {
+        pkg.set_part_string("docProps/custom.xml", &custom_xml);
+        if !had_custom {
+            if pkg.has_part("_rels/.rels") {
+                let rels = pkg.read_part_string("_rels/.rels").map_err(|e| e.to_string())?;
+                let (new_rels, rel_changed) =
+                    ensure_custom_props_in_root_rels(&rels).map_err(|e| e.to_string())?;
+                if rel_changed {
+                    pkg.set_part_string("_rels/.rels", &new_rels);
+                }
+            }
+            if pkg.has_part("[Content_Types].xml") {
+                let ct = pkg
+                    .read_part_string("[Content_Types].xml")
+                    .map_err(|e| e.to_string())?;
+                let (new_ct, ct_changed) =
+                    ensure_custom_props_in_content_types(&ct).map_err(|e| e.to_string())?;
+                if ct_changed {
+                    pkg.set_part_string("[Content_Types].xml", &new_ct);
+                }
+            }
+        }
+    }
+
+    Ok(CiteBibInitReport {
+        para_index,
+        custom_props_updated,
+        has_bibliography: true,
+        dry_run: false,
+        destination: None,
+    })
+}
+
+pub fn cmd_cite_bib_init(
+    input: &Path,
+    output: Option<&Path>,
+    after: Option<&str>,
+    style_id: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut rep = apply_cite_bib_init(&mut pkg, after, style_id)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    rep.dry_run = dry_run;
+    rep.destination = save_rep.map(|r| r.destination.display().to_string());
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Initialized Zotero bibliography field at p{} (hasBibliography=1){}",
+            rep.para_index,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CiteEditReport {
+    pub field_index: usize,
+    pub citation_id: Option<String>,
+    pub item_keys: Vec<String>,
+    pub display_text: String,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cite_edit(
+    pkg: &mut DocxPackage,
+    field: &str,
+    append_keys: &[String],
+    remove_keys: &[String],
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+) -> Result<MutateCitationResult, String> {
+    if append_keys.is_empty() && remove_keys.is_empty() {
+        return Err("specify at least one of --append-keys or --remove-keys".to_string());
+    }
+
+    let append_entries: Vec<BibEntry> = if append_keys.is_empty() {
+        Vec::new()
+    } else {
+        let key_refs: Vec<&str> = append_keys.iter().map(String::as_str).collect();
+        if let Some(bib_path) = bib_file {
+            let backend = BibFileBackend::open(bib_path).map_err(|e| e.to_string())?;
+            backend.get_by_keys(&key_refs).map_err(|e| e.to_string())?
+        } else {
+            let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
+                .map_err(|e| e.to_string())?;
+            backend.get_by_keys(&key_refs).map_err(|e| e.to_string())?
+        }
+    };
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let target_num = field.trim().parse::<usize>().ok();
+    let run_style: RunStyle = idx
+        .fields
+        .iter()
+        .find(|f| target_num == Some(f.index) || f.instr_text.contains(field))
+        .and_then(|f| f.para_idx)
+        .and_then(|p_idx| idx.paragraphs.get(p_idx))
+        .map(|p| extract_para_style_template(p.span.slice(&doc_xml)).run_style)
+        .unwrap_or_default();
+
+    let res = mutate_zotero_citation_items(
+        &doc_xml,
+        field,
+        &append_entries,
+        remove_keys,
+        &run_style,
+    )
+    .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_edit(
+    input: &Path,
+    output: Option<&Path>,
+    field: &str,
+    append_keys: &[String],
+    remove_keys: &[String],
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_cite_edit(
+        &mut pkg,
+        field,
+        append_keys,
+        remove_keys,
+        explicit_db,
+        config_override,
+        bib_file,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let rep = CiteEditReport {
+        field_index: res.field_index,
+        citation_id: res.citation_id,
+        item_keys: res.item_keys,
+        display_text: res.display_text,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated Zotero field #{} (keys={:?}, display='{}'){}",
+            rep.field_index,
+            rep.item_keys,
+            rep.display_text,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn parse_preview_cite_style(raw: &str) -> Result<PreviewCiteStyle, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "nature" | "nature-numeric" | "nature_numeric" | "numeric" => {
+            Ok(PreviewCiteStyle::NatureNumeric)
+        }
+        "author-year" | "author_year" | "authoryear" | "apa" => Ok(PreviewCiteStyle::AuthorYear),
+        other => Err(format!(
+            "unknown citation preview style '{other}' (expected nature|author-year)"
+        )),
+    }
+}
+
+pub fn apply_cite_sync_preview(
+    pkg: &mut DocxPackage,
+    style_mode: PreviewCiteStyle,
+) -> Result<SyncPreviewReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        sync_zotero_citation_previews(&doc_xml, style_mode).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
+pub fn cmd_cite_sync_preview(
+    input: &Path,
+    output: Option<&Path>,
+    style_mode_raw: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let style_mode = parse_preview_cite_style(style_mode_raw)?;
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_cite_sync_preview(&mut pkg, style_mode)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Synced {} of {} Zotero citation preview(s) ({} unique reference(s), mode={:?}){}",
+            rep.fields_updated,
+            rep.fields_scanned,
+            rep.unique_references,
+            rep.style,
+            save_rep
+                .as_ref()
+                .map(|r| format!(" -> {}", r.destination.display()))
+                .unwrap_or_default()
+        );
+        for c in &rep.changes {
+            println!("  field #{}: '{}' -> '{}'", c.field_index, c.before, c.after);
         }
     }
     Ok(())

@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-label="Offline Zotero SQLite to ADDIN ZOTERO_ITEM and Word Refresh flow">
+  <defs>
+    <marker id="zArrowInk" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#111113"/>
+    </marker>
+    <marker id="zArrowCobalt" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1E4E8C"/>
+    </marker>
+  </defs>
+
+  <!-- Archival plate -->
+  <rect x="1" y="1" width="958" height="398" rx="8" fill="#faf9f6" stroke="#111113" stroke-opacity="0.16" stroke-width="1.2"/>
+  <rect x="1" y="1" width="958" height="36" rx="8" fill="#f2f1ee"/>
+  <rect x="1" y="29" width="958" height="8" fill="#f2f1ee"/>
+  <line x1="1" y1="37" x2="959" y2="37" stroke="#111113" stroke-opacity="0.14" stroke-width="1"/>
+  <circle cx="20" cy="19" r="4" fill="#2B579A"/>
+  <text x="34" y="23" font-family="Menlo, Monaco, monospace" font-size="11" font-weight="600" fill="#111113">FIG. 02 — OFFLINE ZOTERO SQLITE → ADDIN ZOTERO_ITEM / BIBL → WORD REFRESH</text>
+  <text x="940" y="23" text-anchor="end" font-family="Menlo, Monaco, monospace" font-size="10.5" fill="#55555a">READ-ONLY WAL SAFE · ZERO API KEYS</text>
+
+  <!-- Column 1: 6-Level Discovery & Read-Only Sources -->
+  <rect x="28" y="58" width="214" height="232" rx="6" fill="#ffffff" stroke="#111113" stroke-opacity="0.2" stroke-width="1.2"/>
+  <rect x="28" y="58" width="214" height="26" rx="6" fill="#111113"/>
+  <rect x="28" y="76" width="214" height="8" fill="#111113"/>
+  <text x="40" y="75" font-family="Menlo, Monaco, monospace" font-size="11" font-weight="700" fill="#faf9f6">A. Read-Only Sources</text>
+
+  <text x="40" y="102" font-family="Helvetica Neue, Arial, sans-serif" font-size="11" font-weight="600" fill="#111113">6-Level Zotero Discovery</text>
+  <text x="40" y="120" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">1. --db &lt;path&gt; CLI flag</text>
+  <text x="40" y="135" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">2. WORDX_ZOTERO_DB env</text>
+  <text x="40" y="150" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">3. ZOTERO_DATA_DIR env</text>
+  <text x="40" y="165" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">4. config.toml zotero_db_path</text>
+  <text x="40" y="180" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">5. profiles.ini + prefs.js</text>
+  <text x="40" y="195" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">6. Default ~/Zotero</text>
+
+  <line x1="40" y1="208" x2="230" y2="208" stroke="#111113" stroke-opacity="0.12" stroke-width="1"/>
+  <text x="40" y="226" font-family="Menlo, Monaco, monospace" font-size="10" font-weight="600" fill="#1E4E8C">SQLite mode=ro / immutable=1</text>
+  <text x="40" y="244" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">+ .bib / .ris BibTeX parser</text>
+  <text x="40" y="260" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">+ EndNote {Author, Year #Rec}</text>
+  <text x="40" y="276" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">Zero locks while Zotero runs</text>
+
+  <!-- Arrow A -> B -->
+  <line x1="242" y1="174" x2="274" y2="174" stroke="#111113" stroke-width="1.5" marker-end="url(#zArrowInk)"/>
+
+  <!-- Column 2: CSL / OOXML Synthesis -->
+  <rect x="276" y="58" width="234" height="232" rx="6" fill="#ffffff" stroke="#2B579A" stroke-width="1.6"/>
+  <rect x="276" y="58" width="234" height="26" rx="6" fill="#1E4E8C"/>
+  <rect x="276" y="76" width="234" height="8" fill="#1E4E8C"/>
+  <text x="288" y="75" font-family="Menlo, Monaco, monospace" font-size="11" font-weight="700" fill="#faf9f6">B. OOXML Field Injection</text>
+
+  <text x="288" y="104" font-family="Menlo, Monaco, monospace" font-size="10.5" font-weight="700" fill="#111113">wordx cite inject / edit</text>
+  <rect x="288" y="114" width="210" height="44" rx="4" fill="#f2f1ee" stroke="#2B579A" stroke-opacity="0.22" stroke-width="1"/>
+  <text x="296" y="131" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#1E4E8C">ADDIN ZOTERO_ITEM CSL_CITATION</text>
+  <text x="296" y="147" font-family="Menlo, Monaco, monospace" font-size="9" fill="#55555a">CSL-JSON + URIs + author/year</text>
+
+  <text x="288" y="178" font-family="Menlo, Monaco, monospace" font-size="10.5" font-weight="700" fill="#111113">wordx cite bib-init</text>
+  <rect x="288" y="188" width="210" height="44" rx="4" fill="#f2f1ee" stroke="#2B579A" stroke-opacity="0.22" stroke-width="1"/>
+  <text x="296" y="205" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#1E4E8C">ADDIN ZOTERO_BIBL</text>
+  <text x="296" y="221" font-family="Menlo, Monaco, monospace" font-size="9" fill="#55555a">Uncited/cited bibliography block</text>
+
+  <text x="288" y="252" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#111113">• --mode live | placeholder | endnote</text>
+  <text x="288" y="268" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#111113">• --append-keys / --remove-keys</text>
+  <text x="288" y="284" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#1E4E8C">• Never inside &lt;w:ins&gt;/&lt;w:del&gt;</text>
+
+  <!-- Arrow B -> C -->
+  <line x1="510" y1="174" x2="542" y2="174" stroke="#111113" stroke-width="1.5" marker-end="url(#zArrowInk)"/>
+
+  <!-- Column 3: Integrity Gate & Sync-Preview -->
+  <rect x="544" y="58" width="194" height="232" rx="6" fill="#ffffff" stroke="#111113" stroke-opacity="0.2" stroke-width="1.2"/>
+  <rect x="544" y="58" width="194" height="26" rx="6" fill="#111113"/>
+  <rect x="544" y="76" width="194" height="8" fill="#111113"/>
+  <text x="556" y="75" font-family="Menlo, Monaco, monospace" font-size="11" font-weight="700" fill="#faf9f6">C. Pre-Write Gate</text>
+
+  <text x="556" y="104" font-family="Helvetica Neue, Arial, sans-serif" font-size="11" font-weight="600" fill="#111113">Strict JSON &amp; Custom Props</text>
+  <text x="556" y="124" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">• Parse every CSL JSON</text>
+  <text x="556" y="140" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">• Guard \\super RTF escapes</text>
+  <text x="556" y="156" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">• Detect ZOTERO_TRACK_HAZARD</text>
+  <text x="556" y="172" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">• Sync docProps/custom.xml</text>
+
+  <line x1="556" y1="188" x2="726" y2="188" stroke="#111113" stroke-opacity="0.12" stroke-width="1"/>
+  <text x="556" y="208" font-family="Menlo, Monaco, monospace" font-size="10" font-weight="700" fill="#1E4E8C">cite sync-preview</text>
+  <text x="556" y="226" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">• --style-mode nature |</text>
+  <text x="556" y="241" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">  author-year | numeric</text>
+  <text x="556" y="258" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">• Rebuilds visible text</text>
+  <text x="556" y="273" font-family="Menlo, Monaco, monospace" font-size="9.5" fill="#55555a">  without opening Word</text>
+
+  <!-- Arrow C -> D -->
+  <line x1="738" y1="174" x2="770" y2="174" stroke="#1E4E8C" stroke-width="1.5" marker-end="url(#zArrowCobalt)"/>
+
+  <!-- Column 4: Word Refresh & Submission Unlink -->
+  <rect x="772" y="58" width="160" height="232" rx="6" fill="#111113"/>
+  <text x="784" y="82" font-family="Menlo, Monaco, monospace" font-size="11" font-weight="700" fill="#60A5FA">D. Word &amp; Submit</text>
+
+  <rect x="784" y="96" width="136" height="82" rx="4" fill="#1e1e22" stroke="#faf9f6" stroke-opacity="0.18" stroke-width="1"/>
+  <text x="794" y="116" font-family="Helvetica Neue, Arial, sans-serif" font-size="11" font-weight="600" fill="#faf9f6">Word Zotero Refresh</text>
+  <text x="794" y="135" font-family="Menlo, Monaco, monospace" font-size="9" fill="#d4d4d8">1-click Refresh syncs</text>
+  <text x="794" y="150" font-family="Menlo, Monaco, monospace" font-size="9" fill="#d4d4d8">in-text + ZOTERO_BIBL</text>
+  <text x="794" y="165" font-family="Menlo, Monaco, monospace" font-size="9" fill="#60A5FA">100% native linkage</text>
+
+  <rect x="784" y="192" width="136" height="84" rx="4" fill="#1e1e22" stroke="#3B82F6" stroke-opacity="0.55" stroke-width="1"/>
+  <text x="794" y="212" font-family="Menlo, Monaco, monospace" font-size="10.5" font-weight="700" fill="#60A5FA">cite unlink</text>
+  <text x="794" y="231" font-family="Menlo, Monaco, monospace" font-size="9" fill="#d4d4d8">Strips field codes,</text>
+  <text x="794" y="246" font-family="Menlo, Monaco, monospace" font-size="9" fill="#d4d4d8">keeps italic/sup text</text>
+  <text x="794" y="261" font-family="Menlo, Monaco, monospace" font-size="9" fill="#d4d4d8">for journal submit</text>
+
+  <!-- Bottom summary bar -->
+  <rect x="28" y="310" width="904" height="66" rx="6" fill="#f2f1ee" stroke="#2B579A" stroke-opacity="0.28" stroke-width="1"/>
+  <text x="44" y="333" font-family="Menlo, Monaco, monospace" font-size="10.5" font-weight="700" fill="#111113">SAFE BY CONSTRUCTION — NO FAKE BIBLIOGRAPHIES, NO LOST CITATION KEYS</text>
+  <text x="44" y="354" font-family="Menlo, Monaco, monospace" font-size="10" fill="#55555a">• Existing Zotero/EndNote/Mendeley/NoteExpress fields stay atomic black boxes during text &amp; table edits</text>
+</svg>

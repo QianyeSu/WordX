@@ -9,7 +9,9 @@ use thiserror::Error;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-pub use atomic::{refresh_session_backup, session_backup_path, strip_quarantine, write_bytes_atomic};
+pub use atomic::{
+    refresh_session_backup, session_backup_path, sha256_hex, strip_quarantine, write_bytes_atomic,
+};
 
 /// Errors produced while reading, modifying, or atomically writing `.docx` packages.
 #[derive(Debug, Error)]
@@ -28,15 +30,19 @@ pub enum PkgError {
     MissingPart(String),
     #[error("target file is locked by another process (close it in Word first): {0}")]
     FileLocked(String),
+    #[error("concurrent modification detected (expected sha256 '{expected}', actual '{actual}')")]
+    ConcurrentModification { expected: String, actual: String },
 }
 
 /// Options controlling atomic save behavior.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SaveOptions {
     /// Update the single rolling `<stem>.backup_session.docx` before overwriting an existing target.
     pub session_backup: bool,
     /// Clear `com.apple.quarantine` on macOS after atomic replacement.
     pub strip_quarantine: bool,
+    /// Optional SHA-256 hex fingerprint expected on disk before overwriting `dest`.
+    pub expected_sha256: Option<String>,
 }
 
 impl Default for SaveOptions {
@@ -44,6 +50,7 @@ impl Default for SaveOptions {
         Self {
             session_backup: true,
             strip_quarantine: true,
+            expected_sha256: None,
         }
     }
 }
@@ -231,6 +238,11 @@ impl DocxPackage {
         Ok((out.into_inner(), raw_copied, rewritten))
     }
 
+    /// Returns the lowercase SHA-256 hex digest of the opened `.docx` container bytes.
+    pub fn sha256_hex(&self) -> String {
+        sha256_hex(&self.original_bytes)
+    }
+
     /// Saves the package atomically to `dest`, refreshing the single rolling
     /// `*.backup_session.docx` when enabled and clearing macOS quarantine.
     pub fn save_atomic(
@@ -239,6 +251,21 @@ impl DocxPackage {
         opts: SaveOptions,
     ) -> Result<SaveReport, PkgError> {
         let dest = dest.as_ref();
+        if let Some(ref expected) = opts.expected_sha256 {
+            let expected_norm = expected.trim().to_ascii_lowercase();
+            let actual = if dest.exists() {
+                sha256_hex(&fs::read(dest)?)
+            } else {
+                "<missing>".to_string()
+            };
+            if actual != expected_norm {
+                return Err(PkgError::ConcurrentModification {
+                    expected: expected_norm,
+                    actual,
+                });
+            }
+        }
+
         let backup_path = if opts.session_backup && dest.exists() {
             Some(refresh_session_backup(dest)?)
         } else {
@@ -369,6 +396,65 @@ mod tests {
         assert_eq!(entries, vec!["paper.backup_session.docx", "paper.docx"]);
         assert_eq!(
             DocxPackage::open(&backup)
+                .unwrap()
+                .read_part_bytes("word/tag.txt")
+                .unwrap(),
+            b"v2"
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn enforces_expected_sha256_before_modifying_target() {
+        let base_dir =
+            std::env::temp_dir().join(format!("wordx_pkg_sha_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+
+        let target = base_dir.join("paper.docx");
+        let v1 = build_sample_docx_bytes(&[("word/tag.txt", b"v1", CompressionMethod::Stored)]);
+        fs::write(&target, &v1).unwrap();
+
+        let mut pkg = DocxPackage::open(&target).unwrap();
+        let initial_hash = pkg.sha256_hex();
+        assert_eq!(initial_hash, sha256_hex(&v1));
+
+        // Simulate external concurrent edit on disk before save_atomic runs.
+        let v_ext = build_sample_docx_bytes(&[("word/tag.txt", b"ext", CompressionMethod::Stored)]);
+        fs::write(&target, &v_ext).unwrap();
+
+        pkg.set_part_bytes("word/tag.txt", b"v2".to_vec());
+        let err = pkg
+            .save_atomic(
+                &target,
+                SaveOptions {
+                    session_backup: true,
+                    strip_quarantine: false,
+                    expected_sha256: Some(initial_hash.to_ascii_uppercase()),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, PkgError::ConcurrentModification { .. }));
+        // Must not overwrite target or create session backup on conflict.
+        assert_eq!(fs::read(&target).unwrap(), v_ext);
+        assert!(!session_backup_path(&target).exists());
+
+        // Matching current disk hash succeeds.
+        let ext_hash = sha256_hex(&v_ext);
+        let rep = pkg
+            .save_atomic(
+                &target,
+                SaveOptions {
+                    session_backup: true,
+                    strip_quarantine: false,
+                    expected_sha256: Some(ext_hash),
+                },
+            )
+            .unwrap();
+        assert!(rep.backup_path.is_some());
+        assert_eq!(
+            DocxPackage::open(&target)
                 .unwrap()
                 .read_part_bytes("word/tag.txt")
                 .unwrap(),

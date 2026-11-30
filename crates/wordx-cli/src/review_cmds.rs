@@ -32,9 +32,14 @@ pub fn cmd_review_list(path: &Path, json_out: bool) -> Result<(), String> {
                 .para_idx
                 .map(|p| format!("p{p}"))
                 .unwrap_or_else(|| "doc".to_string());
+            let parent = item
+                .parent_id
+                .as_deref()
+                .map(|pid| format!(" parent=#{pid}"))
+                .unwrap_or_default();
             println!(
-                "  [#{} | {} | {} | {} | {}] {}",
-                item.id, item.kind, loc, item.author, item.date, item.text
+                "  [#{} | {} | {} | {} | {}{}] {}",
+                item.id, item.kind, loc, item.author, item.date, parent, item.text
             );
         }
     }

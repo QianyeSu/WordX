@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
@@ -30,6 +32,230 @@ pub struct LintIssue {
     pub para_idx: Option<usize>,
     pub message: String,
     pub snippet: String,
+}
+
+/// Per-font summary extracted from `w:rFonts` declarations across document/styles XML.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FontUsage {
+    pub name: String,
+    pub slots: Vec<String>,
+    pub occurrences: usize,
+    pub os_specific: bool,
+    pub reason: Option<String>,
+}
+
+/// Cross-platform font portability audit across `word/document.xml` and optional `word/styles.xml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FontAuditReport {
+    pub fonts: Vec<FontUsage>,
+    pub drift_warnings: Vec<LintIssue>,
+    pub portable_only: bool,
+}
+
+#[derive(Default)]
+struct FontAccum {
+    slots: BTreeSet<String>,
+    occurrences: usize,
+    first_para_idx: Option<usize>,
+    first_snippet: String,
+}
+
+fn is_portable_latin_font(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "times new roman"
+            | "arial"
+            | "courier new"
+            | "georgia"
+            | "verdana"
+            | "trebuchet ms"
+            | "times"
+            | "helvetica"
+            | "courier"
+            | "symbol"
+            | "wingdings"
+            | "cambria math"
+    ) || lower.starts_with("dejavu")
+        || lower.starts_with("liberation")
+        || lower.starts_with("noto")
+}
+
+fn classify_os_specific_font(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if is_portable_latin_font(trimmed) {
+        return None;
+    }
+    match lower.as_str() {
+        "calibri" | "calibri light" | "cambria" | "candara" | "consolas" | "constantia"
+        | "corbel" | "aptos" | "aptos display" | "aptos serif" | "aptos mono" | "segoe ui"
+        | "segoe print" | "segoe script" | "tahoma" | "meiryo" | "yu gothic" | "yu mincho"
+        | "ms gothic" | "ms mincho" | "malgun gothic" | "microsoft yahei"
+        | "microsoft yahei ui" | "microsoft jhenghei" | "dengxian" => {
+            Some("Windows/Office-specific font may drift on macOS/Linux")
+        }
+        "微软雅黑" | "等线" | "新宋体" => {
+            Some("Windows-specific CJK font may drift on macOS/Linux")
+        }
+        "pingfang sc" | "pingfang tc" | "pingfang hk" | "hiragino sans" | "hiragino sans gb"
+        | "hiragino kaku gothic pro" | "sf pro" | "sf pro text" | "sf pro display" | "sf mono"
+        | "san francisco" | "apple color emoji" | "menlo" | "monaco" | "avenir"
+        | "avenir next" | "lucida grande" | "geneva" | "heiti sc" | "stheiti" | "songti sc"
+        | "kaiti sc" => Some("macOS-specific font may drift on Windows/Linux"),
+        _ => None,
+    }
+}
+
+fn scan_rfonts(xml: &str, is_doc: bool, acc: &mut BTreeMap<String, FontAccum>) {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut para_idx: Option<usize> = None;
+    let mut next_para_idx = 0usize;
+    let mut fallback_depth = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if is_doc && qn.as_ref() == b"w:p" {
+                    para_idx = Some(next_para_idx);
+                    next_para_idx += 1;
+                } else if qn.as_ref() == b"w:rFonts" {
+                    record_rfonts_attrs(e, if is_doc { para_idx } else { None }, acc);
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                if is_doc && qn.as_ref() == b"w:p" {
+                    next_para_idx += 1;
+                } else if qn.as_ref() == b"w:rFonts" {
+                    record_rfonts_attrs(e, if is_doc { para_idx } else { None }, acc);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                } else if fallback_depth == 0 && is_doc && qn.as_ref() == b"w:p" {
+                    para_idx = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_rfonts_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+    para_idx: Option<usize>,
+    acc: &mut BTreeMap<String, FontAccum>,
+) {
+    let mut slot_values: Vec<(&'static str, String)> = Vec::new();
+    for attr in e.attributes().flatten() {
+        let slot = match attr.key.as_ref() {
+            b"w:ascii" => Some("ascii"),
+            b"w:hAnsi" => Some("hAnsi"),
+            b"w:eastAsia" => Some("eastAsia"),
+            b"w:cs" => Some("cs"),
+            _ => None,
+        };
+        if let Some(slot_name) = slot {
+            let val = String::from_utf8_lossy(&attr.value).trim().to_string();
+            if !val.is_empty() {
+                slot_values.push((slot_name, val));
+            }
+        }
+    }
+
+    // If a portable Latin font (Times New Roman / Arial / DejaVu / Liberation / Noto) is paired
+    // in the same w:rFonts element for Latin slots, do not flag a secondary slot unless that slot
+    // itself carries an OS-specific font.
+    let latin_has_portable = slot_values
+        .iter()
+        .any(|(slot, val)| matches!(*slot, "ascii" | "hAnsi") && is_portable_latin_font(val));
+
+    for (slot_name, font_name) in slot_values {
+        if latin_has_portable
+            && matches!(slot_name, "ascii" | "hAnsi")
+            && !is_portable_latin_font(&font_name)
+        {
+            continue;
+        }
+        let entry = acc.entry(font_name.clone()).or_default();
+        entry.slots.insert(slot_name.to_string());
+        entry.occurrences += 1;
+        if entry.first_snippet.is_empty() {
+            entry.first_para_idx = para_idx;
+            entry.first_snippet = format!(r#"w:{slot_name}="{font_name}""#);
+        }
+    }
+}
+
+/// Audits `w:ascii`, `w:hAnsi`, `w:eastAsia`, and `w:cs` font declarations across
+/// `word/document.xml` and optional `word/styles.xml`, flagging OS-specific fonts with
+/// `FONT_PLATFORM_DRIFT` warnings when portable cross-platform fonts are absent.
+pub fn audit_document_fonts(doc_xml: &str, styles_xml: Option<&str>) -> FontAuditReport {
+    let mut acc: BTreeMap<String, FontAccum> = BTreeMap::new();
+    scan_rfonts(doc_xml, true, &mut acc);
+    if let Some(sxml) = styles_xml {
+        scan_rfonts(sxml, false, &mut acc);
+    }
+
+    let has_portable_latin = acc
+        .keys()
+        .any(|name| is_portable_latin_font(name));
+
+    let mut fonts = Vec::with_capacity(acc.len());
+    let mut drift_warnings = Vec::new();
+
+    for (name, data) in acc {
+        let reason = classify_os_specific_font(&name);
+        let os_specific = reason.is_some();
+        if let Some(msg) = reason {
+            let pairing_note = if !has_portable_latin {
+                " (no portable Times New Roman/Arial/DejaVu/Liberation/Noto fallback declared)"
+            } else {
+                ""
+            };
+            drift_warnings.push(LintIssue {
+                code: "FONT_PLATFORM_DRIFT".to_string(),
+                severity: LintSeverity::Warning,
+                para_idx: data.first_para_idx,
+                message: format!(
+                    "non-portable font '{name}' ({}): {msg}{pairing_note}",
+                    data.slots.iter().cloned().collect::<Vec<_>>().join(", ")
+                ),
+                snippet: data.first_snippet,
+            });
+        }
+        fonts.push(FontUsage {
+            name,
+            slots: data.slots.into_iter().collect(),
+            occurrences: data.occurrences,
+            os_specific,
+            reason: reason.map(str::to_string),
+        });
+    }
+
+    let portable_only = drift_warnings.is_empty();
+    FontAuditReport {
+        fonts,
+        drift_warnings,
+        portable_only,
+    }
 }
 
 /// Runs deterministic structural, citation, math, spacing, and academic
@@ -163,6 +389,10 @@ pub fn lint_document(
         }
     }
 
+    // Cross-platform font drift check.
+    let font_audit = audit_document_fonts(xml, None);
+    issues.extend(font_audit.drift_warnings);
+
     issues
 }
 
@@ -219,5 +449,56 @@ fn check_run_boundary_spacing(xml: &str, issues: &mut Vec<LintIssue>) {
             },
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_document_fonts_flags_os_specific_and_allows_portable_and_cambria_math() {
+        let portable_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun" w:cs="Times New Roman"/></w:rPr><w:t>Hello</w:t></w:r>"#,
+            r#"<m:oMath><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let rep_ok = audit_document_fonts(portable_doc, None);
+        assert!(rep_ok.portable_only);
+        assert!(rep_ok.drift_warnings.is_empty());
+        let idx_ok = DocumentIndex::parse(portable_doc).unwrap();
+        assert!(lint_document(portable_doc, &idx_ok, LintProfile::Nature).is_empty());
+
+        let drift_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="微软雅黑"/></w:rPr><w:t>Windows drift</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Aptos" w:eastAsia="PingFang SC"/></w:rPr><w:t>macOS drift</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let styles = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Heading1"><w:rPr><w:rFonts w:ascii="Calibri Light" w:cs="Segoe UI"/></w:rPr></w:style></w:styles>"#;
+
+        let rep_drift = audit_document_fonts(drift_doc, Some(styles));
+        assert!(!rep_drift.portable_only);
+        let flagged: Vec<&str> = rep_drift
+            .fonts
+            .iter()
+            .filter(|f| f.os_specific)
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(flagged.contains(&"Calibri"));
+        assert!(flagged.contains(&"微软雅黑"));
+        assert!(flagged.contains(&"Aptos"));
+        assert!(flagged.contains(&"PingFang SC"));
+        assert!(flagged.contains(&"Calibri Light"));
+        assert!(flagged.contains(&"Segoe UI"));
+        assert!(rep_drift
+            .drift_warnings
+            .iter()
+            .all(|w| w.code == "FONT_PLATFORM_DRIFT" && w.severity == LintSeverity::Warning));
+
+        let idx_drift = DocumentIndex::parse(drift_doc).unwrap();
+        let lint_issues = lint_document(drift_doc, &idx_drift, LintProfile::General);
+        assert!(lint_issues.iter().any(|i| i.code == "FONT_PLATFORM_DRIFT"));
     }
 }

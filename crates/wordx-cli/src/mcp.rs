@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
@@ -13,36 +14,45 @@ use wordx_review::{
     LintProfile, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
     ParaSelector, RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph,
     edit_insert_paragraph, edit_replace_text, format_page, format_para, format_preset,
-    format_text, inspect_formatting, lint_document, list_figures, list_hyperlinks, list_notes,
-    list_revisions, list_xrefs, normalize_color, parse_comments_with_anchors, parse_font_size_pt,
-    parse_length_twips, table_append_row, table_set_cell, toggle_checkbox,
+    format_text, inspect_formatting, list_figures, list_hyperlinks, list_notes,
+    list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_xrefs,
+    normalize_color, parse_comments_with_anchors, parse_font_size_pt, parse_length_twips,
+    table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
-use crate::cite_cmds::{apply_cite_inject, parse_citation_mode, search_citations_data};
+use crate::cite_cmds::{
+    apply_cite_bib_init, apply_cite_edit, apply_cite_inject, apply_cite_sync_preview,
+    parse_citation_mode, parse_preview_cite_style, search_citations_data,
+};
 use crate::commands::{
-    CommitOptions, ReadView, build_inspect_report, build_validate_report, commit_package,
-    parse_range, parse_unlink_scope, render_paragraph_compact, resolve_part_path,
+    CommitOptions, ReadView, build_inspect_report, build_lint_issues, build_validate_report,
+    commit_package, parse_range, parse_unlink_scope, render_paragraph_compact, resolve_part_path,
     strip_comments_from_package,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
     apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_delete,
-    apply_link_add, apply_sanitize, build_link_check_report, inspect_package_metadata,
+    apply_link_add, apply_list_add, apply_sanitize, build_link_check_report,
+    inspect_package_metadata, parse_list_items_input,
 };
 use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
     apply_figure_insert, apply_figure_link, apply_figure_renumber, apply_figure_reorder,
     apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
 };
-use crate::format_cmds::build_para_scope;
+use crate::format_cmds::{
+    apply_format_clear, apply_format_landscape, apply_format_page_break, apply_format_page_num,
+    apply_format_style_set, apply_format_toc, build_para_scope,
+};
 use crate::review_cmds::{
     apply_comments_resolve, apply_diff, apply_review_accept, apply_review_reject,
 };
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_delete_row, apply_table_insert_row, apply_table_link,
-    apply_table_reorder, apply_table_style, apply_table_sync,
+    apply_table_merge, apply_table_reorder, apply_table_split, apply_table_style, apply_table_sync,
+    apply_table_widths, parse_u32_list,
 };
 
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
@@ -137,11 +147,119 @@ impl McpSandbox {
     }
 }
 
-pub fn cmd_mcp(allow_dirs: &[PathBuf], read_only: bool, cfg: &WordxConfig) -> Result<(), String> {
+#[derive(Debug, Clone, Default)]
+pub struct McpOptions {
+    pub toolsets: Vec<String>,
+    pub untrusted_fence: bool,
+}
+
+fn parse_allowed_toolsets(raw: &[String]) -> Result<Option<BTreeSet<String>>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let mut set = BTreeSet::new();
+    for entry in raw {
+        for part in entry.split(',') {
+            let norm = part.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                continue;
+            }
+            match norm.as_str() {
+                "all" => return Ok(None),
+                "core" | "cite" | "xref" | "review" | "layout" => {
+                    set.insert(norm);
+                }
+                other => {
+                    return Err(format!(
+                        "unknown --toolset '{other}' (expected core|cite|xref|review|layout|all)"
+                    ));
+                }
+            }
+        }
+    }
+    if set.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(set))
+    }
+}
+
+fn tool_group(name: &str) -> &'static str {
+    match name {
+        "wordx_cite_list"
+        | "wordx_cite_db_info"
+        | "wordx_cite_search"
+        | "wordx_cite_inject"
+        | "wordx_cite_unlink"
+        | "wordx_cite_bib_init"
+        | "wordx_cite_edit"
+        | "wordx_cite_sync_preview" => "cite",
+        "wordx_figure_list"
+        | "wordx_figure_edit"
+        | "wordx_xref_sync"
+        | "wordx_eq_xref"
+        | "wordx_link" => "xref",
+        "wordx_comments_list"
+        | "wordx_comments_add"
+        | "wordx_comments_resolve"
+        | "wordx_review_list"
+        | "wordx_review_accept"
+        | "wordx_review_reject"
+        | "wordx_review_accept_all"
+        | "wordx_diff"
+        | "wordx_footnote"
+        | "wordx_sanitize" => "review",
+        "wordx_format_inspect" | "wordx_format_apply" => "layout",
+        _ => "core",
+    }
+}
+
+fn strip_json_nulls(val: Value) -> Value {
+    match val {
+        Value::Object(mut map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                let taken = std::mem::replace(v, Value::Null);
+                *v = strip_json_nulls(taken);
+            }
+            Value::Object(map)
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(strip_json_nulls).collect()),
+        other => other,
+    }
+}
+
+fn mcp_commit_opts(args: &Value, cfg: &WordxConfig, dry_run: bool) -> CommitOptions {
+    CommitOptions {
+        dry_run,
+        word_sync: false,
+        session_backup: cfg.session_backup,
+        expected_sha256: opt_str(args, "if_match").map(str::to_string),
+    }
+}
+
+pub fn cmd_mcp(
+    allow_dirs: &[PathBuf],
+    read_only: bool,
+    toolsets: &[String],
+    untrusted_fence: bool,
+    cfg: &WordxConfig,
+) -> Result<(), String> {
+    let opts = McpOptions {
+        toolsets: toolsets.to_vec(),
+        untrusted_fence,
+    };
+    let _ = parse_allowed_toolsets(&opts.toolsets)?;
     let sandbox = McpSandbox::new(allow_dirs, read_only)?;
     eprintln!(
-        "[wordx mcp] ready (read_only={}, roots={})",
+        "[wordx mcp] ready (read_only={}, untrusted_fence={}, toolsets={}, roots={})",
         sandbox.is_read_only(),
+        opts.untrusted_fence,
+        if opts.toolsets.is_empty() {
+            "all".to_string()
+        } else {
+            opts.toolsets.join(",")
+        },
         sandbox
             .allowed_roots
             .iter()
@@ -153,7 +271,7 @@ pub fn cmd_mcp(allow_dirs: &[PathBuf], read_only: bool, cfg: &WordxConfig) -> Re
     let stdout = std::io::stdout();
     let reader = BufReader::new(stdin.lock());
     let writer = stdout.lock();
-    run_mcp_server(reader, writer, &sandbox, cfg)
+    run_mcp_server_with_opts(reader, writer, &sandbox, &opts, cfg)
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,12 +287,24 @@ struct JsonRpcReq {
 
 /// Executes the synchronous JSON-RPC 2.0 MCP server loop over arbitrary buffered streams.
 /// Supports standard newline-delimited JSON messages and Content-Length framed messages.
+#[allow(dead_code)]
 pub fn run_mcp_server<R: BufRead, W: Write>(
-    mut reader: R,
-    mut writer: W,
+    reader: R,
+    writer: W,
     sandbox: &McpSandbox,
     cfg: &WordxConfig,
 ) -> Result<(), String> {
+    run_mcp_server_with_opts(reader, writer, sandbox, &McpOptions::default(), cfg)
+}
+
+pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    sandbox: &McpSandbox,
+    opts: &McpOptions,
+    cfg: &WordxConfig,
+) -> Result<(), String> {
+    let allowed_toolsets = parse_allowed_toolsets(&opts.toolsets)?;
     loop {
         let Some(raw_msg) = read_next_mcp_message(&mut reader)? else {
             break;
@@ -227,29 +357,63 @@ pub fn run_mcp_server<R: BufRead, W: Write>(
                 "id": id,
                 "result": {}
             }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": tool_definitions()
-                }
-            }),
+            "tools/list" => {
+                let tools: Vec<Value> = tool_definitions()
+                    .into_iter()
+                    .filter(|t| {
+                        let Some(allowed) = &allowed_toolsets else {
+                            return true;
+                        };
+                        let tname = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        allowed.contains(tool_group(tname))
+                    })
+                    .collect();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": tools
+                    }
+                })
+            }
             "tools/call" => {
                 let name = req
                     .params
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let args = req
+                let raw_args = req
                     .params
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
+                let args = strip_json_nulls(raw_args);
 
-                match dispatch_tool(name, &args, sandbox, cfg) {
+                let allowed = allowed_toolsets
+                    .as_ref()
+                    .map(|s| s.contains(tool_group(name)))
+                    .unwrap_or(true);
+                let res = if !allowed {
+                    Err(format!(
+                        "tool '{name}' is disabled by active --toolset filter"
+                    ))
+                } else {
+                    dispatch_tool(name, &args, sandbox, cfg)
+                };
+
+                match res {
                     Ok(val) => {
-                        let text = serde_json::to_string_pretty(&val)
+                        let pretty = serde_json::to_string_pretty(&val)
                             .unwrap_or_else(|_| val.to_string());
+                        let text = if opts.untrusted_fence
+                            && matches!(
+                                name,
+                                "wordx_read" | "wordx_search" | "wordx_comments_list"
+                            ) {
+                            format!("<untrusted_docx_content>\n{pretty}\n</untrusted_docx_content>")
+                        } else {
+                            pretty
+                        };
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -465,11 +629,7 @@ fn dispatch_tool(
                 None => cfg.default_profile,
             };
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let issues = lint_document(&doc_xml, &idx, profile);
+            let issues = build_lint_issues(&pkg, profile)?;
             serde_json::to_value(issues).map_err(|e| e.to_string())
         }
         "wordx_comments_list" => {
@@ -577,16 +737,43 @@ fn dispatch_tool(
         "wordx_format_inspect" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let range_tuple = match opt_str(args, "range") {
-                Some(r) => Some(parse_range(Some(r), idx.paragraphs.len())?),
-                None => None,
-            };
-            let rep = inspect_formatting(&doc_xml, &idx, range_tuple).map_err(|e| e.to_string())?;
-            serde_json::to_value(rep).map_err(|e| e.to_string())
+            let action = opt_str(args, "action").unwrap_or("inspect");
+            match action {
+                "inspect" => {
+                    let doc_xml = pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| e.to_string())?;
+                    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+                    let range_tuple = match opt_str(args, "range") {
+                        Some(r) => Some(parse_range(Some(r), idx.paragraphs.len())?),
+                        None => None,
+                    };
+                    let rep = inspect_formatting(&doc_xml, &idx, range_tuple)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "sections" => {
+                    let doc_xml = pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| e.to_string())?;
+                    let sections = list_sections(&doc_xml).map_err(|e| e.to_string())?;
+                    serde_json::to_value(sections).map_err(|e| e.to_string())
+                }
+                "styles" => {
+                    let styles = if pkg.has_part("word/styles.xml") {
+                        let styles_xml = pkg
+                            .read_part_string("word/styles.xml")
+                            .map_err(|e| e.to_string())?;
+                        list_styles(&styles_xml).map_err(|e| e.to_string())?
+                    } else {
+                        Vec::new()
+                    };
+                    serde_json::to_value(styles).map_err(|e| e.to_string())
+                }
+                other => Err(format!(
+                    "unknown wordx_format_inspect action '{other}' (expected inspect|sections|styles)"
+                )),
+            }
         }
         "wordx_math_render" => {
             let latex = req_str(args, "latex")?;
@@ -652,11 +839,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 track,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "report": rep,
@@ -712,11 +895,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 track,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "report": rep,
@@ -756,11 +935,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 track,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "report": rep,
@@ -780,11 +955,7 @@ fn dispatch_tool(
             let action = req_str(args, "action")?;
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let commit_opts = CommitOptions {
-                dry_run,
-                word_sync: false,
-                session_backup: cfg.session_backup,
-            };
+            let commit_opts = mcp_commit_opts(args, cfg, dry_run);
 
             match action {
                 "set_cell" | "append_row" | "checkbox" => {
@@ -961,6 +1132,69 @@ fn dispatch_tool(
                         "destination": save_rep.map(|r| r.destination.display().to_string())
                     }))
                 }
+                "merge" => {
+                    let table = opt_usize(args, "table").unwrap_or(0);
+                    let r1 = opt_usize(args, "r1")
+                        .ok_or_else(|| "missing 'r1' for merge".to_string())?;
+                    let c1 = opt_usize(args, "c1")
+                        .ok_or_else(|| "missing 'c1' for merge".to_string())?;
+                    let r2 = opt_usize(args, "r2")
+                        .ok_or_else(|| "missing 'r2' for merge".to_string())?;
+                    let c2 = opt_usize(args, "c2")
+                        .ok_or_else(|| "missing 'c2' for merge".to_string())?;
+                    let rep = apply_table_merge(&mut pkg, table, r1, c1, r2, c2)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "split" => {
+                    let table = opt_usize(args, "table").unwrap_or(0);
+                    let row = opt_usize(args, "row")
+                        .ok_or_else(|| "missing 'row' for split".to_string())?;
+                    let col = opt_usize(args, "col")
+                        .ok_or_else(|| "missing 'col' for split".to_string())?;
+                    let rep = apply_table_split(&mut pkg, table, row, col)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "widths" => {
+                    let table = opt_usize(args, "table").unwrap_or(0);
+                    let percent = opt_bool(args, "percent", false);
+                    let widths: Vec<u32> = if let Some(arr) = args.get("widths").and_then(|v| v.as_array()) {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for v in arr {
+                            let n = v.as_u64().ok_or_else(|| {
+                                "widths array entries must be positive integers".to_string()
+                            })?;
+                            if n == 0 {
+                                return Err("width value must be positive".to_string());
+                            }
+                            out.push(u32::try_from(n).map_err(|_| "width overflow".to_string())?);
+                        }
+                        if out.is_empty() {
+                            return Err("widths array cannot be empty".to_string());
+                        }
+                        out
+                    } else if let Some(raw) = opt_str(args, "widths") {
+                        parse_u32_list(raw, "widths")?
+                    } else {
+                        return Err("missing 'widths' (array of positive integers or comma-separated string)".to_string());
+                    };
+                    let rep = apply_table_widths(&mut pkg, table, &widths, percent)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
                 other => Err(format!("unknown table_edit action '{other}'")),
             }
         }
@@ -1016,11 +1250,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 track,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             rep.dry_run = dry_run;
             rep.destination = save_rep.map(|r| r.destination.display().to_string());
@@ -1044,11 +1274,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 false,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "fields_unlinked": rep.fields_unlinked,
@@ -1081,11 +1307,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         false,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     rep.dry_run = dry_run;
                     rep.destination = sr.map(|r| r.destination.display().to_string());
@@ -1108,11 +1330,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         false,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     rep.dry_run = dry_run;
                     rep.destination = sr.map(|r| r.destination.display().to_string());
@@ -1130,11 +1348,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         track,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -1161,11 +1375,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         track,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -1194,11 +1404,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         track,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -1215,11 +1421,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         false,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -1383,6 +1585,132 @@ fn dispatch_tool(
                         .map_err(|e| e.to_string())?;
                     format_preset(&doc_xml, preset).map_err(|e| e.to_string())?
                 }
+                "page_break" => {
+                    let after = req_str(args, "after")?;
+                    apply_format_page_break(&mut pkg, after)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "page_break",
+                        "after": after,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
+                "landscape" => {
+                    let range = req_str(args, "range")?;
+                    let (start, end) = apply_format_landscape(&mut pkg, range)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "landscape",
+                        "range": format!("p{start}..p{end}"),
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
+                "page_num" => {
+                    let section = opt_usize(args, "section").unwrap_or(0);
+                    let fmt = opt_str(args, "format");
+                    let restart = args
+                        .get("restart")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| u32::try_from(n).map_err(|_| "restart overflow".to_string()))
+                        .transpose()?;
+                    let title_pg = args.get("title_pg").and_then(|v| v.as_bool());
+                    apply_format_page_num(&mut pkg, section, fmt, restart, title_pg)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "page_num",
+                        "section": section,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
+                "style_set" => {
+                    let style_id = opt_str(args, "style_id")
+                        .or_else(|| opt_str(args, "style"))
+                        .ok_or_else(|| "missing 'style_id' for style_set".to_string())?;
+                    let rep = apply_format_style_set(
+                        &mut pkg,
+                        style_id,
+                        opt_str(args, "range"),
+                        opt_str(args, "font"),
+                        opt_str(args, "east_asia"),
+                        opt_str(args, "size"),
+                        args.get("bold").and_then(|v| v.as_bool()),
+                        args.get("italic").and_then(|v| v.as_bool()),
+                        opt_str(args, "color"),
+                        opt_str(args, "align"),
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
+                "clear" => {
+                    let range = req_str(args, "range")?;
+                    let cleared = apply_format_clear(&mut pkg, range)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "clear",
+                        "paragraphs_cleared": cleared,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
+                "toc" => {
+                    let kind = opt_str(args, "kind").unwrap_or("toc");
+                    let parsed_kind = apply_format_toc(
+                        &mut pkg,
+                        kind,
+                        opt_str(args, "after"),
+                        opt_str(args, "title"),
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "toc",
+                        "kind": format!("{parsed_kind:?}"),
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
                 other => return Err(format!("unknown format_apply target '{other}'")),
             };
 
@@ -1392,11 +1720,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 false,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "report": rep,
@@ -1429,11 +1753,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 false,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "report": rep,
@@ -1466,11 +1786,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 false,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "comment_id": res.comment_id,
@@ -1507,11 +1823,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         false,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     Ok(json!({
                         "report": rep,
@@ -1541,7 +1853,7 @@ fn dispatch_tool(
             // Validate nested read paths inside batch ops against the MCP sandbox.
             for op in &mut ops {
                 match op {
-                    BatchOp::CiteInject { db, bib, .. } => {
+                    BatchOp::CiteInject { db, bib, .. } | BatchOp::CiteEdit { db, bib, .. } => {
                         if let Some(p) = db {
                             *p = sandbox.check_read_path(p)?;
                         }
@@ -1569,11 +1881,7 @@ fn dispatch_tool(
                 None,
                 &cfg.author,
                 cfg.zotero_db_path.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
@@ -1586,11 +1894,7 @@ fn dispatch_tool(
             let dry_run = opt_bool(args, "dry_run", false);
             let action = req_str(args, "action")?;
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let commit_opts = CommitOptions {
-                dry_run,
-                word_sync: false,
-                session_backup: cfg.session_backup,
-            };
+            let commit_opts = mcp_commit_opts(args, cfg, dry_run);
 
             match action {
                 "sync" => {
@@ -1650,11 +1954,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 false,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "report": rep,
@@ -1687,11 +1987,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 false,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "report": rep,
@@ -1717,11 +2013,7 @@ fn dispatch_tool(
                 &old_file,
                 &dest,
                 has_changes,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "report": rep,
@@ -1774,11 +2066,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         false,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     Ok(json!({
                         "id": res.id,
@@ -1805,11 +2093,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         false,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     Ok(json!({
                         "id": id,
@@ -1839,11 +2123,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 false,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "comment_id": comment_id,
@@ -1877,11 +2157,7 @@ fn dispatch_tool(
                 &input,
                 &dest,
                 false,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
+                mcp_commit_opts(args, cfg, dry_run),
             )?;
             Ok(json!({
                 "report": rep,
@@ -1930,11 +2206,7 @@ fn dispatch_tool(
                         &input,
                         &dest,
                         false,
-                        CommitOptions {
-                            dry_run,
-                            word_sync: false,
-                            session_backup: cfg.session_backup,
-                        },
+                        mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     Ok(json!({
                         "r_id": res.r_id,
@@ -1967,6 +2239,160 @@ fn dispatch_tool(
                 }
                 other => Err(format!(
                     "unknown wordx_export action '{other}' (expected pdf|pages)"
+                )),
+            }
+        }
+        "wordx_cite_bib_init" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let rep = apply_cite_bib_init(&mut pkg, opt_str(args, "after"), opt_str(args, "style"))?;
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                mcp_commit_opts(args, cfg, dry_run),
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_cite_edit" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let field = req_str(args, "field")?;
+            let append_keys: Vec<String> = args
+                .get("append_keys")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let remove_keys: Vec<String> = args
+                .get("remove_keys")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let explicit_db = match opt_str(args, "db") {
+                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                None => None,
+            };
+            let bib_file = match opt_str(args, "bib") {
+                Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                None => None,
+            };
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let rep = apply_cite_edit(
+                &mut pkg,
+                field,
+                &append_keys,
+                &remove_keys,
+                explicit_db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                bib_file.as_deref(),
+            )?;
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                mcp_commit_opts(args, cfg, dry_run),
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_cite_sync_preview" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let mode = parse_preview_cite_style(opt_str(args, "style_mode").unwrap_or("nature"))?;
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let rep = apply_cite_sync_preview(&mut pkg, mode)?;
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                mcp_commit_opts(args, cfg, dry_run),
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_list" => {
+            let action = req_str(args, "action")?;
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            match action {
+                "ls" => {
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let doc_xml = pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| e.to_string())?;
+                    let num_xml = pkg.read_part_string("word/numbering.xml").ok();
+                    let items = list_numbered_paragraphs(&doc_xml, num_xml.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(items).map_err(|e| e.to_string())
+                }
+                "add" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let kind = opt_str(args, "kind").unwrap_or("bullet");
+                    let items_arr = args
+                        .get("items")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| "missing string array 'items' for wordx_list add".to_string())?;
+                    let items_raw: Vec<String> = items_arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    let parsed = parse_list_items_input(&items_raw, "|")?;
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let (rep, new_ids) =
+                        apply_list_add(&mut pkg, kind, opt_str(args, "after"), &parsed)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "inserted_para_indices": new_ids,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_list action '{other}' (expected ls|add)"
                 )),
             }
         }
@@ -2078,9 +2504,10 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_inspect",
-            "Inspect page layout, fonts, sizes, colors, alignment, and line spacing.",
+            "Inspect page layout, fonts, sizes, colors, alignment, section breaks, or style definitions.",
             json!({
                 "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["inspect", "sections", "styles"] },
                 "range": { "type": "string" }
             }),
             &["file"],
@@ -2147,15 +2574,21 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_table_edit",
-            "Modify table cells, insert/append/delete rows, apply three-line style, sync/reorder/link table xrefs, or toggle checkboxes.",
+            "Modify table cells, insert/append/delete rows, merge/split cells, set column widths, apply three-line style, sync/reorder/link table xrefs, or toggle checkboxes.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "style", "sync", "reorder", "link", "checkbox"] },
+                "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "merge", "split", "widths", "style", "sync", "reorder", "link", "checkbox"] },
                 "table": { "type": "integer" },
                 "row": { "type": "integer" },
                 "before_row": { "type": "integer" },
                 "col": { "type": "integer" },
+                "r1": { "type": "integer" },
+                "c1": { "type": "integer" },
+                "r2": { "type": "integer" },
+                "c2": { "type": "integer" },
+                "widths": { "type": ["array", "string"] },
+                "percent": { "type": "boolean" },
                 "text": { "type": "string" },
                 "cells": { "type": "array", "items": { "type": "string" } },
                 "preset": { "type": "string" },
@@ -2170,6 +2603,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "markup": { "type": "boolean" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file", "action"],
@@ -2267,44 +2701,63 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_apply",
-            "Apply text font/size/color, paragraph alignment/spacing/indent, page layout, or typography preset.",
-            json!({
-                "file": { "type": "string" },
-                "output": { "type": "string" },
-                "target": { "type": "string", "enum": ["text", "para", "page", "preset"] },
-                "all": { "type": "boolean" },
-                "include_tables": { "type": "boolean" },
-                "range": { "type": "string" },
-                "para": { "type": "string" },
-                "anchor": { "type": "string" },
-                "style": { "type": "string" },
-                "font": { "type": "string" },
-                "east_asia": { "type": "string" },
-                "size": { "type": "string" },
-                "color": { "type": "string" },
-                "bold": { "type": "boolean" },
-                "italic": { "type": "boolean" },
-                "underline": { "type": "string" },
-                "highlight": { "type": "string" },
-                "align": { "type": "string" },
-                "line_spacing": { "type": "string" },
-                "space_before": { "type": "number" },
-                "space_after": { "type": "number" },
-                "first_line": { "type": "string" },
-                "left_indent": { "type": "string" },
-                "right_indent": { "type": "string" },
-                "set_style": { "type": "string" },
-                "paper": { "type": "string" },
-                "orientation": { "type": "string" },
-                "margin": { "type": "string" },
-                "margin_top": { "type": "string" },
-                "margin_bottom": { "type": "string" },
-                "margin_left": { "type": "string" },
-                "margin_right": { "type": "string" },
-                "line_numbers": { "type": "string" },
-                "preset": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
+            "Apply text/para/page formatting, presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, or TOC fields.",
+            {
+                let mut m = match json!({
+                    "file": { "type": "string" },
+                    "output": { "type": "string" },
+                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "landscape", "page_num", "style_set", "clear", "toc"] },
+                    "all": { "type": "boolean" },
+                    "include_tables": { "type": "boolean" },
+                    "range": { "type": "string" },
+                    "para": { "type": "string" },
+                    "anchor": { "type": "string" },
+                    "after": { "type": "string" },
+                    "style": { "type": "string" },
+                    "style_id": { "type": "string" },
+                    "font": { "type": "string" },
+                    "east_asia": { "type": "string" },
+                    "size": { "type": "string" },
+                    "color": { "type": "string" },
+                    "bold": { "type": "boolean" },
+                    "italic": { "type": "boolean" },
+                    "underline": { "type": "string" },
+                    "highlight": { "type": "string" },
+                    "align": { "type": "string" },
+                    "line_spacing": { "type": "string" }
+                }) {
+                    Value::Object(map) => map,
+                    _ => unreachable!(),
+                };
+                if let Value::Object(extra) = json!({
+                    "space_before": { "type": "number" },
+                    "space_after": { "type": "number" },
+                    "first_line": { "type": "string" },
+                    "left_indent": { "type": "string" },
+                    "right_indent": { "type": "string" },
+                    "set_style": { "type": "string" },
+                    "paper": { "type": "string" },
+                    "orientation": { "type": "string" },
+                    "margin": { "type": "string" },
+                    "margin_top": { "type": "string" },
+                    "margin_bottom": { "type": "string" },
+                    "margin_left": { "type": "string" },
+                    "margin_right": { "type": "string" },
+                    "line_numbers": { "type": "string" },
+                    "preset": { "type": "string" },
+                    "section": { "type": "integer", "minimum": 0 },
+                    "format": { "type": "string" },
+                    "restart": { "type": "integer", "minimum": 1 },
+                    "title_pg": { "type": "boolean" },
+                    "kind": { "type": "string" },
+                    "title": { "type": "string" },
+                    "if_match": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                }) {
+                    m.extend(extra);
+                }
+                Value::Object(m)
+            },
             &["file", "target"],
         ),
         tool_def(
@@ -2457,6 +2910,62 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
             &["file", "action"],
         ),
+        tool_def(
+            "wordx_cite_bib_init",
+            "Insert an auto-updating Zotero bibliography field and sync custom document properties.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "after": { "type": "string" },
+                "style": { "type": "string" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_cite_edit",
+            "Append or remove citation items inside an existing Zotero CSL citation field.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "field": { "type": "string" },
+                "append_keys": { "type": "array", "items": { "type": "string" } },
+                "remove_keys": { "type": "array", "items": { "type": "string" } },
+                "db": { "type": "string" },
+                "bib": { "type": "string" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "field"],
+        ),
+        tool_def(
+            "wordx_cite_sync_preview",
+            "Synchronize visible preview strings of Zotero CSL fields to match nature or author-year style.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "style_mode": { "type": "string", "enum": ["nature", "author-year"] },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_list",
+            "List numbered/bulleted paragraphs or insert multi-level Word numbering lists.",
+            json!({
+                "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["ls", "add"] },
+                "output": { "type": "string" },
+                "kind": { "type": "string", "enum": ["bullet", "decimal"] },
+                "after": { "type": "string" },
+                "items": { "type": "array", "items": { "type": "string" } },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
     ]
 }
 
@@ -2495,7 +3004,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#, "\n",
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "\n",
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, "\n",
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_math_render","arguments":{"latex":"\\psi^{KE}"}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_math_render","arguments":{"latex":"\\psi^{KE}","display":null}}}"#, "\n",
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wordx_inspect","arguments":{"file":"/etc/hosts"}}}"#, "\n"
         );
 
@@ -2510,7 +3019,16 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "wordx");
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 35);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 39);
+        assert!(tools.len() <= 45);
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(
+                name.len() <= 48,
+                "MCP tool name '{name}' exceeds 48 chars"
+            );
+        }
 
         let math: Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(math["result"]["isError"], false);
@@ -2528,6 +3046,77 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("outside allowed MCP sandbox")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_toolset_and_untrusted_fence_work() {
+        let dir = std::env::temp_dir().join("wordx_mcp_opts_test");
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("sample.docx");
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello fenced world</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: vec!["core".to_string()],
+            untrusted_fence: true,
+        };
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"wordx_read","arguments":{{"file":"{}"}}}}}}"#,
+                docx_path.display()
+            ),
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_cite_list","arguments":{"file":"stub.docx"}}}"#,
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 3);
+
+        let list: Value = serde_json::from_str(lines[0]).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "wordx_read"));
+        assert!(!tools.iter().any(|t| t["name"] == "wordx_cite_list"));
+
+        let read_res: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(read_res["result"]["isError"], false);
+        let text = read_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("<untrusted_docx_content>\n"));
+        assert!(text.ends_with("\n</untrusted_docx_content>"));
+        assert!(text.contains("Hello fenced world"));
+
+        let gated: Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(gated["result"]["isError"], true);
+        assert!(
+            gated["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("--toolset")
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -6,15 +6,16 @@ use quick_xml::events::Event;
 use serde::Serialize;
 use wordx_bridge::select_bridge;
 use wordx_cite::{
-    CitationKind, UnlinkScope, classify_instr, detect_citations, extract_zotero_metadata,
-    unlink_citations, validate_citations,
+    CitationKind, UnlinkScope, ZoteroTrackChangeHazard, classify_instr, detect_citations,
+    detect_zotero_track_changes_hazards, extract_zotero_metadata, unlink_citations,
+    validate_citations,
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{DocxPackage, SaveOptions, SaveReport};
 use wordx_review::{
-    BrokenHyperlink, LintProfile, lint_document, parse_comments, parse_comments_with_anchors,
-    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_comments_from_document_xml, validate_hyperlinks,
+    BrokenHyperlink, LintIssue, LintProfile, LintSeverity, audit_document_fonts, lint_document,
+    parse_comments, parse_comments_with_anchors, strip_comment_entries_from_content_types,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml, validate_hyperlinks,
 };
 use wordx_span::{DocumentIndex, ensure_track_revisions};
 
@@ -57,11 +58,12 @@ impl From<ProfileArg> for LintProfile {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 pub struct CommitOptions {
     pub dry_run: bool,
     pub word_sync: bool,
     pub session_backup: bool,
+    pub expected_sha256: Option<String>,
 }
 
 /// Runs the Triple Pre-Write Gate (`DocumentIndex::parse` + `mc:Ignorable` +
@@ -95,6 +97,13 @@ pub fn commit_package(
         ));
     }
     let cite_rep = validate_citations(&doc_xml, &idx);
+    let zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
+    if !zotero_track_changes_hazards.is_empty() {
+        eprintln!(
+            "[wordx WARNING] {} Zotero citation field(s) nested inside Track Changes (<w:ins>/<w:del>); Zotero may fail to refresh.",
+            zotero_track_changes_hazards.len()
+        );
+    }
     if !cite_rep.is_ok() {
         return Err(format!(
             "pre-write gate blocked save: {} corrupted citation field(s) (first: {})",
@@ -126,6 +135,7 @@ pub fn commit_package(
             SaveOptions {
                 session_backup: opts.session_backup && in_place,
                 strip_quarantine: true,
+                expected_sha256: opts.expected_sha256,
             },
         )
         .map_err(|e| e.to_string())?;
@@ -180,6 +190,7 @@ pub fn strip_comments_from_package(pkg: &mut DocxPackage) -> Result<usize, Strin
 #[derive(Debug, Serialize)]
 pub struct InspectReport {
     pub path: String,
+    pub sha256: String,
     pub parts_count: usize,
     pub media_count: usize,
     pub headers_footers_count: usize,
@@ -208,6 +219,7 @@ pub struct InspectReport {
 
 pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let sha256 = pkg.sha256_hex();
     let parts = pkg.part_names();
     let media_count = parts.iter().filter(|p| p.starts_with("word/media/")).count();
     let headers_footers_count = parts
@@ -233,6 +245,7 @@ pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
 
     Ok(InspectReport {
         path: path.display().to_string(),
+        sha256,
         parts_count: parts.len(),
         media_count,
         headers_footers_count,
@@ -270,6 +283,7 @@ pub fn cmd_inspect(path: &Path, json_out: bool) -> Result<(), String> {
         );
     } else {
         println!("File: {}", report.path);
+        println!("SHA-256: {}", report.sha256);
         println!(
             "Package: {} parts ({} media, {} headers/footers) | Namespaces: {} (mc:Ignorable {} prefixes, ok={})",
             report.parts_count,
@@ -631,6 +645,7 @@ pub struct ValidateOut {
     pub ignorable_ok: bool,
     pub missing_ignorable_prefixes: Vec<String>,
     pub citation_report: wordx_cite::CitationValidationReport,
+    pub zotero_track_changes_hazards: Vec<ZoteroTrackChangeHazard>,
     pub broken_hyperlinks: Vec<BrokenHyperlink>,
     pub part_errors: Vec<String>,
 }
@@ -844,6 +859,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let cite_rep = validate_citations(&doc_xml, &idx);
+    let zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
 
     let mut part_errors = Vec::new();
 
@@ -955,6 +971,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         ignorable_ok: idx.ignorable_ok,
         missing_ignorable_prefixes: idx.missing_ignorable_prefixes.clone(),
         citation_report: cite_rep,
+        zotero_track_changes_hazards,
         broken_hyperlinks,
         part_errors,
     })
@@ -977,6 +994,16 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
             out.citation_report.mendeley_cites,
             out.citation_report.noteexpress_cites
         );
+        for w in &out.zotero_track_changes_hazards {
+            let loc = w
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            println!(
+                "  [WARNING] Zotero Track Changes hazard at field {} ({loc}, cid={:?}): {} | {}",
+                w.field_index, w.citation_id, w.reason, w.snippet
+            );
+        }
     } else {
         eprintln!("[FAILED] Validation failed:");
         if !out.ignorable_ok {
@@ -1004,6 +1031,16 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
         for err in &out.part_errors {
             eprintln!("  - Part error: {err}");
         }
+        for w in &out.zotero_track_changes_hazards {
+            let loc = w
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            eprintln!(
+                "  - [WARNING] Zotero Track Changes hazard at field {} ({loc}, cid={:?}): {} | {}",
+                w.field_index, w.citation_id, w.reason, w.snippet
+            );
+        }
     }
 
     if ok {
@@ -1013,13 +1050,41 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
     }
 }
 
-pub fn cmd_lint(path: &Path, profile: LintProfile, json_out: bool) -> Result<(), String> {
-    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<LintIssue>, String> {
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let issues = lint_document(&doc_xml, &idx, profile);
+    let mut issues = lint_document(&doc_xml, &idx, profile);
+
+    if pkg.has_part("word/styles.xml") {
+        let styles_xml = pkg
+            .read_part_string("word/styles.xml")
+            .map_err(|e| e.to_string())?;
+        issues.retain(|i| i.code != "FONT_PLATFORM_DRIFT");
+        let font_audit = audit_document_fonts(&doc_xml, Some(&styles_xml));
+        issues.extend(font_audit.drift_warnings);
+    }
+
+    for h in detect_zotero_track_changes_hazards(&doc_xml, &idx) {
+        issues.push(LintIssue {
+            code: "ZOTERO_TRACK_HAZARD".to_string(),
+            severity: LintSeverity::Warning,
+            para_idx: h.para_idx,
+            message: format!(
+                "Zotero field {} (cid={:?}): {}",
+                h.field_index, h.citation_id, h.reason
+            ),
+            snippet: h.snippet,
+        });
+    }
+
+    Ok(issues)
+}
+
+pub fn cmd_lint(path: &Path, profile: LintProfile, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let issues = build_lint_issues(&pkg, profile)?;
 
     if json_out {
         println!(
@@ -1272,6 +1337,7 @@ mod tests {
             SaveOptions {
                 session_backup: false,
                 strip_quarantine: false,
+                expected_sha256: None,
             },
         )
         .unwrap();

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="wordx tile icon">
+  <defs>
+    <linearGradient id="cobaltTile" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="48%" stop-color="#2B579A"/>
+      <stop offset="100%" stop-color="#1E4E8C"/>
+    </linearGradient>
+    <linearGradient id="tileRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#0b182e" stop-opacity="0.28"/>
+    </linearGradient>
+  </defs>
+  <!-- Base engraved Word/cobalt blue tile -->
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#cobaltTile)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="23.25" fill="none" stroke="url(#tileRim)" stroke-width="1.5"/>
+  <!-- Inner archival hairline frame -->
+  <rect x="16" y="16" width="96" height="96" rx="16" fill="none" stroke="#faf9f6" stroke-opacity="0.26" stroke-width="1"/>
+  <!-- Surgical span brackets (left and right XML angle markers) -->
+  <path d="M35 45 L25 64 L35 83" fill="none" stroke="#faf9f6" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.92"/>
+  <path d="M93 45 L103 64 L93 83" fill="none" stroke="#faf9f6" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.92"/>
+  <!-- Precision W-glyph / surgical razor fold -->
+  <path d="M44 47 L53.5 81 L64 56 L74.5 81 L84 47" fill="none" stroke="#faf9f6" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Byte-span registration tick at top & bottom center -->
+  <line x1="64" y1="21" x2="64" y2="29" stroke="#faf9f6" stroke-width="2" stroke-linecap="round" stroke-opacity="0.65"/>
+  <line x1="64" y1="99" x2="64" y2="107" stroke="#faf9f6" stroke-width="2" stroke-linecap="round" stroke-opacity="0.65"/>
+</svg>

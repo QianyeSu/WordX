@@ -33,7 +33,7 @@ pub struct RejectReport {
     pub hazards: Vec<AcceptHazard>,
 }
 
-/// Metadata for a single `<w:ins>` or `<w:del>` Track Changes entry in `word/document.xml`.
+/// Metadata for a single Track Changes entry (`<w:ins>`, `<w:del>`, or `*PrChange`) in `word/document.xml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevisionEntry {
     pub id: String,
@@ -42,6 +42,8 @@ pub struct RevisionEntry {
     pub date: String,
     pub para_idx: Option<usize>,
     pub text: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
 }
 
 /// Filter selecting Track Changes revisions by `w:id` and/or `w:author`.
@@ -91,22 +93,64 @@ fn extract_rev_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
     (id, author, date)
 }
 
-/// Lists all `<w:ins>` and `<w:del>` revisions in `word/document.xml` in document order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevKind {
+    Ins,
+    Del,
+    PropChange,
+}
+
+#[derive(Debug, Clone)]
+struct RevFrame {
+    kind: RevKind,
+    open_span: ByteSpan,
+    matched: bool,
+    ancestor_deleting: bool,
+    id: String,
+}
+
+fn prop_change_kind_name(tag: &[u8]) -> Option<&'static str> {
+    match tag {
+        b"w:rPrChange" => Some("rPrChange"),
+        b"w:pPrChange" => Some("pPrChange"),
+        b"w:sectPrChange" => Some("sectPrChange"),
+        b"w:tblPrChange" => Some("tblPrChange"),
+        b"w:tcPrChange" => Some("tcPrChange"),
+        b"w:trPrChange" => Some("trPrChange"),
+        _ => None,
+    }
+}
+
+fn enclosing_pr_tag_for_change(change_tag: &[u8]) -> Option<&'static [u8]> {
+    match change_tag {
+        b"w:rPrChange" => Some(b"w:rPr"),
+        b"w:pPrChange" => Some(b"w:pPr"),
+        b"w:sectPrChange" => Some(b"w:sectPr"),
+        b"w:tblPrChange" => Some(b"w:tblPr"),
+        b"w:tcPrChange" => Some(b"w:tcPr"),
+        b"w:trPrChange" => Some(b"w:trPr"),
+        _ => None,
+    }
+}
+
+/// Lists all `<w:ins>`, `<w:del>`, and property change (`*PrChange`) revisions in
+/// `word/document.xml` in document order, tracking `parent_id` across nested revisions.
 pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntry> {
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
 
-    struct ActiveRev {
+    struct ListFrame {
         slot: usize,
-        kind: &'static str,
+        id: String,
+        kind: RevKind,
     }
 
     let mut slots: Vec<Option<RevisionEntry>> = Vec::new();
-    let mut rev_stack: Vec<ActiveRev> = Vec::new();
+    let mut rev_stack: Vec<ListFrame> = Vec::new();
     let mut p_stack: Vec<usize> = Vec::new();
     let mut next_para_idx = 0usize;
     let mut fallback_depth = 0usize;
-    let mut prop_depth = 0usize;
+    let mut prop_snapshot_depth = 0usize;
     let mut in_wt = false;
     let mut in_del_text = false;
 
@@ -126,11 +170,33 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                 if fallback_depth > 0 {
                     continue;
                 }
-                if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                    prop_depth += 1;
+                if prop_snapshot_depth > 0 {
+                    if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                        prop_snapshot_depth += 1;
+                    }
                     continue;
                 }
-                if prop_depth > 0 {
+                if let Some(pk) = prop_change_kind_name(qn.as_ref()) {
+                    let (id, author, date) = extract_rev_attrs(e);
+                    let parent_id = rev_stack
+                        .last()
+                        .and_then(|f| (!f.id.is_empty()).then(|| f.id.clone()));
+                    let slot = slots.len();
+                    slots.push(Some(RevisionEntry {
+                        id: id.clone(),
+                        kind: pk.to_string(),
+                        author,
+                        date,
+                        para_idx: p_stack.last().copied(),
+                        text: String::new(),
+                        parent_id,
+                    }));
+                    rev_stack.push(ListFrame {
+                        slot,
+                        id,
+                        kind: RevKind::PropChange,
+                    });
+                    prop_snapshot_depth = 1;
                     continue;
                 }
                 match qn.as_ref() {
@@ -139,18 +205,31 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                         next_para_idx += 1;
                     }
                     b"w:ins" | b"w:del" => {
-                        let kind = if qn.as_ref() == b"w:ins" { "ins" } else { "del" };
+                        let rev_kind = if qn.as_ref() == b"w:ins" {
+                            RevKind::Ins
+                        } else {
+                            RevKind::Del
+                        };
+                        let kind_str = if rev_kind == RevKind::Ins { "ins" } else { "del" };
                         let (id, author, date) = extract_rev_attrs(e);
+                        let parent_id = rev_stack
+                            .last()
+                            .and_then(|f| (!f.id.is_empty()).then(|| f.id.clone()));
                         let slot = slots.len();
                         slots.push(Some(RevisionEntry {
-                            id,
-                            kind: kind.to_string(),
+                            id: id.clone(),
+                            kind: kind_str.to_string(),
                             author,
                             date,
                             para_idx: p_stack.last().copied(),
                             text: String::new(),
+                            parent_id,
                         }));
-                        rev_stack.push(ActiveRev { slot, kind });
+                        rev_stack.push(ListFrame {
+                            slot,
+                            id,
+                            kind: rev_kind,
+                        });
                     }
                     b"w:t" => in_wt = true,
                     b"w:delText" => in_del_text = true,
@@ -159,7 +238,23 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
-                if fallback_depth > 0 || prop_depth > 0 {
+                if fallback_depth > 0 || prop_snapshot_depth > 0 {
+                    continue;
+                }
+                if let Some(pk) = prop_change_kind_name(qn.as_ref()) {
+                    let (id, author, date) = extract_rev_attrs(e);
+                    let parent_id = rev_stack
+                        .last()
+                        .and_then(|f| (!f.id.is_empty()).then(|| f.id.clone()));
+                    slots.push(Some(RevisionEntry {
+                        id,
+                        kind: pk.to_string(),
+                        author,
+                        date,
+                        para_idx: p_stack.last().copied(),
+                        text: String::new(),
+                        parent_id,
+                    }));
                     continue;
                 }
                 match qn.as_ref() {
@@ -169,6 +264,9 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                     b"w:ins" | b"w:del" => {
                         let kind = if qn.as_ref() == b"w:ins" { "ins" } else { "del" };
                         let (id, author, date) = extract_rev_attrs(e);
+                        let parent_id = rev_stack
+                            .last()
+                            .and_then(|f| (!f.id.is_empty()).then(|| f.id.clone()));
                         slots.push(Some(RevisionEntry {
                             id,
                             kind: kind.to_string(),
@@ -176,24 +274,31 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             date,
                             para_idx: p_stack.last().copied(),
                             text: String::new(),
+                            parent_id,
                         }));
                     }
                     _ => {}
                 }
             }
             Event::Text(ref e) => {
-                if fallback_depth > 0 || prop_depth > 0 {
+                if fallback_depth > 0 || prop_snapshot_depth > 0 {
                     continue;
                 }
                 if in_wt {
-                    if let Some(active) = rev_stack.iter().rev().find(|r| r.kind == "ins") {
-                        if let (Ok(txt), Some(Some(entry))) = (e.unescape(), slots.get_mut(active.slot)) {
+                    // Only attribute <w:t> to an enclosing Ins if it is the innermost non-PropChange frame
+                    // (e.g. if <w:t> is inside <w:ins> even when nested inside <w:del>).
+                    if let Some(active) = rev_stack.iter().rev().find(|r| r.kind == RevKind::Ins) {
+                        if let (Ok(txt), Some(Some(entry))) =
+                            (e.unescape(), slots.get_mut(active.slot))
+                        {
                             entry.text.push_str(&txt);
                         }
                     }
                 } else if in_del_text {
-                    if let Some(active) = rev_stack.iter().rev().find(|r| r.kind == "del") {
-                        if let (Ok(txt), Some(Some(entry))) = (e.unescape(), slots.get_mut(active.slot)) {
+                    if let Some(active) = rev_stack.iter().rev().find(|r| r.kind == RevKind::Del) {
+                        if let (Ok(txt), Some(Some(entry))) =
+                            (e.unescape(), slots.get_mut(active.slot))
+                        {
                             entry.text.push_str(&txt);
                         }
                     }
@@ -208,11 +313,17 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                 if fallback_depth > 0 {
                     continue;
                 }
-                if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                    prop_depth = prop_depth.saturating_sub(1);
-                    continue;
-                }
-                if prop_depth > 0 {
+                if prop_snapshot_depth > 0 {
+                    if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                        prop_snapshot_depth -= 1;
+                        if prop_snapshot_depth == 0 {
+                            if let Some(pos) =
+                                rev_stack.iter().rposition(|r| r.kind == RevKind::PropChange)
+                            {
+                                rev_stack.remove(pos);
+                            }
+                        }
+                    }
                     continue;
                 }
                 match qn.as_ref() {
@@ -220,12 +331,12 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                         p_stack.pop();
                     }
                     b"w:ins" => {
-                        if let Some(pos) = rev_stack.iter().rposition(|r| r.kind == "ins") {
+                        if let Some(pos) = rev_stack.iter().rposition(|r| r.kind == RevKind::Ins) {
                             rev_stack.remove(pos);
                         }
                     }
                     b"w:del" => {
-                        if let Some(pos) = rev_stack.iter().rposition(|r| r.kind == "del") {
+                        if let Some(pos) = rev_stack.iter().rposition(|r| r.kind == RevKind::Del) {
                             rev_stack.remove(pos);
                         }
                     }
@@ -279,22 +390,22 @@ fn accept_revisions_impl(
     let mut prop_changes_removed = 0usize;
 
     let mut fallback_depth = 0usize;
-    let mut del_stack: Vec<(usize, bool)> = Vec::new(); // (start, matched)
-    let mut del_skip_depth = 0usize;
+    let mut prop_snapshot_depth = 0usize;
+    let mut rev_stack: Vec<RevFrame> = Vec::new();
 
-    let mut prop_stack: Vec<(usize, bool)> = Vec::new(); // (start, matched)
-    let mut prop_skip_depth = 0usize;
-
-    let mut ins_open_stack: Vec<(ByteSpan, bool)> = Vec::new(); // (open_tag_span, should_unwrap)
-
-    let matches_filter = |e: &quick_xml::events::BytesStart<'_>| -> bool {
-        match filter {
+    let matches_filter = |e: &quick_xml::events::BytesStart<'_>| -> (bool, String) {
+        let (id, author, _) = extract_rev_attrs(e);
+        let matched = match filter {
             None => true,
-            Some(f) => {
-                let (id, author, _) = extract_rev_attrs(e);
-                f.matches(&id, &author)
-            }
-        }
+            Some(f) => f.matches(&id, &author),
+        };
+        (matched, id)
+    };
+
+    let ancestor_deleting = |stack: &[RevFrame]| -> bool {
+        stack
+            .iter()
+            .any(|f| f.matched && matches!(f.kind, RevKind::Del | RevKind::PropChange))
     };
 
     loop {
@@ -313,61 +424,58 @@ fn accept_revisions_impl(
                 if fallback_depth > 0 {
                     continue;
                 }
+                if prop_snapshot_depth > 0 {
+                    if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                        prop_snapshot_depth += 1;
+                    }
+                    continue;
+                }
 
                 if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                    if del_skip_depth == 0 {
-                        let matched = prop_stack.is_empty() && matches_filter(e);
-                        if matched || prop_skip_depth > 0 {
-                            prop_skip_depth += 1;
-                        }
-                        prop_stack.push((ev_start, matched));
-                    }
-                    continue;
-                }
-                if !prop_stack.is_empty() || prop_skip_depth > 0 {
-                    continue;
-                }
-
-                if qn.as_ref() == b"w:del" {
-                    let matched = del_skip_depth == 0 && matches_filter(e);
-                    if matched || del_skip_depth > 0 {
-                        del_skip_depth += 1;
-                    }
-                    del_stack.push((ev_start, matched));
-                    continue;
-                }
-
-                if del_skip_depth > 0 {
-                    if qn.as_ref() == b"w:ins" {
-                        ins_open_stack.push((
-                            ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            },
-                            false,
-                        ));
-                    }
-                    continue;
-                }
-
-                if qn.as_ref() == b"w:ins" {
-                    let should_unwrap = matches_filter(e);
-                    ins_open_stack.push((
-                        ByteSpan {
+                    let anc_del = ancestor_deleting(&rev_stack);
+                    let (m, id) = matches_filter(e);
+                    rev_stack.push(RevFrame {
+                        kind: RevKind::PropChange,
+                        open_span: ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         },
-                        should_unwrap,
-                    ));
+                        matched: !anc_del && m,
+                        ancestor_deleting: anc_del,
+                        id,
+                    });
+                    prop_snapshot_depth = 1;
+                    continue;
+                }
+
+                if matches!(qn.as_ref(), b"w:del" | b"w:ins") {
+                    let kind = if qn.as_ref() == b"w:del" {
+                        RevKind::Del
+                    } else {
+                        RevKind::Ins
+                    };
+                    let anc_del = ancestor_deleting(&rev_stack);
+                    let (m, id) = matches_filter(e);
+                    rev_stack.push(RevFrame {
+                        kind,
+                        open_span: ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        matched: !anc_del && m,
+                        ancestor_deleting: anc_del,
+                        id,
+                    });
                 }
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
-                if fallback_depth > 0 || del_skip_depth > 0 || !prop_stack.is_empty() || prop_skip_depth > 0 {
+                if fallback_depth > 0 || prop_snapshot_depth > 0 || ancestor_deleting(&rev_stack) {
                     continue;
                 }
                 if matches!(qn.as_ref(), b"w:ins" | b"w:del") {
-                    if matches_filter(e) {
+                    let (m, _) = matches_filter(e);
+                    if m {
                         patches.delete(ByteSpan {
                             start: ev_start,
                             end: ev_end,
@@ -376,12 +484,15 @@ fn accept_revisions_impl(
                             del_removed += 1;
                         }
                     }
-                } else if PROP_CHANGE_TAGS.contains(&qn.as_ref()) && matches_filter(e) {
-                    patches.delete(ByteSpan {
-                        start: ev_start,
-                        end: ev_end,
-                    });
-                    prop_changes_removed += 1;
+                } else if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                    let (m, _) = matches_filter(e);
+                    if m {
+                        patches.delete(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                        prop_changes_removed += 1;
+                    }
                 }
             }
             Event::End(ref e) => {
@@ -393,46 +504,43 @@ fn accept_revisions_impl(
                 if fallback_depth > 0 {
                     continue;
                 }
-
-                if PROP_CHANGE_TAGS.contains(&qn.as_ref()) && del_skip_depth == 0 {
-                    if let Some((prop_start, matched)) = prop_stack.pop() {
-                        if prop_skip_depth > 0 {
-                            prop_skip_depth -= 1;
-                        }
-                        if matched {
-                            patches.delete(ByteSpan {
-                                start: prop_start,
-                                end: ev_end,
-                            });
-                            prop_changes_removed += 1;
+                if prop_snapshot_depth > 0 {
+                    if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                        prop_snapshot_depth -= 1;
+                        if prop_snapshot_depth == 0 {
+                            if let Some(pos) =
+                                rev_stack.iter().rposition(|f| f.kind == RevKind::PropChange)
+                            {
+                                let frame = rev_stack.remove(pos);
+                                if frame.matched && !frame.ancestor_deleting {
+                                    patches.delete(ByteSpan {
+                                        start: frame.open_span.start,
+                                        end: ev_end,
+                                    });
+                                    prop_changes_removed += 1;
+                                }
+                            }
                         }
                     }
                     continue;
                 }
-                if !prop_stack.is_empty() || prop_skip_depth > 0 {
-                    continue;
-                }
 
                 if qn.as_ref() == b"w:del" {
-                    if let Some((del_start, matched)) = del_stack.pop() {
-                        if del_skip_depth > 0 {
-                            del_skip_depth -= 1;
-                        }
-                        if matched {
+                    if let Some(pos) = rev_stack.iter().rposition(|f| f.kind == RevKind::Del) {
+                        let frame = rev_stack.remove(pos);
+                        if frame.matched && !frame.ancestor_deleting {
                             patches.delete(ByteSpan {
-                                start: del_start,
+                                start: frame.open_span.start,
                                 end: ev_end,
                             });
                             del_removed += 1;
                         }
                     }
-                    continue;
-                }
-
-                if qn.as_ref() == b"w:ins" {
-                    if let Some((open_span, should_unwrap)) = ins_open_stack.pop() {
-                        if should_unwrap && del_skip_depth == 0 {
-                            patches.delete(open_span);
+                } else if qn.as_ref() == b"w:ins" {
+                    if let Some(pos) = rev_stack.iter().rposition(|f| f.kind == RevKind::Ins) {
+                        let frame = rev_stack.remove(pos);
+                        if frame.matched && !frame.ancestor_deleting {
+                            patches.delete(frame.open_span);
                             patches.delete(ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
@@ -463,7 +571,8 @@ fn accept_revisions_impl(
 
 /// Rejects matching Track Changes in `word/document.xml` using surgical byte-span patches:
 /// removes matching `<w:ins>` blocks (refusing if they directly enclose `<m:oMath>` or
-/// protected field/citation markup) and unwraps matching `<w:del>` / `<w:delText>` back to `<w:t>`.
+/// protected field/citation markup), unwraps matching `<w:del>` / `<w:delText>` back to `<w:t>`,
+/// and restores matching property change (`*PrChange`) snapshots via a `RevFrame` stack.
 pub fn reject_revisions(
     doc_xml: &str,
     _index: &DocumentIndex,
@@ -479,21 +588,35 @@ pub fn reject_revisions(
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
 
-    let mut patches = PatchSet::new();
+    let mut pending_ops: Vec<(ByteSpan, String)> = Vec::new();
+    let mut pr_replacements: Vec<(ByteSpan, String)> = Vec::new();
     let mut ins_removed = 0usize;
     let mut del_restored = 0usize;
+    let mut prop_changes_removed = 0usize;
 
     let mut fallback_depth = 0usize;
-    let mut prop_depth = 0usize;
-    let mut ins_stack: Vec<(usize, bool, String)> = Vec::new(); // (start, matched, id)
-    let mut ins_skip_depth = 0usize;
-    let mut del_stack: Vec<(ByteSpan, bool)> = Vec::new(); // (open_span, matched)
-    let mut del_unwrap_depth = 0usize;
+    let mut prop_snapshot_depth = 0usize;
+    let mut rev_stack: Vec<RevFrame> = Vec::new();
+    let mut pr_stack: Vec<(usize, &'static [u8])> = Vec::new();
 
     let matches_target = |e: &quick_xml::events::BytesStart<'_>| -> (bool, String) {
         let (id, author, _) = extract_rev_attrs(e);
         let matched = reject_all || filter.matches(&id, &author);
         (matched, id)
+    };
+
+    let ancestor_deleting = |stack: &[RevFrame]| -> bool {
+        stack
+            .iter()
+            .any(|f| f.matched && f.kind == RevKind::Ins)
+    };
+
+    let nearest_del_matched = |stack: &[RevFrame]| -> bool {
+        stack
+            .iter()
+            .rev()
+            .find(|f| f.kind == RevKind::Del)
+            .is_some_and(|f| f.matched && !f.ancestor_deleting)
     };
 
     loop {
@@ -512,105 +635,138 @@ pub fn reject_revisions(
                 if fallback_depth > 0 {
                     continue;
                 }
+                if prop_snapshot_depth > 0 {
+                    if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                        prop_snapshot_depth += 1;
+                    }
+                    continue;
+                }
+
                 if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                    prop_depth += 1;
-                    continue;
-                }
-                if prop_depth > 0 {
-                    continue;
-                }
-
-                if qn.as_ref() == b"w:ins" {
+                    let anc_del = ancestor_deleting(&rev_stack);
                     let (m, id) = matches_target(e);
-                    let matched = ins_skip_depth == 0 && m;
-                    if matched || ins_skip_depth > 0 {
-                        ins_skip_depth += 1;
-                    }
-                    ins_stack.push((ev_start, matched, id));
-                    continue;
-                }
-                if ins_skip_depth > 0 {
-                    continue;
-                }
-
-                if qn.as_ref() == b"w:del" {
-                    let (matched, _) = matches_target(e);
-                    if matched {
-                        del_unwrap_depth += 1;
-                    }
-                    del_stack.push((
-                        ByteSpan {
+                    rev_stack.push(RevFrame {
+                        kind: RevKind::PropChange,
+                        open_span: ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         },
-                        matched,
-                    ));
+                        matched: !anc_del && m,
+                        ancestor_deleting: anc_del,
+                        id,
+                    });
+                    prop_snapshot_depth = 1;
                     continue;
                 }
 
-                if del_unwrap_depth > 0 {
+                if let Some(pr_tag) = pr_tag_name(qn.as_ref()) {
+                    pr_stack.push((ev_start, pr_tag));
+                    continue;
+                }
+
+                if matches!(qn.as_ref(), b"w:ins" | b"w:del") {
+                    let kind = if qn.as_ref() == b"w:ins" {
+                        RevKind::Ins
+                    } else {
+                        RevKind::Del
+                    };
+                    let anc_del = ancestor_deleting(&rev_stack);
+                    let (m, id) = matches_target(e);
+                    rev_stack.push(RevFrame {
+                        kind,
+                        open_span: ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        matched: !anc_del && m,
+                        ancestor_deleting: anc_del,
+                        id,
+                    });
+                    continue;
+                }
+
+                if !ancestor_deleting(&rev_stack) && nearest_del_matched(&rev_stack) {
                     if qn.as_ref() == b"w:delText" {
-                        patches.replace(
+                        pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
                                 end: ev_start + "<w:delText".len(),
                             },
-                            "<w:t",
-                        );
+                            "<w:t".to_string(),
+                        ));
                     } else if qn.as_ref() == b"w:delInstrText" {
-                        patches.replace(
+                        pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
                                 end: ev_start + "<w:delInstrText".len(),
                             },
-                            "<w:instrText",
-                        );
+                            "<w:instrText".to_string(),
+                        ));
                     }
                 }
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
-                if fallback_depth > 0 || prop_depth > 0 || ins_skip_depth > 0 {
+                if fallback_depth > 0 || prop_snapshot_depth > 0 || ancestor_deleting(&rev_stack) {
                     continue;
                 }
                 match qn.as_ref() {
                     b"w:ins" => {
                         let (matched, _) = matches_target(e);
                         if matched {
-                            patches.delete(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
+                            pending_ops.push((
+                                ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                String::new(),
+                            ));
                             ins_removed += 1;
                         }
                     }
                     b"w:del" => {
                         let (matched, _) = matches_target(e);
                         if matched {
-                            patches.delete(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
+                            pending_ops.push((
+                                ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                String::new(),
+                            ));
                             del_restored += 1;
                         }
                     }
-                    b"w:delText" if del_unwrap_depth > 0 => {
-                        patches.replace(
+                    b"w:delText" if nearest_del_matched(&rev_stack) => {
+                        pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
                                 end: ev_start + "<w:delText".len(),
                             },
-                            "<w:t",
-                        );
+                            "<w:t".to_string(),
+                        ));
                     }
-                    b"w:delInstrText" if del_unwrap_depth > 0 => {
-                        patches.replace(
+                    b"w:delInstrText" if nearest_del_matched(&rev_stack) => {
+                        pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
                                 end: ev_start + "<w:delInstrText".len(),
                             },
-                            "<w:instrText",
-                        );
+                            "<w:instrText".to_string(),
+                        ));
+                    }
+                    t if PROP_CHANGE_TAGS.contains(&t) => {
+                        let (matched, _) = matches_target(e);
+                        if matched {
+                            pending_ops.push((
+                                ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                String::new(),
+                            ));
+                            prop_changes_removed += 1;
+                        }
                     }
                     _ => {}
                 }
@@ -624,72 +780,137 @@ pub fn reject_revisions(
                 if fallback_depth > 0 {
                     continue;
                 }
-                if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
-                    prop_depth = prop_depth.saturating_sub(1);
+                if prop_snapshot_depth > 0 {
+                    if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
+                        prop_snapshot_depth -= 1;
+                        if prop_snapshot_depth == 0 {
+                            if let Some(pos) =
+                                rev_stack.iter().rposition(|f| f.kind == RevKind::PropChange)
+                            {
+                                let frame = rev_stack.remove(pos);
+                                if frame.matched && !frame.ancestor_deleting {
+                                    let inner_xml = &doc_xml[frame.open_span.end..ev_start];
+                                    let restored = enclosing_pr_tag_for_change(qn.as_ref()).and_then(|pt| {
+                                        let snap = extract_snapshot_pr(inner_xml, pt)?;
+                                        let (ps, _) = pr_stack.iter().rev().find(|(_, t)| *t == pt).copied()?;
+                                        Some((ps, pt, snap))
+                                    });
+                                    if let Some((ps, pt, snap)) = restored {
+                                        if let Some(pe) = find_matching_pr_end(doc_xml, ps, pt) {
+                                            pr_replacements.push((
+                                                ByteSpan { start: ps, end: pe },
+                                                snap.to_string(),
+                                            ));
+                                            prop_changes_removed += 1;
+                                            continue;
+                                        }
+                                    }
+                                    pending_ops.push((
+                                        ByteSpan {
+                                            start: frame.open_span.start,
+                                            end: ev_end,
+                                        },
+                                        String::new(),
+                                    ));
+                                    prop_changes_removed += 1;
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
-                if prop_depth > 0 {
+
+                if let Some(pr_tag) = pr_tag_name(qn.as_ref()) {
+                    if let Some(pos) = pr_stack.iter().rposition(|(_, t)| *t == pr_tag) {
+                        pr_stack.remove(pos);
+                    }
                     continue;
                 }
 
                 if qn.as_ref() == b"w:ins" {
-                    if let Some((ins_start, matched, id)) = ins_stack.pop() {
-                        if ins_skip_depth > 0 {
-                            ins_skip_depth -= 1;
-                        }
-                        if matched {
-                            let ins_slice = &doc_xml[ins_start..ev_end];
-                            guard_ins_slice(ins_slice, &id)?;
-                            patches.delete(ByteSpan {
-                                start: ins_start,
+                    if let Some(pos) = rev_stack.iter().rposition(|f| f.kind == RevKind::Ins) {
+                        let frame = rev_stack.remove(pos);
+                        if frame.matched && !frame.ancestor_deleting {
+                            let ins_span = ByteSpan {
+                                start: frame.open_span.start,
                                 end: ev_end,
-                            });
+                            };
+                            guard_ins_slice(ins_span.slice(doc_xml), &frame.id)?;
+                            pending_ops.push((ins_span, String::new()));
                             ins_removed += 1;
                         }
                     }
                     continue;
                 }
-                if ins_skip_depth > 0 {
-                    continue;
-                }
 
                 if qn.as_ref() == b"w:del" {
-                    if let Some((open_span, matched)) = del_stack.pop() {
-                        if matched {
-                            del_unwrap_depth = del_unwrap_depth.saturating_sub(1);
-                            patches.delete(open_span);
-                            patches.delete(ByteSpan {
-                                start: ev_start,
-                                end: ev_end,
-                            });
+                    if let Some(pos) = rev_stack.iter().rposition(|f| f.kind == RevKind::Del) {
+                        let frame = rev_stack.remove(pos);
+                        if frame.matched && !frame.ancestor_deleting {
+                            pending_ops.push((frame.open_span, String::new()));
+                            pending_ops.push((
+                                ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                String::new(),
+                            ));
                             del_restored += 1;
                         }
                     }
                     continue;
                 }
 
-                if del_unwrap_depth > 0 {
+                if !ancestor_deleting(&rev_stack) && nearest_del_matched(&rev_stack) {
                     if qn.as_ref() == b"w:delText" {
-                        patches.replace(
+                        pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
                             },
-                            "</w:t>",
-                        );
+                            "</w:t>".to_string(),
+                        ));
                     } else if qn.as_ref() == b"w:delInstrText" {
-                        patches.replace(
+                        pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
                             },
-                            "</w:instrText>",
-                        );
+                            "</w:instrText>".to_string(),
+                        ));
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    // Keep only outermost non-overlapping pr_replacements, and filter pending_ops
+    // so no inner patch overlaps a parent <w:*Pr> replacement.
+    pr_replacements.sort_by_key(|(sp, _)| (sp.start, std::cmp::Reverse(sp.end)));
+    let mut kept_prs: Vec<(ByteSpan, String)> = Vec::new();
+    for (sp, repl) in pr_replacements {
+        if kept_prs
+            .iter()
+            .any(|(outer, _)| sp.start >= outer.start && sp.end <= outer.end)
+        {
+            continue;
+        }
+        kept_prs.push((sp, repl));
+    }
+
+    let mut patches = PatchSet::new();
+    for (sp, repl) in &kept_prs {
+        patches.replace(*sp, repl.clone());
+    }
+    for (sp, repl) in pending_ops {
+        if kept_prs
+            .iter()
+            .any(|(outer, _)| sp.start >= outer.start && sp.end <= outer.end)
+        {
+            continue;
+        }
+        patches.replace(sp, repl);
     }
 
     let updated = patches.apply(doc_xml)?;
@@ -700,10 +921,76 @@ pub fn reject_revisions(
         RejectReport {
             ins_removed,
             del_restored,
-            prop_changes_removed: 0,
+            prop_changes_removed,
             hazards,
         },
     ))
+}
+
+fn pr_tag_name(tag: &[u8]) -> Option<&'static [u8]> {
+    match tag {
+        b"w:rPr" => Some(b"w:rPr"),
+        b"w:pPr" => Some(b"w:pPr"),
+        b"w:sectPr" => Some(b"w:sectPr"),
+        b"w:tblPr" => Some(b"w:tblPr"),
+        b"w:tcPr" => Some(b"w:tcPr"),
+        b"w:trPr" => Some(b"w:trPr"),
+        _ => None,
+    }
+}
+
+fn extract_snapshot_pr<'a>(inner_xml: &'a str, pr_tag: &[u8]) -> Option<&'a str> {
+    let mut reader = Reader::from_str(inner_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().ok()?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => return None,
+            Event::Start(ref e) if e.name().as_ref() == pr_tag => {
+                if depth == 0 {
+                    start = ev_start;
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == pr_tag => {
+                return Some(&inner_xml[ev_start..ev_end]);
+            }
+            Event::End(ref e) if e.name().as_ref() == pr_tag && depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&inner_xml[start..ev_end]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn find_matching_pr_end(doc_xml: &str, pr_start: usize, pr_tag: &[u8]) -> Option<usize> {
+    let mut reader = Reader::from_str(&doc_xml[pr_start..]);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    loop {
+        let ev = reader.read_event().ok()?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => return None,
+            Event::Start(ref e) if e.name().as_ref() == pr_tag => {
+                depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == pr_tag && depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(pr_start + ev_end);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn guard_ins_slice(ins_slice: &str, id: &str) -> Result<(), ReviewError> {
@@ -1060,5 +1347,107 @@ mod tests {
         let (_out, rep) =
             reject_revisions(doc_orphan_math, &idx_o, &RevisionFilter::default(), true).unwrap();
         assert!(rep.hazards.iter().any(|h| h.code == "H001"));
+    }
+
+    #[test]
+    fn nested_track_changes_list_accept_and_reject_selectively_and_fully() {
+        let nested_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:ins w:id="10" w:author="Alice" w:date="2026-11-01T00:00:00Z">"#,
+            r#"<w:r><w:t xml:space="preserve">alpha </w:t></w:r>"#,
+            r#"<w:del w:id="11" w:author="Bob" w:date="2026-11-02T00:00:00Z"><w:r><w:delText xml:space="preserve">beta </w:delText></w:r></w:del>"#,
+            r#"<w:r><w:t>gamma</w:t></w:r>"#,
+            r#"</w:ins>"#,
+            r#"</w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id="12" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>styled</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(nested_doc).unwrap();
+        let entries = list_revisions(nested_doc, &idx);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].id, "10");
+        assert_eq!(entries[0].parent_id, None);
+        assert_eq!(entries[0].text, "alpha gamma");
+        assert_eq!(entries[1].id, "11");
+        assert_eq!(entries[1].kind, "del");
+        assert_eq!(entries[1].parent_id.as_deref(), Some("10"));
+        assert_eq!(entries[1].text, "beta ");
+        assert_eq!(entries[2].id, "12");
+        assert_eq!(entries[2].kind, "rPrChange");
+
+        // 1. Accept ONLY Alice (outer w:ins id=10 and rPrChange id=12), leaving Bob's w:del id=11 intact!
+        let filter_alice = RevisionFilter {
+            ids: vec![],
+            author: Some("Alice".to_string()),
+        };
+        let (acc_alice, rep_a) = accept_revisions(nested_doc, &idx, &filter_alice).unwrap();
+        assert_eq!(rep_a.ins_unwrapped, 1);
+        assert_eq!(rep_a.prop_changes_removed, 1);
+        assert_eq!(rep_a.del_removed, 0);
+        let idx_a = DocumentIndex::parse(&acc_alice).unwrap();
+        assert_eq!(idx_a.paragraphs[0].final_text, "alpha gamma");
+        assert_eq!(idx_a.revision_stats.ins_count, 0);
+        assert_eq!(idx_a.revision_stats.del_count, 1);
+        assert!(acc_alice.contains("<w:b/>"));
+        assert!(!acc_alice.contains("<w:rPrChange"));
+
+        // 2. Accept ONLY Bob (inner w:del id=11), keeping Alice's outer w:ins id=10 balanced!
+        let filter_bob = RevisionFilter {
+            ids: vec![],
+            author: Some("Bob".to_string()),
+        };
+        let (acc_bob, rep_b) = accept_revisions(nested_doc, &idx, &filter_bob).unwrap();
+        assert_eq!(rep_b.del_removed, 1);
+        assert_eq!(rep_b.ins_unwrapped, 0);
+        let idx_b = DocumentIndex::parse(&acc_bob).unwrap();
+        assert_eq!(idx_b.revision_stats.ins_count, 1);
+        assert_eq!(idx_b.revision_stats.del_count, 0);
+        assert_eq!(idx_b.paragraphs[0].final_text, "alpha gamma");
+
+        // 3. Reject ONLY Bob (inner w:del id=11 inside Alice's w:ins id=10): unwraps w:delText -> w:t inside w:ins!
+        let (rej_bob, rep_rb) = reject_revisions(nested_doc, &idx, &filter_bob, false).unwrap();
+        assert_eq!(rep_rb.del_restored, 1);
+        assert_eq!(rep_rb.ins_removed, 0);
+        let idx_rb = DocumentIndex::parse(&rej_bob).unwrap();
+        assert_eq!(idx_rb.paragraphs[0].final_text, "alpha beta gamma");
+        assert_eq!(idx_rb.revision_stats.ins_count, 1);
+        assert_eq!(idx_rb.revision_stats.del_count, 0);
+
+        // 4. Reject ALL: removes outer w:ins (including nested w:del) and restores rPrChange (<w:i/>)!
+        let (rej_all, rep_ra) =
+            reject_revisions(nested_doc, &idx, &RevisionFilter::default(), true).unwrap();
+        assert_eq!(rep_ra.ins_removed, 1);
+        assert_eq!(rep_ra.prop_changes_removed, 1);
+        let idx_ra = DocumentIndex::parse(&rej_all).unwrap();
+        assert_eq!(idx_ra.revision_stats.ins_count, 0);
+        assert_eq!(idx_ra.revision_stats.del_count, 0);
+        assert_eq!(idx_ra.paragraphs[0].final_text, "");
+        assert!(rej_all.contains("<w:rPr><w:i/></w:rPr>"));
+        assert!(!rej_all.contains("<w:b/>"));
+    }
+
+    #[test]
+    fn nested_ins_inside_del_reject_selectively_and_fully() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:del w:id="1" w:author="Alice" w:date="2026-11-01T00:00:00Z">"#,
+            r#"<w:r><w:delText xml:space="preserve">keep </w:delText></w:r>"#,
+            r#"<w:ins w:id="2" w:author="Bob" w:date="2026-11-02T00:00:00Z"><w:r><w:t>extra</w:t></w:r></w:ins>"#,
+            r#"</w:del>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let entries = list_revisions(doc, &idx);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].parent_id.as_deref(), Some("1"));
+
+        let (rej_all, rep) = reject_revisions(doc, &idx, &RevisionFilter::default(), true).unwrap();
+        assert_eq!(rep.del_restored, 1);
+        assert_eq!(rep.ins_removed, 1);
+        let idx2 = DocumentIndex::parse(&rej_all).unwrap();
+        assert_eq!(idx2.revision_stats.ins_count, 0);
+        assert_eq!(idx2.revision_stats.del_count, 0);
+        assert_eq!(idx2.paragraphs[0].final_text, "keep ");
     }
 }

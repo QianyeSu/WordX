@@ -6,9 +6,10 @@ use serde::Serialize;
 use wordx_bridge::{render_pdf_pages, select_bridge};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AddHyperlinkResult, AddNoteResult, MetadataReport, NoteKind, ParaSelector, SanitizeReport,
-    add_hyperlink, add_note, anonymize_authors_in_xml, delete_note, ensure_notes_in_content_types,
-    ensure_notes_in_rels, inspect_metadata, list_hyperlinks, list_notes, sanitize_app_xml,
+    AddHyperlinkResult, AddNoteResult, ListItemInput, ListKind, MetadataReport, NoteKind,
+    ParaSelector, SanitizeReport, add_hyperlink, add_list_items, add_note,
+    anonymize_authors_in_xml, delete_note, ensure_notes_in_content_types, ensure_notes_in_rels,
+    inspect_metadata, list_hyperlinks, list_notes, list_numbered_paragraphs, sanitize_app_xml,
     sanitize_core_xml, strip_rsids_in_xml, validate_hyperlinks,
 };
 
@@ -737,6 +738,196 @@ pub fn cmd_export_pages(
         for p in &rep.pages {
             println!("  {p}");
         }
+    }
+    Ok(())
+}
+
+pub fn cmd_list_ls(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let numbering_xml = if pkg.has_part("word/numbering.xml") {
+        Some(
+            pkg.read_part_string("word/numbering.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let items =
+        list_numbered_paragraphs(&doc_xml, numbering_xml.as_deref()).map_err(|e| e.to_string())?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else if items.is_empty() {
+        println!("No native Word list paragraphs found.");
+    } else {
+        for item in items {
+            println!(
+                "[p{} | numId={} ilvl={} fmt={}] {}",
+                item.para_idx,
+                item.num_id,
+                item.ilvl,
+                item.num_fmt.as_deref().unwrap_or("-"),
+                item.text
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListAddCliReport {
+    pub num_id: u64,
+    pub abstract_num_id: u64,
+    pub items_inserted: usize,
+    pub first_para_idx: usize,
+    pub kind: ListKind,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn parse_list_items_input(items_raw: &[String], delimiter: &str) -> Result<Vec<ListItemInput>, String> {
+    let mut out = Vec::new();
+    for chunk in items_raw {
+        for piece in chunk.split(delimiter) {
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((lvl_str, txt)) = trimmed.split_once(':') {
+                if let Ok(lvl) = lvl_str.trim().parse::<u8>() {
+                    out.push(ListItemInput {
+                        text: txt.trim().to_string(),
+                        level: lvl,
+                    });
+                    continue;
+                }
+            }
+            out.push(ListItemInput {
+                text: trimmed.to_string(),
+                level: 0,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err("must provide at least one non-empty list item".to_string());
+    }
+    Ok(out)
+}
+
+pub fn apply_list_add(
+    pkg: &mut DocxPackage,
+    kind_raw: &str,
+    after: Option<&str>,
+    items: &[ListItemInput],
+) -> Result<(wordx_review::AddListResult, ListKind), String> {
+    let kind = ListKind::parse(kind_raw).map_err(|e| e.to_string())?;
+    let after_sel = after
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let is_para = s.starts_with("id:")
+                || s.starts_with("bm:")
+                || (s.starts_with('p') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit()))
+                || s.chars().all(|c| c.is_ascii_digit());
+            if is_para {
+                ParaSelector::from_args(Some(s), None).map_err(|e| e.to_string())
+            } else {
+                ParaSelector::from_args(None, Some(s)).map_err(|e| e.to_string())
+            }
+        })
+        .transpose()?;
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let existing_numbering = if pkg.has_part("word/numbering.xml") {
+        Some(
+            pkg.read_part_string("word/numbering.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let ct_xml = pkg
+        .read_part_string("[Content_Types].xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
+        pkg.read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?
+    } else {
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+    };
+
+    let res = add_list_items(
+        &doc_xml,
+        existing_numbering.as_deref(),
+        &ct_xml,
+        &rels_xml,
+        after_sel.as_ref(),
+        items,
+        kind,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string("word/numbering.xml", &res.updated_numbering_xml);
+    pkg.set_part_string("[Content_Types].xml", &res.updated_content_types_xml);
+    pkg.set_part_string("word/_rels/document.xml.rels", &res.updated_rels_xml);
+
+    Ok((res, kind))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_list_add(
+    input: &Path,
+    output: Option<&Path>,
+    kind_raw: &str,
+    after: Option<&str>,
+    items_raw: &[String],
+    delimiter: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let items = parse_list_items_input(items_raw, delimiter)?;
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let (res, kind) = apply_list_add(&mut pkg, kind_raw, after, &items)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let rep = ListAddCliReport {
+        num_id: res.num_id,
+        abstract_num_id: res.abstract_num_id,
+        items_inserted: res.items_inserted,
+        first_para_idx: res.first_para_idx,
+        kind,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Inserted {} {:?} list item(s) starting at p{} (numId={}){}",
+            rep.items_inserted,
+            rep.kind,
+            rep.first_para_idx,
+            rep.num_id,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
     }
     Ok(())
 }

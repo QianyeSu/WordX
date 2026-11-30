@@ -25,6 +25,7 @@ const IMAGE_REL_TYPE: &str =
 pub enum ImageFormat {
     Png,
     Jpeg,
+    Svg,
 }
 
 impl ImageFormat {
@@ -32,6 +33,7 @@ impl ImageFormat {
         match self {
             ImageFormat::Png => "png",
             ImageFormat::Jpeg => "jpg",
+            ImageFormat::Svg => "svg",
         }
     }
 
@@ -39,6 +41,7 @@ impl ImageFormat {
         match self {
             ImageFormat::Png => "image/png",
             ImageFormat::Jpeg => "image/jpeg",
+            ImageFormat::Svg => "image/svg+xml",
         }
     }
 }
@@ -50,7 +53,127 @@ pub struct ImageInfo {
     pub height_px: u32,
 }
 
-/// Parses PNG or JPEG pixel dimensions in pure Rust without external image crates.
+fn detect_unsupported_raster_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"II*\x00")
+        || bytes.starts_with(b"MM\x00*")
+        || bytes.starts_with(b"II+\x00")
+        || bytes.starts_with(b"MM\x00+")
+    {
+        return Some("TIFF");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("WebP");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let box_len = (u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+            .min(bytes.len());
+        let ftyp_slice = &bytes[8..box_len];
+        for brand in [
+            b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"mif1",
+            b"msf1",
+        ] {
+            if ftyp_slice.windows(4).any(|w| w == brand) {
+                return Some("HEIC/HEIF");
+            }
+        }
+    }
+    None
+}
+
+fn parse_svg_length_px(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.ends_with('%') {
+        return None;
+    }
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '+' || c == '-'))
+        .unwrap_or(s.len());
+    let num: f64 = s[..split].parse().ok()?;
+    let unit = s[split..].trim().to_ascii_lowercase();
+    let scale = match unit.as_str() {
+        "" | "px" => 1.0,
+        "in" => DEFAULT_DPI,
+        "cm" => DEFAULT_DPI / 2.54,
+        "mm" => DEFAULT_DPI / 25.4,
+        "pt" => DEFAULT_DPI / 72.0,
+        "pc" => 16.0,
+        _ => return None,
+    };
+    Some(num * scale)
+}
+
+fn parse_svg_viewbox(raw: &str) -> Option<(f64, f64)> {
+    let nums: Vec<f64> = raw
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .filter_map(|tok| tok.parse::<f64>().ok())
+        .collect();
+    if nums.len() == 4 {
+        Some((nums[2], nums[3]))
+    } else {
+        None
+    }
+}
+
+fn parse_svg_info(bytes: &[u8]) -> Result<Option<ImageInfo>, ReviewError> {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let Ok(text) = std::str::from_utf8(stripped) else {
+        return Ok(None);
+    };
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('<') || (!trimmed.contains("<svg") && !trimmed.contains(":svg")) {
+        return Ok(None);
+    }
+
+    let mut reader = Reader::from_str(text);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == b"svg" {
+                    let mut width_px = None;
+                    let mut height_px = None;
+                    let mut viewbox = None;
+                    for attr in e.attributes().flatten() {
+                        let v = String::from_utf8_lossy(&attr.value);
+                        match attr.key.local_name().as_ref() {
+                            b"width" => width_px = parse_svg_length_px(&v),
+                            b"height" => height_px = parse_svg_length_px(&v),
+                            b"viewBox" | b"viewbox" => viewbox = parse_svg_viewbox(&v),
+                            _ => {}
+                        }
+                    }
+                    let (w, h) = match (width_px, height_px, viewbox) {
+                        (Some(w), Some(h), _) => (w, h),
+                        (Some(w), None, Some((vw, vh))) if vw > 0.0 => (w, w * vh / vw),
+                        (None, Some(h), Some((vw, vh))) if vh > 0.0 => (h * vw / vh, h),
+                        (None, None, Some((vw, vh))) => (vw, vh),
+                        (Some(w), None, None) => (w, w),
+                        (None, Some(h), None) => (h, h),
+                        (None, None, None) => (300.0, 150.0),
+                        _ => (300.0, 150.0),
+                    };
+                    if w <= 0.0 || h <= 0.0 {
+                        return Err(ReviewError::Edit("SVG image has zero dimension".into()));
+                    }
+                    return Ok(Some(ImageInfo {
+                        format: ImageFormat::Svg,
+                        width_px: w.round().max(1.0) as u32,
+                        height_px: h.round().max(1.0) as u32,
+                    }));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return Err(ReviewError::Xml(format!("invalid SVG XML: {e}")));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Parses PNG, JPEG, or SVG dimensions in pure Rust without external image crates.
+/// Returns a clear actionable error if given unsupported formats such as HEIC/HEIF, WebP, or TIFF.
 pub fn read_image_info(bytes: &[u8]) -> Result<ImageInfo, ReviewError> {
     if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
         let width_px = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
@@ -118,8 +241,18 @@ pub fn read_image_info(bytes: &[u8]) -> Result<ImageInfo, ReviewError> {
         }
     }
 
+    if let Some(fmt) = detect_unsupported_raster_format(bytes) {
+        return Err(ReviewError::Edit(format!(
+            "unsupported image format '{fmt}': please convert the image to PNG, JPEG, or SVG before embedding in Word"
+        )));
+    }
+
+    if let Some(svg_info) = parse_svg_info(bytes)? {
+        return Ok(svg_info);
+    }
+
     Err(ReviewError::Edit(
-        "unsupported or corrupt image format (supported: PNG, JPEG)".into(),
+        "unsupported or corrupt image format (supported: PNG, JPEG, SVG)".into(),
     ))
 }
 
@@ -351,6 +484,11 @@ pub fn list_figures(
     Ok(figures)
 }
 
+/// Ensures `[Content_Types].xml` declares `<Default Extension="svg" ContentType="image/svg+xml"/>`.
+pub fn ensure_svg_content_type(ct_xml: &str) -> Result<(String, bool), ReviewError> {
+    ensure_image_content_type(ct_xml, "svg", "image/svg+xml")
+}
+
 /// Ensures `[Content_Types].xml` declares `<Default Extension="..." ContentType="..."/>`.
 pub fn ensure_image_content_type(
     ct_xml: &str,
@@ -491,10 +629,8 @@ pub fn next_doc_pr_id(doc_xml: &str) -> u64 {
     next_doc_pr_id_across_parts(&[doc_xml])
 }
 
-/// Builds a self-contained `<w:drawing ...>` XML block with in-place namespace declarations
-/// (`xmlns:wp`, `xmlns:a`, `xmlns:pic`, `xmlns:r`) so `<w:document>` root is never polluted.
-pub fn build_inline_drawing_xml(
-    rid: &str,
+fn build_drawing_with_blip_xml(
+    blip_xml: &str,
     cx_emu: u64,
     cy_emu: u64,
     doc_pr_id: u64,
@@ -505,11 +641,45 @@ pub fn build_inline_drawing_xml(
         .map(|d| format!(r#" descr="{}""#, escape_xml_attr(d)))
         .unwrap_or_default();
     let esc_name = escape_xml_attr(name);
-    let esc_rid = escape_xml_attr(rid);
 
     format!(
-        r#"<w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx_emu}" cy="{cy_emu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{doc_pr_id}" name="{esc_name}"{descr_attr}/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="{esc_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="{esc_rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx_emu}" cy="{cy_emu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#
+        r#"<w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx_emu}" cy="{cy_emu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{doc_pr_id}" name="{esc_name}"{descr_attr}/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="{esc_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill>{blip_xml}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx_emu}" cy="{cy_emu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#
     )
+}
+
+/// Builds a self-contained `<w:drawing ...>` XML block with in-place namespace declarations
+/// (`xmlns:wp`, `xmlns:a`, `xmlns:pic`, `xmlns:r`) so `<w:document>` root is never polluted.
+pub fn build_inline_drawing_xml(
+    rid: &str,
+    cx_emu: u64,
+    cy_emu: u64,
+    doc_pr_id: u64,
+    name: &str,
+    descr: Option<&str>,
+) -> String {
+    let esc_rid = escape_xml_attr(rid);
+    let blip_xml = format!(r#"<a:blip r:embed="{esc_rid}"/>"#);
+    build_drawing_with_blip_xml(&blip_xml, cx_emu, cy_emu, doc_pr_id, name, descr)
+}
+
+/// Builds a self-contained `<w:drawing ...>` XML block for vector SVG graphics with optional PNG
+/// fallback (`r:embed="{png_rid}"` + `<asvg:svgBlip r:embed="{svg_rid}"/>`). When `png_rid` is
+/// `None`, emits SVG-only with `svg_rid` on both `<a:blip>` and `<asvg:svgBlip>`.
+pub fn build_svg_drawing_xml(
+    png_rid: Option<&str>,
+    svg_rid: &str,
+    cx_emu: u64,
+    cy_emu: u64,
+    doc_pr_id: u64,
+    name: &str,
+    descr: Option<&str>,
+) -> String {
+    let esc_svg_rid = escape_xml_attr(svg_rid);
+    let base_rid = png_rid.map(escape_xml_attr).unwrap_or_else(|| esc_svg_rid.clone());
+    let blip_xml = format!(
+        r#"<a:blip r:embed="{base_rid}"><a:extLst><a:ext uri="{{96DAC541-7B7A-43D3-8B79-37D633B846F1}}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="{esc_svg_rid}"/></a:ext></a:extLst></a:blip>"#
+    );
+    build_drawing_with_blip_xml(&blip_xml, cx_emu, cy_emu, doc_pr_id, name, descr)
 }
 
 /// Updates `<wp:extent>` and `<a:ext>` inside an existing figure span with new `(cx_emu, cy_emu)`.
@@ -906,5 +1076,68 @@ mod tests {
             renumber_figures(&out, &RenumberRule::Map(swap), &opts).unwrap();
         assert_eq!(srep.replacements, 2);
         assert!(swapped.contains("Fig. 5 and Figure 4a"));
+    }
+
+    #[test]
+    fn parses_svg_dimensions_rejects_heic_webp_tiff_and_builds_svg_blip_drawing() {
+        let svg_vb = br#"<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 400"><rect width="800" height="400"/></svg>"#;
+        let info_vb = read_image_info(svg_vb).unwrap();
+        assert_eq!(info_vb.format, ImageFormat::Svg);
+        assert_eq!(info_vb.width_px, 800);
+        assert_eq!(info_vb.height_px, 400);
+        assert_eq!(info_vb.format.ext(), "svg");
+        assert_eq!(info_vb.format.content_type(), "image/svg+xml");
+
+        let svg_cm = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10cm" height="5cm" viewBox="0 0 100 50"/>"#;
+        let info_cm = read_image_info(svg_cm).unwrap();
+        assert_eq!(info_cm.format, ImageFormat::Svg);
+        assert_eq!(info_cm.width_px, 378);
+        assert_eq!(info_cm.height_px, 189);
+
+        // Unsupported formats return clear actionable errors instructing PNG/JPEG/SVG conversion
+        let tiff_err = read_image_info(b"II*\x00\x08\x00\x00\x00").unwrap_err().to_string();
+        assert!(tiff_err.contains("TIFF") && tiff_err.contains("PNG, JPEG, or SVG"), "got: {tiff_err}");
+        let webp_err = read_image_info(b"RIFF\x24\x00\x00\x00WEBP").unwrap_err().to_string();
+        assert!(webp_err.contains("WebP") && webp_err.contains("PNG, JPEG, or SVG"), "got: {webp_err}");
+        let heic_err = read_image_info(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1")
+            .unwrap_err()
+            .to_string();
+        assert!(heic_err.contains("HEIC") && heic_err.contains("PNG, JPEG, or SVG"), "got: {heic_err}");
+
+        // Content type + SVG+PNG fallback drawing + SVG-only drawing
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+        let (ct2, added) = ensure_svg_content_type(ct).unwrap();
+        assert!(added);
+        assert!(ct2.contains(r#"Extension="svg" ContentType="image/svg+xml""#));
+        assert!(!ensure_svg_content_type(&ct2).unwrap().1);
+
+        let drawing_fb = build_svg_drawing_xml(
+            Some("rId4"),
+            "rId5",
+            3_600_000,
+            1_800_000,
+            1,
+            "VectorFig1",
+            Some("Vector chart"),
+        );
+        verify_well_formed_xml(&drawing_fb).unwrap();
+        assert!(drawing_fb.contains(r#"<a:blip r:embed="rId4">"#));
+        assert!(drawing_fb.contains(r#"uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}""#));
+        assert!(drawing_fb.contains(
+            r#"<asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId5"/>"#
+        ));
+
+        let drawing_only = build_svg_drawing_xml(None, "rId5", 3_600_000, 1_800_000, 2, "SvgOnly", None);
+        verify_well_formed_xml(&drawing_only).unwrap();
+        assert!(drawing_only.contains(r#"<a:blip r:embed="rId5">"#));
+        assert!(drawing_only.contains(r#"<asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId5"/>"#));
+
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Intro.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId4" Type="t" Target="media/image1.png"/><Relationship Id="rId5" Type="t" Target="media/image2.svg"/></Relationships>"#;
+        let (doc2, _) = insert_figure_paragraph(doc, &drawing_fb, Some("Fig. 1 | Vector."), Some(0)).unwrap();
+        verify_well_formed_xml(&doc2).unwrap();
+        let figs = list_figures(&doc2, Some(rels)).unwrap();
+        assert_eq!(figs.len(), 1);
+        assert_eq!(figs[0].blip_rid.as_deref(), Some("rId4"));
     }
 }

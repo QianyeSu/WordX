@@ -152,8 +152,100 @@ fn build_run_with_rpr(rpr_xml: Option<&str>, text: &str, is_del: bool) -> String
     format!("<w:r>{rpr}<{tag}{space_attr}>{escaped}</{tag}></w:r>")
 }
 
+fn emit_cluster_slice(
+    cluster: &EditableCluster,
+    run_offsets: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    is_del: bool,
+) -> String {
+    let mut out = String::new();
+    if start >= end {
+        return out;
+    }
+    for (idx, r) in cluster.runs.iter().enumerate() {
+        let (rs, re) = run_offsets[idx];
+        if re <= start || rs >= end {
+            continue;
+        }
+        let slice_s = start.saturating_sub(rs);
+        let slice_e = end.min(re) - rs;
+        if slice_s < slice_e {
+            out.push_str(&build_run_with_rpr(
+                r.rpr_xml.as_deref(),
+                &r.text[slice_s..slice_e],
+                is_del,
+            ));
+        }
+    }
+    out
+}
+
+fn gap_is_cross_format_safe(gap_xml: &str) -> bool {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut reader = Reader::from_str(gap_xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return true,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if !matches!(
+                    e.name().as_ref(),
+                    b"w:ins" | b"w:proofErr" | b"w:noProof" | b"w:rPr"
+                ) {
+                    return false;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if !matches!(e.name().as_ref(), b"w:ins" | b"w:proofErr" | b"w:noProof" | b"w:rPr") {
+                    return false;
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if !e.as_ref().iter().all(|b| b.is_ascii_whitespace()) {
+                    return false;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // Unbalanced gap XML fragment (e.g. `</w:ins>` closing prev or `<w:ins ...>` opening next):
+                // inspect tag names directly without rejecting unbalanced open/close across boundaries.
+                return gap_fragment_tags_safe(gap_xml);
+            }
+        }
+    }
+}
+
+fn gap_fragment_tags_safe(gap_xml: &str) -> bool {
+    let mut rest = gap_xml;
+    while let Some(lt) = rest.find('<') {
+        if !rest[..lt].trim().is_empty() {
+            return false;
+        }
+        let Some(gt) = rest[lt..].find('>') else {
+            return false;
+        };
+        let tag = rest[lt + 1..lt + gt].trim();
+        let tag_name = tag
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if !matches!(tag_name, "w:ins" | "w:proofErr" | "w:noProof") {
+            return false;
+        }
+        rest = &rest[lt + gt + 1..];
+    }
+    rest.trim().is_empty()
+}
+
 /// Surgically replaces `old_text` inside the selected paragraph while keeping
 /// Zotero/EndNote fields, equations, figures, and untouched runs byte-identical.
+/// Automatically spans cross-format run boundaries, `<w:proofErr/>` markers, and
+/// `<w:ins>` cluster boundaries when no protected barrier sits in between.
 pub fn edit_replace_text(
     doc_xml: &str,
     index: &DocumentIndex,
@@ -230,7 +322,8 @@ pub fn edit_replace_text(
             patches.replace(span, replacement);
             count += 1;
         } else {
-            // Multiple matches inside the same cluster: rebuild across the cluster's runs.
+            // Multiple matches inside the same cluster: rebuild across the cluster's runs,
+            // preserving each run's individual <w:rPr>.
             let first_run = &cluster.runs[0];
             let last_run = cluster.runs.last().unwrap();
             let mut rebuilt = String::new();
@@ -240,24 +333,16 @@ pub fn edit_replace_text(
                 // Close outer <w:ins> only if we need tracked <w:del> or <m:oMath> splitting.
                 if opts.track_changes {
                     for (m_start, m_end) in &match_ranges {
-                        let seg_before = &hay[cursor..*m_start];
+                        let seg_before = emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
                         if !seg_before.is_empty() {
-                            rebuilt.push_str(&build_run_with_rpr(
-                                first_run.rpr_xml.as_deref(),
-                                seg_before,
-                                false,
-                            ));
+                            rebuilt.push_str(&seg_before);
                         }
                         if !rebuilt.is_empty()
                             || first_run.run_span.start > ins.ins_span.start + ins.open_tag.len()
                         {
                             rebuilt.push_str("</w:ins>");
                         }
-                        let del_inner = build_run_with_rpr(
-                            first_run.rpr_xml.as_deref(),
-                            &hay[*m_start..*m_end],
-                            true,
-                        );
+                        let del_inner = emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
                         rebuilt.push_str(&tb.as_mut().unwrap().wrap_deletion(&del_inner)?);
                         rebuilt.push_str(&compile_inline_xml(
                             new_text,
@@ -268,13 +353,9 @@ pub fn edit_replace_text(
                         rebuilt.push_str(&ins.open_tag);
                         cursor = *m_end;
                     }
-                    let tail = &hay[cursor..];
+                    let tail = emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
                     if !tail.is_empty() {
-                        rebuilt.push_str(&build_run_with_rpr(
-                            last_run.rpr_xml.as_deref(),
-                            tail,
-                            false,
-                        ));
+                        rebuilt.push_str(&tail);
                     } else if last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end {
                         // Trim dangling open tag if at exact end of <w:ins>.
                         let trim_pos = rebuilt.len() - ins.open_tag.len();
@@ -297,20 +378,12 @@ pub fn edit_replace_text(
             }
 
             for (m_start, m_end) in &match_ranges {
-                let seg_before = &hay[cursor..*m_start];
+                let seg_before = emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
                 if !seg_before.is_empty() {
-                    rebuilt.push_str(&build_run_with_rpr(
-                        first_run.rpr_xml.as_deref(),
-                        seg_before,
-                        false,
-                    ));
+                    rebuilt.push_str(&seg_before);
                 }
                 if let Some(tb_ref) = tb.as_mut() {
-                    let del_inner = build_run_with_rpr(
-                        first_run.rpr_xml.as_deref(),
-                        &hay[*m_start..*m_end],
-                        true,
-                    );
+                    let del_inner = emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
                     rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
                     rebuilt.push_str(&compile_inline_xml(
                         new_text,
@@ -328,13 +401,9 @@ pub fn edit_replace_text(
                 }
                 cursor = *m_end;
             }
-            let tail = &hay[cursor..];
+            let tail = emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
             if !tail.is_empty() {
-                rebuilt.push_str(&build_run_with_rpr(
-                    last_run.rpr_xml.as_deref(),
-                    tail,
-                    false,
-                ));
+                rebuilt.push_str(&tail);
             }
             patches.replace(
                 ByteSpan {
@@ -349,6 +418,22 @@ pub fn edit_replace_text(
         if !replace_all {
             break;
         }
+    }
+
+    // Cross-cluster fallback when a phrase spans across <w:ins> boundaries
+    // without crossing any protected barrier (fields, math, deletions, drawings, tabs).
+    if count == 0 && clusters.len() > 1 {
+        count = apply_cross_cluster_replace(
+            doc_xml,
+            &clusters,
+            old_text,
+            new_text,
+            replace_all,
+            &tpl.run_style,
+            opts.mode,
+            tb.as_mut(),
+            &mut patches,
+        )?;
     }
 
     if count == 0 {
@@ -518,6 +603,200 @@ fn build_single_cluster_replacement(
         },
         format!("{prefix_xml}{mid_xml}{suffix_xml}"),
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cross_cluster_replace(
+    doc_xml: &str,
+    clusters: &[EditableCluster],
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    default_style: &RunStyle,
+    mode: RichMode,
+    mut track: Option<&mut TrackChangeBuilder>,
+    patches: &mut PatchSet,
+) -> Result<usize, ReviewError> {
+    // Partition clusters into contiguous groups whose intervening XML contains no protected barriers.
+    let mut groups: Vec<&[EditableCluster]> = Vec::new();
+    let mut g_start = 0usize;
+    for i in 1..clusters.len() {
+        let prev_end = clusters[i - 1].runs.last().map(|r| r.run_span.end).unwrap_or(0);
+        let next_start = clusters[i].runs.first().map(|r| r.run_span.start).unwrap_or(0);
+        let safe = prev_end <= next_start && gap_is_cross_format_safe(&doc_xml[prev_end..next_start]);
+        if !safe {
+            groups.push(&clusters[g_start..i]);
+            g_start = i;
+        }
+    }
+    groups.push(&clusters[g_start..]);
+
+    let mut total_count = 0usize;
+    for group in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        // Flatten runs across the group while remembering each run's cluster ins_wrapper.
+        let mut combined = String::new();
+        let mut flat_runs: Vec<(&EditableRun, Option<&wordx_span::InsWrapperInfo>, usize, usize)> =
+            Vec::new();
+        for c in group {
+            for r in &c.runs {
+                let s = combined.len();
+                combined.push_str(&r.text);
+                let e = combined.len();
+                flat_runs.push((r, c.ins_wrapper.as_ref(), s, e));
+            }
+        }
+        let mut match_ranges = Vec::new();
+        let mut search_from = 0usize;
+        while let Some(rel) = combined[search_from..].find(old_text) {
+            let ms = search_from + rel;
+            let me = ms + old_text.len();
+            match_ranges.push((ms, me));
+            search_from = me;
+            if !replace_all {
+                break;
+            }
+        }
+        if match_ranges.is_empty() {
+            continue;
+        }
+
+        // Group-wide single PatchSet replacement spanning from first affected run (or its ins start)
+        // to last affected run (or its ins end), preserving unaffected runs and <w:ins> boundaries.
+        let (first_ms, _) = match_ranges[0];
+        let (_, last_me) = *match_ranges.last().unwrap();
+        let first_idx = flat_runs
+            .iter()
+            .position(|(_, _, s, e)| *e > first_ms && *s < last_me)
+            .unwrap();
+        let last_idx = flat_runs
+            .iter()
+            .rposition(|(_, _, s, e)| *e > first_ms && *s < last_me)
+            .unwrap();
+
+        let (first_run, first_ins, f_s, _) = flat_runs[first_idx];
+        let (last_run, last_ins, _, l_e) = flat_runs[last_idx];
+        let prefix_len = first_ms - f_s;
+        let suffix_len = l_e - last_me;
+
+        let patch_start = if let Some(ins) = first_ins {
+            if prefix_len == 0 && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len() {
+                ins.ins_span.start
+            } else {
+                first_run.run_span.start
+            }
+        } else {
+            first_run.run_span.start
+        };
+        let patch_end = if let Some(ins) = last_ins {
+            if suffix_len == 0 && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end {
+                ins.ins_span.end
+            } else {
+                last_run.run_span.end
+            }
+        } else {
+            last_run.run_span.end
+        };
+
+        let mut out = String::new();
+        let mut cursor = f_s;
+        let mut open_ins: Option<&wordx_span::InsWrapperInfo> =
+            if patch_start < first_run.run_span.start {
+                None
+            } else {
+                first_ins
+            };
+
+        for (ms, me) in &match_ranges {
+            emit_flat_slice(&flat_runs[first_idx..=last_idx], &mut out, &mut open_ins, cursor, *ms);
+            if open_ins.is_some() {
+                out.push_str("</w:ins>");
+                open_ins = None;
+            }
+            if let Some(tb_ref) = track.as_deref_mut() {
+                let mut del_runs = String::new();
+                for &(r, _, rs, re) in &flat_runs[first_idx..=last_idx] {
+                    if re <= *ms || rs >= *me {
+                        continue;
+                    }
+                    let ss = ms.saturating_sub(rs);
+                    let se = (*me).min(re) - rs;
+                    if ss < se {
+                        del_runs.push_str(&build_run_with_rpr(
+                            r.rpr_xml.as_deref(),
+                            &r.text[ss..se],
+                            true,
+                        ));
+                    }
+                }
+                out.push_str(&tb_ref.wrap_deletion(&del_runs)?);
+                out.push_str(&compile_inline_xml(new_text, default_style, mode, Some(tb_ref))?);
+            } else {
+                out.push_str(&compile_inline_xml(new_text, default_style, mode, None)?);
+            }
+            cursor = *me;
+        }
+        emit_flat_slice(&flat_runs[first_idx..=last_idx], &mut out, &mut open_ins, cursor, l_e);
+
+        if patch_end == last_run.run_span.end {
+            // Re-open last_ins if the original </w:ins> remains after patch_end.
+            if let Some(ins) = last_ins {
+                if open_ins.is_none() {
+                    out.push_str(&ins.open_tag);
+                }
+            }
+        } else if open_ins.is_some() {
+            out.push_str("</w:ins>");
+        }
+
+        patches.replace(
+            ByteSpan {
+                start: patch_start,
+                end: patch_end,
+            },
+            out,
+        );
+        total_count += match_ranges.len();
+        if !replace_all {
+            break;
+        }
+    }
+
+    Ok(total_count)
+}
+
+fn emit_flat_slice<'a>(
+    slice_runs: &[(&'a EditableRun, Option<&'a wordx_span::InsWrapperInfo>, usize, usize)],
+    out: &mut String,
+    open_ins: &mut Option<&'a wordx_span::InsWrapperInfo>,
+    s: usize,
+    e: usize,
+) {
+    if s >= e {
+        return;
+    }
+    for &(r, r_ins, rs, re) in slice_runs {
+        if re <= s || rs >= e {
+            continue;
+        }
+        let ss = s.saturating_sub(rs);
+        let se = e.min(re) - rs;
+        if ss >= se {
+            continue;
+        }
+        if open_ins.map(|x| x.ins_span) != r_ins.map(|x| x.ins_span) {
+            if open_ins.is_some() {
+                out.push_str("</w:ins>");
+            }
+            if let Some(new_i) = r_ins {
+                out.push_str(&new_i.open_tag);
+            }
+            *open_ins = r_ins;
+        }
+        out.push_str(&build_run_with_rpr(r.rpr_xml.as_deref(), &r.text[ss..se], false));
+    }
 }
 
 /// Inserts a new styled paragraph before or after the selected anchor paragraph.
@@ -731,5 +1010,153 @@ mod tests {
         assert_eq!(resolve_paragraph(&idx, &sel_id).unwrap().index, 0);
         let sel_bm = ParaSelector::from_args(Some("bm:TargetSec"), None).unwrap();
         assert_eq!(resolve_paragraph(&idx, &sel_bm).unwrap().index, 1);
+    }
+
+    #[test]
+    fn cross_format_and_prooferr_replace_preserves_unaffected_runs() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">Hadley </w:t></w:r>"#,
+            r#"<w:proofErr w:type="spellStart"/>"#,
+            r#"<w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t>circulation</w:t></w:r>"#,
+            r#"<w:proofErr w:type="spellEnd"/>"#,
+            r#"<w:r><w:t xml:space="preserve"> weakens steadily.</w:t></w:r>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let opts = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-11-30T00:00:00Z".to_string()),
+            mode: RichMode::Markup,
+            allow_citation_delete: false,
+        };
+        let (updated, rep) = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Hadley circulation",
+            "Walker **cell**",
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements, 1);
+        assert!(updated.contains(r#"<w:r><w:t xml:space="preserve"> weakens steadily.</w:t></w:r>"#));
+        assert!(updated.contains("<w:b/><w:bCs/>"));
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(idx2.paragraphs[0].final_text, "Walker cell weakens steadily.");
+    }
+
+    #[test]
+    fn cross_cluster_replace_across_ins_and_replace_all_preserve_rpr() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">Hadley </w:t></w:r>"#,
+            r#"<w:ins w:id="5" w:author="A" w:date="2026-11-01T00:00:00Z"><w:r><w:rPr><w:b/></w:rPr><w:t>circulation</w:t></w:r></w:ins>"#,
+            r#"<w:r><w:t xml:space="preserve"> weakens.</w:t></w:r>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let opts = EditOptions {
+            track_changes: true,
+            author: "B".to_string(),
+            date_iso: Some("2026-11-30T00:00:00Z".to_string()),
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+        };
+        let (updated, rep) = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Hadley circulation",
+            "Pacific cell",
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements, 1);
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(idx2.paragraphs[0].final_text, "Pacific cell weakens.");
+
+        // Also check replace_all=true across runs with distinct rPr.
+        let doc_multi = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t>foo </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/></w:rPr><w:t>mid </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t>foo end</w:t></w:r>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx_m = DocumentIndex::parse(doc_multi).unwrap();
+        let (u_m, rep_m) = edit_replace_text(
+            doc_multi,
+            &idx_m,
+            &ParaSelector::Index(0),
+            "foo",
+            "bar",
+            true,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep_m.replacements, 2);
+        assert!(u_m.contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">mid </w:t></w:r>"#));
+        assert_eq!(
+            DocumentIndex::parse(&u_m).unwrap().paragraphs[0].final_text,
+            "bar mid bar end"
+        );
+    }
+
+    #[test]
+    fn textbox_paragraph_resolve_replace_and_insert_skip_fallback() {
+        let doc = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14"><w:body>"#,
+            r#"<w:p><w:r><w:t>Body intro</w:t></w:r></w:p>"#,
+            r#"<w:p><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><w:txbxContent>"#,
+            r#"<w:p w14:paraId="BB112233"><w:r><w:t>Box alpha text</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></w:drawing></mc:Choice><mc:Fallback><w:pict><w:txbxContent>"#,
+            r#"<w:p><w:r><w:t>Box alpha text</w:t></w:r></w:p>"#,
+            r#"</w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let tb_para = resolve_paragraph(&idx, &ParaSelector::Anchor("Box alpha".into())).unwrap();
+        assert!(tb_para.in_textbox);
+        assert_eq!(tb_para.para_id.as_deref(), Some("BB112233"));
+
+        let opts = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-11-30T00:00:00Z".to_string()),
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+        };
+        let (u1, _) = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::ParaId("BB112233".into()),
+            "alpha",
+            "beta",
+            false,
+            &opts,
+        )
+        .unwrap();
+        let idx1 = DocumentIndex::parse(&u1).unwrap();
+        assert_eq!(idx1.paragraphs[tb_para.index].final_text, "Box beta text");
+        // Fallback branch remains completely untouched.
+        assert!(u1.contains("<mc:Fallback><w:pict><w:txbxContent><w:p><w:r><w:t>Box alpha text</w:t></w:r></w:p></w:txbxContent></w:pict></mc:Fallback>"));
+
+        let (u2, _) = edit_insert_paragraph(
+            &u1,
+            &idx1,
+            &ParaSelector::Index(tb_para.index),
+            false,
+            "Second box line",
+            &opts,
+        )
+        .unwrap();
+        let idx2 = DocumentIndex::parse(&u2).unwrap();
+        assert_eq!(idx2.paragraphs.len(), 4);
+        assert!(idx2.paragraphs[3].in_textbox);
+        assert_eq!(idx2.paragraphs[3].final_text, "Second box line");
     }
 }

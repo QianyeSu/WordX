@@ -12,6 +12,17 @@ fn escape_ps_single(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+fn clean_windows_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw
+    }
+}
+
 impl WordBridge for WindowsWordBridge {
     fn is_live(&self) -> bool {
         let out = Command::new("powershell")
@@ -21,12 +32,14 @@ impl WordBridge for WindowsWordBridge {
                 "-Command",
                 "try { [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') | Out-Null; 'LIVE' } catch { 'NONE' }",
             ])
+            .stdin(Stdio::null())
             .output();
         matches!(out, Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "LIVE")
     }
 
     fn save_and_close(&self, doc_path: &Path) -> Result<bool, BridgeError> {
-        let abs = std::fs::canonicalize(doc_path).unwrap_or_else(|_| doc_path.to_path_buf());
+        let abs = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
+        let abs_str = clean_windows_path(&abs);
         let name = abs
             .file_name()
             .and_then(|n| n.to_str())
@@ -35,21 +48,33 @@ impl WordBridge for WindowsWordBridge {
             r#"
 $ErrorActionPreference = 'Stop'
 try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }} catch {{ Write-Output 'NOT_OPEN'; exit 0 }}
-$target = '{name}'
+$targetFull = '{full_path}'
+$targetName = '{name}'
 $closed = $false
 foreach ($d in @($word.Documents)) {{
-    if ($d.Name -eq $target) {{
+    if ($d.FullName -eq $targetFull) {{
         $d.Save()
         $d.Close()
         $closed = $true
     }}
 }}
+if (-not $closed) {{
+    foreach ($d in @($word.Documents)) {{
+        if ([string]::IsNullOrEmpty($d.Path) -and $d.Name -eq $targetName) {{
+            $d.Save()
+            $d.Close()
+            $closed = $true
+        }}
+    }}
+}}
 if ($closed) {{ Write-Output 'CLOSED' }} else {{ Write-Output 'NOT_OPEN' }}
 "#,
+            full_path = escape_ps_single(&abs_str),
             name = escape_ps_single(name)
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .stdin(Stdio::null())
             .output()?;
         if !out.status.success() {
             return Err(BridgeError::Automation(
@@ -64,7 +89,8 @@ if ($closed) {{ Write-Output 'CLOSED' }} else {{ Write-Output 'NOT_OPEN' }}
     }
 
     fn reopen(&self, doc_path: &Path) -> Result<(), BridgeError> {
-        let abs = std::fs::canonicalize(doc_path).unwrap_or_else(|_| doc_path.to_path_buf());
+        let abs = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
+        let abs_str = clean_windows_path(&abs);
         let ps = format!(
             r#"
 $ErrorActionPreference = 'Stop'
@@ -73,10 +99,11 @@ $word.Visible = $true
 $word.Documents.Open('{path}') | Out-Null
 $word.Activate()
 "#,
-            path = escape_ps_single(&abs.display().to_string())
+            path = escape_ps_single(&abs_str)
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .stdin(Stdio::null())
             .output()?;
         if !out.status.success() {
             return Err(BridgeError::Automation(
@@ -87,7 +114,8 @@ $word.Activate()
     }
 
     fn locate_phrase(&self, doc_path: &Path, phrase: &str) -> Result<Option<PageLine>, BridgeError> {
-        let abs = std::fs::canonicalize(doc_path).unwrap_or_else(|_| doc_path.to_path_buf());
+        let abs = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
+        let abs_str = clean_windows_path(&abs);
         let name = abs
             .file_name()
             .and_then(|n| n.to_str())
@@ -96,8 +124,13 @@ $word.Activate()
             r#"
 $ErrorActionPreference = 'Stop'
 try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }} catch {{ $word = New-Object -ComObject Word.Application }}
+$targetFull = '{path}'
+$targetName = '{name}'
 $doc = $null
-foreach ($d in @($word.Documents)) {{ if ($d.Name -eq '{name}') {{ $doc = $d; break }} }}
+foreach ($d in @($word.Documents)) {{ if ($d.FullName -eq $targetFull) {{ $doc = $d; break }} }}
+if ($null -eq $doc) {{
+    foreach ($d in @($word.Documents)) {{ if ([string]::IsNullOrEmpty($d.Path) -and $d.Name -eq $targetName) {{ $doc = $d; break }} }}
+}}
 if ($null -eq $doc) {{ $doc = $word.Documents.Open('{path}') }}
 $rng = $doc.Range(0, 0)
 $find = $rng.Find
@@ -108,11 +141,12 @@ $line = $rng.Information(10)
 Write-Output "$page,$line"
 "#,
             name = escape_ps_single(name),
-            path = escape_ps_single(&abs.display().to_string()),
+            path = escape_ps_single(&abs_str),
             phrase = escape_ps_single(phrase),
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .stdin(Stdio::null())
             .output()?;
         if !out.status.success() {
             return Err(BridgeError::Automation(
@@ -145,7 +179,9 @@ Write-Output "$page,$line"
         }
 
         let abs_doc = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
+        let abs_doc_str = clean_windows_path(&abs_doc);
         let abs_out = absolutize_path(out_pdf);
+        let abs_out_str = clean_windows_path(&abs_out);
         if let Some(doc_name) = abs_doc.file_name().and_then(|n| n.to_str()) {
             let ps = format!(
                 r#"
@@ -153,9 +189,14 @@ $ErrorActionPreference = 'Stop'
 $created = $false
 try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }}
 catch {{ $word = New-Object -ComObject Word.Application; $created = $true }}
+$targetFull = '{doc_path}'
+$targetName = '{name}'
 $doc = $null
 $wasOpen = $false
-foreach ($d in @($word.Documents)) {{ if ($d.Name -eq '{name}') {{ $doc = $d; $wasOpen = $true; break }} }}
+foreach ($d in @($word.Documents)) {{ if ($d.FullName -eq $targetFull) {{ $doc = $d; $wasOpen = $true; break }} }}
+if ($null -eq $doc) {{
+    foreach ($d in @($word.Documents)) {{ if ([string]::IsNullOrEmpty($d.Path) -and $d.Name -eq $targetName) {{ $doc = $d; $wasOpen = $true; break }} }}
+}}
 if ($null -eq $doc) {{ $doc = $word.Documents.Open('{doc_path}', $false, $true) }}
 $doc.SaveAs2('{out_pdf}', 17)
 if (-not $wasOpen) {{ $doc.Close($false) }}
@@ -163,8 +204,8 @@ if ($created) {{ $word.Quit() }}
 Write-Output 'OK'
 "#,
                 name = escape_ps_single(doc_name),
-                doc_path = escape_ps_single(&abs_doc.display().to_string()),
-                out_pdf = escape_ps_single(&abs_out.display().to_string()),
+                doc_path = escape_ps_single(&abs_doc_str),
+                out_pdf = escape_ps_single(&abs_out_str),
             );
 
             if let Ok(out) = Command::new("powershell")
@@ -188,7 +229,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn escapes_powershell_single_quotes() {
+    fn escapes_powershell_single_quotes_and_strips_verbatim_prefix() {
         assert_eq!(escape_ps_single("O'Brien's doc"), "O''Brien''s doc");
+        assert_eq!(
+            clean_windows_path(Path::new(r"\\?\C:\docs\paper.docx")),
+            r"C:\docs\paper.docx"
+        );
     }
 }

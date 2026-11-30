@@ -199,6 +199,22 @@ impl ZoteroLiveBuilder {
     }
 }
 
+/// Builds a valid Word `ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY`
+/// bibliography field inheriting `style`.
+pub fn build_zotero_bib_field_xml(style: &RunStyle) -> String {
+    let field_rpr = RunBuilder::from_style("", style).build_rpr_xml();
+    let instr = r#" ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY "#;
+    let display_run = RunBuilder::from_style(" ", style).build_xml();
+    format!(
+        "<w:r>{field_rpr}<w:fldChar w:fldCharType=\"begin\"/></w:r>\
+         <w:r>{field_rpr}<w:instrText xml:space=\"preserve\">{}</w:instrText></w:r>\
+         <w:r>{field_rpr}<w:fldChar w:fldCharType=\"separate\"/></w:r>\
+         {display_run}\
+         <w:r>{field_rpr}<w:fldChar w:fldCharType=\"end\"/></w:r>",
+        escape_xml_text(instr)
+    )
+}
+
 impl ZoteroPlaceholderBackend {
     pub fn build_placeholder_xml_styled(
         entries: &[BibEntry],

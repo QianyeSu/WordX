@@ -12,7 +12,10 @@ mod table_cmds;
 
 use std::path::PathBuf;
 
-use cite_cmds::{cmd_cite_db_info, cmd_cite_inject, cmd_cite_search, parse_citation_mode};
+use cite_cmds::{
+    cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_inject, cmd_cite_search,
+    cmd_cite_sync_preview, parse_citation_mode,
+};
 use clap::{Parser, Subcommand};
 use commands::{
     CommitOptions, ReadFormat, ReadView, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
@@ -21,7 +24,7 @@ use commands::{
 use config::WordxConfig;
 use doc_cmds::{
     cmd_export_pages, cmd_export_pdf, cmd_footnote_add, cmd_footnote_delete, cmd_footnote_list,
-    cmd_link_add, cmd_link_check, cmd_link_list, cmd_sanitize,
+    cmd_link_add, cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_sanitize,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_strip, cmd_edit_delete, cmd_edit_insert, cmd_edit_replace,
@@ -33,14 +36,18 @@ use figure_cmds::{
     cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
 };
 use format_cmds::{
-    cmd_format_inspect, cmd_format_page, cmd_format_para, cmd_format_preset, cmd_format_text,
+    cmd_format_clear, cmd_format_inspect, cmd_format_landscape, cmd_format_page,
+    cmd_format_page_break, cmd_format_page_num, cmd_format_para, cmd_format_preset,
+    cmd_format_sections, cmd_format_style_set, cmd_format_styles, cmd_format_text,
+    cmd_format_toc,
 };
 use review_cmds::{
     cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_list, cmd_review_reject,
 };
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_insert_row, cmd_table_link,
-    cmd_table_reorder, cmd_table_style, cmd_table_sync,
+    cmd_table_merge, cmd_table_reorder, cmd_table_split, cmd_table_style, cmd_table_sync,
+    cmd_table_widths,
 };
 
 use crate::batch::cmd_batch;
@@ -135,6 +142,8 @@ enum Commands {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Track Changes statistics and dry-run/live accept-all with orphan math diagnostics
@@ -195,6 +204,8 @@ enum Commands {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// List, add, or delete footnotes and endnotes
@@ -218,6 +229,8 @@ enum Commands {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// List, add, or validate external hyperlinks
@@ -230,12 +243,21 @@ enum Commands {
         #[command(subcommand)]
         action: ExportCmd,
     },
+    /// Inspect or insert native Word numbering.xml bulleted/decimal/outline lists
+    List {
+        #[command(subcommand)]
+        action: ListCmd,
+    },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
         #[arg(long = "allow-dir")]
         allow_dirs: Vec<PathBuf>,
         #[arg(long)]
         read_only: bool,
+        #[arg(long = "toolset", value_delimiter = ',')]
+        toolsets: Vec<String>,
+        #[arg(long)]
+        untrusted_fence: bool,
     },
 }
 
@@ -269,6 +291,8 @@ enum EditCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Insert a new styled paragraph after the anchor paragraph
@@ -292,6 +316,8 @@ enum EditCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -317,6 +343,8 @@ enum EditCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Delete a paragraph (or mark as <w:del> when --track is set)
@@ -338,6 +366,8 @@ enum EditCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -382,6 +412,8 @@ enum TableCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
     },
     /// Append a new row cloning the last row's exact styling
     AppendRow {
@@ -404,6 +436,8 @@ enum TableCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
     },
     /// Toggle a Unicode checkbox (□/☑) by label
     Checkbox {
@@ -422,6 +456,8 @@ enum TableCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
     },
     /// Auto-sync table numbers 1..N (or chapter-numbered e.g. 表1-2) across captions and prose mentions
     Sync {
@@ -444,6 +480,8 @@ enum TableCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -473,6 +511,8 @@ enum TableCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Upgrade plain-text table captions & prose mentions into native bookmarks + SEQ/REF fields
@@ -491,6 +531,8 @@ enum TableCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Apply a table formatting preset (e.g. three-line academic borders)
@@ -506,6 +548,8 @@ enum TableCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -533,6 +577,8 @@ enum TableCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Delete a table row by index
@@ -548,6 +594,72 @@ enum TableCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Merge a rectangular range of cells (r1,c1)..(r2,c2) using gridSpan and vMerge
+    Merge {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
+        #[arg(long)]
+        r1: usize,
+        #[arg(long)]
+        c1: usize,
+        #[arg(long)]
+        r2: usize,
+        #[arg(long)]
+        c2: usize,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Split a horizontally/vertically merged cell back into individual cells
+    Split {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
+        #[arg(long)]
+        row: usize,
+        #[arg(long)]
+        col: usize,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set custom column widths (twips or percentages) syncing w:tblGrid and w:tcW
+    Widths {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
+        #[arg(long)]
+        widths: String,
+        #[arg(long)]
+        percent: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -581,6 +693,8 @@ enum ReviewCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Selectively reject revisions by --id or --author (or --all)
@@ -599,6 +713,8 @@ enum ReviewCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Accept all revisions (or simulate with --dry-run to catch orphan math and spacing bugs)
@@ -612,6 +728,8 @@ enum ReviewCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -649,6 +767,8 @@ enum CommentsCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Mark a comment resolved (or --reopen to mark unresolved) in commentsExtended.xml
@@ -665,6 +785,8 @@ enum CommentsCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Strip all comment anchors, references, and comments.xml parts cleanly
@@ -676,6 +798,8 @@ enum CommentsCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
     },
 }
 
@@ -704,6 +828,8 @@ enum CiteCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
     },
     /// Inspect discovered Zotero SQLite database path and item counts (read-only)
     DbInfo {
@@ -758,6 +884,68 @@ enum CiteCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pre-insert an offline ADDIN ZOTERO_BIBL field and mark hasBibliography="1"
+    BibInit {
+        file: PathBuf,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        style: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Append or remove keys inside an existing ADDIN ZOTERO_ITEM citation field
+    Edit {
+        file: PathBuf,
+        #[arg(long)]
+        field: String,
+        #[arg(long = "append-keys", value_delimiter = ',')]
+        append_keys: Vec<String>,
+        #[arg(long = "remove-keys", value_delimiter = ',')]
+        remove_keys: Vec<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        bib: Option<PathBuf>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recompute offline Zotero display labels (nature numeric or author-year) in document order
+    SyncPreview {
+        file: PathBuf,
+        #[arg(long, default_value = "nature")]
+        style_mode: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
 }
@@ -788,6 +976,8 @@ enum FigureCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Insert a new DrawingML figure (full 4-piece package wiring) after a paragraph
@@ -814,6 +1004,8 @@ enum FigureCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Collision-free simultaneous renumbering of Figure/Fig. citations in prose and captions
@@ -835,6 +1027,8 @@ enum FigureCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -859,6 +1053,8 @@ enum FigureCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -888,6 +1084,8 @@ enum FigureCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Upgrade plain-text figure captions & prose mentions into Word native bookmarks + SEQ/REF fields
@@ -905,6 +1103,8 @@ enum FigureCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -928,6 +1128,8 @@ enum XrefCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
 }
@@ -950,6 +1152,8 @@ enum EqCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Link equation blocks and prose Eq. (N) / 式(1-2) mentions into bookmarks + SEQ/REF fields
@@ -963,6 +1167,8 @@ enum EqCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -998,6 +1204,8 @@ enum FootnoteCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Delete a footnote (or --endnote) by numeric ID
@@ -1013,6 +1221,8 @@ enum FootnoteCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1043,6 +1253,8 @@ enum LinkCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1134,6 +1346,8 @@ enum FormatCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Surgically update paragraph alignment, line spacing, indents, and style IDs
@@ -1180,6 +1394,8 @@ enum FormatCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Update paper size (a4|letter), orientation, margins, and line numbering
@@ -1208,6 +1424,8 @@ enum FormatCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Apply a built-in typography preset (nature-manuscript | nature-cover-letter | cn-thesis)
@@ -1221,8 +1439,190 @@ enum FormatCmd {
         #[arg(long)]
         word_sync: bool,
         #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
         json: bool,
     },
+    /// List document sections (<w:sectPr>) with orientation, size, margins, and page numbering
+    Sections {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Insert a page break paragraph after target paragraph
+    PageBreak {
+        file: PathBuf,
+        #[arg(long)]
+        after: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wrap a paragraph range pA..pB inside its own Landscape section
+    Landscape {
+        file: PathBuf,
+        #[arg(long)]
+        range: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure page numbering format, restart value, and titlePg on a section
+    PageNum {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        section: usize,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        restart: Option<u32>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        title_pg: Option<bool>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List styles defined in word/styles.xml
+    Styles {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create/update a named style (supports CN/EN aliases) and optionally apply to --range
+    StyleSet {
+        file: PathBuf,
+        #[arg(long)]
+        style_id: String,
+        #[arg(long)]
+        range: Option<String>,
+        #[arg(long)]
+        font: Option<String>,
+        #[arg(long)]
+        east_asia: Option<String>,
+        #[arg(long)]
+        size: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        bold: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        italic: Option<bool>,
+        #[arg(long)]
+        color: Option<String>,
+        #[arg(long)]
+        align: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear direct run formatting overrides across a paragraph range (keeps math/fields/superscript)
+    Clear {
+        file: PathBuf,
+        #[arg(long)]
+        range: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Insert a TOC, Table of Figures (TOF), or List of Tables (LOT) field and enable updateFields
+    Toc {
+        file: PathBuf,
+        #[arg(long, default_value = "toc")]
+        kind: String,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ListCmd {
+    /// List native numbering.xml bulleted/numbered/outline paragraphs
+    Ls {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Insert native Word numbering.xml list items (supports level:text items)
+    Add {
+        file: PathBuf,
+        #[arg(long, default_value = "bullet")]
+        kind: String,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long = "items", alias = "item")]
+        items: Vec<String>,
+        #[arg(long, default_value = "|")]
+        delimiter: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn make_commit(
+    dry_run: bool,
+    word_sync: bool,
+    cfg: &WordxConfig,
+    if_match: Option<String>,
+) -> CommitOptions {
+    CommitOptions {
+        dry_run,
+        word_sync,
+        session_backup: cfg.session_backup,
+        expected_sha256: if_match,
+    }
 }
 
 fn main() {
@@ -1270,6 +1670,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_edit_replace(
                 &file,
@@ -1283,11 +1684,7 @@ fn main() {
                 plain,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             EditCmd::InsertAfter {
@@ -1301,6 +1698,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_edit_insert(
                 &file,
@@ -1312,11 +1710,7 @@ fn main() {
                 plain,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             EditCmd::InsertBefore {
@@ -1330,6 +1724,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_edit_insert(
                 &file,
@@ -1341,11 +1736,7 @@ fn main() {
                 plain,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             EditCmd::DeletePara {
@@ -1358,6 +1749,7 @@ fn main() {
                 allow_citation_delete,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_edit_delete(
                 &file,
@@ -1367,11 +1759,7 @@ fn main() {
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 allow_citation_delete,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
         },
@@ -1398,6 +1786,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_format_text(
                 &file,
@@ -1416,11 +1805,7 @@ fn main() {
                 italic,
                 underline.as_deref(),
                 highlight.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FormatCmd::Para {
@@ -1445,6 +1830,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_format_para(
                 &file,
@@ -1466,11 +1852,7 @@ fn main() {
                 set_style.as_deref(),
                 keep_next,
                 keep_lines,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FormatCmd::Page {
@@ -1486,6 +1868,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_format_page(
                 &file,
@@ -1498,11 +1881,7 @@ fn main() {
                 margin_left.as_deref(),
                 margin_right.as_deref(),
                 line_numbers.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FormatCmd::Preset {
@@ -1511,16 +1890,131 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_format_preset(
                 &file,
                 output.as_deref(),
                 &preset,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::Sections { file, json } => cmd_format_sections(&file, json),
+            FormatCmd::PageBreak {
+                file,
+                after,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_page_break(
+                &file,
+                output.as_deref(),
+                &after,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::Landscape {
+                file,
+                range,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_landscape(
+                &file,
+                output.as_deref(),
+                &range,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::PageNum {
+                file,
+                section,
+                format,
+                restart,
+                title_pg,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_page_num(
+                &file,
+                output.as_deref(),
+                section,
+                format.as_deref(),
+                restart,
+                title_pg,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::Styles { file, json } => cmd_format_styles(&file, json),
+            FormatCmd::StyleSet {
+                file,
+                style_id,
+                range,
+                font,
+                east_asia,
+                size,
+                bold,
+                italic,
+                color,
+                align,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_style_set(
+                &file,
+                output.as_deref(),
+                &style_id,
+                range.as_deref(),
+                font.as_deref(),
+                east_asia.as_deref(),
+                size.as_deref(),
+                bold,
+                italic,
+                color.as_deref(),
+                align.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::Clear {
+                file,
+                range,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_clear(
+                &file,
+                output.as_deref(),
+                &range,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::Toc {
+                file,
+                kind,
+                after,
+                title,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_toc(
+                &file,
+                output.as_deref(),
+                &kind,
+                after.as_deref(),
+                title.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
         },
@@ -1543,6 +2037,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
             } => cmd_table_set_cell(
                 &file,
                 output.as_deref(),
@@ -1553,11 +2048,7 @@ fn main() {
                 markup,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
             ),
             TableCmd::AppendRow {
                 file,
@@ -1570,6 +2061,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
             } => cmd_table_append_row(
                 &file,
                 output.as_deref(),
@@ -1579,11 +2071,7 @@ fn main() {
                 markup,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
             ),
             TableCmd::Checkbox {
                 file,
@@ -1594,6 +2082,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
             } => cmd_table_checkbox(
                 &file,
                 output.as_deref(),
@@ -1601,11 +2090,7 @@ fn main() {
                 checked,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
             ),
             TableCmd::Sync {
                 file,
@@ -1618,6 +2103,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_table_sync(
                 &file,
@@ -1628,11 +2114,7 @@ fn main() {
                 label.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             TableCmd::Reorder {
@@ -1648,6 +2130,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_table_reorder(
                 &file,
@@ -1660,11 +2143,7 @@ fn main() {
                 label.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             TableCmd::Link {
@@ -1675,6 +2154,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_table_link(
                 &file,
@@ -1682,11 +2162,7 @@ fn main() {
                 &scope,
                 numbering.as_deref(),
                 label.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             TableCmd::Style {
@@ -1696,17 +2172,14 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_table_style(
                 &file,
                 output.as_deref(),
                 table,
                 &preset,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             TableCmd::InsertRow {
@@ -1721,6 +2194,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_table_insert_row(
                 &file,
@@ -1732,11 +2206,7 @@ fn main() {
                 markup,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             TableCmd::DeleteRow {
@@ -1746,17 +2216,75 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_table_delete_row(
                 &file,
                 output.as_deref(),
                 table,
                 row,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            TableCmd::Merge {
+                file,
+                table,
+                r1,
+                c1,
+                r2,
+                c2,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_table_merge(
+                &file,
+                output.as_deref(),
+                table,
+                r1,
+                c1,
+                r2,
+                c2,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            TableCmd::Split {
+                file,
+                table,
+                row,
+                col,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_table_split(
+                &file,
+                output.as_deref(),
+                table,
+                row,
+                col,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            TableCmd::Widths {
+                file,
+                table,
+                widths,
+                percent,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_table_widths(
+                &file,
+                output.as_deref(),
+                table,
+                &widths,
+                percent,
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
         },
@@ -1768,6 +2296,7 @@ fn main() {
             author,
             dry_run,
             word_sync,
+            if_match,
             json,
         } => cmd_batch(
             &file,
@@ -1776,11 +2305,7 @@ fn main() {
             if track { Some(true) } else { None },
             author.as_deref().unwrap_or(&cfg.author),
             cfg.zotero_db_path.as_deref(),
-            CommitOptions {
-                dry_run,
-                word_sync,
-                session_backup: cfg.session_backup,
-            },
+            make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),
         Commands::Review { action } => match action {
@@ -1793,17 +2318,14 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_review_accept(
                 &file,
                 output.as_deref(),
                 ids,
                 author,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             ReviewCmd::Reject {
@@ -1814,6 +2336,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_review_reject(
                 &file,
@@ -1821,11 +2344,7 @@ fn main() {
                 ids,
                 author,
                 all,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             ReviewCmd::AcceptAll {
@@ -1834,16 +2353,13 @@ fn main() {
                 strip_comments,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_review_accept_all(
                 &file,
                 output.as_deref(),
                 strip_comments,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
         },
@@ -1861,6 +2377,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_comments_add(
                 &file,
@@ -1872,11 +2389,7 @@ fn main() {
                 author.as_deref().unwrap_or(&cfg.author),
                 initials.as_deref(),
                 reply_to.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             CommentsCmd::Resolve {
@@ -1886,17 +2399,14 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_comments_resolve(
                 &file,
                 output.as_deref(),
                 &id,
                 reopen,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             CommentsCmd::Strip {
@@ -1904,14 +2414,11 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
             } => cmd_comments_strip(
                 &file,
                 output.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
             ),
         },
         Commands::Cite { action } => match action {
@@ -1923,15 +2430,12 @@ fn main() {
                 kinds,
                 dry_run,
                 word_sync,
+                if_match,
             } => cmd_cite_unlink(
                 &file,
                 &output,
                 &kinds,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
             ),
             CiteCmd::DbInfo { db, json } => {
                 cmd_cite_db_info(db.as_deref(), cfg.zotero_db_path.as_deref(), json)
@@ -1967,6 +2471,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => {
                 let parsed_mode = match mode.as_deref() {
@@ -1990,16 +2495,69 @@ fn main() {
                         superscript,
                         track,
                         author.as_deref().unwrap_or(&cfg.author),
-                        CommitOptions {
-                            dry_run,
-                            word_sync,
-                            session_backup: cfg.session_backup,
-                        },
+                        make_commit(dry_run, word_sync, &cfg, if_match),
                         json,
                     ),
                     Err(e) => Err(e),
                 }
             }
+            CiteCmd::BibInit {
+                file,
+                after,
+                style,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_bib_init(
+                &file,
+                output.as_deref(),
+                after.as_deref(),
+                style.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            CiteCmd::Edit {
+                file,
+                field,
+                append_keys,
+                remove_keys,
+                label: _,
+                db,
+                bib,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_edit(
+                &file,
+                output.as_deref(),
+                &field,
+                &append_keys,
+                &remove_keys,
+                db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                bib.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            CiteCmd::SyncPreview {
+                file,
+                style_mode,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_sync_preview(
+                &file,
+                output.as_deref(),
+                &style_mode,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
         },
         Commands::Math { action } => match action {
             MathCmd::Render { latex, display } => cmd_math_render(&latex, display),
@@ -2021,6 +2579,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_figure_replace(
                 &file,
@@ -2029,11 +2588,7 @@ fn main() {
                 &image,
                 width_cm,
                 height_cm,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FigureCmd::Insert {
@@ -2048,6 +2603,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_figure_insert(
                 &file,
@@ -2059,11 +2615,7 @@ fn main() {
                 height_cm,
                 caption.as_deref(),
                 descr.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FigureCmd::Renumber {
@@ -2076,6 +2628,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_figure_renumber(
                 &file,
@@ -2085,11 +2638,7 @@ fn main() {
                 map.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FigureCmd::Sync {
@@ -2103,6 +2652,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_figure_sync(
                 &file,
@@ -2113,11 +2663,7 @@ fn main() {
                 label.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FigureCmd::Reorder {
@@ -2133,6 +2679,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_figure_reorder(
                 &file,
@@ -2145,11 +2692,7 @@ fn main() {
                 label.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FigureCmd::Link {
@@ -2160,6 +2703,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_figure_link(
                 &file,
@@ -2167,11 +2711,7 @@ fn main() {
                 &scope,
                 numbering.as_deref(),
                 label.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
         },
@@ -2182,15 +2722,12 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_xref_sync(
                 &file,
                 output.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
         },
@@ -2203,6 +2740,7 @@ fn main() {
                 author,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_eq_sync(
                 &file,
@@ -2210,11 +2748,7 @@ fn main() {
                 numbering.as_deref(),
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             EqCmd::Link {
@@ -2223,16 +2757,13 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_eq_link(
                 &file,
                 output.as_deref(),
                 numbering.as_deref(),
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
         },
@@ -2243,17 +2774,14 @@ fn main() {
             author,
             dry_run,
             word_sync,
+            if_match,
             json,
         } => cmd_diff(
             &old,
             &new,
             &output,
             author.as_deref().unwrap_or(&cfg.author),
-            CommitOptions {
-                dry_run,
-                word_sync,
-                session_backup: cfg.session_backup,
-            },
+            make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),
         Commands::Footnote { action } => match action {
@@ -2272,6 +2800,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_footnote_add(
                 &file,
@@ -2281,11 +2810,7 @@ fn main() {
                 after.as_deref(),
                 &text,
                 endnote,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             FootnoteCmd::Delete {
@@ -2295,17 +2820,14 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_footnote_delete(
                 &file,
                 output.as_deref(),
                 id,
                 endnote,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
         },
@@ -2317,6 +2839,7 @@ fn main() {
             strip_rsids,
             dry_run,
             word_sync,
+            if_match,
             json,
         } => cmd_sanitize(
             &file,
@@ -2324,11 +2847,7 @@ fn main() {
             inspect_only,
             anonymize_authors.as_deref(),
             strip_rsids,
-            CommitOptions {
-                dry_run,
-                word_sync,
-                session_backup: cfg.session_backup,
-            },
+            make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),
         Commands::Link { action } => match action {
@@ -2342,6 +2861,7 @@ fn main() {
                 output,
                 dry_run,
                 word_sync,
+                if_match,
                 json,
             } => cmd_link_add(
                 &file,
@@ -2350,11 +2870,7 @@ fn main() {
                 anchor.as_deref(),
                 &target_text,
                 &url,
-                CommitOptions {
-                    dry_run,
-                    word_sync,
-                    session_backup: cfg.session_backup,
-                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             LinkCmd::Check { file, json } => cmd_link_check(&file, json),
@@ -2368,10 +2884,36 @@ fn main() {
                 json,
             } => cmd_export_pages(&file, &out_dir, dpi, json),
         },
+        Commands::List { action } => match action {
+            ListCmd::Ls { file, json } => cmd_list_ls(&file, json),
+            ListCmd::Add {
+                file,
+                kind,
+                after,
+                items,
+                delimiter,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_list_add(
+                &file,
+                output.as_deref(),
+                &kind,
+                after.as_deref(),
+                &items,
+                &delimiter,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+        },
         Commands::Mcp {
             allow_dirs,
             read_only,
-        } => mcp::cmd_mcp(&allow_dirs, read_only, &cfg),
+            toolsets,
+            untrusted_fence,
+        } => mcp::cmd_mcp(&allow_dirs, read_only, &toolsets, untrusted_fence, &cfg),
     };
 
     if let Err(err) = result {

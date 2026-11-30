@@ -6,9 +6,12 @@ pub mod figure;
 pub mod footnotes;
 pub mod format;
 pub mod hyperlinks;
+pub mod layout;
 pub mod lint;
+pub mod numbering;
 pub mod rich;
 pub mod sanitize;
+pub mod styles;
 pub mod table_edit;
 pub mod track;
 pub mod xref;
@@ -31,10 +34,11 @@ pub use edit::{
 };
 pub use figure::{
     ExtentSpan, FigureEntry, ImageFormat, ImageInfo, RenumberChange, RenumberReport, RenumberRule,
-    append_image_relationship, build_inline_drawing_xml, compute_target_emu,
-    ensure_image_content_type, insert_figure_paragraph, list_figures, next_doc_pr_id,
-    next_doc_pr_id_across_parts, next_media_paths, parse_image_rels, patch_drawing_dimensions,
-    read_image_info, renumber_figures,
+    append_image_relationship, build_inline_drawing_xml, build_svg_drawing_xml,
+    compute_target_emu, ensure_image_content_type, ensure_svg_content_type,
+    insert_figure_paragraph, list_figures, next_doc_pr_id, next_doc_pr_id_across_parts,
+    next_media_paths, parse_image_rels, patch_drawing_dimensions, read_image_info,
+    renumber_figures,
 };
 pub use footnotes::{
     AddNoteResult, NoteItem, NoteKind, add_note, delete_note, ensure_notes_in_content_types,
@@ -44,9 +48,21 @@ pub use hyperlinks::{
     AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, add_hyperlink, list_hyperlinks,
     validate_hyperlinks,
 };
+pub use layout::{
+    PageNumberFormat, SectionInfo, SectionMargins, insert_page_break, list_sections,
+    set_section_page_numbers, wrap_range_as_landscape_section,
+};
+pub use numbering::{
+    AddListResult, ListItemInput, ListKind, NumberedParaInfo, add_list_items,
+    ensure_numbering_in_content_types, ensure_numbering_in_rels, list_numbered_paragraphs,
+};
 pub use sanitize::{
     MetadataReport, SanitizeReport, anonymize_authors_in_xml, inspect_metadata, sanitize_app_xml,
     sanitize_core_xml, strip_rsids_in_xml,
+};
+pub use styles::{
+    StyleDef, StyleSpec, TocKind, apply_paragraph_style, clear_direct_formatting,
+    create_or_update_style, insert_toc_field, list_styles, resolve_style_id,
 };
 pub use xref::{
     DanglingRef, EquationBlock, EquationKind, EquationSyncReport, FigureBlock, FigureReorderReport,
@@ -67,11 +83,14 @@ pub use format::{
     TextFormatSpec, format_page, format_para, format_preset, format_text, inspect_formatting,
     normalize_color, parse_font_size_pt, parse_length_twips,
 };
-pub use lint::{LintIssue, LintProfile, LintSeverity, lint_document};
+pub use lint::{
+    FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
+    lint_document,
+};
 pub use rich::{RichMode, compile_inline_xml};
 pub use table_edit::{
-    table_append_row, table_delete_row, table_insert_row, table_set_cell, table_style_three_line,
-    toggle_checkbox,
+    table_append_row, table_delete_row, table_insert_row, table_merge_cells, table_set_cell,
+    table_set_col_widths, table_split_cell, table_style_three_line, toggle_checkbox,
 };
 pub use track::TrackChangeBuilder;
 
