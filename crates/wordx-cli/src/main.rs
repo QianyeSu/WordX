@@ -1088,6 +1088,10 @@ enum FigureCmd {
         caption: Option<String>,
         #[arg(long)]
         descr: Option<String>,
+        #[arg(long, default_value = "inline")]
+        wrap: String,
+        #[arg(long, default_value = "center")]
+        h_align: String,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2948,6 +2952,8 @@ fn main() {
                 height_cm,
                 caption,
                 descr,
+                wrap,
+                h_align,
                 output,
                 dry_run,
                 word_sync,
@@ -2963,6 +2969,8 @@ fn main() {
                 height_cm,
                 caption.as_deref(),
                 descr.as_deref(),
+                &wrap,
+                &h_align,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

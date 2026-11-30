@@ -39,12 +39,13 @@ pub use edit::{
     edit_replace_text, edit_replace_text_with_opts, resolve_paragraph,
 };
 pub use figure::{
-    ExtentSpan, FigureEntry, ImageFormat, ImageInfo, RenumberChange, RenumberReport, RenumberRule,
-    append_image_relationship, build_inline_drawing_xml, build_svg_drawing_xml,
-    compute_target_emu, ensure_image_content_type, ensure_svg_content_type,
-    insert_figure_paragraph, list_figures, next_doc_pr_id, next_doc_pr_id_across_parts,
-    next_media_paths, parse_image_rels, patch_drawing_dimensions, read_image_info,
-    renumber_figures,
+    ExtentSpan, FigureEntry, FigureHAlign, FigureWrapMode, ImageFormat, ImageInfo, RenumberChange,
+    RenumberReport, RenumberRule, append_image_relationship, build_drawing_xml,
+    build_inline_drawing_xml, build_svg_drawing_xml, build_svg_drawing_xml_with_wrap,
+    compute_target_emu, compute_target_emu_with_max_width, ensure_image_content_type,
+    ensure_svg_content_type, insert_figure_paragraph, list_figures, next_doc_pr_id,
+    next_doc_pr_id_across_parts, next_media_paths, parse_image_rels, patch_drawing_dimensions,
+    read_image_info, renumber_figures, replace_figure_media_in_drawing, section_textwidth_emu,
 };
 pub use footnotes::{
     AddNoteResult, NoteItem, NoteKind, add_note, delete_note, ensure_notes_in_content_types,
