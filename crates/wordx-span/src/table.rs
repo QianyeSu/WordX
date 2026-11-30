@@ -25,6 +25,10 @@ pub struct TableCellSpan {
     pub grid_span: usize,
     #[serde(default)]
     pub v_merge: Option<String>,
+    #[serde(default)]
+    pub has_nested_table: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_table_spans: Vec<ByteSpan>,
     pub span: ByteSpan,
     pub tc_pr_end: Option<usize>,
     pub paragraph_spans: Vec<ByteSpan>,
@@ -72,6 +76,9 @@ pub fn parse_table_structure(
     let mut in_tc_pr = false;
     let mut cur_grid_span: usize = 1;
     let mut cur_v_merge: Option<String> = None;
+    let mut cur_has_nested_table = false;
+    let mut cur_nested_table_spans: Vec<ByteSpan> = Vec::new();
+    let mut nested_tbl_start: Option<usize> = None;
     let mut cur_para_spans: Vec<ByteSpan> = Vec::new();
     let mut cur_cell_text = String::new();
 
@@ -94,6 +101,10 @@ pub fn parse_table_structure(
                 let qn = e.name();
                 if qn.as_ref() == b"w:tbl" {
                     tbl_depth += 1;
+                    if tbl_depth == 2 && cur_cell_start.is_some() {
+                        cur_has_nested_table = true;
+                        nested_tbl_start = Some(base + ev_start);
+                    }
                     continue;
                 }
                 if tbl_depth != 1 {
@@ -110,6 +121,9 @@ pub fn parse_table_structure(
                         in_tc_pr = false;
                         cur_grid_span = 1;
                         cur_v_merge = None;
+                        cur_has_nested_table = false;
+                        cur_nested_table_spans.clear();
+                        nested_tbl_start = None;
                         cur_para_spans.clear();
                         cur_cell_text.clear();
                     }
@@ -146,6 +160,16 @@ pub fn parse_table_structure(
                 }
             }
             Event::Empty(ref e) => {
+                if e.name().as_ref() == b"w:tbl" {
+                    if tbl_depth == 1 && cur_cell_start.is_some() {
+                        cur_has_nested_table = true;
+                        cur_nested_table_spans.push(ByteSpan {
+                            start: base + ev_start,
+                            end: base + ev_end,
+                        });
+                    }
+                    continue;
+                }
                 if tbl_depth != 1 {
                     continue;
                 }
@@ -196,6 +220,14 @@ pub fn parse_table_structure(
             Event::End(ref e) => {
                 let qn = e.name();
                 if qn.as_ref() == b"w:tbl" {
+                    if tbl_depth == 2 && cur_cell_start.is_some() {
+                        if let Some(ns) = nested_tbl_start.take() {
+                            cur_nested_table_spans.push(ByteSpan {
+                                start: ns,
+                                end: base + ev_end,
+                            });
+                        }
+                    }
                     tbl_depth = tbl_depth.saturating_sub(1);
                     continue;
                 }
@@ -228,6 +260,8 @@ pub fn parse_table_structure(
                                 col_idx,
                                 grid_span: cur_grid_span,
                                 v_merge: cur_v_merge.take(),
+                                has_nested_table: cur_has_nested_table,
+                                nested_table_spans: std::mem::take(&mut cur_nested_table_spans),
                                 span: ByteSpan {
                                     start: c_start,
                                     end: base + ev_end,
@@ -237,6 +271,7 @@ pub fn parse_table_structure(
                                 text: cur_cell_text.trim_end_matches('\n').to_string(),
                             });
                             cur_grid_span = 1;
+                            cur_has_nested_table = false;
                             cur_cell_text.clear();
                         }
                     }
@@ -294,5 +329,32 @@ mod tests {
         assert_eq!(rows[1].cells[0].v_merge.as_deref(), Some("continue"));
         assert_eq!(rows[1].cells[1].v_merge.as_deref(), Some("continue"));
         assert_eq!(rows[1].cells[2].v_merge, None);
+    }
+
+    #[test]
+    fn parses_nested_table_cell_flags_without_double_counting_outer_paragraphs() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Inner2</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t>After</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Sibling</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let outer_rows = parse_table_structure(doc, idx.tables[0].span).unwrap();
+        assert_eq!(outer_rows.len(), 1);
+        assert_eq!(outer_rows[0].cells.len(), 2);
+        let c0 = &outer_rows[0].cells[0];
+        assert!(c0.has_nested_table);
+        assert_eq!(c0.nested_table_spans.len(), 1);
+        assert_eq!(c0.paragraph_spans.len(), 2);
+        assert_eq!(c0.text, "Before\nAfter");
+        assert!(!outer_rows[0].cells[1].has_nested_table);
+
+        let inner_rows = parse_table_structure(doc, idx.tables[1].span).unwrap();
+        assert_eq!(inner_rows.len(), 1);
+        assert_eq!(inner_rows[0].cells.len(), 2);
+        assert_eq!(inner_rows[0].cells[0].text, "Inner1");
+        assert_eq!(inner_rows[0].cells[1].text, "Inner2");
     }
 }

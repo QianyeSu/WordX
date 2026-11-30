@@ -58,6 +58,73 @@ fn build_cell_paragraphs_xml(
     Ok(rebuilt_paras)
 }
 
+fn patch_cell_paragraphs_preserving_nested_tables(
+    patches: &mut PatchSet,
+    doc_xml: &str,
+    cell: &TableCellSpan,
+    offset_base: usize,
+    rebuilt_paras: String,
+) {
+    if cell.has_nested_table && !cell.nested_table_spans.is_empty() {
+        let first_nested = cell.nested_table_spans[0];
+        let last_nested = *cell.nested_table_spans.last().unwrap();
+        let leading: Vec<&ByteSpan> = cell
+            .paragraph_spans
+            .iter()
+            .filter(|p| p.end <= first_nested.start)
+            .collect();
+        let trailing: Vec<&ByteSpan> = cell
+            .paragraph_spans
+            .iter()
+            .filter(|p| p.start >= last_nested.end)
+            .collect();
+
+        if let (Some(fp), Some(lp)) = (leading.first(), leading.last()) {
+            patches.replace(
+                ByteSpan {
+                    start: fp.start - offset_base,
+                    end: lp.end - offset_base,
+                },
+                rebuilt_paras,
+            );
+        } else if let (Some(fp), Some(lp)) = (trailing.first(), trailing.last()) {
+            patches.replace(
+                ByteSpan {
+                    start: fp.start - offset_base,
+                    end: lp.end - offset_base,
+                },
+                rebuilt_paras,
+            );
+        } else {
+            patches.insert_at(last_nested.end - offset_base, rebuilt_paras);
+        }
+        return;
+    }
+
+    if let (Some(first_p), Some(last_p)) =
+        (cell.paragraph_spans.first(), cell.paragraph_spans.last())
+    {
+        patches.replace(
+            ByteSpan {
+                start: first_p.start - offset_base,
+                end: last_p.end - offset_base,
+            },
+            rebuilt_paras,
+        );
+    } else if let Some(tc_pr_end) = cell.tc_pr_end {
+        patches.insert_at(tc_pr_end - offset_base, rebuilt_paras);
+    } else {
+        let tc_open_end = cell.span.start
+            + cell
+                .span
+                .slice(doc_xml)
+                .find('>')
+                .map(|i| i + 1)
+                .unwrap_or(6);
+        patches.insert_at(tc_open_end - offset_base, rebuilt_paras);
+    }
+}
+
 fn build_cloned_row_xml(
     doc_xml: &str,
     template_row: &TableRowSpan,
@@ -79,27 +146,39 @@ fn build_cloned_row_xml(
         let rebuilt_paras =
             build_cell_paragraphs_xml(doc_xml, cell, val, opts, &date_iso, tb.as_mut())?;
 
-        if let (Some(first_p), Some(last_p)) =
-            (cell.paragraph_spans.first(), cell.paragraph_spans.last())
-        {
-            row_patches.replace(
-                ByteSpan {
-                    start: first_p.start - row_base,
-                    end: last_p.end - row_base,
-                },
+        if cell.has_nested_table {
+            // Do not clone nested <w:tbl> into newly appended/inserted rows; replace cloned cell
+            // body after <w:tcPr> cleanly while leaving template_row untouched in doc_xml.
+            let tc_slice = cell.span.slice(doc_xml);
+            let tc_open_end = cell.span.start
+                + tc_slice.find('>').map(|i| i + 1).unwrap_or(tc_slice.len());
+            let body_start = cell.tc_pr_end.unwrap_or(tc_open_end);
+            let body_end = cell.span.end.saturating_sub("</w:tc>".len());
+            if tc_slice.ends_with("</w:tc>") && body_start <= body_end {
+                row_patches.replace(
+                    ByteSpan {
+                        start: body_start - row_base,
+                        end: body_end - row_base,
+                    },
+                    rebuilt_paras,
+                );
+            } else {
+                patch_cell_paragraphs_preserving_nested_tables(
+                    &mut row_patches,
+                    doc_xml,
+                    cell,
+                    row_base,
+                    rebuilt_paras,
+                );
+            }
+        } else {
+            patch_cell_paragraphs_preserving_nested_tables(
+                &mut row_patches,
+                doc_xml,
+                cell,
+                row_base,
                 rebuilt_paras,
             );
-        } else if let Some(tc_pr_end) = cell.tc_pr_end {
-            row_patches.insert_at(tc_pr_end - row_base, rebuilt_paras);
-        } else {
-            let tc_open_end = cell.span.start
-                + cell
-                    .span
-                    .slice(doc_xml)
-                    .find('>')
-                    .map(|i| i + 1)
-                    .unwrap_or(6);
-            row_patches.insert_at(tc_open_end - row_base, rebuilt_paras);
         }
     }
 
@@ -154,29 +233,7 @@ pub fn table_set_cell(
         build_cell_paragraphs_xml(doc_xml, cell, text, opts, &date_iso, tb.as_mut())?;
 
     let mut patches = PatchSet::new();
-    if let (Some(first_p), Some(last_p)) = (
-        cell.paragraph_spans.first(),
-        cell.paragraph_spans.last(),
-    ) {
-        patches.replace(
-            ByteSpan {
-                start: first_p.start,
-                end: last_p.end,
-            },
-            rebuilt_paras,
-        );
-    } else if let Some(tc_pr_end) = cell.tc_pr_end {
-        patches.insert_at(tc_pr_end, rebuilt_paras);
-    } else {
-        let tc_open_end = cell.span.start
-            + cell
-                .span
-                .slice(doc_xml)
-                .find('>')
-                .map(|i| i + 1)
-                .unwrap_or(6);
-        patches.insert_at(tc_open_end, rebuilt_paras);
-    }
+    patch_cell_paragraphs_preserving_nested_tables(&mut patches, doc_xml, cell, 0, rebuilt_paras);
 
     let updated = patches.apply(doc_xml)?;
     Ok((
@@ -1761,10 +1818,22 @@ pub fn table_merge_cells(
         allow_citation_delete: false,
     };
 
+    for (offset_r, intersecting) in per_row_cells.iter().enumerate() {
+        for (idx_c, cell) in intersecting.iter().enumerate() {
+            let is_top_left = offset_r == 0 && idx_c == 0;
+            if !is_top_left && cell.has_nested_table {
+                return Err(ReviewError::Edit(format!(
+                    "cannot merge cell ({}, {}) in table {table_idx}: absorbed cell contains a nested <w:tbl>",
+                    cell.row_idx, cell.col_idx
+                )));
+            }
+        }
+    }
+
     let mut patches = PatchSet::new();
     for (offset_r, intersecting) in per_row_cells.iter().enumerate() {
         let lead = intersecting[0];
-        let (tc_open_tag, _, mut tc_pr_children) = extract_cell_tc_pr_children(doc_xml, lead)?;
+        let (tc_open_tag, tc_pr_span, mut tc_pr_children) = extract_cell_tc_pr_children(doc_xml, lead)?;
 
         // Sum dxa widths across horizontally merged cells if present.
         let mut width_sum = 0u32;
@@ -1810,7 +1879,34 @@ pub fn table_merge_cells(
         }
 
         let paras_xml = if offset_r == 0 {
-            if combined_texts.is_empty() {
+            if lead.has_nested_table {
+                let body_start = tc_pr_span
+                    .map(|s| s.end)
+                    .unwrap_or(lead.span.start + tc_open_tag.len());
+                let body_end = lead.span.end.saturating_sub("</w:tc>".len());
+                if combined_texts.len() > 1 {
+                    let joined = combined_texts.join("\n");
+                    let rebuilt_outer =
+                        build_cell_paragraphs_xml(doc_xml, lead, &joined, &plain_opts, "", None)?;
+                    if lead.span.slice(doc_xml).ends_with("</w:tc>") && body_start <= body_end {
+                        let mut body_patches = PatchSet::new();
+                        patch_cell_paragraphs_preserving_nested_tables(
+                            &mut body_patches,
+                            doc_xml,
+                            lead,
+                            body_start,
+                            rebuilt_outer,
+                        );
+                        body_patches.apply(&doc_xml[body_start..body_end])?
+                    } else {
+                        rebuilt_outer
+                    }
+                } else if lead.span.slice(doc_xml).ends_with("</w:tc>") && body_start <= body_end {
+                    doc_xml[body_start..body_end].to_string()
+                } else {
+                    "<w:p/>".to_string()
+                }
+            } else if combined_texts.is_empty() {
                 if let (Some(fp), Some(lp)) =
                     (lead.paragraph_spans.first(), lead.paragraph_spans.last())
                 {
@@ -1974,7 +2070,7 @@ pub fn table_split_cell(
         };
 
         let span = cell.grid_span.max(1);
-        let (tc_open_tag, _, mut tc_pr_children) = extract_cell_tc_pr_children(doc_xml, cell)?;
+        let (tc_open_tag, tc_pr_span, mut tc_pr_children) = extract_cell_tc_pr_children(doc_xml, cell)?;
         let orig_w = parse_tc_w_dxa(&tc_pr_children);
 
         tc_pr_children.retain(|(n, _)| n != "w:gridSpan" && n != "w:vMerge");
@@ -1996,7 +2092,17 @@ pub fn table_split_cell(
                 format!(r#"<w:tcW w:w="{w0}" w:type="dxa"/>"#),
             );
         }
-        let first_paras = if let (Some(fp), Some(lp)) =
+        let body_start = tc_pr_span
+            .map(|s| s.end)
+            .unwrap_or(cell.span.start + tc_open_tag.len());
+        let body_end = cell.span.end.saturating_sub("</w:tc>".len());
+        let first_paras = if cell.has_nested_table
+            && cell.span.slice(doc_xml).ends_with("</w:tc>")
+            && body_start <= body_end
+            && !doc_xml[body_start..body_end].trim().is_empty()
+        {
+            doc_xml[body_start..body_end].to_string()
+        } else if let (Some(fp), Some(lp)) =
             (cell.paragraph_spans.first(), cell.paragraph_spans.last())
         {
             doc_xml[fp.start..lp.end].to_string()
@@ -2769,5 +2875,102 @@ mod tests {
         let (tl_opt_out, _) = table_style_three_line_with_opts(doc, 0, false, false).unwrap();
         assert!(!tl_opt_out.contains("<w:tblHeader/>"));
         assert!(!tl_opt_out.contains("<w:cantSplit/>"));
+    }
+
+    #[test]
+    fn nested_table_cells_are_preserved_across_set_cell_append_row_merge_and_split() {
+        let inner_tbl = concat!(
+            r#"<w:tbl>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:tcW w:w="1500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>InnerA</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:tcPr><w:tcW w:w="1500" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>InnerB</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl>"#,
+        );
+        let doc = format!(
+            concat!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:tbl><w:tblGrid><w:gridCol w:w="4000"/><w:gridCol w:w="4000"/></w:tblGrid>"#,
+                r#"<w:tr>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>OuterBefore</w:t></w:r></w:p>{inner_tbl}<w:p><w:r><w:t>OuterAfter</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Right0</w:t></w:r></w:p></w:tc>"#,
+                r#"</w:tr>"#,
+                r#"<w:tr>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Left1</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>Right1</w:t></w:r></w:p></w:tc>"#,
+                r#"</w:tr>"#,
+                r#"</w:tbl><w:sectPr/></w:body></w:document>"#,
+            ),
+            inner_tbl = inner_tbl
+        );
+        let plain_opts = EditOptions {
+            track_changes: false,
+            author: "wordx".to_string(),
+            date_iso: None,
+            mode: crate::rich::RichMode::Plain,
+            allow_citation_delete: false,
+        };
+
+        // 1. table_set_cell on outer cell (0,0) preserves nested <w:tbl> verbatim.
+        let idx0 = DocumentIndex::parse(&doc).unwrap();
+        let (d1, _) = table_set_cell(&doc, &idx0, 0, 0, 0, "UpdatedOuter", &plain_opts).unwrap();
+        assert!(d1.contains(inner_tbl));
+        assert!(d1.contains("UpdatedOuter"));
+        assert!(d1.contains("OuterAfter"));
+        let idx1 = DocumentIndex::parse(&d1).unwrap();
+        assert_eq!(idx1.tables.len(), 2);
+        let inner1 = parse_table_structure(&d1, idx1.tables[1].span).unwrap();
+        assert_eq!(inner1[0].cells[0].text, "InnerA");
+        assert_eq!(inner1[0].cells[1].text, "InnerB");
+
+        // 2. table_append_row on outer table clones row cleanly without duplicating inner <w:tbl>.
+        let (d2, _) = table_append_row(
+            &d1,
+            &idx1,
+            0,
+            &["NewLeft".to_string(), "NewRight".to_string()],
+            &plain_opts,
+        )
+        .unwrap();
+        let idx2 = DocumentIndex::parse(&d2).unwrap();
+        assert_eq!(idx2.tables.len(), 2);
+        assert_eq!(idx2.tables[0].rows, 3);
+        let outer2 = parse_table_structure(&d2, idx2.tables[0].span).unwrap();
+        assert!(outer2[0].cells[0].has_nested_table);
+        assert!(!outer2[2].cells[0].has_nested_table);
+        assert_eq!(outer2[2].cells[0].text, "NewLeft");
+
+        // 3. table_merge_cells on (0,0)..=(0,1) preserves top-left nested <w:tbl>.
+        let merged = table_merge_cells(&d2, 0, 0, 0, 0, 1).unwrap();
+        assert!(merged.contains(inner_tbl));
+        assert!(merged.contains("Right0"));
+
+        // 4. table_split_cell restores 2 outer cells while preserving nested <w:tbl>.
+        let split = table_split_cell(&merged, 0, 0, 0).unwrap();
+        assert!(split.contains(inner_tbl));
+        let idx_split = DocumentIndex::parse(&split).unwrap();
+        let outer_split = parse_table_structure(&split, idx_split.tables[0].span).unwrap();
+        assert_eq!(outer_split[0].cells.len(), 2);
+        assert!(outer_split[0].cells[0].has_nested_table);
+
+        // 5. Refuse merging when an absorbed (non-top-left) cell contains a nested <w:tbl>.
+        let absorbed_nested_doc = format!(
+            concat!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:tbl><w:tr>"#,
+                r#"<w:tc><w:p><w:r><w:t>Left</w:t></w:r></w:p></w:tc>"#,
+                r#"<w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p>{inner_tbl}<w:p/></w:tc>"#,
+                r#"</w:tr></w:tbl><w:sectPr/></w:body></w:document>"#,
+            ),
+            inner_tbl = inner_tbl
+        );
+        assert!(table_merge_cells(&absorbed_nested_doc, 0, 0, 0, 0, 1).is_err());
+
+        // 6. Direct edit on inner table (table_idx = 1) succeeds cleanly.
+        let (inner_edited, _) =
+            table_set_cell(&d1, &idx1, 1, 0, 1, "InnerBUpdated", &plain_opts).unwrap();
+        let idx_ie = DocumentIndex::parse(&inner_edited).unwrap();
+        assert_eq!(
+            parse_table_structure(&inner_edited, idx_ie.tables[1].span).unwrap()[0].cells[1].text,
+            "InnerBUpdated"
+        );
     }
 }

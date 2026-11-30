@@ -318,7 +318,19 @@ pub fn cmd_table_list(path: &Path, json_out: bool) -> Result<(), String> {
     } else {
         println!("Found {} table(s):", idx.tables.len());
         for t in &idx.tables {
-            println!("  table {}: {} row(s) x {} col(s)", t.index, t.rows, t.cols);
+            if t.nesting_depth > 0 {
+                println!(
+                    "  table {}: {} row(s) x {} col(s) (nested depth={}, parent=table {})",
+                    t.index,
+                    t.rows,
+                    t.cols,
+                    t.nesting_depth,
+                    t.parent_table_idx
+                        .map_or_else(|| "?".to_string(), |p| p.to_string())
+                );
+            } else {
+                println!("  table {}: {} row(s) x {} col(s)", t.index, t.rows, t.cols);
+            }
         }
     }
     Ok(())
@@ -349,7 +361,10 @@ pub fn cmd_table_read(path: &Path, table_idx: usize, format: ReadFormat) -> Resu
                     .cells
                     .iter()
                     .enumerate()
-                    .map(|(c_i, c)| format!("[r{}c{}] {}", r.row_idx, c_i, c.text.replace('\n', " / ")))
+                    .map(|(c_i, c)| {
+                        let nested_tag = if c.has_nested_table { " [nested table]" } else { "" };
+                        format!("[r{}c{}] {}{nested_tag}", r.row_idx, c_i, c.text.replace('\n', " / "))
+                    })
                     .collect();
                 println!("| {} |", cells.join(" | "));
             }
