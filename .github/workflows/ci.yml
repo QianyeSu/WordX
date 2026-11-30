@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+
+      - name: Build wordx binary
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo build --bin wordx
+
+      - name: CLI & MCP smoke test
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import tomllib
+          import zipfile
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          expected_ver = cargo["workspace"]["package"]["version"]
+          wordx = str(pathlib.Path("./target/debug/wordx").resolve())
+
+          ver_out = subprocess.check_output([wordx, "--version"], text=True).strip()
+          assert ver_out == f"wordx {expected_ver}", f"unexpected --version: {ver_out!r}"
+
+          tmp_root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          smoke_docx = tmp_root / "ci_smoke.docx"
+          with zipfile.ZipFile(smoke_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr(
+                  "[Content_Types].xml",
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                  '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                  '<Default Extension="xml" ContentType="application/xml"/>'
+                  '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+                  '<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>'
+                  "</Types>",
+              )
+              zf.writestr(
+                  "_rels/.rels",
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                  '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                  "</Relationships>",
+              )
+              zf.writestr(
+                  "word/_rels/document.xml.rels",
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>',
+              )
+              zf.writestr(
+                  "word/settings.xml",
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                  '<w:defaultTabStop w:val="720"/>'
+                  "</w:settings>",
+              )
+              zf.writestr(
+                  "word/document.xml",
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                  '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+                  'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">'
+                  '<w:body><w:p w14:paraId="00000001"><w:r><w:t>Hello CI smoke world</w:t></w:r></w:p><w:sectPr/></w:body>'
+                  "</w:document>",
+              )
+
+          inspect_json = json.loads(subprocess.check_output([wordx, "inspect", str(smoke_docx), "--json"], text=True))
+          assert inspect_json["paragraphs"] == 1, inspect_json
+
+          read_out = subprocess.check_output([wordx, "read", str(smoke_docx)], text=True)
+          assert "Hello CI smoke world" in read_out, read_out
+
+          val1 = json.loads(subprocess.check_output([wordx, "validate", str(smoke_docx), "--json"], text=True))
+          assert val1["ok"] is True, val1
+
+          subprocess.check_call([
+              wordx, "edit", "replace-text", str(smoke_docx),
+              "--para", "p0", "--old", "smoke", "--new", "verified", "--track",
+          ])
+
+          val2 = json.loads(subprocess.check_output([wordx, "validate", str(smoke_docx), "--json"], text=True))
+          assert val2["ok"] is True, val2
+
+          mcp_reqs = "\n".join([
+              json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+              json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+          ]) + "\n"
+          mcp_out = subprocess.check_output(
+              [wordx, "mcp", "--allow-dir", str(tmp_root)],
+              input=mcp_reqs,
+              text=True,
+          )
+          lines = [json.loads(line) for line in mcp_out.strip().splitlines() if line.strip()]
+          assert len(lines) == 2, lines
+          assert lines[0]["result"]["serverInfo"]["name"] == "wordx", lines[0]
+          assert lines[0]["result"]["serverInfo"]["version"] == expected_ver, lines[0]
+          tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
+          assert "wordx_read" in tool_names, tool_names
+          print(f"CI_SMOKE_OK version={expected_ver} tools={len(tool_names)}")
+          PY
+
+  docs-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check JS syntax
+        run: node --check docs/app.js
+
+      - name: Validate SVG XML and privacy hygiene
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import xml.etree.ElementTree as ET
+
+          svgs = sorted(pathlib.Path("docs/assets").glob("*.svg"))
+          assert svgs, "no SVGs found in docs/assets"
+          for svg in svgs:
+              ET.parse(svg)
+          print(f"SVG_XML_OK count={len(svgs)}")
+
+          users_prefix = "/" + "Users/"
+          vols_prefix = "/" + "Volumes/"
+          leaks = []
+
+          for root_name in ("docs", "crates"):
+              for path in sorted(pathlib.Path(root_name).rglob("*")):
+                  if not path.is_file():
+                      continue
+                  text = path.read_text(encoding="utf-8", errors="ignore")
+                  for lineno, line in enumerate(text.splitlines(), 1):
+                      if users_prefix in line:
+                          leaks.append(f"{path}:{lineno}: {line.strip()}")
+                      elif vols_prefix in line:
+                          # Allow generic mock path /Volumes/SSD/ in unit test fixture
+                          if root_name == "docs" or re.search(re.escape(vols_prefix) + r"(?!SSD/)", line):
+                              leaks.append(f"{path}:{lineno}: {line.strip()}")
+
+          assert not leaks, "Leaked local paths found:\n" + "\n".join(leaks)
+          print("PRIVACY_PATHS_CLEAN")
+          PY
