@@ -14,7 +14,10 @@ pub use index::{
 };
 pub use patch::{PatchOp, PatchSet, verify_well_formed_xml};
 pub use runs::{RunBuilder, escape_xml_attr, escape_xml_text, space_preserve_attr};
-pub use segments::{EditableCluster, EditableRun, InsWrapperInfo, extract_editable_clusters};
+pub use segments::{
+    EditableCluster, EditableRun, InsWrapperInfo, extract_editable_clusters,
+    extract_editable_clusters_with_opts,
+};
 pub use settings::{ensure_even_and_odd_headers, ensure_track_revisions, ensure_update_fields};
 pub use style::{
     ParaStyleTemplate, RunStyle, extract_para_style_template, inject_ppr_revision_marker,

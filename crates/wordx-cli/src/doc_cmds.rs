@@ -7,13 +7,14 @@ use serde::Serialize;
 use wordx_bridge::{render_pdf_pages, select_bridge};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AddHyperlinkResult, AddNoteResult, BrokenHyperlink, ListItemInput, ListKind, MediaAuditReport,
-    MetadataReport, NoteKind, ParaSelector, SanitizeReport, add_hyperlink, add_list_items,
-    add_note, anonymize_authors_in_xml, audit_media_references, delete_note,
+    AddBookmarkResult, AddHyperlinkResult, AddNoteResult, BrokenHyperlink, DeleteBookmarkResult,
+    ListItemInput, ListKind, MediaAuditReport, MetadataReport, NoteKind, ParaSelector,
+    SanitizeReport, SdtSelector, SdtSetReport, add_bookmark, add_hyperlink, add_list_items,
+    add_note, anonymize_authors_in_xml, audit_media_references, delete_bookmark, delete_note,
     ensure_notes_in_content_types, ensure_notes_in_rels, fix_duplicate_docpr_ids_in_parts,
-    inspect_metadata, list_hyperlinks, list_notes, list_numbered_paragraphs,
+    inspect_metadata, list_bookmarks, list_hyperlinks, list_notes, list_numbered_paragraphs,
     prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, sanitize_app_xml,
-    sanitize_core_xml, strip_rsids_in_xml,
+    sanitize_core_xml, sdt_get, sdt_list, sdt_set, strip_rsids_in_xml,
 };
 
 use crate::commands::{CommitOptions, commit_package};
@@ -1078,6 +1079,342 @@ pub fn cmd_list_add(
             rep.first_para_idx,
             rep.num_id,
             rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Content Controls (<w:sdt>)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_sdt_list(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let items = sdt_list(&doc_xml).map_err(|e| e.to_string())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else if items.is_empty() {
+        println!("No content controls (<w:sdt>) found.");
+    } else {
+        for item in items {
+            let mut meta = Vec::new();
+            if let Some(id) = item.id.as_deref() {
+                meta.push(format!("id={id}"));
+            }
+            if let Some(tag) = item.tag.as_deref() {
+                meta.push(format!("tag={tag}"));
+            }
+            if let Some(alias) = item.alias.as_deref() {
+                meta.push(format!("alias={alias}"));
+            }
+            if item.locked {
+                meta.push(format!(
+                    "locked={}",
+                    item.lock.as_deref().unwrap_or("true")
+                ));
+            }
+            if item.has_data_binding {
+                meta.push("dataBinding".to_string());
+            }
+            let meta_str = if meta.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", meta.join(", "))
+            };
+            println!(
+                "#{} [{:?}]{}: {}",
+                item.idx, item.kind, meta_str, item.text_preview
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_sdt_get(
+    path: &Path,
+    idx: Option<usize>,
+    id: Option<&str>,
+    tag: Option<&str>,
+    alias: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let selector = SdtSelector::from_args(idx, id, tag, alias).map_err(|e| e.to_string())?;
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let detail = sdt_get(&doc_xml, &selector).map_err(|e| e.to_string())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())?
+        );
+    } else {
+        let loc = detail
+            .para_idx
+            .map(|p| format!("p{p}"))
+            .unwrap_or_else(|| "doc".to_string());
+        println!(
+            "#{} [{:?}] ({loc}, locked={}, dataBinding={}):\n{}",
+            detail.idx, detail.kind, detail.locked, detail.has_data_binding, detail.text
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_sdt_set(
+    pkg: &mut DocxPackage,
+    idx: Option<usize>,
+    id: Option<&str>,
+    tag: Option<&str>,
+    alias: Option<&str>,
+    text: &str,
+    force: bool,
+) -> Result<SdtSetReport, String> {
+    let selector = SdtSelector::from_args(idx, id, tag, alias).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated_doc, rep) =
+        sdt_set(&doc_xml, &selector, text, force).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated_doc);
+    Ok(rep)
+}
+
+#[derive(Debug, Serialize)]
+pub struct SdtSetCliReport {
+    #[serde(flatten)]
+    pub report: SdtSetReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_sdt_set(
+    input: &Path,
+    output: Option<&Path>,
+    idx: Option<usize>,
+    id: Option<&str>,
+    tag: Option<&str>,
+    alias: Option<&str>,
+    text: &str,
+    force: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_sdt_set(&mut pkg, idx, id, tag, alias, text, force)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out = SdtSetCliReport {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated SDT #{} [{:?}]: {:?} -> {:?}{}",
+            out.report.idx,
+            out.report.kind,
+            out.report.previous_text,
+            out.report.new_text,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bookmarks (<w:bookmarkStart> / <w:bookmarkEnd>)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_bookmark_list(path: &Path, include_internal: bool, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let items = list_bookmarks(&doc_xml, include_internal).map_err(|e| e.to_string())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else if items.is_empty() {
+        println!("No bookmarks found.");
+    } else {
+        for bm in items {
+            let start = bm
+                .start_para
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "?".to_string());
+            let end = bm
+                .end_para
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "?".to_string());
+            let status = if bm.paired { "paired" } else { "unpaired" };
+            println!(
+                "id={} name={:?} ({start}..{end}, {status})",
+                bm.id, bm.name
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_bookmark_add(
+    pkg: &mut DocxPackage,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    name: &str,
+    target_text: Option<&str>,
+) -> Result<AddBookmarkResult, String> {
+    let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let res = add_bookmark(&doc_xml, &selector, name, target_text).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct BookmarkAddCliReport {
+    pub id: String,
+    pub name: String,
+    pub para_idx: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_bookmark_add(
+    input: &Path,
+    output: Option<&Path>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    name: &str,
+    target_text: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_bookmark_add(&mut pkg, para, anchor, name, target_text)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out = BookmarkAddCliReport {
+        id: res.id,
+        name: res.name,
+        para_idx: res.para_idx,
+        dry_run,
+        destination: save_rep.map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Added bookmark {:?} (id={}) at p{}{}",
+            out.name,
+            out.id,
+            out.para_idx,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_bookmark_delete(
+    pkg: &mut DocxPackage,
+    name: Option<&str>,
+    id: Option<&str>,
+) -> Result<DeleteBookmarkResult, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let res = delete_bookmark(&doc_xml, name, id).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct BookmarkDeleteCliReport {
+    pub removed_starts: usize,
+    pub removed_ends: usize,
+    pub ids: Vec<String>,
+    pub names: Vec<String>,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn cmd_bookmark_delete(
+    input: &Path,
+    output: Option<&Path>,
+    name: Option<&str>,
+    id: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_bookmark_delete(&mut pkg, name, id)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out = BookmarkDeleteCliReport {
+        removed_starts: res.removed_starts,
+        removed_ends: res.removed_ends,
+        ids: res.ids,
+        names: res.names,
+        dry_run,
+        destination: save_rep.map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Removed {} start(s) and {} end(s) for bookmark(s) {:?}{}",
+            out.removed_starts,
+            out.removed_ends,
+            out.ids,
+            out.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()

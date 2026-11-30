@@ -11,12 +11,13 @@ use wordx_pkg::DocxPackage;
 use wordx_review::{
     AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec,
     LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind, PageLayoutSpec,
-    PaperKind, ParaFormatSpec, ParaSelector, RichMode, TextFormatSpec, accept_all_revisions,
-    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text, format_page, format_para,
-    format_preset, format_text, inspect_formatting, list_figures, list_hyperlinks, list_notes,
+    PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TextFormatSpec,
+    accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text_with_opts, format_page, format_para, format_preset, format_text,
+    inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_xrefs,
-    normalize_color, parse_comments_with_anchors, parse_font_size_pt, parse_length_twips,
-    table_append_row, table_set_cell, toggle_checkbox,
+    normalize_color, parse_comments_with_anchors, parse_font_size_pt, parse_length_twips, sdt_get,
+    sdt_list, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -33,9 +34,10 @@ use crate::commands::{
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
-    apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_delete,
-    apply_link_add, apply_list_add, apply_sanitize_with_opts, build_link_check_report,
-    inspect_package_metadata, parse_list_items_input,
+    apply_bookmark_add, apply_bookmark_delete, apply_export_pages, apply_export_pdf,
+    apply_footnote_add, apply_footnote_delete, apply_link_add, apply_list_add,
+    apply_sanitize_with_opts, apply_sdt_set, build_link_check_report, inspect_package_metadata,
+    parse_list_items_input,
 };
 use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
@@ -860,13 +862,14 @@ fn dispatch_tool(
                 },
                 allow_citation_delete: false,
             };
-            let (updated, rep) = edit_replace_text(
+            let (updated, rep) = edit_replace_text_with_opts(
                 &doc_xml,
                 &idx,
                 &selector,
                 req_str(args, "old")?,
                 req_str(args, "new")?,
                 opt_bool(args, "all", false),
+                opt_bool(args, "include_sdt", false),
                 &opts,
             )
             .map_err(|e| e.to_string())?;
@@ -2609,6 +2612,146 @@ fn dispatch_tool(
                 )),
             }
         }
+        "wordx_sdt" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = req_str(args, "action")?;
+            match action {
+                "list" => {
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let doc_xml = pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| e.to_string())?;
+                    let items = sdt_list(&doc_xml).map_err(|e| e.to_string())?;
+                    serde_json::to_value(items).map_err(|e| e.to_string())
+                }
+                "get" => {
+                    let selector = SdtSelector::from_args(
+                        opt_usize(args, "idx"),
+                        opt_str(args, "id"),
+                        opt_str(args, "tag"),
+                        opt_str(args, "alias"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let doc_xml = pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| e.to_string())?;
+                    let detail = sdt_get(&doc_xml, &selector).map_err(|e| e.to_string())?;
+                    serde_json::to_value(detail).map_err(|e| e.to_string())
+                }
+                "set" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let text = req_str(args, "text")?;
+                    let force = opt_bool(args, "force", false);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_sdt_set(
+                        &mut pkg,
+                        opt_usize(args, "idx"),
+                        opt_str(args, "id"),
+                        opt_str(args, "tag"),
+                        opt_str(args, "alias"),
+                        text,
+                        force,
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_sdt action '{other}' (expected list|get|set)"
+                )),
+            }
+        }
+        "wordx_bookmark" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = req_str(args, "action")?;
+            match action {
+                "list" => {
+                    let include_internal = opt_bool(args, "all", false);
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let doc_xml = pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| e.to_string())?;
+                    let items =
+                        list_bookmarks(&doc_xml, include_internal).map_err(|e| e.to_string())?;
+                    serde_json::to_value(items).map_err(|e| e.to_string())
+                }
+                "add" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let name = req_str(args, "name")?;
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_bookmark_add(
+                        &mut pkg,
+                        opt_str(args, "para"),
+                        opt_str(args, "anchor"),
+                        name,
+                        opt_str(args, "text"),
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "id": res.id,
+                        "name": res.name,
+                        "para_idx": res.para_idx,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "delete" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_bookmark_delete(
+                        &mut pkg,
+                        opt_str(args, "name"),
+                        opt_str(args, "id"),
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "removed_starts": res.removed_starts,
+                        "removed_ends": res.removed_ends,
+                        "ids": res.ids,
+                        "names": res.names,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_bookmark action '{other}' (expected list|add|delete)"
+                )),
+            }
+        }
         other => Err(format!("unknown wordx MCP tool '{other}'")),
     }
 }
@@ -2781,6 +2924,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "all": { "type": "boolean" },
                 "plain": { "type": "boolean" },
                 "track": { "type": "boolean" },
+                "include_sdt": { "type": "boolean" },
                 "author": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -3272,6 +3416,42 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
             &["file", "action"],
         ),
+        tool_def(
+            "wordx_sdt",
+            "Inspect or update Content Controls (<w:sdt>) while preserving <w:sdtPr> metadata (refuses locked/citation controls unless force=true).",
+            json!({
+                "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "get", "set"] },
+                "idx": { "type": "integer", "minimum": 0 },
+                "id": { "type": "string" },
+                "tag": { "type": "string" },
+                "alias": { "type": "string" },
+                "text": { "type": "string" },
+                "force": { "type": "boolean" },
+                "output": { "type": "string" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
+        tool_def(
+            "wordx_bookmark",
+            "List, add, or delete Word bookmarks (<w:bookmarkStart>/<w:bookmarkEnd>) in word/document.xml.",
+            json!({
+                "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "add", "delete"] },
+                "all": { "type": "boolean" },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "name": { "type": "string" },
+                "id": { "type": "string" },
+                "text": { "type": "string" },
+                "output": { "type": "string" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
     ]
 }
 
@@ -3326,7 +3506,7 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 41);
+        assert_eq!(tools.len(), 43);
         assert!(tools.len() <= 45);
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -3638,6 +3818,130 @@ mod tests {
         assert_eq!(list_val["sections"].as_array().unwrap().len(), 2);
         assert_eq!(list_val["sections"][0]["headers"][0]["shared"], false);
         assert_eq!(list_val["sections"][1]["headers"][0]["shared"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_sdt_bookmark_and_validate_roundtrip() {
+        let dir = std::env::temp_dir().join("wordx_mcp_sdt_bm_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("sdt_bm.docx");
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Lead </w:t></w:r>"#,
+                r#"<w:sdt><w:sdtPr><w:id w:val="101"/><w:tag w:val="doc_title"/><w:alias w:val="Document Title"/><w:text/></w:sdtPr>"#,
+                r#"<w:sdtContent><w:r><w:rPr><w:b/></w:rPr><w:t>Draft Title</w:t></w:r></w:sdtContent></w:sdt>"#,
+                r#"</w:p>"#,
+                r#"<w:p><w:r><w:t>Conclusion paragraph.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: vec!["core".to_string()],
+            untrusted_fence: false,
+        };
+        let path_s = docx_path.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_sdt", "arguments": { "file": path_s, "action": "list" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_sdt", "arguments": { "file": path_s, "action": "set", "tag": "doc_title", "text": "Final Title" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_edit_replace_text", "arguments": { "file": path_s, "para": "p0", "old": "Final Title", "new": "Revised Title", "include_sdt": true } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_sdt", "arguments": { "file": path_s, "action": "get", "tag": "doc_title" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_bookmark", "arguments": { "file": path_s, "action": "add", "para": "p1", "name": "sec_concl", "text": "Conclusion" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_bookmark", "arguments": { "file": path_s, "action": "list" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": path_s } }
+            }),
+        );
+
+        let mut output = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
+            .unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 7);
+        for line in &lines {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["result"]["isError"], false, "unexpected error: {v}");
+        }
+
+        let r4: Value = serde_json::from_str(lines[3]).unwrap();
+        let sdt_detail: Value =
+            serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sdt_detail["text"], "Revised Title");
+        assert_eq!(sdt_detail["id"], "101");
+
+        let r6: Value = serde_json::from_str(lines[5]).unwrap();
+        let bms: Value =
+            serde_json::from_str(r6["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bms.as_array().unwrap().len(), 1);
+        assert_eq!(bms[0]["name"], "sec_concl");
+        assert_eq!(bms[0]["paired"], true);
+
+        let r7: Value = serde_json::from_str(lines[6]).unwrap();
+        let val_out: Value =
+            serde_json::from_str(r7["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(val_out["ok"], true);
+        assert!(val_out["bookmark_errors"].as_array().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -23,8 +23,10 @@ use commands::{
 };
 use config::WordxConfig;
 use doc_cmds::{
-    cmd_export_pages, cmd_export_pdf, cmd_footnote_add, cmd_footnote_delete, cmd_footnote_list,
-    cmd_link_add, cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_sanitize,
+    cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_export_pages, cmd_export_pdf,
+    cmd_footnote_add, cmd_footnote_delete, cmd_footnote_list, cmd_link_add, cmd_link_check,
+    cmd_link_list, cmd_list_add, cmd_list_ls, cmd_sanitize, cmd_sdt_get, cmd_sdt_list,
+    cmd_sdt_set,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_strip, cmd_edit_delete, cmd_edit_insert, cmd_edit_replace,
@@ -283,6 +285,16 @@ enum Commands {
         #[command(subcommand)]
         action: HeaderFooterCmd,
     },
+    /// Inspect and update Content Controls (<w:sdt>) while preserving <w:sdtPr> metadata
+    Sdt {
+        #[command(subcommand)]
+        action: SdtCmd,
+    },
+    /// List, add, or delete Word bookmarks (<w:bookmarkStart> / <w:bookmarkEnd>)
+    Bookmark {
+        #[command(subcommand)]
+        action: BookmarkCmd,
+    },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
         #[arg(long = "allow-dir")]
@@ -319,6 +331,8 @@ enum EditCmd {
         plain: bool,
         #[arg(long)]
         track: bool,
+        #[arg(long)]
+        include_sdt: bool,
         #[arg(long)]
         author: Option<String>,
         #[arg(long)]
@@ -1760,6 +1774,108 @@ enum HeaderFooterCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum SdtCmd {
+    /// List all <w:sdt> Content Controls with index, id, tag, alias, kind, lock status, and text preview
+    List {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect full text and metadata of a single <w:sdt> Content Control
+    Get {
+        file: PathBuf,
+        #[arg(long)]
+        idx: Option<usize>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        alias: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update text inside a <w:sdt> Content Control (preserving <w:sdtPr>, dataBinding, tag, and rPr)
+    Set {
+        file: PathBuf,
+        #[arg(long)]
+        idx: Option<usize>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        alias: Option<String>,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BookmarkCmd {
+    /// List bookmarks in word/document.xml (excludes internal _GoBack/_Ref* unless --all)
+    List {
+        file: PathBuf,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a <w:bookmarkStart>/<w:bookmarkEnd> pair wrapping target text or a whole paragraph
+    Add {
+        file: PathBuf,
+        #[arg(long)]
+        para: Option<String>,
+        #[arg(long)]
+        anchor: Option<String>,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a bookmark by --name or --id
+    Delete {
+        file: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn make_commit(
     dry_run: bool,
     word_sync: bool,
@@ -1842,6 +1958,7 @@ fn main() {
                 all,
                 plain,
                 track,
+                include_sdt,
                 author,
                 dry_run,
                 word_sync,
@@ -1858,6 +1975,7 @@ fn main() {
                 all,
                 plain,
                 track,
+                include_sdt,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
@@ -3144,6 +3262,90 @@ fn main() {
         },
         Commands::Header { action } => dispatch_header_footer(action, HeaderFooterSlot::Header, &cfg),
         Commands::Footer { action } => dispatch_header_footer(action, HeaderFooterSlot::Footer, &cfg),
+        Commands::Sdt { action } => match action {
+            SdtCmd::List { file, json } => cmd_sdt_list(&file, json),
+            SdtCmd::Get {
+                file,
+                idx,
+                id,
+                tag,
+                alias,
+                json,
+            } => cmd_sdt_get(
+                &file,
+                idx,
+                id.as_deref(),
+                tag.as_deref(),
+                alias.as_deref(),
+                json,
+            ),
+            SdtCmd::Set {
+                file,
+                idx,
+                id,
+                tag,
+                alias,
+                text,
+                force,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_sdt_set(
+                &file,
+                output.as_deref(),
+                idx,
+                id.as_deref(),
+                tag.as_deref(),
+                alias.as_deref(),
+                &text,
+                force,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+        },
+        Commands::Bookmark { action } => match action {
+            BookmarkCmd::List { file, all, json } => cmd_bookmark_list(&file, all, json),
+            BookmarkCmd::Add {
+                file,
+                para,
+                anchor,
+                name,
+                text,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_bookmark_add(
+                &file,
+                output.as_deref(),
+                para.as_deref(),
+                anchor.as_deref(),
+                &name,
+                text.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            BookmarkCmd::Delete {
+                file,
+                name,
+                id,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_bookmark_delete(
+                &file,
+                output.as_deref(),
+                name.as_deref(),
+                id.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+        },
         Commands::Mcp {
             allow_dirs,
             read_only,

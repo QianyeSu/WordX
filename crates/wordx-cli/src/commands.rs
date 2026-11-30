@@ -15,10 +15,11 @@ use wordx_cite::{
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{DocxPackage, SaveOptions, SaveReport};
 use wordx_review::{
-    BrokenHyperlink, DocPrDuplicate, LintIssue, LintProfile, LintSeverity, find_duplicate_docpr_ids,
-    lint_document_with_styles, parse_comments, parse_comments_with_anchors,
-    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_comments_from_document_xml, validate_hyperlinks,
+    BookmarkIssue, BrokenHyperlink, DocPrDuplicate, LintIssue, LintProfile, LintSeverity,
+    find_duplicate_docpr_ids, lint_document_with_styles, parse_comments,
+    parse_comments_with_anchors, strip_comment_entries_from_content_types,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml, validate_bookmarks,
+    validate_hyperlinks,
 };
 use wordx_span::{DocumentIndex, ensure_track_revisions};
 
@@ -1190,6 +1191,7 @@ pub struct ValidateOut {
     pub citation_report: wordx_cite::CitationValidationReport,
     pub zotero_track_changes_hazards: Vec<ZoteroTrackChangeHazard>,
     pub broken_hyperlinks: Vec<BrokenHyperlink>,
+    pub bookmark_errors: Vec<BookmarkIssue>,
     pub part_errors: Vec<String>,
     pub duplicate_zip_entries: Vec<String>,
     pub duplicate_docpr_ids: Vec<DocPrDuplicate>,
@@ -1441,6 +1443,8 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         Vec::new()
     };
 
+    let bookmark_errors = validate_bookmarks(&doc_xml);
+
     let declared_rels = match doc_rels_xml.as_deref() {
         Some(rels_xml) => match parse_declared_rel_ids(rels_xml) {
             Ok(ids) => Some(ids),
@@ -1565,6 +1569,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
     let ok = idx.ignorable_ok
         && cite_rep.is_ok()
         && broken_hyperlinks.is_empty()
+        && bookmark_errors.is_empty()
         && part_errors.is_empty();
     Ok(ValidateOut {
         ok,
@@ -1573,6 +1578,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         citation_report: cite_rep,
         zotero_track_changes_hazards,
         broken_hyperlinks,
+        bookmark_errors,
         part_errors,
         duplicate_zip_entries,
         duplicate_docpr_ids,
@@ -1635,6 +1641,17 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
             eprintln!(
                 "  - Broken hyperlink #{} ({loc}, rId='{}', text='{}'): {}",
                 h.index, h.r_id, h.text, h.reason
+            );
+        }
+        for b in &out.bookmark_errors {
+            let loc = b
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            let name = b.name.as_deref().unwrap_or("");
+            eprintln!(
+                "  - Bookmark issue [{}] ({loc}, id='{}', name='{}'): {}",
+                b.kind, b.id, name, b.message
             );
         }
         for err in &out.part_errors {
@@ -2154,5 +2171,76 @@ mod tests {
         let joined = bad_rep.part_errors.join("\n");
         assert!(joined.contains("duplicate ZIP entry 'word/media/dup.png'"), "{joined}");
         assert!(joined.contains("duplicate wp:docPr id='7'"), "{joined}");
+    }
+
+    #[test]
+    fn validate_report_flags_broken_and_duplicate_bookmarks() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_validate_bookmarks_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broken_bookmarks.docx");
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:bookmarkStart w:id="1" w:name="A"/><w:bookmarkStart w:id="1" w:name="B"/><w:bookmarkStart w:id="2" w:name="OrphanStart"/><w:r><w:t>Body</w:t></w:r><w:bookmarkEnd w:id="1"/><w:bookmarkEnd w:id="99"/></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &path,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let out = build_validate_report(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!out.ok);
+        assert!(
+            out.bookmark_errors
+                .iter()
+                .any(|e| e.kind == "duplicate_id" && e.id == "1")
+        );
+        assert!(
+            out.bookmark_errors
+                .iter()
+                .any(|e| e.kind == "unpaired_start" && e.id == "2")
+        );
+        assert!(
+            out.bookmark_errors
+                .iter()
+                .any(|e| e.kind == "unpaired_end" && e.id == "99")
+        );
     }
 }
