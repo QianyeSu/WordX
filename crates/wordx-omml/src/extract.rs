@@ -11,12 +11,31 @@ enum Node {
     Text(String),
 }
 
+fn is_nor_attr_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == b"m:val")
+        .map_or(true, |a| {
+            let v = String::from_utf8_lossy(&a.value);
+            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+        })
+}
+
+fn mark_parent_run_nor(stack: &mut [(String, Vec<(String, String)>, Vec<Node>)]) {
+    if let Some(parent) = stack.last_mut() {
+        if parent.0 == "m:r" && !parent.1.iter().any(|(k, _)| k == "m:nor") {
+            parent.1.push(("m:nor".to_string(), "1".to_string()));
+        }
+    }
+}
+
 fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut stack: Vec<(String, Vec<(String, String)>, Vec<Node>)> = Vec::new();
     let mut roots = Vec::new();
     let mut skip_depth = 0usize;
+    let mut mrpr_depth = 0usize;
 
     loop {
         match reader.read_event() {
@@ -26,9 +45,20 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
                     skip_depth += 1;
                     continue;
                 }
+                if mrpr_depth > 0 {
+                    mrpr_depth += 1;
+                    if mrpr_depth == 2 && e.name().as_ref() == b"m:nor" && is_nor_attr_enabled(&e) {
+                        mark_parent_run_nor(&mut stack);
+                    }
+                    continue;
+                }
                 let qname = e.name();
-                if matches!(qname.as_ref(), b"w:rPr" | b"m:rPr" | b"m:ctrlPr") {
+                if matches!(qname.as_ref(), b"w:rPr" | b"m:ctrlPr") {
                     skip_depth = 1;
+                    continue;
+                }
+                if qname.as_ref() == b"m:rPr" {
+                    mrpr_depth = 1;
                     continue;
                 }
                 let name = String::from_utf8_lossy(qname.as_ref()).into_owned();
@@ -45,7 +75,16 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
                 stack.push((name, attrs, Vec::new()));
             }
             Ok(Event::Empty(e)) => {
-                if skip_depth > 0 || matches!(e.name().as_ref(), b"w:rPr" | b"m:rPr" | b"m:ctrlPr") {
+                if skip_depth > 0 {
+                    continue;
+                }
+                if mrpr_depth > 0 {
+                    if mrpr_depth == 1 && e.name().as_ref() == b"m:nor" && is_nor_attr_enabled(&e) {
+                        mark_parent_run_nor(&mut stack);
+                    }
+                    continue;
+                }
+                if matches!(e.name().as_ref(), b"w:rPr" | b"m:rPr" | b"m:ctrlPr") {
                     continue;
                 }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
@@ -71,7 +110,7 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
                 }
             }
             Ok(Event::Text(e)) => {
-                if skip_depth > 0 {
+                if skip_depth > 0 || mrpr_depth > 0 {
                     continue;
                 }
                 let txt = e
@@ -85,6 +124,10 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
             Ok(Event::End(_)) => {
                 if skip_depth > 0 {
                     skip_depth -= 1;
+                    continue;
+                }
+                if mrpr_depth > 0 {
+                    mrpr_depth -= 1;
                     continue;
                 }
                 if let Some((name, attrs, children)) = stack.pop() {
@@ -191,6 +234,59 @@ fn push_limit_base(base: &str, out: &mut String) {
     out.push_str(mapped);
 }
 
+fn is_nobar_frac(node: &Node) -> bool {
+    matches!(node, Node::Elem { name, .. } if name == "m:f")
+        && find_child(node, "m:fPr")
+            .and_then(|p| find_child(p, "m:type"))
+            .and_then(|t| attr_val(t, "m:val"))
+            == Some("noBar")
+}
+
+fn run_ends_with_hash(node: &Node) -> bool {
+    let Node::Elem { name, children, .. } = node else {
+        return false;
+    };
+    if name != "m:r" {
+        return false;
+    }
+    let mut last_non_ws: Option<char> = None;
+    for c in children {
+        if let Node::Elem {
+            name: cn,
+            children: tchildren,
+            ..
+        } = c
+        {
+            if cn == "m:t" {
+                for tc in tchildren {
+                    if let Node::Text(txt) = tc {
+                        if let Some(ch) = txt.trim_end().chars().next_back() {
+                            last_non_ws = Some(ch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    last_non_ws == Some('#')
+}
+
+fn eq_arr_has_numbering_marker(e_lines: &[&Node]) -> bool {
+    e_lines.iter().any(|line| {
+        let Node::Elem { children, .. } = line else {
+            return false;
+        };
+        let non_empty: Vec<&Node> = children
+            .iter()
+            .filter(|n| !matches!(n, Node::Text(t) if t.is_empty()))
+            .collect();
+        non_empty.windows(2).any(|w| {
+            run_ends_with_hash(w[0])
+                && matches!(w[1], Node::Elem { name, .. } if name == "m:d")
+        })
+    })
+}
+
 fn render_node(node: &Node) -> String {
     let mut out = String::new();
     render_into(node, &mut out);
@@ -208,6 +304,10 @@ fn render_into(node: &Node, out: &mut String) {
                 }
             }
             "m:r" => {
+                let is_nor = attr_val(node, "m:nor") == Some("1");
+                if is_nor {
+                    out.push_str(r"\text{");
+                }
                 for c in children {
                     if let Node::Elem { name: cn, .. } = c {
                         if cn == "m:t" {
@@ -215,7 +315,11 @@ fn render_into(node: &Node, out: &mut String) {
                         }
                     }
                 }
+                if is_nor {
+                    out.push('}');
+                }
             }
+            "m:aln" => out.push('&'),
             "m:t" => render_children_into(node, out),
             "m:f" => {
                 out.push_str(r"\frac{");
@@ -284,25 +388,36 @@ fn render_into(node: &Node, out: &mut String) {
                             .iter()
                             .filter(|n| !matches!(n, Node::Text(t) if t.is_empty()))
                             .collect();
-                        if non_empty.len() == 1
-                            && matches!(non_empty[0], Node::Elem { name, .. } if name == "m:m")
-                        {
-                            let env = match (beg, end) {
-                                ("(", ")") => Some("pmatrix"),
-                                ("[", "]") => Some("bmatrix"),
-                                ("{", "}") => Some("Bmatrix"),
-                                ("|", "|") => Some("vmatrix"),
-                                ("‖", "‖") => Some("Vmatrix"),
-                                ("{", "") => Some("cases"),
-                                _ => None,
-                            };
-                            if let Some(env_name) = env {
-                                out.push_str(r"\begin{");
-                                out.push_str(env_name);
-                                out.push_str("} ");
-                                render_matrix_rows_into(non_empty[0], out);
-                                out.push_str(r" \end{");
-                                out.push_str(env_name);
+                        if non_empty.len() == 1 {
+                            if matches!(non_empty[0], Node::Elem { name, .. } if name == "m:m") {
+                                let env = match (beg, end) {
+                                    ("(", ")") => Some("pmatrix"),
+                                    ("[", "]") => Some("bmatrix"),
+                                    ("{", "}") => Some("Bmatrix"),
+                                    ("|", "|") => Some("vmatrix"),
+                                    ("‖", "‖") => Some("Vmatrix"),
+                                    ("{", "") => Some("cases"),
+                                    _ => None,
+                                };
+                                if let Some(env_name) = env {
+                                    out.push_str(r"\begin{");
+                                    out.push_str(env_name);
+                                    out.push_str("} ");
+                                    render_matrix_rows_into(non_empty[0], out);
+                                    out.push_str(r" \end{");
+                                    out.push_str(env_name);
+                                    out.push('}');
+                                    return;
+                                }
+                            } else if beg == "(" && end == ")" && is_nobar_frac(non_empty[0]) {
+                                out.push_str(r"\binom{");
+                                if let Some(num) = find_child(non_empty[0], "m:num") {
+                                    render_into(num, out);
+                                }
+                                out.push_str("}{");
+                                if let Some(den) = find_child(non_empty[0], "m:den") {
+                                    render_into(den, out);
+                                }
                                 out.push('}');
                                 return;
                             }
@@ -453,23 +568,54 @@ fn render_into(node: &Node, out: &mut String) {
                 }
                 out.push('}');
             }
+            "m:groupChr" => {
+                let gpr = find_child(node, "m:groupChrPr");
+                let chr = gpr
+                    .and_then(|p| find_child(p, "m:chr"))
+                    .and_then(|c| attr_val(c, "m:val"))
+                    .unwrap_or("⏟");
+                let pos = gpr
+                    .and_then(|p| find_child(p, "m:pos"))
+                    .and_then(|c| attr_val(c, "m:val"))
+                    .unwrap_or("bot");
+                let cmd = if chr == "⏞" || (chr != "⏟" && pos == "top") {
+                    r"\overbrace{"
+                } else {
+                    r"\underbrace{"
+                };
+                out.push_str(cmd);
+                if let Some(base) = find_child(node, "m:e") {
+                    render_into(base, out);
+                }
+                out.push('}');
+            }
             "m:eqArr" => {
-                let mut first = true;
-                for c in children
+                let e_lines: Vec<&Node> = children
                     .iter()
                     .filter(|c| matches!(c, Node::Elem { name, .. } if name == "m:e"))
-                {
-                    if !first {
-                        out.push_str(" ; ");
+                    .collect();
+                if e_lines.len() >= 2 && !eq_arr_has_numbering_marker(&e_lines) {
+                    out.push_str(r"\begin{aligned} ");
+                    for (i, c) in e_lines.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(r" \\ ");
+                        }
+                        render_into(c, out);
                     }
-                    first = false;
-                    render_into(c, out);
+                    out.push_str(r" \end{aligned}");
+                } else {
+                    for (i, c) in e_lines.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(" ; ");
+                        }
+                        render_into(c, out);
+                    }
                 }
             }
             "m:rPr" | "m:sSupPr" | "m:sSubPr" | "m:sSubSupPr" | "m:fPr" | "m:dPr"
             | "m:eqArrPr" | "m:ctrlPr" | "w:rPr" | "m:oMathParaPr" | "m:naryPr"
             | "m:limLowPr" | "m:limUppPr" | "m:mPr" | "m:accPr" | "m:barPr"
-            | "m:radPr" => {}
+            | "m:radPr" | "m:groupChrPr" => {}
             _ => {
                 for c in children {
                     render_into(c, out);
@@ -565,5 +711,35 @@ mod tests {
         };
         assert!(!has_skipped_tag(&roots));
         assert_eq!(extract_readable_math(xml), r"\frac{a}{b}");
+    }
+
+    #[test]
+    fn extracts_aligned_overbrace_underbrace_binom_and_normal_text() {
+        let aligned = compile_latex_to_omml(
+            r"\begin{aligned} a &= b + 1 \\ c &= d \end{aligned}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_readable_math(&aligned),
+            r"\begin{aligned} a&=b+1 \\ c&=d \end{aligned}"
+        );
+
+        let numbered = compile_latex_to_omml(r"E = mc^2 #(1)", true).unwrap();
+        let num_s = extract_readable_math(&numbered);
+        assert!(!num_s.contains(r"\begin{aligned}"), "got: {num_s}");
+        assert!(num_s.contains("#(1)"), "got: {num_s}");
+
+        let ob = compile_latex_to_omml(r"\overbrace{a+b}^{n}", false).unwrap();
+        assert_eq!(extract_readable_math(&ob), r"\overbrace{a+b}^n");
+
+        let ub = compile_latex_to_omml(r"\underbrace{x+y}_{m+1}", false).unwrap();
+        assert_eq!(extract_readable_math(&ub), r"\underbrace{x+y}_{m+1}");
+
+        let binom = compile_latex_to_omml(r"\binom{n}{k}", false).unwrap();
+        assert_eq!(extract_readable_math(&binom), r"\binom{n}{k}");
+
+        let txt = compile_latex_to_omml(r"\text{for all } x + \mathrm{KE}", false).unwrap();
+        assert_eq!(extract_readable_math(&txt), r"\text{for all }x+KE");
     }
 }
