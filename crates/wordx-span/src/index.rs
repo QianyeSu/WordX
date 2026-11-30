@@ -89,6 +89,11 @@ pub struct MathSpan {
 pub struct RevisionStats {
     pub ins_count: usize,
     pub del_count: usize,
+    pub move_from_count: usize,
+    pub move_to_count: usize,
+    pub tbl_grid_change_count: usize,
+    pub duplicate_rev_ids: Vec<String>,
+    pub unpaired_move_markers: Vec<String>,
     pub max_id: u64,
     pub authors: Vec<String>,
 }
@@ -208,6 +213,45 @@ fn push_unique(vec: &mut Vec<String>, val: String) {
     }
 }
 
+fn extract_w_id(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == b"w:id" {
+            let v = attr_str(&attr);
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn record_revision_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+    seen_rev_ids: &mut std::collections::HashSet<String>,
+    stats: &mut RevisionStats,
+) -> Option<String> {
+    let mut rev_id = None;
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"w:id" => {
+                let id_str = attr_str(&attr);
+                if let Ok(id_num) = id_str.parse::<u64>() {
+                    stats.max_id = stats.max_id.max(id_num);
+                }
+                if !id_str.is_empty() && !seen_rev_ids.insert(id_str.clone()) {
+                    push_unique(&mut stats.duplicate_rev_ids, id_str.clone());
+                }
+                rev_id = Some(id_str);
+            }
+            b"w:author" => {
+                push_unique(&mut stats.authors, attr_str(&attr));
+            }
+            _ => {}
+        }
+    }
+    rev_id
+}
+
 impl DocumentIndex {
     /// Parses `word/document.xml` in a single zero-copy forward pass and records
     /// exact UTF-8 byte intervals without modifying or re-serializing anything.
@@ -250,6 +294,11 @@ impl DocumentIndex {
         let mut in_del_text = false;
         let mut in_instr_text = false;
         let mut in_math_text = false;
+        let mut seen_rev_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut open_move_from_ranges: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut open_move_to_ranges: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         loop {
             let ev_start = reader.buffer_position() as usize;
@@ -387,19 +436,7 @@ impl DocumentIndex {
                         b"w:ins" => {
                             ins_depth += 1;
                             revision_stats.ins_count += 1;
-                            for attr in e.attributes().flatten() {
-                                match attr.key.as_ref() {
-                                    b"w:id" => {
-                                        if let Ok(id) = attr_str(&attr).parse::<u64>() {
-                                            revision_stats.max_id = revision_stats.max_id.max(id);
-                                        }
-                                    }
-                                    b"w:author" => {
-                                        push_unique(&mut revision_stats.authors, attr_str(&attr));
-                                    }
-                                    _ => {}
-                                }
-                            }
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
@@ -407,22 +444,76 @@ impl DocumentIndex {
                         b"w:del" => {
                             del_depth += 1;
                             revision_stats.del_count += 1;
-                            for attr in e.attributes().flatten() {
-                                match attr.key.as_ref() {
-                                    b"w:id" => {
-                                        if let Ok(id) = attr_str(&attr).parse::<u64>() {
-                                            revision_stats.max_id = revision_stats.max_id.max(id);
-                                        }
-                                    }
-                                    b"w:author" => {
-                                        push_unique(&mut revision_stats.authors, attr_str(&attr));
-                                    }
-                                    _ => {}
-                                }
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_revisions = true;
+                            }
+                        }
+                        b"w:moveFrom" => {
+                            del_depth += 1;
+                            revision_stats.move_from_count += 1;
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_revisions = true;
+                            }
+                        }
+                        b"w:moveTo" => {
+                            ins_depth += 1;
+                            revision_stats.move_to_count += 1;
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_revisions = true;
+                            }
+                        }
+                        b"w:moveFromRangeStart" => {
+                            if let Some(id) =
+                                record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
+                            {
+                                open_move_from_ranges.insert(id);
                             }
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
+                        }
+                        b"w:moveFromRangeEnd" => {
+                            if let Some(id) = extract_w_id(e) {
+                                if !open_move_from_ranges.remove(&id) {
+                                    revision_stats
+                                        .unpaired_move_markers
+                                        .push(format!("moveFromRangeEnd:{id}"));
+                                }
+                            }
+                        }
+                        b"w:moveToRangeStart" => {
+                            if let Some(id) =
+                                record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
+                            {
+                                open_move_to_ranges.insert(id);
+                            }
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_revisions = true;
+                            }
+                        }
+                        b"w:moveToRangeEnd" => {
+                            if let Some(id) = extract_w_id(e) {
+                                if !open_move_to_ranges.remove(&id) {
+                                    revision_stats
+                                        .unpaired_move_markers
+                                        .push(format!("moveToRangeEnd:{id}"));
+                                }
+                            }
+                        }
+                        b"w:tblGridChange" => {
+                            revision_stats.tbl_grid_change_count += 1;
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                        }
+                        b"w:rPrChange"
+                        | b"w:pPrChange"
+                        | b"w:sectPrChange"
+                        | b"w:tblPrChange"
+                        | b"w:tcPrChange"
+                        | b"w:trPrChange" => {
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
                         b"w:r" => {
                             current_run = Some(ActiveRun {
@@ -677,15 +768,81 @@ impl DocumentIndex {
                         }
                         b"w:ins" => {
                             revision_stats.ins_count += 1;
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
                         }
                         b"w:del" => {
                             revision_stats.del_count += 1;
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
+                        }
+                        b"w:moveFrom" => {
+                            revision_stats.move_from_count += 1;
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_revisions = true;
+                            }
+                        }
+                        b"w:moveTo" => {
+                            revision_stats.move_to_count += 1;
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_revisions = true;
+                            }
+                        }
+                        b"w:moveFromRangeStart" => {
+                            if let Some(id) =
+                                record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
+                            {
+                                open_move_from_ranges.insert(id);
+                            }
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_revisions = true;
+                            }
+                        }
+                        b"w:moveFromRangeEnd" => {
+                            if let Some(id) = extract_w_id(e) {
+                                if !open_move_from_ranges.remove(&id) {
+                                    revision_stats
+                                        .unpaired_move_markers
+                                        .push(format!("moveFromRangeEnd:{id}"));
+                                }
+                            }
+                        }
+                        b"w:moveToRangeStart" => {
+                            if let Some(id) =
+                                record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
+                            {
+                                open_move_to_ranges.insert(id);
+                            }
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_revisions = true;
+                            }
+                        }
+                        b"w:moveToRangeEnd" => {
+                            if let Some(id) = extract_w_id(e) {
+                                if !open_move_to_ranges.remove(&id) {
+                                    revision_stats
+                                        .unpaired_move_markers
+                                        .push(format!("moveToRangeEnd:{id}"));
+                                }
+                            }
+                        }
+                        b"w:tblGridChange" => {
+                            revision_stats.tbl_grid_change_count += 1;
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
+                        }
+                        b"w:rPrChange"
+                        | b"w:pPrChange"
+                        | b"w:sectPrChange"
+                        | b"w:tblPrChange"
+                        | b"w:tcPrChange"
+                        | b"w:trPrChange" => {
+                            record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
                         b"w:br" | b"w:cr" => {
                             if in_del_text || del_depth > 0 {
@@ -870,10 +1027,10 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:ins" => {
+                        b"w:ins" | b"w:moveTo" => {
                             ins_depth = ins_depth.saturating_sub(1);
                         }
-                        b"w:del" => {
+                        b"w:del" | b"w:moveFrom" => {
                             del_depth = del_depth.saturating_sub(1);
                         }
                         b"w:sdt" => {
@@ -992,6 +1149,18 @@ impl DocumentIndex {
             });
         }
 
+        for id in open_move_from_ranges {
+            revision_stats
+                .unpaired_move_markers
+                .push(format!("moveFromRangeStart:{id}"));
+        }
+        for id in open_move_to_ranges {
+            revision_stats
+                .unpaired_move_markers
+                .push(format!("moveToRangeStart:{id}"));
+        }
+        revision_stats.unpaired_move_markers.sort();
+
         paragraphs.sort_by_key(|p| p.index);
         tables.sort_by_key(|t| t.index);
         fields.sort_by_key(|f| f.index);
@@ -1022,5 +1191,35 @@ impl DocumentIndex {
             bookmarks,
             drawing_count,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexes_move_tracking_range_markers_tbl_grid_change_and_duplicate_rev_ids() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:moveFromRangeStart w:id="10" w:author="Alice" w:date="2026-11-01T00:00:00Z" w:name="move1"/><w:moveFrom w:id="11" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:r><w:t>Moved source.</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id="10"/></w:p>"#,
+            r#"<w:p><w:moveToRangeStart w:id="12" w:author="Alice" w:date="2026-11-01T00:00:00Z" w:name="move1"/><w:moveTo w:id="13" w:author="Alice" w:date="2026-11-01T00:00:00Z"><w:r><w:t>Moved source.</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id="12"/></w:p>"#,
+            r#"<w:tbl><w:tblGrid><w:gridCol w:w="4500"/><w:tblGridChange w:id="14" w:author="Bob" w:date="2026-11-02T00:00:00Z"><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid></w:tblGridChange></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:ins w:id="14" w:author="Bob" w:date="2026-11-02T00:00:00Z"><w:r><w:t>dup id</w:t></w:r></w:ins><w:moveToRangeStart w:id="15" w:author="Bob" w:date="2026-11-02T00:00:00Z" w:name="orphan"/></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.revision_stats.move_from_count, 1);
+        assert_eq!(idx.revision_stats.move_to_count, 1);
+        assert_eq!(idx.revision_stats.tbl_grid_change_count, 1);
+        assert_eq!(idx.revision_stats.ins_count, 1);
+        assert_eq!(idx.revision_stats.max_id, 15);
+        assert_eq!(idx.revision_stats.authors, vec!["Alice", "Bob"]);
+        assert_eq!(idx.revision_stats.duplicate_rev_ids, vec!["14"]);
+        assert_eq!(idx.revision_stats.unpaired_move_markers, vec!["moveToRangeStart:15"]);
+        assert_eq!(idx.paragraphs[0].original_text, "Moved source.");
+        assert_eq!(idx.paragraphs[0].final_text, "");
+        assert_eq!(idx.paragraphs[1].original_text, "");
+        assert_eq!(idx.paragraphs[1].final_text, "Moved source.");
     }
 }

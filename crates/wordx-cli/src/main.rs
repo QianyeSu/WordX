@@ -47,6 +47,7 @@ use format_cmds::{
 use wordx_review::HeaderFooterSlot;
 use review_cmds::{
     cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_list, cmd_review_reject,
+    cmd_review_reject_all,
 };
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_insert_row, cmd_table_link,
@@ -856,6 +857,20 @@ enum ReviewCmd {
         output: Option<PathBuf>,
         #[arg(long)]
         strip_comments: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reject all Track Changes revisions (restores deletions/snapshots, removes insertions/moves)
+    RejectAll {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -2921,6 +2936,19 @@ fn main() {
                 &file,
                 output.as_deref(),
                 strip_comments,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            ReviewCmd::RejectAll {
+                file,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_review_reject_all(
+                &file,
+                output.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

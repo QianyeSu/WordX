@@ -23,8 +23,9 @@ use thiserror::Error;
 
 pub use accept::{
     AcceptHazard, AcceptReport, RejectReport, RevisionEntry, RevisionFilter, accept_all_revisions,
-    accept_revisions, list_revisions, reject_revisions, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml,
+    accept_revisions, list_revisions, reject_all_revisions, reject_revisions,
+    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
+    strip_comments_from_document_xml,
 };
 pub use comments::{
     AddCommentResult, CommentItem, DeleteCommentResult, add_comment, add_comment_with_range,

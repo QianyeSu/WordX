@@ -18,8 +18,8 @@ use wordx_review::{
     edit_replace_text_with_opts, format_page, format_para, format_preset, format_text,
     inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_xrefs,
-    normalize_color, parse_comments_full, parse_font_size_pt, parse_length_twips, sdt_get,
-    sdt_list, table_append_row, table_set_cell, toggle_checkbox,
+    normalize_color, parse_comments_full, parse_font_size_pt, parse_length_twips,
+    reject_all_revisions, sdt_get, sdt_list, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -2272,30 +2272,57 @@ fn dispatch_tool(
             let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
             let strip_comments = opt_bool(args, "strip_comments", false);
+            let action = opt_str(args, "action").unwrap_or("accept");
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let doc_xml = pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let (accepted_xml, mut rep) =
-                accept_all_revisions(&doc_xml, &idx).map_err(|e| e.to_string())?;
-            pkg.set_part_string("word/document.xml", &accepted_xml);
-            if strip_comments {
-                rep.comments_stripped = strip_comments_from_package(&mut pkg)?;
+            match action {
+                "accept" => {
+                    let (accepted_xml, mut rep) =
+                        accept_all_revisions(&doc_xml, &idx).map_err(|e| e.to_string())?;
+                    pkg.set_part_string("word/document.xml", &accepted_xml);
+                    if strip_comments {
+                        rep.comments_stripped = strip_comments_from_package(&mut pkg)?;
+                    }
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "action": "accept",
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "reject" => {
+                    let (rejected_xml, rep) =
+                        reject_all_revisions(&doc_xml, &idx).map_err(|e| e.to_string())?;
+                    pkg.set_part_string("word/document.xml", &rejected_xml);
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "action": "reject",
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_review_accept_all action '{other}' (expected accept|reject)"
+                )),
             }
-            let sr = commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
         }
         "wordx_comments_add" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -3753,11 +3780,13 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_review_accept_all",
-            "Accept all Track Changes revisions (and optionally strip comments) with hazard detection.",
+            "Accept or reject all Track Changes revisions (including moves and tblGridChange) with hazard detection.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["accept", "reject"] },
                 "strip_comments": { "type": "boolean" },
+                "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
             &["file"],
