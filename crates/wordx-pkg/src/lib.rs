@@ -118,6 +118,26 @@ pub struct DocxPackage {
     limits: PackageLimits,
 }
 
+/// Chooses the ZIP compression method for a package part.
+///
+/// Pre-compressed binary media and font formats are stored uncompressed
+/// (`CompressionMethod::Stored`) to skip redundant Deflate passes, while
+/// XML/SVG/rels and other compressible entries use `CompressionMethod::Deflated`.
+pub fn compression_for_part(name: &str) -> CompressionMethod {
+    const PRECOMPRESSED_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "webp", "gif", "heic", "mp4", "m4a", "mp3", "woff2", "avif",
+    ];
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let Some((_, ext)) = base.rsplit_once('.') else {
+        return CompressionMethod::Deflated;
+    };
+    if PRECOMPRESSED_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    }
+}
+
 /// Normalizes ZIP entry paths to forward slashes (`/`), preventing Windows backslash corruption.
 pub fn normalize_part_name(name: &str) -> String {
     name.replace('\\', "/").trim_start_matches('/').to_string()
@@ -725,7 +745,7 @@ impl DocxPackage {
             if let Some(new_bytes) = self.modified_parts.get(&norm) {
                 drop(raw_file);
                 let opts =
-                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+                    SimpleFileOptions::default().compression_method(compression_for_part(&norm));
                 writer.start_file(&norm, opts)?;
                 writer.write_all(new_bytes)?;
                 rewritten += 1;
@@ -734,7 +754,8 @@ impl DocxPackage {
                 drop(raw_file);
                 let mut entry = archive.by_index(i)?;
                 let buf = read_bounded_zip_entry(&mut entry, &norm, self.limits.max_part_bytes)?;
-                let opts = SimpleFileOptions::default().compression_method(entry.compression());
+                let opts =
+                    SimpleFileOptions::default().compression_method(compression_for_part(&norm));
                 writer.start_file(&norm, opts)?;
                 writer.write_all(&buf)?;
                 rewritten += 1;
@@ -744,9 +765,10 @@ impl DocxPackage {
             }
         }
 
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for (name, data) in &self.modified_parts {
             if !written_names.contains(name.as_str()) && !self.removed_parts.contains(name) {
+                let opts =
+                    SimpleFileOptions::default().compression_method(compression_for_part(name));
                 writer.start_file(name, opts)?;
                 writer.write_all(data)?;
                 rewritten += 1;
@@ -1423,5 +1445,135 @@ mod tests {
             resolve_rel_target_checked("_rels/.rels", "../secret.txt"),
             Err(PkgError::InvalidPartName(_))
         ));
+    }
+
+    #[test]
+    fn stores_precompressed_media_and_deflates_xml_with_crc_integrity() {
+        for media in [
+            "word/media/image1.png",
+            "word/media/PHOTO.JPG",
+            "word/media/figure.jpeg",
+            "word/media/chart.WebP",
+            "word/media/anim.gif",
+            "word/media/snap.HEIC",
+            "word/media/clip.mp4",
+            "word/media/audio.m4a",
+            "word/media/voice.mp3",
+            "word/fonts/body.woff2",
+            "word/media/pic.avif",
+        ] {
+            assert_eq!(
+                compression_for_part(media),
+                CompressionMethod::Stored,
+                "expected Stored for {media}"
+            );
+        }
+
+        for deflated in [
+            "word/document.xml",
+            "word/_rels/document.xml.rels",
+            "[Content_Types].xml",
+            "word/media/vector.svg",
+            "word/dir.png/styles.xml",
+            "word/media/noext",
+        ] {
+            assert_eq!(
+                compression_for_part(deflated),
+                CompressionMethod::Deflated,
+                "expected Deflated for {deflated}"
+            );
+        }
+
+        let untouched_png = vec![0x89, 0x50, 0x4E, 0x47, 10, 20, 30, 40];
+        let old_png = vec![0x89, 0x50, 0x4E, 0x47, 99, 98, 97];
+        let src_bytes = build_sample_docx_bytes(&[
+            (
+                "word/media/untouched.png",
+                &untouched_png,
+                CompressionMethod::Stored,
+            ),
+            (
+                "word/media/replaced.png",
+                &old_png,
+                CompressionMethod::Deflated,
+            ),
+        ]);
+        let orig_crc = {
+            let mut ar = ZipArchive::new(Cursor::new(&src_bytes)).unwrap();
+            ar.by_name("word/media/untouched.png").unwrap().crc32()
+        };
+
+        let mut pkg = DocxPackage::from_bytes(src_bytes).unwrap();
+        let new_png = vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4, 5];
+        let replaced_png = vec![0x89, 0x50, 0x4E, 0x47, 5, 4, 3, 2, 1];
+        let new_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 9, 8, 7, 6];
+        let new_woff2 = vec![0x77, 0x4F, 0x46, 0x32, 11, 22, 33];
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
+        pkg.set_part_bytes("word/media/added.png", new_png.clone());
+        pkg.set_part_bytes("word/media/replaced.png", replaced_png.clone());
+        pkg.set_part_bytes("word/media/photo.JPG", new_jpg.clone());
+        pkg.set_part_bytes("word/fonts/font.woff2", new_woff2.clone());
+        pkg.set_part_bytes("word/media/vector.svg", svg_bytes.clone());
+        pkg.set_part_string(
+            "word/document.xml",
+            "<w:document><w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>",
+        );
+
+        let (out_bytes, raw_copied, rewritten) = pkg.save_to_bytes().unwrap();
+        assert_eq!(raw_copied, 1);
+        assert_eq!(rewritten, 6);
+
+        let mut ar = ZipArchive::new(Cursor::new(&out_bytes)).unwrap();
+        assert_eq!(
+            ar.by_name("word/document.xml").unwrap().compression(),
+            CompressionMethod::Deflated
+        );
+        assert_eq!(
+            ar.by_name("word/media/vector.svg").unwrap().compression(),
+            CompressionMethod::Deflated
+        );
+        for (part, expected) in [
+            ("word/media/added.png", new_png.as_slice()),
+            ("word/media/replaced.png", replaced_png.as_slice()),
+            ("word/media/photo.JPG", new_jpg.as_slice()),
+            ("word/fonts/font.woff2", new_woff2.as_slice()),
+            ("word/media/untouched.png", untouched_png.as_slice()),
+        ] {
+            let mut f = ar.by_name(part).unwrap();
+            assert_eq!(f.compression(), CompressionMethod::Stored, "part {part}");
+            let mut got = Vec::new();
+            f.read_to_end(&mut got).unwrap();
+            assert_eq!(got, expected, "payload mismatch for {part}");
+        }
+        assert_eq!(
+            ar.by_name("word/media/untouched.png").unwrap().crc32(),
+            orig_crc
+        );
+
+        // Verify save_atomic preserves Stored vs Deflated on disk too
+        let dir = std::env::temp_dir().join(format!("wordx_pkg_stored_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.docx");
+        pkg.save_atomic(
+            &dest,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+        let file = fs::File::open(&dest).unwrap();
+        let mut disk_ar = ZipArchive::new(BufReader::new(file)).unwrap();
+        assert_eq!(
+            disk_ar.by_name("word/media/added.png").unwrap().compression(),
+            CompressionMethod::Stored
+        );
+        assert_eq!(
+            disk_ar.by_name("word/document.xml").unwrap().compression(),
+            CompressionMethod::Deflated
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
