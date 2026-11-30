@@ -21,10 +21,10 @@ fn is_nor_attr_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
         })
 }
 
-fn mark_parent_run_nor(stack: &mut [(String, Vec<(String, String)>, Vec<Node>)]) {
+fn mark_parent_run_attr(stack: &mut [(String, Vec<(String, String)>, Vec<Node>)], key: &str) {
     if let Some(parent) = stack.last_mut() {
-        if parent.0 == "m:r" && !parent.1.iter().any(|(k, _)| k == "m:nor") {
-            parent.1.push(("m:nor".to_string(), "1".to_string()));
+        if parent.0 == "m:r" && !parent.1.iter().any(|(k, _)| k == key) {
+            parent.1.push((key.to_string(), "1".to_string()));
         }
     }
 }
@@ -47,8 +47,12 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
                 }
                 if mrpr_depth > 0 {
                     mrpr_depth += 1;
-                    if mrpr_depth == 2 && e.name().as_ref() == b"m:nor" && is_nor_attr_enabled(&e) {
-                        mark_parent_run_nor(&mut stack);
+                    if mrpr_depth == 2 && is_nor_attr_enabled(&e) {
+                        match e.name().as_ref() {
+                            b"m:nor" => mark_parent_run_attr(&mut stack, "m:nor"),
+                            b"m:aln" => mark_parent_run_attr(&mut stack, "m:aln"),
+                            _ => {}
+                        }
                     }
                     continue;
                 }
@@ -79,8 +83,12 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, String> {
                     continue;
                 }
                 if mrpr_depth > 0 {
-                    if mrpr_depth == 1 && e.name().as_ref() == b"m:nor" && is_nor_attr_enabled(&e) {
-                        mark_parent_run_nor(&mut stack);
+                    if mrpr_depth == 1 && is_nor_attr_enabled(&e) {
+                        match e.name().as_ref() {
+                            b"m:nor" => mark_parent_run_attr(&mut stack, "m:nor"),
+                            b"m:aln" => mark_parent_run_attr(&mut stack, "m:aln"),
+                            _ => {}
+                        }
                     }
                     continue;
                 }
@@ -304,6 +312,9 @@ fn render_into(node: &Node, out: &mut String) {
                 }
             }
             "m:r" => {
+                if attr_val(node, "m:aln") == Some("1") {
+                    out.push('&');
+                }
                 let is_nor = attr_val(node, "m:nor") == Some("1");
                 if is_nor {
                     out.push_str(r"\text{");

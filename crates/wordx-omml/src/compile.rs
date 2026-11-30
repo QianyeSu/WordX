@@ -1191,12 +1191,30 @@ fn emit_expr(expr: &Expr) -> String {
             let mut out = String::new();
             let mut acc_text = String::new();
             let mut acc_style: Option<MathRunStyle> = None;
+            let mut pending_aln = false;
 
-            let flush = |out: &mut String, text: &mut String, st: &mut Option<MathRunStyle>| {
+            let flush = |out: &mut String,
+                         text: &mut String,
+                         st: &mut Option<MathRunStyle>,
+                         aln: &mut bool| {
                 if !text.is_empty() {
-                    out.push_str(&emit_run_styled(text, st.unwrap_or(MathRunStyle::Italic)));
+                    out.push_str(&emit_run_styled_with_aln(
+                        text,
+                        st.unwrap_or(MathRunStyle::Italic),
+                        *aln,
+                    ));
                     text.clear();
                     *st = None;
+                    *aln = false;
+                }
+            };
+
+            let flush_empty_aln = |out: &mut String, aln: &mut bool| {
+                if *aln {
+                    out.push_str(&format!(
+                        "<m:r><m:rPr><m:aln/></m:rPr>{R_FONTS}<m:t/></m:r>"
+                    ));
+                    *aln = false;
                 }
             };
 
@@ -1210,7 +1228,7 @@ fn emit_expr(expr: &Expr) -> String {
                             if s == *style {
                                 acc_text.push_str(text);
                             } else {
-                                flush(&mut out, &mut acc_text, &mut acc_style);
+                                flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
                                 acc_text.push_str(text);
                                 acc_style = Some(*style);
                             }
@@ -1219,13 +1237,20 @@ fn emit_expr(expr: &Expr) -> String {
                             acc_style = Some(*style);
                         }
                     }
+                    Expr::Aln => {
+                        flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
+                        flush_empty_aln(&mut out, &mut pending_aln);
+                        pending_aln = true;
+                    }
                     other => {
-                        flush(&mut out, &mut acc_text, &mut acc_style);
+                        flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
+                        flush_empty_aln(&mut out, &mut pending_aln);
                         out.push_str(&emit_expr(other));
                     }
                 }
             }
-            flush(&mut out, &mut acc_text, &mut acc_style);
+            flush(&mut out, &mut acc_text, &mut acc_style, &mut pending_aln);
+            flush_empty_aln(&mut out, &mut pending_aln);
             out
         }
         Expr::Run { text, style } => {
@@ -1392,7 +1417,7 @@ fn emit_expr(expr: &Expr) -> String {
                 mr_xml.push_str("</m:mr>");
             }
             format!(
-                r#"<m:m><m:mPr><m:plcHide m:val="1"/>{CTRL_PR}<m:mcs>{mcs_xml}</m:mcs></m:mPr>{mr_xml}</m:m>"#
+                r#"<m:m><m:mPr><m:plcHide m:val="1"/><m:mcs>{mcs_xml}</m:mcs>{CTRL_PR}</m:mPr>{mr_xml}</m:m>"#
             )
         }
         Expr::EqArr { lines } => {
@@ -1404,17 +1429,25 @@ fn emit_expr(expr: &Expr) -> String {
             }
             format!("<m:eqArr><m:eqArrPr>{CTRL_PR}</m:eqArrPr>{e_xml}</m:eqArr>")
         }
-        Expr::Aln => "<m:aln/>".to_string(),
+        Expr::Aln => format!("<m:r><m:rPr><m:aln/></m:rPr>{R_FONTS}<m:t/></m:r>"),
     }
 }
 
 fn emit_run_styled(text: &str, style: MathRunStyle) -> String {
-    let sty = match style {
-        MathRunStyle::Italic => "",
-        MathRunStyle::Plain => r#"<m:rPr><m:sty m:val="p"/></m:rPr>"#,
-        MathRunStyle::NormalText => r#"<m:rPr><m:nor/></m:rPr>"#,
-        MathRunStyle::Bold => r#"<m:rPr><m:sty m:val="b"/></m:rPr>"#,
-        MathRunStyle::BoldItalic => r#"<m:rPr><m:sty m:val="bi"/></m:rPr>"#,
+    emit_run_styled_with_aln(text, style, false)
+}
+
+fn emit_run_styled_with_aln(text: &str, style: MathRunStyle, aln: bool) -> String {
+    let aln_xml = if aln { "<m:aln/>" } else { "" };
+    let rpr = match (style, aln) {
+        (MathRunStyle::Italic, false) => String::new(),
+        (MathRunStyle::Italic, true) => "<m:rPr><m:aln/></m:rPr>".to_string(),
+        (MathRunStyle::Plain, _) => format!(r#"<m:rPr><m:sty m:val="p"/>{aln_xml}</m:rPr>"#),
+        (MathRunStyle::NormalText, _) => format!(r#"<m:rPr><m:nor/>{aln_xml}</m:rPr>"#),
+        (MathRunStyle::Bold, _) => format!(r#"<m:rPr><m:sty m:val="b"/>{aln_xml}</m:rPr>"#),
+        (MathRunStyle::BoldItalic, _) => {
+            format!(r#"<m:rPr><m:sty m:val="bi"/>{aln_xml}</m:rPr>"#)
+        }
     };
     let space_attr = if text.starts_with(char::is_whitespace)
         || text.ends_with(char::is_whitespace)
@@ -1425,7 +1458,7 @@ fn emit_run_styled(text: &str, style: MathRunStyle) -> String {
         ""
     };
     format!(
-        "<m:r>{sty}{R_FONTS}<m:t{space_attr}>{}</m:t></m:r>",
+        "<m:r>{rpr}{R_FONTS}<m:t{space_attr}>{}</m:t></m:r>",
         escape_xml_text(text)
     )
 }
@@ -1592,13 +1625,18 @@ mod tests {
         )
         .unwrap();
         assert!(aligned.contains("<m:eqArr>"));
-        assert!(aligned.contains("<m:aln/>"));
+        assert!(aligned.contains(r#"<m:rPr><m:sty m:val="p"/><m:aln/></m:rPr>"#));
+        assert!(!aligned.contains("<m:e><m:aln/>"));
         assert_eq!(aligned.matches("<m:e>").count(), 2);
         assert!(lint_omml(&aligned).is_empty());
 
-        let align_star =
-            compile_latex_to_omml(r"\begin{align*} x &= 1 \\ y &= 2 \end{align*}", true).unwrap();
+        let align_star = compile_latex_to_omml(
+            r"\begin{align*} x &= 1 \\ y &= \frac{1}{2} \end{align*}",
+            true,
+        )
+        .unwrap();
         assert!(align_star.contains("<m:eqArr>"));
+        assert!(!align_star.contains("<m:e><m:aln/>"));
         assert_eq!(align_star.matches("<m:aln/>").count(), 2);
         assert!(lint_omml(&align_star).is_empty());
 
@@ -1611,6 +1649,7 @@ mod tests {
         assert!(arr.contains(r#"<m:mcJc m:val="left"/>"#));
         assert!(arr.contains(r#"<m:mcJc m:val="center"/>"#));
         assert!(arr.contains(r#"<m:mcJc m:val="right"/>"#));
+        assert!(arr.find("<m:mcs>").unwrap() < arr.find("<m:ctrlPr>").unwrap());
         assert_eq!(arr.matches("<m:mr>").count(), 2);
         assert!(lint_omml(&arr).is_empty());
 
