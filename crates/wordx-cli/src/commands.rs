@@ -74,6 +74,68 @@ impl From<ProfileArg> for LintProfile {
     }
 }
 
+/// Semantic CLI exit codes (`0` = ok, `1` = runtime/I-O/parse/usage error,
+/// `2` = validation/lint threshold failure, `3` = `--if-match` SHA-256 conflict).
+pub const EXIT_OK: u8 = 0;
+pub const EXIT_RUNTIME_ERROR: u8 = 1;
+pub const EXIT_VALIDATION_OR_LINT_FAIL: u8 = 2;
+pub const EXIT_SHA256_CONFLICT: u8 = 3;
+
+const VALIDATION_FAIL_MARKER: &str = "document validation failed";
+const LINT_THRESHOLD_PREFIX: &str = "lint threshold exceeded";
+const CHECK_DIR_FAIL_PREFIX: &str = "check-dir validation/lint failed";
+
+/// Maps a CLI error string to its semantic process exit code (`1`, `2`, or `3`).
+pub fn classify_error_exit_code(err: &str) -> u8 {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("concurrent modification detected") || err.contains("CONFLICT_SHA256") {
+        EXIT_SHA256_CONFLICT
+    } else if err == VALIDATION_FAIL_MARKER
+        || err.starts_with(LINT_THRESHOLD_PREFIX)
+        || err.starts_with(CHECK_DIR_FAIL_PREFIX)
+    {
+        EXIT_VALIDATION_OR_LINT_FAIL
+    } else {
+        EXIT_RUNTIME_ERROR
+    }
+}
+
+/// Severity threshold that causes `wordx lint` or `wordx check-dir` to fail with exit code `2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailOn {
+    None,
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckDirFileResult {
+    pub path: String,
+    pub status: String,
+    pub validate_ok: bool,
+    pub validate_errors: usize,
+    pub validate_warnings: usize,
+    pub lint_errors: usize,
+    pub lint_warnings: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckDirReport {
+    pub target: String,
+    pub profile: LintProfile,
+    pub fail_on: FailOn,
+    pub recursive: bool,
+    pub strict: bool,
+    pub total_files: usize,
+    pub passed_files: usize,
+    pub failed_files: usize,
+    pub runtime_error_files: usize,
+    pub files: Vec<CheckDirFileResult>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CommitOptions {
     pub dry_run: bool,
@@ -1874,7 +1936,14 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
 }
 
 pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
-    let out = build_validate_report(path)?;
+    cmd_validate_with_opts(path, false, json_out)
+}
+
+pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Result<(), String> {
+    let mut out = build_validate_report(path)?;
+    if strict && (!out.warnings.is_empty() || !out.zotero_track_changes_hazards.is_empty()) {
+        out.ok = false;
+    }
     let ok = out.ok;
 
     if json_out {
@@ -1970,7 +2039,7 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
     if ok {
         Ok(())
     } else {
-        Err("document validation failed".to_string())
+        Err(VALIDATION_FAIL_MARKER.to_string())
     }
 }
 
@@ -2028,7 +2097,20 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
     Ok(issues)
 }
 
-pub fn cmd_lint(path: &Path, profile: LintProfile, json_out: bool) -> Result<(), String> {
+pub fn lint_exceeds_threshold(issues: &[LintIssue], fail_on: FailOn) -> bool {
+    match fail_on {
+        FailOn::None => false,
+        FailOn::Error => issues.iter().any(|i| i.severity == LintSeverity::Error),
+        FailOn::Warning => !issues.is_empty(),
+    }
+}
+
+pub fn cmd_lint(
+    path: &Path,
+    profile: LintProfile,
+    fail_on: FailOn,
+    json_out: bool,
+) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let issues = build_lint_issues(&pkg, profile)?;
 
@@ -2052,7 +2134,334 @@ pub fn cmd_lint(path: &Path, profile: LintProfile, json_out: bool) -> Result<(),
             );
         }
     }
-    Ok(())
+
+    if lint_exceeds_threshold(&issues, fail_on) {
+        let errs = issues
+            .iter()
+            .filter(|i| i.severity == LintSeverity::Error)
+            .count();
+        let warns = issues.len().saturating_sub(errs);
+        Err(format!(
+            "{LINT_THRESHOLD_PREFIX} ({fail_on:?}): {errs} error(s), {warns} warning(s)"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn normalize_slash_path(p: &Path) -> String {
+    let raw = p.to_string_lossy().replace('\\', "/");
+    raw.strip_prefix("./").unwrap_or(&raw).to_string()
+}
+
+fn glob_to_regex(pattern: &str) -> Result<Regex, String> {
+    let norm = pattern.replace('\\', "/");
+    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    let chars: Vec<char> = norm.chars().collect();
+    let mut re = String::from("^");
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            if i + 1 < chars.len() && chars[i + 1] == '*' {
+                if i + 2 < chars.len() && chars[i + 2] == '/' {
+                    re.push_str("(?:.*/)?");
+                    i += 3;
+                } else {
+                    re.push_str(".*");
+                    i += 2;
+                }
+            } else {
+                re.push_str("[^/]*");
+                i += 1;
+            }
+        } else if chars[i] == '?' {
+            re.push_str("[^/]");
+            i += 1;
+        } else {
+            let mut buf = [0u8; 4];
+            let s = chars[i].encode_utf8(&mut buf);
+            re.push_str(&regex::escape(s));
+            i += 1;
+        }
+    }
+    re.push('$');
+    Regex::new(&re).map_err(|e| format!("invalid glob pattern '{pattern}': {e}"))
+}
+
+fn glob_base_dir(pattern: &str) -> PathBuf {
+    let norm = pattern.replace('\\', "/");
+    let norm = norm.strip_prefix("./").unwrap_or(&norm);
+    let mut prefix_parts = Vec::new();
+    for seg in norm.split('/') {
+        if seg.contains('*') || seg.contains('?') {
+            break;
+        }
+        prefix_parts.push(seg);
+    }
+    if prefix_parts.is_empty() {
+        PathBuf::from(".")
+    } else if prefix_parts == [""] {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(prefix_parts.join("/"))
+    }
+}
+
+fn is_non_lock_docx(path: &Path) -> bool {
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if fname.starts_with("~$") {
+        return false;
+    }
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("docx"))
+}
+
+fn collect_docx_in_dir(root: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("failed reading directory '{}': {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| format!("failed reading directory entry in '{}': {e}", dir.display()))?;
+            let path = entry.path();
+            if path.is_dir() {
+                if recursive {
+                    stack.push(path);
+                }
+            } else if path.is_file() && is_non_lock_docx(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+pub fn resolve_check_dir_targets(target: &str, recursive: bool) -> Result<Vec<PathBuf>, String> {
+    if target.contains('*') || target.contains('?') {
+        let base = glob_base_dir(target);
+        if !base.exists() {
+            return Err(format!(
+                "glob base directory does not exist: {}",
+                base.display()
+            ));
+        }
+        let re = glob_to_regex(target)?;
+        let need_recursive = recursive || target.contains("**");
+        let candidates = collect_docx_in_dir(&base, need_recursive)?;
+        let mut matched: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|p| re.is_match(&normalize_slash_path(p)))
+            .collect();
+        matched.sort();
+        return Ok(matched);
+    }
+
+    let p = Path::new(target);
+    if !p.exists() {
+        return Err(format!("path does not exist: {}", p.display()));
+    }
+    if p.is_file() {
+        if is_non_lock_docx(p) {
+            return Ok(vec![p.to_path_buf()]);
+        }
+        return Ok(Vec::new());
+    }
+    collect_docx_in_dir(p, recursive)
+}
+
+fn check_single_docx_bounded(
+    file_path: &Path,
+    profile: LintProfile,
+    fail_on: FailOn,
+    strict: bool,
+) -> CheckDirFileResult {
+    let path_str = file_path.display().to_string();
+    let val = match build_validate_report(file_path) {
+        Ok(v) => v,
+        Err(err) => {
+            return CheckDirFileResult {
+                path: path_str,
+                status: "runtime_error".to_string(),
+                validate_ok: false,
+                validate_errors: 0,
+                validate_warnings: 0,
+                lint_errors: 0,
+                lint_warnings: 0,
+                error: Some(err),
+            };
+        }
+    };
+
+    let validate_errors = usize::from(!val.ignorable_ok)
+        + val.citation_report.errors.len()
+        + val.broken_hyperlinks.len()
+        + val.bookmark_errors.len()
+        + val.part_errors.len()
+        + val.duplicate_zip_entries.len()
+        + val.duplicate_docpr_ids.len()
+        + val.security_audit.findings.len();
+    let validate_warnings = val.warnings.len() + val.zotero_track_changes_hazards.len();
+    let validate_ok = val.ok && (!strict || validate_warnings == 0);
+    drop(val);
+
+    let pkg = match DocxPackage::open(file_path) {
+        Ok(p) => p,
+        Err(err) => {
+            return CheckDirFileResult {
+                path: path_str,
+                status: "runtime_error".to_string(),
+                validate_ok,
+                validate_errors,
+                validate_warnings,
+                lint_errors: 0,
+                lint_warnings: 0,
+                error: Some(err.to_string()),
+            };
+        }
+    };
+    let issues = match build_lint_issues(&pkg, profile) {
+        Ok(i) => i,
+        Err(err) => {
+            return CheckDirFileResult {
+                path: path_str,
+                status: "runtime_error".to_string(),
+                validate_ok,
+                validate_errors,
+                validate_warnings,
+                lint_errors: 0,
+                lint_warnings: 0,
+                error: Some(err),
+            };
+        }
+    };
+    drop(pkg);
+
+    let lint_errors = issues
+        .iter()
+        .filter(|i| i.severity == LintSeverity::Error)
+        .count();
+    let lint_warnings = issues
+        .iter()
+        .filter(|i| i.severity == LintSeverity::Warning)
+        .count();
+    let lint_failed = lint_exceeds_threshold(&issues, fail_on);
+    let passed = validate_ok && !lint_failed;
+
+    CheckDirFileResult {
+        path: path_str,
+        status: if passed { "passed" } else { "failed" }.to_string(),
+        validate_ok,
+        validate_errors,
+        validate_warnings,
+        lint_errors,
+        lint_warnings,
+        error: None,
+    }
+}
+
+pub fn run_check_dir_report(
+    target: &str,
+    profile: LintProfile,
+    fail_on: FailOn,
+    recursive: bool,
+    strict: bool,
+) -> Result<CheckDirReport, String> {
+    let paths = resolve_check_dir_targets(target, recursive)?;
+    let mut files = Vec::with_capacity(paths.len());
+    let mut passed_files = 0usize;
+    let mut failed_files = 0usize;
+    let mut runtime_error_files = 0usize;
+
+    for p in &paths {
+        let res = check_single_docx_bounded(p, profile, fail_on, strict);
+        match res.status.as_str() {
+            "passed" => passed_files += 1,
+            "failed" => failed_files += 1,
+            _ => runtime_error_files += 1,
+        }
+        files.push(res);
+    }
+
+    Ok(CheckDirReport {
+        target: target.to_string(),
+        profile,
+        fail_on,
+        recursive,
+        strict,
+        total_files: files.len(),
+        passed_files,
+        failed_files,
+        runtime_error_files,
+        files,
+    })
+}
+
+pub fn cmd_check_dir(
+    target: &str,
+    profile: LintProfile,
+    fail_on: FailOn,
+    recursive: bool,
+    strict: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = run_check_dir_report(target, profile, fail_on, recursive, strict)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Checked {} .docx file(s) under '{}' (profile={:?}, fail_on={:?}): {} passed, {} failed, {} runtime_error.",
+            rep.total_files,
+            rep.target,
+            rep.profile,
+            rep.fail_on,
+            rep.passed_files,
+            rep.failed_files,
+            rep.runtime_error_files
+        );
+        for f in &rep.files {
+            if let Some(err) = &f.error {
+                eprintln!("  [ERROR] {}: {}", f.path, err);
+            } else if f.status != "passed" {
+                println!(
+                    "  [FAIL] {} (validate_ok={}, val_err={}, val_warn={}, lint_err={}, lint_warn={})",
+                    f.path,
+                    f.validate_ok,
+                    f.validate_errors,
+                    f.validate_warnings,
+                    f.lint_errors,
+                    f.lint_warnings
+                );
+            } else {
+                println!(
+                    "  [OK] {} (lint_warn={})",
+                    f.path, f.lint_warnings
+                );
+            }
+        }
+    }
+
+    if rep.runtime_error_files > 0 {
+        Err(format!(
+            "check-dir encountered {} runtime/parse error(s)",
+            rep.runtime_error_files
+        ))
+    } else if rep.failed_files > 0 {
+        Err(format!(
+            "{CHECK_DIR_FAIL_PREFIX}: {} file(s) failed",
+            rep.failed_files
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 pub fn cmd_comments_list(
@@ -3519,6 +3928,102 @@ mod tests {
             !after.iter().any(|i| i.code.starts_with("SUB")),
             "expected no SUB* issues after sanitize, got {after:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semantic_exit_code_classification_and_check_dir_work() {
+        assert_eq!(classify_error_exit_code("I/O error: not found"), EXIT_RUNTIME_ERROR);
+        assert_eq!(classify_error_exit_code("document validation failed"), EXIT_VALIDATION_OR_LINT_FAIL);
+        assert_eq!(
+            classify_error_exit_code("lint threshold exceeded (Warning): 0 error(s), 1 warning(s)"),
+            EXIT_VALIDATION_OR_LINT_FAIL
+        );
+        assert_eq!(
+            classify_error_exit_code("check-dir validation/lint failed: 2 file(s) failed"),
+            EXIT_VALIDATION_OR_LINT_FAIL
+        );
+        assert_eq!(
+            classify_error_exit_code("concurrent modification detected (expected sha256 'a', actual 'b')"),
+            EXIT_SHA256_CONFLICT
+        );
+
+        let warn_only = vec![LintIssue {
+            code: "W005".to_string(),
+            severity: LintSeverity::Warning,
+            para_idx: Some(0),
+            message: "hyphen".to_string(),
+            snippet: "1990-2020".to_string(),
+        }];
+        assert!(!lint_exceeds_threshold(&warn_only, FailOn::None));
+        assert!(!lint_exceeds_threshold(&warn_only, FailOn::Error));
+        assert!(lint_exceeds_threshold(&warn_only, FailOn::Warning));
+
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_checkdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let clean_doc = dir.join("clean.docx");
+        let lock_doc = dir.join("~$clean.docx");
+        let warn_doc = sub.join("warn.docx");
+        apply_new(&clean_doc, "blank", "a4", Some("Clean"), Some("Author"), false).unwrap();
+        apply_new(&warn_doc, "blank", "a4", Some("Warn"), Some("Author"), false).unwrap();
+        std::fs::write(&lock_doc, b"not-a-valid-zip-lock-file").unwrap();
+
+        let mut pkg = DocxPackage::open(&warn_doc).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Span 1970-2020 here.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &warn_doc, &warn_doc, false, CommitOptions::default()).unwrap();
+
+        // Non-recursive skips lock file & nested dir
+        let shallow = run_check_dir_report(
+            &dir.display().to_string(),
+            LintProfile::Academic,
+            FailOn::Warning,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(shallow.total_files, 1);
+        assert_eq!(shallow.passed_files, 1);
+        assert_eq!(shallow.failed_files, 0);
+
+        // Recursive glob finds both clean & warn (still skipping ~$clean.docx)
+        let glob_pat = format!("{}/**/*.docx", dir.display());
+        let deep_warn = run_check_dir_report(
+            &glob_pat,
+            LintProfile::Academic,
+            FailOn::Warning,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(deep_warn.total_files, 2);
+        assert_eq!(deep_warn.passed_files, 1);
+        assert_eq!(deep_warn.failed_files, 1);
+        assert_eq!(deep_warn.runtime_error_files, 0);
+
+        // Under FailOn::Error, warning-only file passes
+        let deep_err = run_check_dir_report(
+            &dir.display().to_string(),
+            LintProfile::Academic,
+            FailOn::Error,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(deep_err.total_files, 2);
+        assert_eq!(deep_err.passed_files, 2);
+        assert_eq!(deep_err.failed_files, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

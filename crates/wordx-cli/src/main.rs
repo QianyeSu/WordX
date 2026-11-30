@@ -11,6 +11,7 @@ mod review_cmds;
 mod table_cmds;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use cite_cmds::{
     cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_inject,
@@ -19,9 +20,11 @@ use cite_cmds::{
 };
 use clap::{Parser, Subcommand};
 use commands::{
-    CommitOptions, ReadFormat, ReadView, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
+    CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadView,
+    classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
     cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new, cmd_outline, cmd_read,
     cmd_stats, cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_validate,
+    cmd_validate_with_opts,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -172,6 +175,8 @@ enum Commands {
     Validate {
         file: PathBuf,
         #[arg(long)]
+        strict: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Run academic and OOXML hygiene checks (spacing, dashes, p-values, math slashes)
@@ -179,6 +184,23 @@ enum Commands {
         file: PathBuf,
         #[arg(long, value_enum)]
         profile: Option<ProfileArg>,
+        #[arg(long, value_enum, default_value_t = FailOn::None)]
+        fail_on: FailOn,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and lint a directory or glob of .docx files sequentially with bounded O(single-doc) memory
+    CheckDir {
+        /// Directory path or glob pattern (e.g. papers or papers/**/*.docx)
+        target: String,
+        #[arg(long, value_enum)]
+        profile: Option<ProfileArg>,
+        #[arg(long, value_enum, default_value_t = FailOn::Error)]
+        fail_on: FailOn,
+        #[arg(short, long)]
+        recursive: bool,
+        #[arg(long)]
+        strict: bool,
         #[arg(long)]
         json: bool,
     },
@@ -2333,8 +2355,19 @@ fn make_commit(
     }
 }
 
-fn main() {
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let code = if err.use_stderr() {
+                EXIT_RUNTIME_ERROR
+            } else {
+                EXIT_OK
+            };
+            let _ = err.print();
+            return ExitCode::from(code);
+        }
+    };
     let cfg = WordxConfig::load();
 
     let result = match cli.command {
@@ -2424,14 +2457,26 @@ fn main() {
             offset,
             max_chars,
         ),
-        Commands::Validate { file, json } => cmd_validate(&file, json),
+        Commands::Validate { file, strict, json } => cmd_validate_with_opts(&file, strict, json),
         Commands::Lint {
             file,
             profile,
+            fail_on,
             json,
         } => {
             let prof = profile.map(Into::into).unwrap_or(cfg.default_profile);
-            cmd_lint(&file, prof, json)
+            cmd_lint(&file, prof, fail_on, json)
+        }
+        Commands::CheckDir {
+            target,
+            profile,
+            fail_on,
+            recursive,
+            strict,
+            json,
+        } => {
+            let prof = profile.map(Into::into).unwrap_or(cfg.default_profile);
+            cmd_check_dir(&target, prof, fail_on, recursive, strict, json)
         }
         Commands::Edit { action } => match action {
             EditCmd::ReplaceText {
@@ -4230,9 +4275,13 @@ fn main() {
         } => mcp::cmd_mcp(&allow_dirs, read_only, &toolsets, untrusted_fence, &cfg),
     };
 
-    if let Err(err) = result {
-        eprintln!("error: {err}");
-        std::process::exit(1);
+    match result {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(err) => {
+            let code = classify_error_exit_code(&err);
+            eprintln!("error: {err}");
+            ExitCode::from(code)
+        }
     }
 }
 
