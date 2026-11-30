@@ -796,7 +796,7 @@ fn extract_year_label(item: &Value) -> String {
     "n.d.".to_string()
 }
 
-fn update_payload_properties(payload: &mut Value, display_text: &str, superscript: bool) {
+pub(crate) fn update_payload_properties(payload: &mut Value, display_text: &str, superscript: bool) {
     let formatted = if superscript {
         format!(r"\super {display_text}\nosupersub{{}}")
     } else {
@@ -813,7 +813,7 @@ fn update_payload_properties(payload: &mut Value, display_text: &str, superscrip
     }
 }
 
-fn build_field_xml_from_payload(
+pub(crate) fn build_field_xml_from_payload(
     payload: &Value,
     display_text: &str,
     superscript: bool,
@@ -853,7 +853,7 @@ fn build_field_xml_from_payload(
     ))
 }
 
-fn extract_field_run_style(field_xml: &str) -> RunStyle {
+pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
     let mut style = RunStyle::default();
     let mut reader = Reader::from_str(field_xml);
     let mut in_rpr = false;

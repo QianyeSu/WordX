@@ -26,7 +26,7 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs,
-    apply_cite_inject_with_specs, apply_cite_prefs_get, apply_cite_prefs_set,
+    apply_cite_inject_with_specs, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
     apply_cite_sync_preview, build_inject_item_specs, parse_citation_mode,
     parse_preview_cite_style, resolve_inject_display_and_locator_label, search_citations_data,
 };
@@ -3116,8 +3116,32 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
                 }
+                "repair" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    let has_if_match = commit_opts.if_match.is_some();
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_cite_repair(&mut pkg)?;
+                    let sr = if rep.repairs_applied > 0
+                        || opt_str(args, "output").is_some()
+                        || has_if_match
+                    {
+                        commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                    } else {
+                        None
+                    };
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
                 other => Err(format!(
-                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set)"
+                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair)"
                 )),
             }
         }
@@ -4137,10 +4161,10 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_sync_preview",
-            "Synchronize Zotero CSL preview text (action=sync) or get/set ZOTERO_PREF_* preferences in docProps/custom.xml (action=prefs_get|prefs_set).",
+            "Synchronize Zotero CSL preview text (action=sync), repair broken Zotero RTF escapes/duplicate IDs/display runs/ZOTERO_PREF_* chunks (action=repair), or get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set).",
             json!({
                 "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set"] },
+                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set", "repair"] },
                 "output": { "type": "string" },
                 "style_mode": { "type": "string", "enum": ["nature", "author-year"] },
                 "style": { "type": "string" },
@@ -5961,6 +5985,181 @@ mod tests {
             assert_eq!(parsed_text["code"], *exp_code);
             assert!(!parsed_text["message"].as_str().unwrap().is_empty());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_repair_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_cite_repair_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("repair.docx");
+
+        let e1 = wordx_cite::BibEntry {
+            key: "CHEM2020".to_string(),
+            uri: "http://zotero.org/users/100/items/CHEM2020".to_string(),
+            title: "Hadley Cell Contraction".to_string(),
+            first_author: "Chemke".to_string(),
+            year: "2020".to_string(),
+            csl_json: json!({
+                "id": "CHEM2020",
+                "type": "article-journal",
+                "title": "Hadley Cell Contraction",
+                "author": [{ "family": "Chemke" }],
+                "issued": { "date-parts": [[2020]] }
+            }),
+        };
+        let e2 = wordx_cite::BibEntry {
+            key: "FRIE2013".to_string(),
+            uri: "http://zotero.org/users/100/items/FRIE2013".to_string(),
+            title: "Heat Transport".to_string(),
+            first_author: "Frierson".to_string(),
+            year: "2013".to_string(),
+            csl_json: json!({
+                "id": "FRIE2013",
+                "type": "article-journal",
+                "title": "Heat Transport",
+                "author": [{ "family": "Frierson" }],
+                "issued": { "date-parts": [[2013]] }
+            }),
+        };
+
+        let f_ok =
+            wordx_cite::ZoteroLiveBuilder::build_field_xml("dupID001", &[e1], "1", true).unwrap();
+        let f_broken_rtf =
+            wordx_cite::ZoteroLiveBuilder::build_field_xml("rtfID002", &[e2.clone()], "2", true)
+                .unwrap()
+                .replace(r"\\super", r"\super")
+                .replace(r"\\nosupersub", r"\nosupersub");
+        let f_fn_dup_empty = wordx_cite::ZoteroLiveBuilder::build_field_xml(
+            "dupID001",
+            &[e2],
+            "(Frierson, 2013)",
+            false,
+        )
+        .unwrap()
+        .replace("<w:t>(Frierson, 2013)</w:t>", "<w:t></w:t>");
+        let bib = wordx_cite::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
+
+        let long_pref = wordx_cite::default_zotero_pref_xml(
+            Some("http://www.zotero.org/styles/nature-long-padding-to-exceed-255-chars-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+            "sess-mcp",
+        );
+        let broken_custom = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+  <property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="2" name="ZOTERO_PREF"><vt:lpwstr>{}</vt:lpwstr></property>
+</Properties>"#,
+            wordx_span::escape_xml_text(&long_pref)
+        );
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="docProps/custom.xml"/></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f_ok}{f_broken_rtf}</w:p><w:p>{bib}</w:p><w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p>{f_fn_dup_empty}</w:p></w:footnote></w:footnotes>"#
+            ),
+        );
+        pkg.set_part_string("docProps/custom.xml", &broken_custom);
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let good_sha = sha256_file_hex(&docx_path).unwrap();
+        let bad_sha = "0".repeat(64);
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p = docx_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_cite_audit", "arguments": { "file": &p } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": &p, "action": "repair", "if_match": bad_sha } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": &p, "action": "repair", "if_match": good_sha } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_cite_audit", "arguments": { "file": &p } }
+            }))
+            .unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+
+        let a1: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(a1["is_clean"], false);
+
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(
+            resps[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
+
+        assert_eq!(resps[2]["result"]["isError"], false);
+        let rep: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(rep["report"]["rtf_escapes_repaired"].as_array().unwrap().len(), 1);
+        assert_eq!(rep["report"]["citation_ids_reassigned"].as_array().unwrap().len(), 1);
+        assert_eq!(rep["report"]["display_runs_normalized"].as_array().unwrap().len(), 1);
+        assert_eq!(rep["report"]["prefs_repaired"]["rechunked"], true);
+        assert_eq!(
+            rep["report"]["prefs_repaired"]["has_bibliography_updated"],
+            json!([false, true])
+        );
+
+        // Post-repair audit (after cache invalidation) must be 100% clean
+        assert_eq!(resps[3]["result"]["isError"], false);
+        let a2: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(a2["is_clean"], true, "expected clean audit after repair: {a2}");
 
         let _ = fs::remove_dir_all(&dir);
     }

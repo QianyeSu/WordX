@@ -802,7 +802,7 @@ fn max_property_pid(xml: &str) -> i64 {
     max_pid
 }
 
-fn render_property_elements(chunks: &[(String, String)], start_pid: i64) -> String {
+pub(crate) fn render_property_elements(chunks: &[(String, String)], start_pid: i64) -> String {
     let mut out = String::new();
     for (idx, (name, val)) in chunks.iter().enumerate() {
         let pid = start_pid + idx as i64;

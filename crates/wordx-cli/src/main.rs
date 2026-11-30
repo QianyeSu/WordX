@@ -14,8 +14,8 @@ use std::path::PathBuf;
 
 use cite_cmds::{
     cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_inject,
-    cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_search, cmd_cite_sync_preview,
-    parse_citation_mode,
+    cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair, cmd_cite_search,
+    cmd_cite_sync_preview, parse_citation_mode,
 };
 use clap::{Parser, Subcommand};
 use commands::{
@@ -999,6 +999,20 @@ enum CiteCmd {
         /// Zotero collection name or key for uncited-item audit
         #[arg(long)]
         collection: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Surgically repair broken Zotero RTF escapes, duplicate citationIDs, empty/desynced display runs, and ZOTERO_PREF_* chunks
+    Repair {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -3065,6 +3079,19 @@ fn main() {
                 cfg.zotero_db_path.as_deref(),
                 bib.as_deref(),
                 collection.as_deref(),
+                json,
+            ),
+            CiteCmd::Repair {
+                file,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_repair(
+                &file,
+                output.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
             CiteCmd::Unlink {
