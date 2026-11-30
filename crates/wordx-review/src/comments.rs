@@ -278,23 +278,24 @@ fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, Stri
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if qn == "mc:Fallback" {
+                let name = e.name();
+                let qn = name.as_ref();
+                if qn == b"mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                match qn.as_str() {
-                    "w:p" => {
+                match qn {
+                    b"w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
                         para_stack.push(idx);
                     }
-                    "w:del" => del_depth += 1,
-                    "w:t" => in_text = true,
-                    "w:commentRangeStart" => {
+                    b"w:del" => del_depth += 1,
+                    b"w:t" => in_text = true,
+                    b"w:commentRangeStart" => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"w:id" {
                                 let id = String::from_utf8_lossy(&attr.value).into_owned();
@@ -303,7 +304,7 @@ fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, Stri
                             }
                         }
                     }
-                    "w:commentRangeEnd" => {
+                    b"w:commentRangeEnd" => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"w:id" {
                                 let id = String::from_utf8_lossy(&attr.value).into_owned();
@@ -356,20 +357,21 @@ fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, Stri
                 }
             }
             Ok(Event::End(ref e)) => {
-                let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if qn == "mc:Fallback" {
+                let name = e.name();
+                let qn = name.as_ref();
+                if qn == b"mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                match qn.as_str() {
-                    "w:p" => {
+                match qn {
+                    b"w:p" => {
                         para_stack.pop();
                     }
-                    "w:del" => del_depth = del_depth.saturating_sub(1),
-                    "w:t" => in_text = false,
+                    b"w:del" => del_depth = del_depth.saturating_sub(1),
+                    b"w:t" => in_text = false,
                     _ => {}
                 }
             }
@@ -1673,6 +1675,20 @@ mod tests {
             r#"w15:paraId="{}" w15:done="0""#,
             res1.para_id_hex
         )));
+    }
+
+    #[test]
+    fn extract_comment_anchors_handles_ranges_deletions_and_fallback() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:t>Lead </w:t></w:r><w:commentRangeStart w:id="1"/><w:r><w:t>kept</w:t></w:r><w:del><w:r><w:t>gone</w:t></w:r></w:del><w:r><w:t> text</w:t></w:r><w:commentRangeEnd w:id="1"/></w:p>"#,
+            r#"<w:p><mc:AlternateContent><mc:Choice Requires="w14"><w:commentRangeStart w:id="2"/><w:r><w:t>choice</w:t></w:r><w:commentRangeEnd w:id="2"/></mc:Choice><mc:Fallback><w:commentRangeStart w:id="2"/><w:r><w:t>fallback</w:t></w:r><w:commentRangeEnd w:id="2"/></mc:Fallback></mc:AlternateContent></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let anchors = extract_comment_anchors(doc).unwrap();
+        assert_eq!(anchors.get("1"), Some(&(0usize, "kept text".to_string())));
+        assert_eq!(anchors.get("2"), Some(&(1usize, "choice".to_string())));
     }
 
     #[test]

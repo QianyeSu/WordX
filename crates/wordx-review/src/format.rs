@@ -748,16 +748,12 @@ pub fn inspect_formatting(
     for p in &index.paragraphs {
         let p_xml = p.span.slice(doc_xml);
         let in_range = p.index >= start_p && p.index < end_p;
-        let info = scan_para_formatting(p_xml)?;
-        for f in &info.all_fonts {
-            *font_counts.entry(f.clone()).or_insert(0) += 1;
-        }
-        for s in &info.all_sizes {
-            *size_pt_counts.entry(s.clone()).or_insert(0) += 1;
-        }
-        for c in &info.all_colors {
-            *color_counts.entry(c.clone()).or_insert(0) += 1;
-        }
+        let info = scan_para_formatting(
+            p_xml,
+            &mut font_counts,
+            &mut size_pt_counts,
+            &mut color_counts,
+        )?;
         if in_range {
             paragraphs.push(ParaFormatSummary {
                 index: p.index,
@@ -801,9 +797,6 @@ struct ScannedParaFmt {
     unique_fonts: Vec<String>,
     unique_sizes_pt: Vec<f32>,
     unique_colors: Vec<String>,
-    all_fonts: Vec<String>,
-    all_sizes: Vec<String>,
-    all_colors: Vec<String>,
 }
 
 fn push_uniq<T: PartialEq>(v: &mut Vec<T>, item: T) {
@@ -822,7 +815,12 @@ fn parse_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
     true
 }
 
-fn scan_para_formatting(para_xml: &str) -> Result<ScannedParaFmt, ReviewError> {
+fn scan_para_formatting(
+    para_xml: &str,
+    font_counts: &mut BTreeMap<String, usize>,
+    size_pt_counts: &mut BTreeMap<String, usize>,
+    color_counts: &mut BTreeMap<String, usize>,
+) -> Result<ScannedParaFmt, ReviewError> {
     let mut reader = Reader::from_str(para_xml);
     reader.config_mut().trim_text(false);
     let mut out = ScannedParaFmt {
@@ -838,9 +836,6 @@ fn scan_para_formatting(para_xml: &str) -> Result<ScannedParaFmt, ReviewError> {
         unique_fonts: Vec::new(),
         unique_sizes_pt: Vec::new(),
         unique_colors: Vec::new(),
-        all_fonts: Vec::new(),
-        all_sizes: Vec::new(),
-        all_colors: Vec::new(),
     };
 
     let mut p_depth = 0usize;
@@ -956,15 +951,23 @@ fn scan_para_formatting(para_xml: &str) -> Result<ScannedParaFmt, ReviewError> {
                     in_run = false;
                     if run_has_wt {
                         if let Some(f) = run_font.take() {
-                            out.all_fonts.push(f.clone());
+                            if let Some(cnt) = font_counts.get_mut(&f) {
+                                *cnt += 1;
+                            } else {
+                                font_counts.insert(f.clone(), 1);
+                            }
                             push_uniq(&mut out.unique_fonts, f);
                         }
                         if let Some(sz) = run_sz.take() {
-                            out.all_sizes.push(format!("{sz}"));
+                            *size_pt_counts.entry(sz.to_string()).or_insert(0) += 1;
                             push_uniq(&mut out.unique_sizes_pt, sz);
                         }
                         if let Some(c) = run_color.take() {
-                            out.all_colors.push(c.clone());
+                            if let Some(cnt) = color_counts.get_mut(&c) {
+                                *cnt += 1;
+                            } else {
+                                color_counts.insert(c.clone(), 1);
+                            }
                             push_uniq(&mut out.unique_colors, c);
                         }
                     }
