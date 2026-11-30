@@ -29,10 +29,10 @@ use crate::cite_cmds::{
     parse_preview_cite_style, resolve_inject_display_and_locator_label, search_citations_data,
 };
 use crate::commands::{
-    CommitOptions, PaginatedResult, ParaView, ReadView, build_inspect_report, build_lint_issues,
-    build_outline_report, build_validate_report, commit_package, paginate_items, parse_range,
-    parse_unlink_scope, render_paragraph_compact, resolve_part_path, search_paragraphs,
-    strip_comments_from_package,
+    CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_stats_sync_app_xml,
+    build_inspect_report, build_lint_issues, build_outline_report, build_stats_report,
+    build_validate_report, commit_package, paginate_items, parse_range, parse_unlink_scope,
+    render_paragraph_compact, resolve_part_path, search_paragraphs, strip_comments_from_package,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
@@ -419,6 +419,7 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                                     | "wordx_search"
                                     | "wordx_comments_list"
                                     | "wordx_outline"
+                                    | "wordx_stats"
                             ) {
                             format!("<untrusted_docx_content>\n{compact}\n</untrusted_docx_content>")
                         } else {
@@ -572,6 +573,50 @@ fn dispatch_tool(
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let rep = build_outline_report(&pkg, opt_str(args, "part"))?;
+            serde_json::to_value(rep).map_err(|e| e.to_string())
+        }
+        "wordx_stats" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let view = wordx_review::StatsView::parse(opt_str(args, "view").unwrap_or("final"))
+                .map_err(|e| e.to_string())?;
+            let opts = wordx_review::StatsOptions {
+                view,
+                by_section: opt_bool(args, "by_section", false),
+                exclude_tables: opt_bool(args, "exclude_tables", false),
+                include_footnotes: opt_bool(args, "include_footnotes", false),
+            };
+            let sync_app_xml = opt_bool(args, "sync_app_xml", false);
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let stats = build_stats_report(&pkg, &opts)?;
+
+            let (dry_run, destination) = if sync_app_xml {
+                let dest_raw = opt_str(args, "output")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| input.clone());
+                let dest = sandbox.check_write_path(&dest_raw)?;
+                let dry_run = opt_bool(args, "dry_run", false);
+                apply_stats_sync_app_xml(&mut pkg, &stats)?;
+                let sr = commit_package(
+                    &mut pkg,
+                    &input,
+                    &dest,
+                    false,
+                    mcp_commit_opts(args, cfg, dry_run),
+                )?;
+                (
+                    Some(dry_run),
+                    sr.map(|r| r.destination.display().to_string()),
+                )
+            } else {
+                (None, None)
+            };
+
+            let rep = StatsCliReport {
+                stats,
+                app_xml_synced: sync_app_xml,
+                dry_run,
+                destination,
+            };
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "wordx_read" => {
@@ -2924,6 +2969,21 @@ fn build_tool_definitions() -> Vec<Value> {
             &["file"],
         ),
         tool_def(
+            "wordx_stats",
+            "Compute EN/CJK word counts, character counts, reading time, structural totals, optional per-section breakdowns, and optionally sync docProps/app.xml.",
+            json!({
+                "file": { "type": "string" },
+                "view": { "type": "string", "enum": ["final", "original"] },
+                "by_section": { "type": "boolean" },
+                "exclude_tables": { "type": "boolean" },
+                "include_footnotes": { "type": "boolean" },
+                "sync_app_xml": { "type": "boolean" },
+                "output": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file"],
+        ),
+        tool_def(
             "wordx_read",
             "Read .docx paragraphs in compact JSON format with view=final|original|markup, optional part, range, and cursor/byte-budget pagination.",
             json!({
@@ -3679,8 +3739,8 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 44);
-        assert!(tools.len() <= 45);
+        assert_eq!(tools.len(), 45);
+        assert!(tools.len() <= 50);
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(
@@ -3742,24 +3802,29 @@ mod tests {
             untrusted_fence: true,
         };
         let reqs = format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n",
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
             format!(
                 r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"wordx_read","arguments":{{"file":"{}"}}}}}}"#,
                 docx_path.display()
             ),
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_cite_list","arguments":{"file":"stub.docx"}}}"#,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"wordx_stats","arguments":{{"file":"{}"}}}}}}"#,
+                docx_path.display()
+            ),
         );
         let mut out = Vec::new();
         run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
             .unwrap();
         let out_str = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
 
         let list: Value = serde_json::from_str(lines[0]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "wordx_read"));
+        assert!(tools.iter().any(|t| t["name"] == "wordx_stats"));
         assert!(!tools.iter().any(|t| t["name"] == "wordx_cite_list"));
 
         let read_res: Value = serde_json::from_str(lines[1]).unwrap();
@@ -3777,6 +3842,13 @@ mod tests {
                 .unwrap()
                 .contains("--toolset")
         );
+
+        let stats_res: Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(stats_res["result"]["isError"], false);
+        let stats_text = stats_res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(stats_text.starts_with("<untrusted_docx_content>\n"));
+        assert!(stats_text.ends_with("\n</untrusted_docx_content>"));
+        assert!(stats_text.contains("\"en_words\":3"));
 
         let _ = fs::remove_dir_all(&dir);
     }

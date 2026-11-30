@@ -19,7 +19,8 @@ use cite_cmds::{
 use clap::{Parser, Subcommand};
 use commands::{
     CommitOptions, ReadFormat, ReadView, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
-    cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_outline, cmd_read, cmd_validate,
+    cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_outline, cmd_read, cmd_stats,
+    cmd_validate,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -80,6 +81,30 @@ enum Commands {
         file: PathBuf,
         #[arg(long)]
         part: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compute EN/CJK word counts, reading time, structural totals, and per-section breakdowns
+    Stats {
+        file: PathBuf,
+        #[arg(long, default_value = "final")]
+        view: String,
+        #[arg(long)]
+        by_section: bool,
+        #[arg(long)]
+        exclude_tables: bool,
+        #[arg(long)]
+        include_footnotes: bool,
+        #[arg(long)]
+        sync_app_xml: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1973,6 +1998,33 @@ fn main() {
     let result = match cli.command {
         Commands::Inspect { file, json } => cmd_inspect(&file, json),
         Commands::Outline { file, part, json } => cmd_outline(&file, part.as_deref(), json),
+        Commands::Stats {
+            file,
+            view,
+            by_section,
+            exclude_tables,
+            include_footnotes,
+            sync_app_xml,
+            output,
+            dry_run,
+            word_sync,
+            if_match,
+            json,
+        } => wordx_review::StatsView::parse(&view)
+            .map_err(|e| e.to_string())
+            .and_then(|parsed_view| {
+                cmd_stats(
+                    &file,
+                    output.as_deref(),
+                    parsed_view,
+                    by_section,
+                    exclude_tables,
+                    include_footnotes,
+                    sync_app_xml,
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                )
+            }),
         Commands::Read {
             file,
             range,
