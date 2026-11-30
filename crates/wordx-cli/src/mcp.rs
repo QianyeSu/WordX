@@ -24,8 +24,9 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
-    apply_cite_bib_init, apply_cite_edit, apply_cite_inject, apply_cite_sync_preview,
-    parse_citation_mode, parse_preview_cite_style, search_citations_data,
+    apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_inject_with_specs,
+    apply_cite_sync_preview, build_inject_item_specs, parse_citation_mode,
+    parse_preview_cite_style, resolve_inject_display_and_locator_label, search_citations_data,
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, build_inspect_report, build_lint_issues,
@@ -1345,23 +1346,47 @@ fn dispatch_tool(
             let keys: Vec<String> = args
                 .get("keys")
                 .and_then(|v| v.as_array())
-                .ok_or_else(|| "missing string array 'keys'".to_string())?
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect();
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let item_specs_str = args.get("item_specs").and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Null => None,
+                other => serde_json::to_string(other).ok(),
+            });
+            let (display_override, eff_loc_label) = resolve_inject_display_and_locator_label(
+                opt_str(args, "display"),
+                opt_str(args, "label"),
+                opt_str(args, "locator"),
+                opt_str(args, "locator_label"),
+            );
+            let (eff_keys, specs) = build_inject_item_specs(
+                &keys,
+                opt_str(args, "locator"),
+                eff_loc_label.as_deref(),
+                opt_str(args, "prefix"),
+                opt_str(args, "suffix"),
+                opt_bool(args, "suppress_author", false)
+                    || opt_bool(args, "suppress-author", false),
+                item_specs_str.as_deref(),
+            )?;
             let mode = match opt_str(args, "mode") {
                 Some(m) => parse_citation_mode(m)?,
                 None => cfg.citation_mode,
             };
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let mut rep = apply_cite_inject(
+            let mut rep = apply_cite_inject_with_specs(
                 &mut pkg,
                 opt_str(args, "para"),
                 opt_str(args, "anchor"),
                 opt_str(args, "after"),
-                &keys,
-                opt_str(args, "label"),
+                &eff_keys,
+                display_override.as_deref(),
+                &specs,
                 mode,
                 explicit_db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
@@ -2483,12 +2508,30 @@ fn dispatch_tool(
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                 None => None,
             };
+            let item_specs_str = args.get("item_specs").and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Null => None,
+                other => serde_json::to_string(other).ok(),
+            });
+            let update_attrs_str = args.get("update_attrs").and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Null => None,
+                other => serde_json::to_string(other).ok(),
+            });
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_cite_edit(
+            let rep = apply_cite_edit_with_specs(
                 &mut pkg,
                 field,
                 &append_keys,
                 &remove_keys,
+                opt_str(args, "locator"),
+                opt_str(args, "label"),
+                opt_str(args, "prefix"),
+                opt_str(args, "suffix"),
+                opt_bool(args, "suppress_author", false)
+                    || opt_bool(args, "suppress-author", false),
+                item_specs_str.as_deref(),
+                update_attrs_str.as_deref(),
                 explicit_db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib_file.as_deref(),
@@ -3118,7 +3161,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_inject",
-            "Inject a live Zotero CSL field, yellow placeholder, or EndNote CWYW temporary citation.",
+            "Inject a live Zotero CSL field, yellow placeholder, or EndNote CWYW temporary citation (supports locator, label, prefix, suffix, suppress_author, and item_specs).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
@@ -3127,6 +3170,13 @@ fn build_tool_definitions() -> Vec<Value> {
                 "after": { "type": "string" },
                 "keys": { "type": "array", "items": { "type": "string" } },
                 "label": { "type": "string" },
+                "display": { "type": "string" },
+                "locator": { "type": "string" },
+                "locator_label": { "type": "string" },
+                "prefix": { "type": "string" },
+                "suffix": { "type": "string" },
+                "suppress_author": { "type": "boolean" },
+                "item_specs": { "type": "array", "items": { "type": "object" } },
                 "mode": { "type": "string", "enum": ["live", "placeholder", "endnote"] },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
@@ -3136,7 +3186,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "author": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
-            &["file", "keys"],
+            &["file"],
         ),
         tool_def(
             "wordx_cite_unlink",
@@ -3466,13 +3516,20 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_edit",
-            "Append or remove citation items inside an existing Zotero CSL citation field.",
+            "Append, remove, or update per-item CSL attributes (locator/label/prefix/suffix/suppress_author/update_attrs) inside an existing Zotero CSL citation field.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "field": { "type": "string" },
                 "append_keys": { "type": "array", "items": { "type": "string" } },
                 "remove_keys": { "type": "array", "items": { "type": "string" } },
+                "locator": { "type": "string" },
+                "label": { "type": "string" },
+                "prefix": { "type": "string" },
+                "suffix": { "type": "string" },
+                "suppress_author": { "type": "boolean" },
+                "item_specs": { "type": "array", "items": { "type": "object" } },
+                "update_attrs": { "type": "array", "items": { "type": "object" } },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
                 "if_match": { "type": "string" },
@@ -4197,5 +4254,185 @@ mod tests {
         assert!(!first.is_empty());
         assert_eq!(first.len(), second.len());
         assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+    }
+
+    #[test]
+    fn mcp_and_batch_cite_locators_roundtrip() {
+        let dir = std::env::temp_dir().join("wordx_mcp_cite_locators_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("cite_loc.docx");
+        let bib_path = dir.join("refs.bib");
+        fs::write(
+            &bib_path,
+            concat!(
+                "@article{Chemke2024,\n  author={Chemke, R.},\n  title={Hadley cell},\n  journal={Nature},\n  year={2024}\n}\n",
+                "@article{Hu2018,\n  author={Hu, Y.},\n  title={Widening},\n  journal={Science},\n  year={2018}\n}\n",
+            ),
+        )
+        .unwrap();
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>First claim.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Second claim.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: Vec::new(),
+            untrusted_fence: false,
+        };
+        let path_s = docx_path.display().to_string();
+        let bib_s = bib_path.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": path_s,
+                        "para": "p0",
+                        "keys": ["Chemke2024"],
+                        "bib": bib_s,
+                        "superscript": false,
+                        "locator": "12",
+                        "label": "page",
+                        "prefix": "see ",
+                        "suffix": "; cf. Fig. 2",
+                        "suppress_author": true
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_edit",
+                    "arguments": {
+                        "file": path_s,
+                        "field": "0",
+                        "append_keys": ["Hu2018"],
+                        "locator": "3",
+                        "label": "chapter",
+                        "bib": bib_s
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": path_s,
+                        "ops": [
+                            {
+                                "op": "cite_inject",
+                                "para": "p1",
+                                "bib": bib_s,
+                                "superscript": false,
+                                "item_specs": [
+                                    { "key": "Chemke2024", "suppress-author": true, "locator": "7", "label": "section" }
+                                ]
+                            },
+                            {
+                                "op": "cite_edit",
+                                "field": "1",
+                                "update_attrs": [
+                                    { "key": "Chemke2024", "prefix": "cf." }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_cite_list", "arguments": { "file": path_s } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": path_s } }
+            }),
+        );
+
+        let mut output = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
+            .unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 5);
+        for line in &lines {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["result"]["isError"], false, "unexpected error: {v}");
+        }
+
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        let inj_out: Value =
+            serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inj_out["display_label"], "(see 2024, p. 12; cf. Fig. 2)");
+
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        let edit_out: Value =
+            serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            edit_out["report"]["display_text"],
+            "(see 2024, p. 12; cf. Fig. 2; Hu, 2018, chap. 3)"
+        );
+
+        let r4: Value = serde_json::from_str(lines[3]).unwrap();
+        let clist: Value =
+            serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(clist["total"], 2);
+        assert_eq!(clist["items"][1]["display_text"], "(cf. 2024, sec. 7)");
+
+        let r5: Value = serde_json::from_str(lines[4]).unwrap();
+        let val_out: Value =
+            serde_json::from_str(r5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(val_out["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

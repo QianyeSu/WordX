@@ -977,6 +977,20 @@ enum CiteCmd {
         #[arg(long)]
         label: Option<String>,
         #[arg(long)]
+        display: Option<String>,
+        #[arg(long)]
+        locator: Option<String>,
+        #[arg(long)]
+        locator_label: Option<String>,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        suffix: Option<String>,
+        #[arg(long)]
+        suppress_author: bool,
+        #[arg(long)]
+        item_specs: Option<String>,
+        #[arg(long)]
         mode: Option<String>,
         #[arg(long)]
         db: Option<PathBuf>,
@@ -1030,6 +1044,18 @@ enum CiteCmd {
         remove_keys: Vec<String>,
         #[arg(long)]
         label: Option<String>,
+        #[arg(long)]
+        locator: Option<String>,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        suffix: Option<String>,
+        #[arg(long)]
+        suppress_author: bool,
+        #[arg(long)]
+        item_specs: Option<String>,
+        #[arg(long)]
+        update_attrs: Option<String>,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
@@ -2882,6 +2908,13 @@ fn main() {
                 after,
                 keys,
                 label,
+                display,
+                locator,
+                locator_label,
+                prefix,
+                suffix,
+                suppress_author,
+                item_specs,
                 mode,
                 db,
                 bib,
@@ -2908,6 +2941,13 @@ fn main() {
                         after.as_deref(),
                         &keys,
                         label.as_deref(),
+                        display.as_deref(),
+                        locator.as_deref(),
+                        locator_label.as_deref(),
+                        prefix.as_deref(),
+                        suffix.as_deref(),
+                        suppress_author,
+                        item_specs.as_deref(),
                         m,
                         db.as_deref(),
                         cfg.zotero_db_path.as_deref(),
@@ -2944,7 +2984,13 @@ fn main() {
                 field,
                 append_keys,
                 remove_keys,
-                label: _,
+                label,
+                locator,
+                prefix,
+                suffix,
+                suppress_author,
+                item_specs,
+                update_attrs,
                 db,
                 bib,
                 output,
@@ -2958,6 +3004,13 @@ fn main() {
                 &field,
                 &append_keys,
                 &remove_keys,
+                locator.as_deref(),
+                label.as_deref(),
+                prefix.as_deref(),
+                suffix.as_deref(),
+                suppress_author,
+                item_specs.as_deref(),
+                update_attrs.as_deref(),
                 db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib.as_deref(),

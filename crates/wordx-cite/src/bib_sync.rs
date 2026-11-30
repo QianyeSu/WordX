@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use wordx_span::{DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_text};
 
 use crate::CiteError;
-use crate::backend::BibEntry;
+use crate::backend::{BibEntry, CitationItemSpec, ResolvedCitationItem, resolved_item_to_citation_item};
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
 
 /// Offline citation preview formatting mode.
@@ -136,6 +136,37 @@ pub fn mutate_zotero_citation_items(
     remove_keys: &[String],
     style: &RunStyle,
 ) -> Result<MutateCitationResult, CiteError> {
+    let append_items: Vec<ResolvedCitationItem> = append_entries
+        .iter()
+        .map(|e| ResolvedCitationItem {
+            entry: e.clone(),
+            spec: CitationItemSpec {
+                key: e.key.clone(),
+                ..Default::default()
+            },
+        })
+        .collect();
+    mutate_zotero_citation_items_with_specs(
+        doc_xml,
+        field_index_or_cid,
+        &append_items,
+        remove_keys,
+        &[],
+        style,
+    )
+}
+
+/// Appends, removes, or updates per-item CSL attributes (`locator`, `label`, `prefix`, `suffix`,
+/// `suppress-author`) inside an existing `ADDIN ZOTERO_ITEM CSL_CITATION` field while preserving
+/// existing attributes on untouched entries.
+pub fn mutate_zotero_citation_items_with_specs(
+    doc_xml: &str,
+    field_index_or_cid: &str,
+    append_items: &[ResolvedCitationItem],
+    remove_keys: &[String],
+    update_specs: &[CitationItemSpec],
+    style: &RunStyle,
+) -> Result<MutateCitationResult, CiteError> {
     let index = DocumentIndex::parse(doc_xml)?;
     let target_num = field_index_or_cid.trim().parse::<usize>().ok();
 
@@ -190,12 +221,40 @@ pub fn mutate_zotero_citation_items(
         items.retain(|item| !citation_item_matches_any_key(item, remove_keys));
     }
 
-    for entry in append_entries {
-        let already_present = items
-            .iter()
-            .any(|item| citation_item_matches_entry(item, entry));
-        if !already_present {
-            items.push(bib_entry_to_citation_item(entry, items.len() + 1));
+    for resolved in append_items {
+        if let Some(existing) = items
+            .iter_mut()
+            .find(|item| citation_item_matches_entry(item, &resolved.entry))
+        {
+            if spec_has_any_attr(&resolved.spec) {
+                apply_spec_to_citation_item(existing, &resolved.spec);
+            }
+        } else {
+            items.push(resolved_item_to_citation_item(resolved, items.len() + 1));
+        }
+    }
+
+    for spec in update_specs {
+        if spec.key.trim().is_empty() {
+            if items.len() == 1 {
+                apply_spec_to_citation_item(&mut items[0], spec);
+            } else {
+                return Err(CiteError::BibParse(
+                    "specify item key in --update-attrs or --append-keys when updating a multi-item citation field".into(),
+                ));
+            }
+        } else {
+            let key_list = [spec.key.trim().to_string()];
+            let mut matched_any = false;
+            for item in &mut items {
+                if citation_item_matches_any_key(item, &key_list) {
+                    apply_spec_to_citation_item(item, spec);
+                    matched_any = true;
+                }
+            }
+            if !matched_any {
+                return Err(CiteError::ItemKeyNotFound(spec.key.clone()));
+            }
         }
     }
 
@@ -421,20 +480,63 @@ pub fn sync_zotero_citation_previews(
     ))
 }
 
-fn bib_entry_to_citation_item(entry: &BibEntry, fallback_id: usize) -> Value {
-    let item_id = entry
-        .csl_json
-        .get("id")
-        .cloned()
-        .unwrap_or_else(|| json!(fallback_id));
-    let mut item_data = entry.csl_json.clone();
-    if let Some(obj) = item_data.as_object_mut() {
-        obj.entry("id".to_string()).or_insert_with(|| item_id.clone());
+fn spec_has_any_attr(spec: &CitationItemSpec) -> bool {
+    spec.locator.is_some()
+        || spec.label.is_some()
+        || spec.prefix.is_some()
+        || spec.suffix.is_some()
+        || spec.suppress_author
+}
+
+fn apply_spec_to_citation_item(item: &mut Value, spec: &CitationItemSpec) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    if let Some(ref loc) = spec.locator {
+        let trimmed = loc.trim();
+        if trimmed.is_empty() {
+            obj.remove("locator");
+        } else {
+            obj.insert("locator".to_string(), json!(trimmed));
+            if spec.label.is_none() {
+                obj.entry("label".to_string()).or_insert_with(|| json!("page"));
+            }
+        }
     }
-    json!({
-        "id": item_id,
-        "uris": [entry.uri],
-        "itemData": item_data,
+    if let Some(ref lbl) = spec.label {
+        let trimmed = lbl.trim();
+        if trimmed.is_empty() {
+            obj.remove("label");
+        } else {
+            obj.insert("label".to_string(), json!(trimmed));
+        }
+    }
+    if let Some(ref pfx) = spec.prefix {
+        if pfx.trim().is_empty() {
+            obj.remove("prefix");
+        } else {
+            obj.insert("prefix".to_string(), json!(pfx));
+        }
+    }
+    if let Some(ref sfx) = spec.suffix {
+        if sfx.trim().is_empty() {
+            obj.remove("suffix");
+        } else {
+            obj.insert("suffix".to_string(), json!(sfx));
+        }
+    }
+    if spec.suppress_author {
+        obj.insert("suppress-author".to_string(), json!(true));
+    }
+}
+
+fn uri_or_id_matches_key(candidate: &str, keys: &[String]) -> bool {
+    let slash_tail = candidate.rsplit('/').next().unwrap_or("");
+    let colon_tail = candidate.rsplit(':').next().unwrap_or("");
+    keys.iter().any(|k| {
+        k == candidate
+            || (!slash_tail.is_empty() && k == slash_tail)
+            || (!colon_tail.is_empty() && k == colon_tail)
     })
 }
 
@@ -442,8 +544,7 @@ fn citation_item_matches_any_key(item: &Value, keys: &[String]) -> bool {
     if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
         for uri in uris {
             if let Some(u) = uri.as_str() {
-                let tail = u.rsplit('/').next().unwrap_or("");
-                if keys.iter().any(|k| k == u || (!tail.is_empty() && k == tail)) {
+                if uri_or_id_matches_key(u, keys) {
                     return true;
                 }
             }
@@ -455,7 +556,16 @@ fn citation_item_matches_any_key(item: &Value, keys: &[String]) -> bool {
             Value::Number(n) => n.to_string(),
             _ => String::new(),
         };
-        if !id_str.is_empty() && keys.iter().any(|k| k == &id_str) {
+        if !id_str.is_empty() && uri_or_id_matches_key(&id_str, keys) {
+            return true;
+        }
+    }
+    if let Some(ck) = item
+        .get("itemData")
+        .and_then(|d| d.get("citation-key"))
+        .and_then(|v| v.as_str())
+    {
+        if !ck.is_empty() && keys.iter().any(|k| k == ck) {
             return true;
         }
     }
@@ -537,21 +647,82 @@ fn format_nature_numbers(nums: &BTreeSet<usize>) -> String {
     parts.join(",")
 }
 
-fn format_author_year_items(items: &[Value]) -> String {
+fn abbrev_locator_label(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "page" | "p" | "p." => "p.",
+        "chapter" | "chap" | "chap." | "ch." => "chap.",
+        "section" | "sec" | "sec." | "§" => "sec.",
+        "figure" | "fig" | "fig." => "Fig.",
+        "table" | "tab" | "tab." => "Table",
+        "volume" | "vol" | "vol." => "vol.",
+        "equation" | "eq" | "eq." => "Eq.",
+        "line" | "l." => "l.",
+        "note" | "n." => "n.",
+        "paragraph" | "para" | "para." => "para.",
+        "part" | "pt" | "pt." => "pt.",
+        "appendix" | "app" | "app." => "app.",
+        _ => raw.trim(),
+    }
+}
+
+/// Formats CSL `citationItems[]` in author-year style:
+/// `([prefix][Author, ]year[, <abbrev_label> locator][suffix]; ...)`.
+pub fn format_author_year_items(items: &[Value]) -> String {
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
-        let author = extract_author_label(item);
+        let mut buf = String::new();
+        if let Some(pfx) = item
+            .get("prefix")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            buf.push_str(pfx);
+            if !pfx.ends_with(char::is_whitespace) {
+                buf.push(' ');
+            }
+        }
+
+        let suppress_author = item
+            .get("suppress-author")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let year = extract_year_label(item);
-        let base = format!("{author}, {year}");
-        if let Some(loc) = item.get("locator").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-            let label = item
+        if suppress_author {
+            buf.push_str(&year);
+        } else {
+            let author = extract_author_label(item);
+            buf.push_str(&format!("{author}, {year}"));
+        }
+
+        if let Some(loc) = item
+            .get("locator")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let raw_label = item
                 .get("label")
                 .and_then(|v| v.as_str())
-                .unwrap_or("p.");
-            entries.push(format!("{base}, {label} {}", loc.trim()));
-        } else {
-            entries.push(base);
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("page");
+            buf.push_str(&format!(", {} {loc}", abbrev_locator_label(raw_label)));
         }
+
+        if let Some(sfx) = item
+            .get("suffix")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            let attach_direct = sfx.starts_with(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | ';' | '.' | ':' | '!' | '?')
+            });
+            if !attach_direct {
+                buf.push(' ');
+            }
+            buf.push_str(sfx);
+        }
+
+        entries.push(buf);
     }
     format!("({})", entries.join("; "))
 }
@@ -874,5 +1045,133 @@ mod tests {
         let hazards = detect_zotero_track_changes_hazards(&doc, &idx);
         assert_eq!(hazards.len(), 1);
         assert_eq!(hazards[0].citation_id.as_deref(), Some("cid1"));
+    }
+
+    #[test]
+    fn format_author_year_and_mutate_specs_preserve_untouched_attrs() {
+        let e1 = sample_entry("K1", &["Chemke"], "2024");
+        let e2 = sample_entry("K2", &["Hu"], "2018");
+
+        let field = ZoteroLiveBuilder::build_field_xml_with_specs(
+            "cidRich",
+            &[ResolvedCitationItem {
+                entry: e1.clone(),
+                spec: CitationItemSpec {
+                    key: "K1".to_string(),
+                    locator: Some("12".to_string()),
+                    label: Some("page".to_string()),
+                    prefix: Some("see ".to_string()),
+                    suffix: Some("; cf. Fig. 2".to_string()),
+                    suppress_author: true,
+                },
+            }],
+            "(see 2024, p. 12; cf. Fig. 2)",
+            false,
+            &RunStyle::default(),
+        )
+        .unwrap();
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{field}</w:p></w:body></w:document>"#
+        );
+
+        // Append K2 with chapter locator while preserving K1's attributes untouched
+        let mutated = mutate_zotero_citation_items_with_specs(
+            &doc,
+            "cidRich",
+            &[ResolvedCitationItem {
+                entry: e2,
+                spec: CitationItemSpec {
+                    key: "K2".to_string(),
+                    locator: Some("3".to_string()),
+                    label: Some("chapter".to_string()),
+                    prefix: None,
+                    suffix: None,
+                    suppress_author: false,
+                },
+            }],
+            &[],
+            &[],
+            &RunStyle::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            mutated.display_text,
+            "(see 2024, p. 12; cf. Fig. 2; Hu, 2018, chap. 3)"
+        );
+
+        let idx2 = DocumentIndex::parse(&mutated.updated_doc_xml).unwrap();
+        assert!(validate_citations(&mutated.updated_doc_xml, &idx2).is_ok());
+
+        // Update K2 attributes in-place via update_specs while K1 stays untouched
+        let updated = mutate_zotero_citation_items_with_specs(
+            &mutated.updated_doc_xml,
+            "cidRich",
+            &[],
+            &[],
+            &[CitationItemSpec {
+                key: "K2".to_string(),
+                locator: Some("45".to_string()),
+                label: Some("section".to_string()),
+                prefix: None,
+                suffix: None,
+                suppress_author: true,
+            }],
+            &RunStyle::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            updated.display_text,
+            "(see 2024, p. 12; cf. Fig. 2; 2018, sec. 45)"
+        );
+
+        // Also verify BibTeX URN URIs (`urn:wordx:bibtex:<key>`) match bare citation keys
+        let bib_entry = BibEntry {
+            key: "Chemke2024".to_string(),
+            uri: "urn:wordx:bibtex:Chemke2024".to_string(),
+            title: "Hadley".to_string(),
+            first_author: "Chemke".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "id": "urn:wordx:bibtex:Chemke2024",
+                "type": "article-journal",
+                "author": [{ "family": "Chemke" }],
+                "issued": { "date-parts": [[2024]] }
+            }),
+        };
+        let bib_field = ZoteroLiveBuilder::build_field_xml_with_specs(
+            "cidBib",
+            &[ResolvedCitationItem {
+                entry: bib_entry,
+                spec: CitationItemSpec {
+                    key: "Chemke2024".to_string(),
+                    locator: Some("7".to_string()),
+                    label: Some("section".to_string()),
+                    prefix: None,
+                    suffix: None,
+                    suppress_author: true,
+                },
+            }],
+            "(2024, sec. 7)",
+            false,
+            &RunStyle::default(),
+        )
+        .unwrap();
+        let bib_doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{bib_field}</w:p></w:body></w:document>"#
+        );
+        let bib_upd = mutate_zotero_citation_items_with_specs(
+            &bib_doc,
+            "cidBib",
+            &[],
+            &[],
+            &[CitationItemSpec {
+                key: "Chemke2024".to_string(),
+                prefix: Some("cf.".to_string()),
+                ..Default::default()
+            }],
+            &RunStyle::default(),
+        )
+        .unwrap();
+        assert_eq!(bib_upd.display_text, "(cf. 2024, sec. 7)");
     }
 }

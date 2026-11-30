@@ -2,11 +2,13 @@ use std::path::Path;
 
 use serde::Serialize;
 use wordx_cite::{
-    BibEntry, BibFileBackend, CitationInsertMode, EndnoteTempBuilder, MutateCitationResult,
-    PreviewCiteStyle, SyncPreviewReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
-    ZoteroSqliteBackend, build_zotero_bib_field_xml, ensure_custom_props_in_content_types,
-    ensure_custom_props_in_root_rels, ensure_zotero_prefs, generate_citation_id,
-    mark_zotero_has_bibliography, mutate_zotero_citation_items, sync_zotero_citation_previews,
+    BibEntry, BibFileBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,
+    MutateCitationResult, PreviewCiteStyle, ResolvedCitationItem, SyncPreviewReport,
+    ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroSqliteBackend, build_zotero_bib_field_xml,
+    ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
+    format_author_year_items, generate_citation_id, mark_zotero_has_bibliography,
+    mutate_zotero_citation_items_with_specs, resolved_item_to_citation_item,
+    sync_zotero_citation_previews,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
@@ -148,14 +150,147 @@ pub fn cmd_cite_search(
     Ok(())
 }
 
+fn is_csl_locator_label(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "page"
+            | "p"
+            | "p."
+            | "chapter"
+            | "chap"
+            | "chap."
+            | "ch."
+            | "section"
+            | "sec"
+            | "sec."
+            | "§"
+            | "figure"
+            | "fig"
+            | "fig."
+            | "table"
+            | "tab"
+            | "tab."
+            | "volume"
+            | "vol"
+            | "vol."
+            | "equation"
+            | "eq"
+            | "eq."
+            | "line"
+            | "l."
+            | "note"
+            | "n."
+            | "paragraph"
+            | "para"
+            | "para."
+            | "part"
+            | "pt"
+            | "pt."
+            | "appendix"
+            | "app"
+            | "app."
+            | "book"
+            | "column"
+            | "folio"
+            | "issue"
+            | "opus"
+            | "sub verbo"
+            | "verse"
+    )
+}
+
+pub fn resolve_inject_display_and_locator_label(
+    display: Option<&str>,
+    label: Option<&str>,
+    locator: Option<&str>,
+    locator_label: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let clean_display = display
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_loc_lbl = locator_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_label = label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_locator = locator.is_some_and(|s| !s.trim().is_empty());
+
+    if let Some(d) = clean_display {
+        return (Some(d), clean_loc_lbl.or(clean_label));
+    }
+    if let Some(ll) = clean_loc_lbl {
+        return (clean_label, Some(ll));
+    }
+    if has_locator {
+        if let Some(ref lbl) = clean_label {
+            if is_csl_locator_label(lbl) {
+                return (None, Some(lbl.clone()));
+            }
+        }
+    }
+    (clean_label, None)
+}
+
+pub fn parse_item_specs_json(raw: &str) -> Result<Vec<CitationItemSpec>, String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let single: CitationItemSpec =
+            serde_json::from_str(trimmed).map_err(|e| format!("invalid citation item spec JSON: {e}"))?;
+        Ok(vec![single])
+    } else {
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid citation item specs JSON: {e}"))
+    }
+}
+
+pub fn build_inject_item_specs(
+    keys: &[String],
+    locator: Option<&str>,
+    locator_label: Option<&str>,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    suppress_author: bool,
+    item_specs_json: Option<&str>,
+) -> Result<(Vec<String>, Vec<CitationItemSpec>), String> {
+    if let Some(raw) = item_specs_json.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = parse_item_specs_json(raw)?;
+        if parsed.is_empty() {
+            return Err("item_specs JSON must contain at least one item".to_string());
+        }
+        let eff_keys = if keys.is_empty() {
+            parsed.iter().map(|s| s.key.clone()).collect()
+        } else {
+            keys.to_vec()
+        };
+        return Ok((eff_keys, parsed));
+    }
+
+    let specs: Vec<CitationItemSpec> = keys
+        .iter()
+        .map(|k| CitationItemSpec {
+            key: k.clone(),
+            locator: locator.map(str::to_string),
+            label: locator_label.map(str::to_string),
+            prefix: prefix.map(str::to_string),
+            suffix: suffix.map(str::to_string),
+            suppress_author,
+        })
+        .collect();
+    Ok((keys.to_vec(), specs))
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn apply_cite_inject(
+pub fn apply_cite_inject_with_specs(
     pkg: &mut DocxPackage,
     para: Option<&str>,
     anchor: Option<&str>,
     after: Option<&str>,
     keys: &[String],
-    label: Option<&str>,
+    display_override: Option<&str>,
+    item_specs: &[CitationItemSpec],
     mode: CitationInsertMode,
     explicit_db: Option<&Path>,
     config_override: Option<&Path>,
@@ -165,11 +300,16 @@ pub fn apply_cite_inject(
     track: bool,
     author: &str,
 ) -> Result<CiteInjectReport, String> {
-    if keys.is_empty() {
+    let eff_keys: Vec<String> = if keys.is_empty() && !item_specs.is_empty() {
+        item_specs.iter().map(|s| s.key.clone()).collect()
+    } else {
+        keys.to_vec()
+    };
+    if eff_keys.is_empty() {
         return Err("must specify at least one citation key (--keys KEY1,KEY2)".to_string());
     }
 
-    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let key_refs: Vec<&str> = eff_keys.iter().map(String::as_str).collect();
     let (source_db, entries): (String, Vec<BibEntry>) = if let Some(bib_path) = bib_file {
         let backend = BibFileBackend::open(bib_path).map_err(|e| e.to_string())?;
         let items = backend.get_by_keys(&key_refs).map_err(|e| e.to_string())?;
@@ -181,6 +321,41 @@ pub fn apply_cite_inject(
         (backend.db_path().display().to_string(), items)
     };
 
+    let resolved_items: Vec<ResolvedCitationItem> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let matched = item_specs
+                .iter()
+                .find(|s| !s.key.trim().is_empty() && (s.key == e.key || s.key == e.uri))
+                .cloned()
+                .or_else(|| {
+                    if item_specs.len() == entries.len() {
+                        Some(item_specs[i].clone())
+                    } else if item_specs.len() == 1 && item_specs[0].key.trim().is_empty() {
+                        Some(item_specs[0].clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| CitationItemSpec {
+                    key: e.key.clone(),
+                    ..Default::default()
+                });
+            ResolvedCitationItem {
+                entry: e.clone(),
+                spec: matched,
+            }
+        })
+        .collect();
+
+    let has_rich_specs = resolved_items.iter().any(|r| {
+        r.spec.locator.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || r.spec.prefix.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || r.spec.suffix.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || r.spec.suppress_author
+    });
+
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -189,11 +364,22 @@ pub fn apply_cite_inject(
     let target_para = resolve_paragraph(&index, &selector).map_err(|e| e.to_string())?;
 
     let tpl = extract_para_style_template(target_para.span.slice(&doc_xml));
-    let display_label = label
+    let display_label = display_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| default_display_label(&entries, mode));
+        .unwrap_or_else(|| {
+            if mode == CitationInsertMode::Live && !superscript && has_rich_specs {
+                let json_items: Vec<serde_json::Value> = resolved_items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| resolved_item_to_citation_item(item, i + 1))
+                    .collect();
+                format_author_year_items(&json_items)
+            } else {
+                default_display_label(&entries, mode)
+            }
+        });
 
     let citation_id = if mode == CitationInsertMode::Live {
         Some(generate_citation_id())
@@ -202,9 +388,9 @@ pub fn apply_cite_inject(
     };
 
     let raw_cite_xml = match mode {
-        CitationInsertMode::Live => ZoteroLiveBuilder::build_field_xml_styled(
+        CitationInsertMode::Live => ZoteroLiveBuilder::build_field_xml_with_specs(
             citation_id.as_deref().unwrap(),
-            &entries,
+            &resolved_items,
             &display_label,
             superscript,
             &tpl.run_style,
@@ -415,6 +601,13 @@ pub fn cmd_cite_inject(
     after: Option<&str>,
     keys: &[String],
     label: Option<&str>,
+    display: Option<&str>,
+    locator: Option<&str>,
+    locator_label: Option<&str>,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    suppress_author: bool,
+    item_specs_json: Option<&str>,
     mode: CitationInsertMode,
     explicit_db: Option<&Path>,
     config_override: Option<&Path>,
@@ -426,15 +619,28 @@ pub fn cmd_cite_inject(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    let (display_override, eff_loc_label) =
+        resolve_inject_display_and_locator_label(display, label, locator, locator_label);
+    let (eff_keys, specs) = build_inject_item_specs(
+        keys,
+        locator,
+        eff_loc_label.as_deref(),
+        prefix,
+        suffix,
+        suppress_author,
+        item_specs_json,
+    )?;
+
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let mut rep = apply_cite_inject(
+    let mut rep = apply_cite_inject_with_specs(
         &mut pkg,
         para,
         anchor,
         after,
-        keys,
-        label,
+        &eff_keys,
+        display_override.as_deref(),
+        &specs,
         mode,
         explicit_db,
         config_override,
@@ -627,23 +833,77 @@ pub struct CiteEditReport {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn apply_cite_edit(
+pub fn apply_cite_edit_with_specs(
     pkg: &mut DocxPackage,
     field: &str,
     append_keys: &[String],
     remove_keys: &[String],
+    locator: Option<&str>,
+    label: Option<&str>,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    suppress_author: bool,
+    item_specs_json: Option<&str>,
+    update_attrs_json: Option<&str>,
     explicit_db: Option<&Path>,
     config_override: Option<&Path>,
     bib_file: Option<&Path>,
 ) -> Result<MutateCitationResult, String> {
-    if append_keys.is_empty() && remove_keys.is_empty() {
-        return Err("specify at least one of --append-keys or --remove-keys".to_string());
+    let has_single_attr = locator.is_some()
+        || label.is_some()
+        || prefix.is_some()
+        || suffix.is_some()
+        || suppress_author;
+    if append_keys.is_empty()
+        && remove_keys.is_empty()
+        && !has_single_attr
+        && item_specs_json.is_none()
+        && update_attrs_json.is_none()
+    {
+        return Err(
+            "specify at least one of --append-keys, --remove-keys, --update-attrs, or locator/prefix/suffix/suppress-author"
+                .to_string(),
+        );
     }
 
-    let append_entries: Vec<BibEntry> = if append_keys.is_empty() {
+    let parsed_item_specs = match item_specs_json.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_item_specs_json(raw)?,
+        None => Vec::new(),
+    };
+    let mut update_specs = match update_attrs_json.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_item_specs_json(raw)?,
+        None => Vec::new(),
+    };
+
+    let eff_append_keys: Vec<String> = if append_keys.is_empty()
+        && !parsed_item_specs.is_empty()
+        && update_attrs_json.is_none()
+        && remove_keys.is_empty()
+    {
         Vec::new()
     } else {
-        let key_refs: Vec<&str> = append_keys.iter().map(String::as_str).collect();
+        append_keys.to_vec()
+    };
+
+    if eff_append_keys.is_empty() && update_specs.is_empty() {
+        if !parsed_item_specs.is_empty() {
+            update_specs = parsed_item_specs.clone();
+        } else if has_single_attr {
+            update_specs.push(CitationItemSpec {
+                key: String::new(),
+                locator: locator.map(str::to_string),
+                label: label.map(str::to_string),
+                prefix: prefix.map(str::to_string),
+                suffix: suffix.map(str::to_string),
+                suppress_author,
+            });
+        }
+    }
+
+    let append_entries: Vec<BibEntry> = if eff_append_keys.is_empty() {
+        Vec::new()
+    } else {
+        let key_refs: Vec<&str> = eff_append_keys.iter().map(String::as_str).collect();
         if let Some(bib_path) = bib_file {
             let backend = BibFileBackend::open(bib_path).map_err(|e| e.to_string())?;
             backend.get_by_keys(&key_refs).map_err(|e| e.to_string())?
@@ -653,6 +913,36 @@ pub fn apply_cite_edit(
             backend.get_by_keys(&key_refs).map_err(|e| e.to_string())?
         }
     };
+
+    let append_items: Vec<ResolvedCitationItem> = append_entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let matched = parsed_item_specs
+                .iter()
+                .find(|s| !s.key.trim().is_empty() && (s.key == e.key || s.key == e.uri))
+                .cloned()
+                .or_else(|| {
+                    if parsed_item_specs.len() == append_entries.len() {
+                        Some(parsed_item_specs[i].clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| CitationItemSpec {
+                    key: e.key.clone(),
+                    locator: locator.map(str::to_string),
+                    label: label.map(str::to_string),
+                    prefix: prefix.map(str::to_string),
+                    suffix: suffix.map(str::to_string),
+                    suppress_author,
+                });
+            ResolvedCitationItem {
+                entry: e.clone(),
+                spec: matched,
+            }
+        })
+        .collect();
 
     let doc_xml = pkg
         .read_part_string("word/document.xml")
@@ -668,11 +958,12 @@ pub fn apply_cite_edit(
         .map(|p| extract_para_style_template(p.span.slice(&doc_xml)).run_style)
         .unwrap_or_default();
 
-    let res = mutate_zotero_citation_items(
+    let res = mutate_zotero_citation_items_with_specs(
         &doc_xml,
         field,
-        &append_entries,
+        &append_items,
         remove_keys,
+        &update_specs,
         &run_style,
     )
     .map_err(|e| e.to_string())?;
@@ -687,6 +978,13 @@ pub fn cmd_cite_edit(
     field: &str,
     append_keys: &[String],
     remove_keys: &[String],
+    locator: Option<&str>,
+    label: Option<&str>,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    suppress_author: bool,
+    item_specs_json: Option<&str>,
+    update_attrs_json: Option<&str>,
     explicit_db: Option<&Path>,
     config_override: Option<&Path>,
     bib_file: Option<&Path>,
@@ -696,11 +994,18 @@ pub fn cmd_cite_edit(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let res = apply_cite_edit(
+    let res = apply_cite_edit_with_specs(
         &mut pkg,
         field,
         append_keys,
         remove_keys,
+        locator,
+        label,
+        prefix,
+        suffix,
+        suppress_author,
+        item_specs_json,
+        update_attrs_json,
         explicit_db,
         config_override,
         bib_file,
