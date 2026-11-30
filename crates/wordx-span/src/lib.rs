@@ -3,6 +3,7 @@ pub mod patch;
 pub mod runs;
 pub mod segments;
 pub mod settings;
+pub mod streaming;
 pub mod style;
 pub mod table;
 
@@ -19,6 +20,10 @@ pub use segments::{
     extract_editable_clusters_with_opts,
 };
 pub use settings::{ensure_even_and_odd_headers, ensure_track_revisions, ensure_update_fields};
+pub use streaming::{
+    DocumentStats, StreamedPara, StreamingSearchHit, scan_paragraphs_streaming,
+    search_paragraphs_streaming,
+};
 pub use style::{
     ParaStyleTemplate, RunStyle, extract_para_style_template, inject_ppr_revision_marker,
 };

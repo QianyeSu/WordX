@@ -26,7 +26,9 @@ use wordx_review::{
     strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
     strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
 };
-use wordx_span::{DocumentIndex, ensure_track_revisions};
+use wordx_span::{
+    DocumentIndex, DocumentStats, ensure_track_revisions, scan_paragraphs_streaming,
+};
 
 use crate::doc_cmds::{audit_package_media, collect_docpr_candidate_parts};
 
@@ -226,10 +228,13 @@ pub struct InspectReport {
     pub citations_noteexpress: usize,
     pub citations_valid: bool,
     pub citation_errors_count: usize,
+    #[serde(default)]
+    pub fields_count: usize,
+    #[serde(default)]
+    pub fast: bool,
 }
 
-pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
-    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+fn package_part_summary(pkg: &DocxPackage) -> (String, usize, usize, usize) {
     let sha256 = pkg.sha256_hex();
     let parts = pkg.part_names();
     let media_count = parts.iter().filter(|p| p.starts_with("word/media/")).count();
@@ -237,6 +242,12 @@ pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
         .iter()
         .filter(|p| p.starts_with("word/header") || p.starts_with("word/footer"))
         .count();
+    (sha256, parts.len(), media_count, headers_footers_count)
+}
+
+pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let (sha256, parts_count, media_count, headers_footers_count) = package_part_summary(&pkg);
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -257,7 +268,7 @@ pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
     Ok(InspectReport {
         path: path.display().to_string(),
         sha256,
-        parts_count: parts.len(),
+        parts_count,
         media_count,
         headers_footers_count,
         namespaces_count: idx.namespaces.len(),
@@ -281,11 +292,69 @@ pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
         citations_noteexpress: cite_rep.noteexpress_cites,
         citations_valid: cite_rep.is_ok(),
         citation_errors_count: cite_rep.errors.len(),
+        fields_count: idx.fields.len(),
+        fast: false,
     })
 }
 
-pub fn cmd_inspect(path: &Path, json_out: bool) -> Result<(), String> {
-    let report = build_inspect_report(path)?;
+/// Fast single-pass streaming inspection bypassing full `DocumentIndex` construction
+/// and full citation validation.
+pub fn build_inspect_report_fast(path: &Path) -> Result<InspectReport, String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let (sha256, parts_count, media_count, headers_footers_count) = package_part_summary(&pkg);
+    let doc_bytes = pkg
+        .read_part_bytes("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let stats = DocumentStats::scan_streaming(&doc_bytes).map_err(|e| e.to_string())?;
+    let comments_count = if pkg.has_part("word/comments.xml") {
+        let cbytes = pkg
+            .read_part_bytes("word/comments.xml")
+            .map_err(|e| e.to_string())?;
+        DocumentStats::scan_streaming(&cbytes)
+            .map(|s| s.comments_count)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    Ok(InspectReport {
+        path: path.display().to_string(),
+        sha256,
+        parts_count,
+        media_count,
+        headers_footers_count,
+        namespaces_count: stats.namespaces_count,
+        mc_ignorable_count: stats.mc_ignorable_count,
+        ignorable_ok: stats.ignorable_ok,
+        missing_ignorable_prefixes: stats.missing_ignorable_prefixes,
+        paragraphs: stats.paragraphs,
+        tables: stats.tables,
+        drawings: stats.drawings,
+        inline_omath: stats.inline_omath,
+        display_omath_para: stats.display_omath_para,
+        revisions_ins: stats.ins_count,
+        revisions_del: stats.del_count,
+        revision_max_id: stats.revision_max_id,
+        revision_authors: stats.revision_authors,
+        comments_count,
+        citations_zotero_items: 0,
+        citations_zotero_bibs: 0,
+        citations_endnote: 0,
+        citations_mendeley: 0,
+        citations_noteexpress: 0,
+        citations_valid: true,
+        citation_errors_count: 0,
+        fields_count: stats.fields,
+        fast: true,
+    })
+}
+
+pub fn cmd_inspect(path: &Path, fast: bool, json_out: bool) -> Result<(), String> {
+    let report = if fast {
+        build_inspect_report_fast(path)?
+    } else {
+        build_inspect_report(path)?
+    };
 
     if json_out {
         println!(
@@ -316,15 +385,22 @@ pub fn cmd_inspect(path: &Path, json_out: bool) -> Result<(), String> {
             "Review: {} <w:ins>, {} <w:del> (max_id={}), {} comments",
             report.revisions_ins, report.revisions_del, report.revision_max_id, report.comments_count
         );
-        println!(
-            "Citations: Zotero={} item + {} bibl | EndNote={} | Mendeley={} | NoteExpress={} | valid={}",
-            report.citations_zotero_items,
-            report.citations_zotero_bibs,
-            report.citations_endnote,
-            report.citations_mendeley,
-            report.citations_noteexpress,
-            report.citations_valid
-        );
+        if report.fast {
+            println!(
+                "Citations: skipped in --fast mode (complex fields={})",
+                report.fields_count
+            );
+        } else {
+            println!(
+                "Citations: Zotero={} item + {} bibl | EndNote={} | Mendeley={} | NoteExpress={} | valid={}",
+                report.citations_zotero_items,
+                report.citations_zotero_bibs,
+                report.citations_endnote,
+                report.citations_mendeley,
+                report.citations_noteexpress,
+                report.citations_valid
+            );
+        }
     }
     Ok(())
 }
@@ -404,8 +480,57 @@ pub fn paginate_items<T: Serialize>(
     }
 }
 
-/// Fast-path paragraph search: when `view != ReadView::Markup && !p.has_math && !p.has_citations && !p.has_drawings`,
-/// matches directly against `&p.final_text` / `&p.original_text` and only invokes `render_paragraph_compact` on hits.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_search_para(
+    para_idx: usize,
+    in_table: bool,
+    style: Option<&str>,
+    para_xml: &str,
+    final_text: &str,
+    original_text: &str,
+    has_math: bool,
+    has_citations: bool,
+    has_drawings: bool,
+    pattern: &str,
+    re: Option<&Regex>,
+    view: ReadView,
+) -> Option<SearchHitItem> {
+    if view != ReadView::Markup && !has_math && !has_citations && !has_drawings {
+        let candidate = match view {
+            ReadView::Final => final_text,
+            ReadView::Original => original_text,
+            ReadView::Markup => unreachable!(),
+        };
+        let matched = match re {
+            Some(r) => r.is_match(candidate),
+            None => candidate.contains(pattern),
+        };
+        if !matched {
+            return None;
+        }
+        let rendered = render_paragraph_compact(para_xml, view);
+        Some(SearchHitItem {
+            para_idx,
+            in_table,
+            style: style.map(str::to_string),
+            text: rendered,
+        })
+    } else {
+        let rendered = render_paragraph_compact(para_xml, view);
+        let matched = match re {
+            Some(r) => r.is_match(&rendered),
+            None => rendered.contains(pattern),
+        };
+        matched.then(|| SearchHitItem {
+            para_idx,
+            in_table,
+            style: style.map(str::to_string),
+            text: rendered,
+        })
+    }
+}
+
+/// Fast-path paragraph search over a pre-parsed `DocumentIndex`.
 pub fn search_paragraphs(
     doc_xml: &str,
     idx: &DocumentIndex,
@@ -421,51 +546,63 @@ pub fn search_paragraphs(
 
     let mut hits = Vec::new();
     for p in &idx.paragraphs {
-        let fast_candidate = if view != ReadView::Markup
-            && !p.has_math
-            && !p.has_citations
-            && !p.has_drawings
-        {
-            Some(match view {
-                ReadView::Final => p.final_text.as_str(),
-                ReadView::Original => p.original_text.as_str(),
-                ReadView::Markup => unreachable!(),
-            })
-        } else {
-            None
-        };
-
-        if let Some(candidate) = fast_candidate {
-            let matched = match &re {
-                Some(r) => r.is_match(candidate),
-                None => candidate.contains(pattern),
-            };
-            if !matched {
-                continue;
-            }
-            let rendered = render_paragraph_compact(p.span.slice(doc_xml), view);
-            hits.push(SearchHitItem {
-                para_idx: p.index,
-                in_table: p.in_table,
-                style: p.style.clone(),
-                text: rendered,
-            });
-        } else {
-            let rendered = render_paragraph_compact(p.span.slice(doc_xml), view);
-            let matched = match &re {
-                Some(r) => r.is_match(&rendered),
-                None => rendered.contains(pattern),
-            };
-            if matched {
-                hits.push(SearchHitItem {
-                    para_idx: p.index,
-                    in_table: p.in_table,
-                    style: p.style.clone(),
-                    text: rendered,
-                });
-            }
+        if let Some(hit) = evaluate_search_para(
+            p.index,
+            p.in_table,
+            p.style.as_deref(),
+            p.span.slice(doc_xml),
+            &p.final_text,
+            &p.original_text,
+            p.has_math,
+            p.has_citations,
+            p.has_drawings,
+            pattern,
+            re.as_ref(),
+            view,
+        ) {
+            hits.push(hit);
         }
     }
+
+    Ok(hits)
+}
+
+/// Single-pass streaming paragraph search skipping `DocumentIndex` allocation while preserving
+/// exact `p0, p1, ...` indices, regex/view semantics, and `render_paragraph_compact` output parity.
+pub fn search_paragraphs_streaming(
+    xml_bytes: &[u8],
+    pattern: &str,
+    use_regex: bool,
+    view: ReadView,
+) -> Result<Vec<SearchHitItem>, String> {
+    let re = if use_regex {
+        Some(Regex::new(pattern).map_err(|e| format!("invalid regex '{pattern}': {e}"))?)
+    } else {
+        None
+    };
+
+    let mut hits = Vec::new();
+    scan_paragraphs_streaming(xml_bytes, |p| {
+        if let Some(hit) = evaluate_search_para(
+            p.index,
+            p.in_table,
+            p.style,
+            p.para_xml,
+            p.final_text,
+            p.original_text,
+            p.has_math,
+            p.has_citations,
+            p.has_drawings,
+            pattern,
+            re.as_ref(),
+            view,
+        ) {
+            hits.push(hit);
+        }
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    hits.sort_by_key(|h| h.para_idx);
 
     Ok(hits)
 }
@@ -2880,5 +3017,91 @@ mod tests {
         assert_eq!(rendered[3], "STANDALONE_VML");
         let joined = rendered.join("\n");
         assert!(!joined.contains("FALLBACK_TOKEN"), "Fallback leaked: {joined}");
+    }
+
+    #[test]
+    fn inspect_fast_and_streaming_search_match_full_index_parity_on_large_doc() {
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("large.docx");
+
+        apply_new(&path, "blank", "a4", Some("Perf"), Some("Tester"), false).unwrap();
+        let mut body = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14"><w:body>"#,
+        );
+        for i in 0..2000 {
+            if i == 3 {
+                body.push_str(
+                    r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t xml:space="preserve">Section needle_exact </w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath><w:r><w:drawing><w:t/></w:drawing></w:r></w:p>"#,
+                );
+            } else if i == 777 {
+                body.push_str(
+                    r#"<w:tbl><w:tr><w:tc><w:p><w:del w:id="5" w:author="Bob"><w:r><w:delText>old_needle</w:delText></w:r></w:del><w:ins w:id="6" w:author="Alice"><w:r><w:t>needle_exact in table</w:t></w:r></w:ins></w:p></w:tc></w:tr></w:tbl>"#,
+                );
+            } else if i == 1500 {
+                body.push_str(
+                    r#"<w:p><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><w:txbxContent><w:p><w:r><w:t>Box needle_exact</w:t></w:r></w:p></w:txbxContent></w:drawing></mc:Choice><mc:Fallback><w:p><w:r><w:t>Fallback needle_exact</w:t></w:r></w:p></mc:Fallback></mc:AlternateContent></w:p>"#,
+                );
+            } else {
+                body.push_str(&format!(
+                    r#"<w:p><w:r><w:t>Filler paragraph {i} with baseline academic prose.</w:t></w:r></w:p>"#
+                ));
+            }
+        }
+        body.push_str("<w:sectPr/></w:body></w:document>");
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string("word/document.xml", &body);
+        pkg.set_part_string(
+            "word/comments.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1" w:author="Alice"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment></w:comments>"#,
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let full = build_inspect_report(&path).unwrap();
+        let fast = build_inspect_report_fast(&path).unwrap();
+        assert!(!full.fast);
+        assert!(fast.fast);
+        assert_eq!(fast.sha256, full.sha256);
+        assert_eq!(fast.parts_count, full.parts_count);
+        assert_eq!(fast.namespaces_count, full.namespaces_count);
+        assert_eq!(fast.mc_ignorable_count, full.mc_ignorable_count);
+        assert_eq!(fast.ignorable_ok, full.ignorable_ok);
+        assert_eq!(fast.paragraphs, full.paragraphs);
+        assert_eq!(fast.tables, full.tables);
+        assert_eq!(fast.drawings, full.drawings);
+        assert_eq!(fast.inline_omath, full.inline_omath);
+        assert_eq!(fast.display_omath_para, full.display_omath_para);
+        assert_eq!(fast.revisions_ins, full.revisions_ins);
+        assert_eq!(fast.revisions_del, full.revisions_del);
+        assert_eq!(fast.revision_max_id, full.revision_max_id);
+        assert_eq!(fast.revision_authors, full.revision_authors);
+        assert_eq!(fast.comments_count, full.comments_count);
+        assert_eq!(fast.fields_count, full.fields_count);
+
+        let idx = DocumentIndex::parse(&body).unwrap();
+        for (pat, is_re, view) in [
+            ("needle_exact", false, ReadView::Final),
+            ("old_needle", false, ReadView::Original),
+            (r"\{\+needle_exact.*\+\}", true, ReadView::Markup),
+            (r"\$x\$", true, ReadView::Final),
+        ] {
+            let expected = search_paragraphs(&body, &idx, pat, is_re, view).unwrap();
+            let streamed = search_paragraphs_streaming(body.as_bytes(), pat, is_re, view).unwrap();
+            assert_eq!(
+                streamed.len(),
+                expected.len(),
+                "hit count mismatch for {pat}/{view:?}"
+            );
+            for (s, e) in streamed.iter().zip(expected.iter()) {
+                assert_eq!(s.para_idx, e.para_idx);
+                assert_eq!(s.in_table, e.in_table);
+                assert_eq!(s.style, e.style);
+                assert_eq!(s.text, e.text);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

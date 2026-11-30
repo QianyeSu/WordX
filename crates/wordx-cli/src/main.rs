@@ -94,6 +94,8 @@ enum Commands {
     Inspect {
         file: PathBuf,
         #[arg(long)]
+        fast: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Inspect heading hierarchy, section spans, and per-section table/figure counts
@@ -2243,7 +2245,7 @@ fn main() {
             force,
             json,
         ),
-        Commands::Inspect { file, json } => cmd_inspect(&file, json),
+        Commands::Inspect { file, fast, json } => cmd_inspect(&file, fast, json),
         Commands::Outline { file, part, json } => cmd_outline(&file, part.as_deref(), json),
         Commands::Stats {
             file,
