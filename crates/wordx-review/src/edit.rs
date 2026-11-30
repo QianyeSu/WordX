@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use wordx_cite::detect_citations;
 use wordx_span::{
     ByteSpan, DocumentIndex, EditableCluster, EditableRun, ParagraphSpan, PatchSet,
-    RunStyle, escape_xml_text, extract_editable_clusters, extract_para_style_template,
-    inject_ppr_revision_marker, space_preserve_attr,
+    RunStyle, escape_xml_text, extract_editable_clusters, extract_editable_clusters_with_opts,
+    extract_para_style_template, inject_ppr_revision_marker, space_preserve_attr,
 };
 
 use crate::rich::{RichMode, compile_inline_xml};
@@ -243,7 +243,7 @@ fn gap_fragment_tags_safe(gap_xml: &str) -> bool {
 }
 
 /// Surgically replaces `old_text` inside the selected paragraph while keeping
-/// Zotero/EndNote fields, equations, figures, and untouched runs byte-identical.
+/// Zotero/EndNote fields, equations, figures, `<w:sdt>` controls, and untouched runs byte-identical.
 /// Automatically spans cross-format run boundaries, `<w:proofErr/>` markers, and
 /// `<w:ins>` cluster boundaries when no protected barrier sits in between.
 pub fn edit_replace_text(
@@ -255,12 +255,37 @@ pub fn edit_replace_text(
     replace_all: bool,
     opts: &EditOptions,
 ) -> Result<(String, EditReport), ReviewError> {
+    edit_replace_text_with_opts(
+        doc_xml,
+        index,
+        selector,
+        old_text,
+        new_text,
+        replace_all,
+        false,
+        opts,
+    )
+}
+
+/// Same as [`edit_replace_text`], with an opt-in `include_sdt` toggle allowing
+/// replacement inside non-citation `<w:sdtContent>` inline controls.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_replace_text_with_opts(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    selector: &ParaSelector,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    include_sdt: bool,
+    opts: &EditOptions,
+) -> Result<(String, EditReport), ReviewError> {
     if old_text.is_empty() {
         return Err(ReviewError::Edit("old_text cannot be empty".to_string()));
     }
 
     let para = resolve_paragraph(index, selector)?;
-    let clusters = extract_editable_clusters(doc_xml, para.span)?;
+    let clusters = extract_editable_clusters_with_opts(doc_xml, para.span, include_sdt)?;
     let tpl = extract_para_style_template(para.span.slice(doc_xml));
     let mut tb = if opts.track_changes {
         Some(TrackChangeBuilder::new(
@@ -1158,5 +1183,41 @@ mod tests {
         assert_eq!(idx2.paragraphs.len(), 4);
         assert!(idx2.paragraphs[3].in_textbox);
         assert_eq!(idx2.paragraphs[3].final_text, "Second box line");
+    }
+
+    #[test]
+    fn include_sdt_replace_edits_inline_sdt_preserving_sdt_pr() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">Name: </w:t></w:r>"#,
+            r#"<w:sdt><w:sdtPr><w:tag w:val="AuthorName"/></w:sdtPr><w:sdtContent><w:r><w:t>Old Name</w:t></w:r></w:sdtContent></w:sdt>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let opts = EditOptions {
+            track_changes: false,
+            author: "Editor".to_string(),
+            date_iso: None,
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+        };
+        assert!(edit_replace_text(doc, &idx, &ParaSelector::Index(0), "Old Name", "New Name", false, &opts).is_err());
+
+        let (updated, rep) = edit_replace_text_with_opts(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Old Name",
+            "New Name",
+            false,
+            true,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements, 1);
+        assert!(updated.contains(r#"<w:sdtPr><w:tag w:val="AuthorName"/></w:sdtPr>"#));
+        assert!(updated.contains("New Name"));
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(idx2.paragraphs[0].final_text, "Name: New Name");
     }
 }

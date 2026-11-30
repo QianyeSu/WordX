@@ -4,7 +4,7 @@ use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     EditOptions, ParaSelector, RichMode, accept_all_revisions, add_comment,
-    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text,
+    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts,
     ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments, table_append_row,
     table_set_cell, toggle_checkbox,
 };
@@ -132,6 +132,7 @@ pub fn cmd_edit_replace(
     all: bool,
     plain: bool,
     track: bool,
+    include_sdt: bool,
     author: &str,
     commit: CommitOptions,
     json_out: bool,
@@ -154,7 +155,8 @@ pub fn cmd_edit_replace(
     };
 
     let (updated, rep) =
-        edit_replace_text(&doc_xml, &idx, &selector, old, new, all, &opts).map_err(|e| e.to_string())?;
+        edit_replace_text_with_opts(&doc_xml, &idx, &selector, old, new, all, include_sdt, &opts)
+            .map_err(|e| e.to_string())?;
     if part_path != "word/document.xml" {
         let updated_idx = DocumentIndex::parse(&updated).map_err(|e| e.to_string())?;
         if !updated_idx.ignorable_ok {

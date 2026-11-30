@@ -8,9 +8,11 @@ pub mod format;
 pub mod hyperlinks;
 pub mod layout;
 pub mod lint;
+pub mod bookmarks;
 pub mod numbering;
 pub mod rich;
 pub mod sanitize;
+pub mod sdt;
 pub mod styles;
 pub mod table_edit;
 pub mod track;
@@ -27,10 +29,14 @@ pub use comments::{
     AddCommentResult, CommentItem, add_comment, ensure_comments_in_content_types,
     ensure_comments_in_rels, parse_comments, parse_comments_with_anchors, resolve_comment,
 };
+pub use bookmarks::{
+    AddBookmarkResult, BookmarkInfo, BookmarkIssue, DeleteBookmarkResult, add_bookmark,
+    delete_bookmark, list_bookmarks, validate_bookmarks,
+};
 pub use diff::{DiffReport, diff_documents};
 pub use edit::{
     EditOptions, EditReport, ParaSelector, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text, resolve_paragraph,
+    edit_replace_text, edit_replace_text_with_opts, resolve_paragraph,
 };
 pub use figure::{
     ExtentSpan, FigureEntry, ImageFormat, ImageInfo, RenumberChange, RenumberReport, RenumberRule,
@@ -65,6 +71,9 @@ pub use sanitize::{
     find_duplicate_docpr_ids, fix_duplicate_docpr_ids_in_parts, inspect_metadata,
     prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, resolve_rel_target,
     sanitize_app_xml, sanitize_core_xml, source_part_for_rels, strip_rsids_in_xml,
+};
+pub use sdt::{
+    SdtDetail, SdtInfo, SdtKind, SdtSelector, SdtSetReport, sdt_get, sdt_list, sdt_set,
 };
 pub use styles::{
     StyleDef, StyleSpec, TocKind, apply_paragraph_style, clear_direct_formatting,

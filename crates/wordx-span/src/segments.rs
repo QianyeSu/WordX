@@ -29,7 +29,7 @@ pub struct EditableCluster {
 }
 
 /// Extracts contiguous editable run clusters inside `para_span` with absolute
-/// byte offsets into `doc_xml`.
+/// byte offsets into `doc_xml`, skipping `<w:sdt>` content controls.
 ///
 /// Spell-check/proofing markers (`<w:proofErr/>`, `<w:noProof/>`) do not break
 /// clusters so split words remain contiguous for text matching and replacement,
@@ -37,6 +37,16 @@ pub struct EditableCluster {
 pub fn extract_editable_clusters(
     doc_xml: &str,
     para_span: ByteSpan,
+) -> Result<Vec<EditableCluster>, SpanError> {
+    extract_editable_clusters_with_opts(doc_xml, para_span, false)
+}
+
+/// Extracts contiguous editable run clusters inside `para_span` with optional
+/// inclusion of non-citation `<w:sdtContent>` runs when `include_sdt` is `true`.
+pub fn extract_editable_clusters_with_opts(
+    doc_xml: &str,
+    para_span: ByteSpan,
+    include_sdt: bool,
 ) -> Result<Vec<EditableCluster>, SpanError> {
     if para_span.end > doc_xml.len() || para_span.start > para_span.end {
         return Err(SpanError::InvalidSpan {
@@ -59,11 +69,17 @@ pub fn extract_editable_clusters(
     let mut del_depth = 0usize;
     let mut math_depth = 0usize;
     let mut sdt_depth = 0usize;
+    let mut sdt_pr_depth = 0usize;
+    let mut sdt_citation_stack: Vec<bool> = Vec::new();
     let mut fld_simple_depth = 0usize;
     let mut drawing_depth = 0usize;
     let mut complex_field_depth = 0usize;
     let mut ppr_depth = 0usize;
     let mut fallback_depth = 0usize;
+
+    let sdt_allows_edit = |sdt_depth: usize, sdt_pr_depth: usize, cites: &[bool]| -> bool {
+        sdt_depth == 0 || (include_sdt && sdt_pr_depth == 0 && !cites.iter().any(|&c| c))
+    };
 
     struct ActiveRun {
         abs_start: usize,
@@ -139,6 +155,25 @@ pub fn extract_editable_clusters(
                     b"w:sdt" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         sdt_depth += 1;
+                        sdt_citation_stack.push(false);
+                    }
+                    b"w:sdtPr" | b"w:sdtEndPr" if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 => {
+                        sdt_pr_depth += 1;
+                    }
+                    b"w:tag" if sdt_pr_depth > 0 => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"w:val" {
+                                let v = String::from_utf8_lossy(&attr.value).to_ascii_uppercase();
+                                if v.contains("MENDELEY")
+                                    || v.contains("ZOTERO")
+                                    || v.contains("CITATION")
+                                {
+                                    if let Some(last) = sdt_citation_stack.last_mut() {
+                                        *last = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                     b"w:fldSimple" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
@@ -153,7 +188,7 @@ pub fn extract_editable_clusters(
                             && ppr_depth == 0
                             && del_depth == 0
                             && math_depth == 0
-                            && sdt_depth == 0
+                            && sdt_allows_edit(sdt_depth, sdt_pr_depth, &sdt_citation_stack)
                             && fld_simple_depth == 0
                             && drawing_depth == 0
                             && complex_field_depth == 0 =>
@@ -170,7 +205,7 @@ pub fn extract_editable_clusters(
                             && ppr_depth == 0
                             && del_depth == 0
                             && math_depth == 0
-                            && sdt_depth == 0
+                            && sdt_allows_edit(sdt_depth, sdt_pr_depth, &sdt_citation_stack)
                             && fld_simple_depth == 0
                             && drawing_depth == 0 =>
                     {
@@ -228,6 +263,22 @@ pub fn extract_editable_clusters(
                 let qn = e.name();
                 if p_depth == 1 && ppr_depth == 0 {
                     match qn.as_ref() {
+                        b"w:tag" if sdt_pr_depth > 0 => {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == b"w:val" {
+                                    let v =
+                                        String::from_utf8_lossy(&attr.value).to_ascii_uppercase();
+                                    if v.contains("MENDELEY")
+                                        || v.contains("ZOTERO")
+                                        || v.contains("CITATION")
+                                    {
+                                        if let Some(last) = sdt_citation_stack.last_mut() {
+                                            *last = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         b"w:proofErr" | b"w:noProof" => {}
                         b"w:rPr" => {
                             if let Some(r) = active_run.as_mut() {
@@ -301,8 +352,13 @@ pub fn extract_editable_clusters(
                     b"m:oMath" | b"m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
                         math_depth = math_depth.saturating_sub(1);
                     }
+                    b"w:sdtPr" | b"w:sdtEndPr" if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 => {
+                        sdt_pr_depth = sdt_pr_depth.saturating_sub(1);
+                    }
                     b"w:sdt" if p_depth == 1 && ppr_depth == 0 => {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         sdt_depth = sdt_depth.saturating_sub(1);
+                        sdt_citation_stack.pop();
                     }
                     b"w:fldSimple" if p_depth == 1 && ppr_depth == 0 => {
                         fld_simple_depth = fld_simple_depth.saturating_sub(1);
@@ -410,5 +466,26 @@ mod tests {
         let updated = patches.apply(doc).unwrap();
         let idx2 = DocumentIndex::parse(&updated).unwrap();
         assert_eq!(idx2.paragraphs[0].final_text, "Hadley cell weakens");
+    }
+
+    #[test]
+    fn include_sdt_extracts_non_citation_sdt_runs_as_isolated_clusters() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:r><w:t xml:space="preserve">Author: </w:t></w:r>"#,
+            r#"<w:sdt><w:sdtPr><w:tag w:val="AuthorName"/></w:sdtPr><w:sdtContent><w:r><w:t>Jane Doe</w:t></w:r></w:sdtContent></w:sdt>"#,
+            r#"<w:sdt><w:sdtPr><w:tag w:val="MENDELEY_CITATION_v2"/></w:sdtPr><w:sdtContent><w:r><w:t>(Smith, 2020)</w:t></w:r></w:sdtContent></w:sdt>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let default_clusters = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
+        assert_eq!(default_clusters.len(), 1);
+        assert_eq!(default_clusters[0].combined_text, "Author: ");
+
+        let sdt_clusters =
+            extract_editable_clusters_with_opts(doc, idx.paragraphs[0].span, true).unwrap();
+        assert_eq!(sdt_clusters.len(), 2);
+        assert_eq!(sdt_clusters[0].combined_text, "Author: ");
+        assert_eq!(sdt_clusters[1].combined_text, "Jane Doe");
     }
 }

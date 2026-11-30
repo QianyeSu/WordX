@@ -1,0 +1,730 @@
+use std::collections::HashSet;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
+use wordx_span::{
+    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text,
+    extract_editable_clusters, space_preserve_attr,
+};
+
+use crate::ReviewError;
+use crate::edit::{ParaSelector, resolve_paragraph};
+
+/// A Word bookmark (`<w:bookmarkStart>` .. `<w:bookmarkEnd>`) parsed from `word/document.xml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BookmarkInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub start_para: Option<usize>,
+    #[serde(default)]
+    pub end_para: Option<usize>,
+    pub paired: bool,
+}
+
+/// Output returned after inserting a bookmark.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddBookmarkResult {
+    pub id: String,
+    pub name: String,
+    pub para_idx: usize,
+    pub updated_doc_xml: String,
+}
+
+/// Summary returned after deleting a bookmark by name or ID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteBookmarkResult {
+    pub removed_starts: usize,
+    pub removed_ends: usize,
+    pub ids: Vec<String>,
+    pub names: Vec<String>,
+    pub updated_doc_xml: String,
+}
+
+/// Structural integrity issue detected on `<w:bookmarkStart>` / `<w:bookmarkEnd>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BookmarkIssue {
+    pub kind: String,
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub para_idx: Option<usize>,
+    pub message: String,
+}
+
+fn is_internal_bookmark(name: &str) -> bool {
+    name.starts_with("_GoBack") || name.starts_with("_Ref")
+}
+
+/// Lists bookmarks in `word/document.xml` (filtering `_GoBack` and `_Ref*` unless
+/// `include_internal` is `true`).
+pub fn list_bookmarks(
+    doc_xml: &str,
+    include_internal: bool,
+) -> Result<Vec<BookmarkInfo>, ReviewError> {
+    let mut reader = Reader::from_str(doc_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut out: Vec<BookmarkInfo> = Vec::new();
+    let mut next_para_idx = 0usize;
+    let mut para_stack: Vec<usize> = Vec::new();
+    let mut fallback_depth = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:p" => {
+                        let idx = next_para_idx;
+                        next_para_idx += 1;
+                        para_stack.push(idx);
+                    }
+                    b"w:bookmarkStart" => {
+                        if let (Some(id), Some(name)) =
+                            (attr_str(e, b"w:id"), attr_str(e, b"w:name"))
+                        {
+                            out.push(BookmarkInfo {
+                                id,
+                                name,
+                                start_para: para_stack.last().copied(),
+                                end_para: None,
+                                paired: false,
+                            });
+                        }
+                    }
+                    b"w:bookmarkEnd" => {
+                        if let Some(id) = attr_str(e, b"w:id") {
+                            let cur_p = para_stack.last().copied();
+                            if let Some(bm) = out.iter_mut().rev().find(|b| b.id == id && !b.paired)
+                            {
+                                bm.end_para = cur_p;
+                                bm.paired = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    b"w:p" => next_para_idx += 1,
+                    b"w:bookmarkStart" => {
+                        if let (Some(id), Some(name)) =
+                            (attr_str(e, b"w:id"), attr_str(e, b"w:name"))
+                        {
+                            out.push(BookmarkInfo {
+                                id,
+                                name,
+                                start_para: para_stack.last().copied(),
+                                end_para: None,
+                                paired: false,
+                            });
+                        }
+                    }
+                    b"w:bookmarkEnd" => {
+                        if let Some(id) = attr_str(e, b"w:id") {
+                            let cur_p = para_stack.last().copied();
+                            if let Some(bm) = out.iter_mut().rev().find(|b| b.id == id && !b.paired)
+                            {
+                                bm.end_para = cur_p;
+                                bm.paired = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == b"w:p" {
+                    para_stack.pop();
+                }
+            }
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+
+    if !include_internal {
+        out.retain(|b| !is_internal_bookmark(&b.name));
+    }
+    Ok(out)
+}
+
+/// Inserts a valid `<w:bookmarkStart w:id="..." w:name="..."/>` + `<w:bookmarkEnd w:id="..."/>`
+/// pair around `target_text` (or the full paragraph when `target_text` is `None`) using a
+/// collision-free `w:id` and `PatchSet`.
+pub fn add_bookmark(
+    doc_xml: &str,
+    selector: &ParaSelector,
+    name: &str,
+    target_text: Option<&str>,
+) -> Result<AddBookmarkResult, ReviewError> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() || clean_name.chars().any(char::is_whitespace) {
+        return Err(ReviewError::Edit(
+            "bookmark name cannot be empty or contain whitespace".into(),
+        ));
+    }
+
+    let index = DocumentIndex::parse(doc_xml)?;
+    if index.bookmarks.iter().any(|b| b.name == clean_name) {
+        return Err(ReviewError::Edit(format!(
+            "bookmark '{clean_name}' already exists in document"
+        )));
+    }
+
+    let para = resolve_paragraph(&index, selector)?;
+    let next_id = alloc_next_bookmark_id(doc_xml)?;
+    let id_str = next_id.to_string();
+    let esc_name = escape_xml_attr(clean_name);
+
+    let mut patches = PatchSet::new();
+    if let Some(needle) = target_text.filter(|s| !s.is_empty()) {
+        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+        let mut matched = None;
+        for c in &clusters {
+            if let Some(pos) = c.combined_text.find(needle) {
+                matched = Some((c, pos, pos + needle.len()));
+                break;
+            }
+        }
+        let (cluster, m_start, m_end) = matched.ok_or_else(|| {
+            ReviewError::Edit(format!(
+                "bookmark target '{needle}' not found in p{}",
+                para.index
+            ))
+        })?;
+
+        let mut acc = 0usize;
+        let mut run_offsets = Vec::with_capacity(cluster.runs.len());
+        for r in &cluster.runs {
+            let next = acc + r.text.len();
+            run_offsets.push((acc, next));
+            acc = next;
+        }
+        let first_idx = run_offsets.iter().position(|(_, e)| *e > m_start).unwrap();
+        let last_idx = run_offsets.iter().rposition(|(s, _)| *s < m_end).unwrap();
+
+        let span = ByteSpan {
+            start: cluster.runs[first_idx].run_span.start,
+            end: cluster.runs[last_idx].run_span.end,
+        };
+        let rpr_start = cluster.runs[first_idx].rpr_xml.as_deref().unwrap_or("");
+        let rpr_end = cluster.runs[last_idx].rpr_xml.as_deref().unwrap_or("");
+
+        let lead = &cluster.combined_text[run_offsets[first_idx].0..m_start];
+        let mid = &cluster.combined_text[m_start..m_end];
+        let tail = &cluster.combined_text[m_end..run_offsets[last_idx].1];
+
+        let mut rebuilt = String::new();
+        if !lead.is_empty() {
+            rebuilt.push_str(&format!(
+                "<w:r>{rpr_start}<w:t{}>{}</w:t></w:r>",
+                space_preserve_attr(lead),
+                escape_xml_text(lead)
+            ));
+        }
+        if cluster.ins_wrapper.is_some() {
+            rebuilt.push_str("</w:ins>");
+        }
+        rebuilt.push_str(&format!(
+            r#"<w:bookmarkStart w:id="{id_str}" w:name="{esc_name}"/>"#
+        ));
+        if let Some(ref ins) = cluster.ins_wrapper {
+            rebuilt.push_str(&ins.open_tag);
+        }
+        rebuilt.push_str(&format!(
+            "<w:r>{rpr_start}<w:t{}>{}</w:t></w:r>",
+            space_preserve_attr(mid),
+            escape_xml_text(mid)
+        ));
+        if cluster.ins_wrapper.is_some() {
+            rebuilt.push_str("</w:ins>");
+        }
+        rebuilt.push_str(&format!(r#"<w:bookmarkEnd w:id="{id_str}"/>"#));
+        if let Some(ref ins) = cluster.ins_wrapper {
+            rebuilt.push_str(&ins.open_tag);
+        }
+        if !tail.is_empty() {
+            rebuilt.push_str(&format!(
+                "<w:r>{rpr_end}<w:t{}>{}</w:t></w:r>",
+                space_preserve_attr(tail),
+                escape_xml_text(tail)
+            ));
+        }
+        patches.replace(span, rebuilt);
+    } else {
+        let p_xml = para.span.slice(doc_xml);
+        if let Some(rel_close) = p_xml.rfind("</w:p>") {
+            let start_offset = para.p_pr_end.unwrap_or_else(|| {
+                para.span.start + p_xml.find('>').map(|i| i + 1).unwrap_or(0)
+            });
+            let end_offset = para.span.start + rel_close;
+            if start_offset == end_offset {
+                patches.insert_at(
+                    start_offset,
+                    format!(
+                        r#"<w:bookmarkStart w:id="{id_str}" w:name="{esc_name}"/><w:bookmarkEnd w:id="{id_str}"/>"#
+                    ),
+                );
+            } else {
+                patches.insert_at(
+                    start_offset,
+                    format!(r#"<w:bookmarkStart w:id="{id_str}" w:name="{esc_name}"/>"#),
+                );
+                patches.insert_at(end_offset, format!(r#"<w:bookmarkEnd w:id="{id_str}"/>"#));
+            }
+        } else if let Some(self_close) = p_xml.rfind("/>") {
+            let prefix = &p_xml[..self_close];
+            patches.replace(
+                para.span,
+                format!(
+                    r#"{prefix}><w:bookmarkStart w:id="{id_str}" w:name="{esc_name}"/><w:bookmarkEnd w:id="{id_str}"/></w:p>"#
+                ),
+            );
+        } else {
+            return Err(ReviewError::Xml("malformed <w:p> element".into()));
+        }
+    }
+
+    let updated_doc_xml = patches.apply(doc_xml)?;
+    Ok(AddBookmarkResult {
+        id: id_str,
+        name: clean_name.to_string(),
+        para_idx: para.index,
+        updated_doc_xml,
+    })
+}
+
+/// Removes matching `<w:bookmarkStart>` and `<w:bookmarkEnd>` markers by `--name` or `--id`
+/// via `PatchSet`.
+pub fn delete_bookmark(
+    doc_xml: &str,
+    name: Option<&str>,
+    id: Option<&str>,
+) -> Result<DeleteBookmarkResult, ReviewError> {
+    let target_name = name.map(str::trim).filter(|s| !s.is_empty());
+    let target_id = id.map(str::trim).filter(|s| !s.is_empty());
+    if target_name.is_none() && target_id.is_none() {
+        return Err(ReviewError::Edit(
+            "must specify --name or --id to delete a bookmark".into(),
+        ));
+    }
+
+    struct BmMarker {
+        is_start: bool,
+        id: String,
+        name: Option<String>,
+        span: ByteSpan,
+    }
+
+    let mut reader = Reader::from_str(doc_xml);
+    reader.config_mut().trim_text(false);
+    let mut markers = Vec::new();
+    let mut fallback_depth = 0usize;
+    let mut open_start: Option<(usize, String, Option<String>)> = None;
+    let mut open_end: Option<(usize, String)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:bookmarkStart" => {
+                        if let Some(bm_id) = attr_str(e, b"w:id") {
+                            open_start = Some((ev_start, bm_id, attr_str(e, b"w:name")));
+                        }
+                    }
+                    b"w:bookmarkEnd" => {
+                        if let Some(bm_id) = attr_str(e, b"w:id") {
+                            open_end = Some((ev_start, bm_id));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    b"w:bookmarkStart" => {
+                        if let Some(bm_id) = attr_str(e, b"w:id") {
+                            markers.push(BmMarker {
+                                is_start: true,
+                                id: bm_id,
+                                name: attr_str(e, b"w:name"),
+                                span: ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                            });
+                        }
+                    }
+                    b"w:bookmarkEnd" => {
+                        if let Some(bm_id) = attr_str(e, b"w:id") {
+                            markers.push(BmMarker {
+                                is_start: false,
+                                id: bm_id,
+                                name: None,
+                                span: ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:bookmarkStart" => {
+                        if let Some((start, bm_id, bm_name)) = open_start.take() {
+                            markers.push(BmMarker {
+                                is_start: true,
+                                id: bm_id,
+                                name: bm_name,
+                                span: ByteSpan { start, end: ev_end },
+                            });
+                        }
+                    }
+                    b"w:bookmarkEnd" => {
+                        if let Some((start, bm_id)) = open_end.take() {
+                            markers.push(BmMarker {
+                                is_start: false,
+                                id: bm_id,
+                                name: None,
+                                span: ByteSpan { start, end: ev_end },
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut matched_ids: HashSet<String> = HashSet::new();
+    let mut matched_names: Vec<String> = Vec::new();
+    if let Some(n) = target_name {
+        for m in &markers {
+            if m.is_start && m.name.as_deref() == Some(n) {
+                if target_id.is_none_or(|tid| tid == m.id) {
+                    matched_ids.insert(m.id.clone());
+                    if !matched_names.iter().any(|x| x == n) {
+                        matched_names.push(n.to_string());
+                    }
+                }
+            }
+        }
+    } else if let Some(tid) = target_id {
+        matched_ids.insert(tid.to_string());
+        for m in &markers {
+            if m.is_start && m.id == tid {
+                if let Some(ref n) = m.name {
+                    if !matched_names.iter().any(|x| x == n) {
+                        matched_names.push(n.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    let mut removed_starts = 0usize;
+    let mut removed_ends = 0usize;
+    let mut deleted_ids: Vec<String> = Vec::new();
+
+    for m in &markers {
+        if matched_ids.contains(&m.id) {
+            if m.is_start {
+                if target_name.is_some_and(|n| m.name.as_deref() != Some(n)) {
+                    continue;
+                }
+                removed_starts += 1;
+            } else {
+                removed_ends += 1;
+            }
+            if !deleted_ids.iter().any(|x| x == &m.id) {
+                deleted_ids.push(m.id.clone());
+            }
+            patches.delete(m.span);
+        }
+    }
+
+    if patches.is_empty() {
+        return Err(ReviewError::Edit(format!(
+            "bookmark not found (name={target_name:?}, id={target_id:?})"
+        )));
+    }
+
+    let updated_doc_xml = patches.apply(doc_xml)?;
+    Ok(DeleteBookmarkResult {
+        removed_starts,
+        removed_ends,
+        ids: deleted_ids,
+        names: matched_names,
+        updated_doc_xml,
+    })
+}
+
+/// Validates structural integrity of `<w:bookmarkStart>` and `<w:bookmarkEnd>` markers,
+/// flagging unpaired starts, unpaired ends, and duplicate `<w:bookmarkStart w:id="..."/>` IDs.
+pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
+    let mut reader = Reader::from_str(doc_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut issues = Vec::new();
+    let mut seen_start_ids: HashSet<String> = HashSet::new();
+    let mut open_starts: Vec<(String, Option<String>, Option<usize>)> = Vec::new();
+    let mut next_para_idx = 0usize;
+    let mut para_stack: Vec<usize> = Vec::new();
+    let mut fallback_depth = 0usize;
+
+    let mut handle_start = |e: &quick_xml::events::BytesStart<'_>, cur_p: Option<usize>| {
+        let Some(id) = attr_str(e, b"w:id") else {
+            return;
+        };
+        let name = attr_str(e, b"w:name");
+        if !seen_start_ids.insert(id.clone()) {
+            issues.push(BookmarkIssue {
+                kind: "duplicate_id".to_string(),
+                id: id.clone(),
+                name: name.clone(),
+                para_idx: cur_p,
+                message: format!("duplicate <w:bookmarkStart w:id='{id}'/>"),
+            });
+        }
+        open_starts.push((id, name, cur_p));
+    };
+
+    let mut handle_end = |e: &quick_xml::events::BytesStart<'_>, cur_p: Option<usize>| {
+        let Some(id) = attr_str(e, b"w:id") else {
+            return;
+        };
+        if let Some(pos) = open_starts.iter().rposition(|(sid, _, _)| *sid == id) {
+            open_starts.remove(pos);
+        } else {
+            issues.push(BookmarkIssue {
+                kind: "unpaired_end".to_string(),
+                id: id.clone(),
+                name: None,
+                para_idx: cur_p,
+                message: format!("unpaired <w:bookmarkEnd w:id='{id}'/> without matching <w:bookmarkStart>"),
+            });
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:p" => {
+                        let idx = next_para_idx;
+                        next_para_idx += 1;
+                        para_stack.push(idx);
+                    }
+                    b"w:bookmarkStart" => handle_start(e, para_stack.last().copied()),
+                    b"w:bookmarkEnd" => handle_end(e, para_stack.last().copied()),
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    b"w:p" => next_para_idx += 1,
+                    b"w:bookmarkStart" => handle_start(e, para_stack.last().copied()),
+                    b"w:bookmarkEnd" => handle_end(e, para_stack.last().copied()),
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if qn.as_ref() == b"w:p" {
+                    para_stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (id, name, para_idx) in open_starts {
+        let name_suffix = name
+            .as_deref()
+            .map(|n| format!(" name='{n}'"))
+            .unwrap_or_default();
+        issues.push(BookmarkIssue {
+            kind: "unpaired_start".to_string(),
+            id: id.clone(),
+            name,
+            para_idx,
+            message: format!(
+                "unpaired <w:bookmarkStart w:id='{id}'{name_suffix}/> without matching <w:bookmarkEnd>"
+            ),
+        });
+    }
+
+    issues
+}
+
+fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
+    let mut reader = Reader::from_str(doc_xml);
+    let mut max_id = 0u64;
+    let mut saw_any = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if matches!(e.name().as_ref(), b"w:bookmarkStart" | b"w:bookmarkEnd") =>
+            {
+                if let Some(val) = attr_str(e, b"w:id") {
+                    if let Ok(n) = val.parse::<u64>() {
+                        max_id = max_id.max(n);
+                        saw_any = true;
+                    }
+                }
+            }
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+    Ok(if saw_any { max_id + 1 } else { 1 })
+}
+
+fn attr_str(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == key {
+            return Some(
+                attr.unescape_value()
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned()),
+            );
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_adds_deletes_and_validates_bookmarks() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:bookmarkStart w:id="0" w:name="_GoBack"/><w:bookmarkEnd w:id="0"/><w:r><w:t>Intro paragraph here.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Results section text.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        assert!(list_bookmarks(doc, false).unwrap().is_empty());
+        let all = list_bookmarks(doc, true).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "_GoBack");
+        assert!(validate_bookmarks(doc).is_empty());
+
+        let added = add_bookmark(
+            doc,
+            &ParaSelector::Index(1),
+            "SecResults",
+            Some("Results section"),
+        )
+        .unwrap();
+        assert_eq!(added.id, "1");
+        assert_eq!(added.para_idx, 1);
+        assert!(validate_bookmarks(&added.updated_doc_xml).is_empty());
+
+        let listed = list_bookmarks(&added.updated_doc_xml, false).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "SecResults");
+        assert_eq!(listed[0].start_para, Some(1));
+        assert_eq!(listed[0].end_para, Some(1));
+        assert!(listed[0].paired);
+
+        let deleted = delete_bookmark(&added.updated_doc_xml, Some("SecResults"), None).unwrap();
+        assert_eq!(deleted.removed_starts, 1);
+        assert_eq!(deleted.removed_ends, 1);
+        assert!(list_bookmarks(&deleted.updated_doc_xml, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn validate_bookmarks_catches_unpaired_and_duplicate_ids() {
+        let bad_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:bookmarkStart w:id="5" w:name="BmA"/><w:bookmarkStart w:id="5" w:name="BmDup"/><w:r><w:t>Hi</w:t></w:r><w:bookmarkEnd w:id="5"/></w:p>"#,
+            r#"<w:p><w:bookmarkEnd w:id="99"/></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let issues = validate_bookmarks(bad_doc);
+        let kinds: Vec<&str> = issues.iter().map(|i| i.kind.as_str()).collect();
+        assert!(kinds.contains(&"duplicate_id"), "{issues:?}");
+        assert!(kinds.contains(&"unpaired_start"), "{issues:?}");
+        assert!(kinds.contains(&"unpaired_end"), "{issues:?}");
+    }
+}
