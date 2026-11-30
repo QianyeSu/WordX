@@ -35,7 +35,7 @@ use crate::cite_cmds::{
     search_citations_data_filtered,
 };
 use crate::commands::{
-    CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_new,
+    CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_merge, apply_new,
     apply_stats_sync_app_xml, apply_textbox_replace, build_inspect_report,
     build_inspect_report_fast, build_lint_issues, build_outline_report, build_stats_report,
     build_validate_report, commit_package, paginate_items, parse_range, parse_unlink_scope,
@@ -621,7 +621,7 @@ fn invalidate_cache_after_tool(cache: &mut McpDocCache, name: &str, args: &Value
         cache.clear();
         return;
     }
-    for key in ["file", "output"] {
+    for key in ["file", "output", "base"] {
         if let Some(p) = opt_str(args, key) {
             cache.invalidate_path(Path::new(p));
         }
@@ -2925,6 +2925,52 @@ fn dispatch_tool(
                 "destination": sr.map(|r| r.destination.display().to_string())
             }))
         }
+        "wordx_merge" => {
+            let base = sandbox.check_read_path(Path::new(req_str(args, "base")?))?;
+            let parts_arr = args
+                .get("parts")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "missing required array argument 'parts'".to_string())?;
+            if parts_arr.is_empty() {
+                return Err("argument 'parts' must contain at least one path".to_string());
+            }
+            let mut checked_parts = Vec::with_capacity(parts_arr.len());
+            for item in parts_arr {
+                let p = item
+                    .as_str()
+                    .ok_or_else(|| "every entry in 'parts' must be a string path".to_string())?;
+                checked_parts.push(sandbox.check_read_path(Path::new(p))?);
+            }
+            let dest = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
+            let break_raw = opt_str(args, "break")
+                .or_else(|| opt_str(args, "break_kind"))
+                .unwrap_or("page");
+            let preserve_styles = opt_bool(args, "preserve_styles", false);
+            let force = opt_bool(args, "force", false);
+            let dry_run = opt_bool(args, "dry_run", false);
+
+            if !dry_run && dest.exists() && !force {
+                return Err(format!(
+                    "destination '{}' already exists (pass force=true to overwrite)",
+                    dest.display()
+                ));
+            }
+
+            let mut base_pkg = DocxPackage::open(&base).map_err(|e| e.to_string())?;
+            let rep = apply_merge(&mut base_pkg, &checked_parts, break_raw, preserve_styles)?;
+            let sr = commit_package(
+                &mut base_pkg,
+                &base,
+                &dest,
+                false,
+                mcp_commit_opts(args, cfg, dry_run),
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
         "wordx_footnote" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let action = req_str(args, "action")?;
@@ -4284,6 +4330,21 @@ fn build_tool_definitions() -> Vec<Value> {
             &["old_file", "new_file", "output"],
         ),
         tool_def(
+            "wordx_merge",
+            "Concatenate one or more .docx documents onto a base .docx while remapping relationships, media, numbering, bookmarks, docPr IDs, footnotes/endnotes, and styles.",
+            json!({
+                "base": { "type": "string" },
+                "parts": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "output": { "type": "string" },
+                "break": { "type": "string", "enum": ["page", "section", "none"] },
+                "preserve_styles": { "type": "boolean" },
+                "force": { "type": "boolean" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["base", "parts", "output"],
+        ),
+        tool_def(
             "wordx_footnote",
             "List, add, or delete footnotes (or endnotes when endnote=true).",
             json!({
@@ -4558,7 +4619,7 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 47);
+        assert_eq!(tools.len(), 48);
         assert!(tools.len() <= 50);
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -6739,6 +6800,104 @@ mod tests {
         assert_eq!(cold_search["items"], warm_search["items"]);
         assert_eq!(cold_search["items"][0]["para_idx"], 1);
         assert_eq!(cold_search["items"][0]["in_table"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_merge_docx_roundtrip_and_guards() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_merge_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_path = dir.join("base.docx");
+        let part_path = dir.join("part.docx");
+        let out_path = dir.join("merged.docx");
+        apply_new(&base_path, "blank", "a4", Some("Base Title"), None, true).unwrap();
+        apply_new(&part_path, "blank", "a4", Some("Part Title"), None, true).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        let base_s = base_path.display().to_string();
+        let part_s = part_path.display().to_string();
+        let out_s = out_path.display().to_string();
+        let bad_sha = "0".repeat(64);
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": {
+                        "base": &base_s,
+                        "parts": [&part_s],
+                        "output": &out_s,
+                        "break": "section",
+                        "preserve_styles": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &out_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": {
+                        "base": &base_s,
+                        "parts": [&part_s],
+                        "output": &out_s
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": {
+                        "base": &base_s,
+                        "parts": [&part_s],
+                        "output": &out_s,
+                        "force": true,
+                        "if_match": bad_sha
+                    }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+
+        assert_eq!(resps[0]["result"]["isError"], false, "merge failed: {}", resps[0]);
+        let r0: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r0["report"]["parts_merged"], 1);
+        assert_eq!(r0["report"]["break_kind"], "section");
+
+        assert_eq!(resps[1]["result"]["isError"], false);
+        let r1: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r1["ok"], true);
+
+        // Existing output without force=true must error.
+        assert_eq!(resps[2]["result"]["isError"], true);
+        // Existing output with force=true and stale if_match must trigger CONFLICT_SHA256.
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(resps[3]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
 
         let _ = fs::remove_dir_all(&dir);
     }

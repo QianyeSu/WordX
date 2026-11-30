@@ -9,6 +9,7 @@ pub mod hyperlinks;
 pub mod layout;
 pub mod lint;
 pub mod bookmarks;
+pub mod merge;
 pub mod numbering;
 pub mod rich;
 pub mod sanitize;
@@ -113,6 +114,10 @@ pub use format::{
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
     lint_document, lint_document_with_styles,
+};
+pub use merge::{
+    MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite, MergeReport,
+    MergedPartSummary, merge_packages,
 };
 pub use rich::{RichMode, compile_inline_xml};
 pub use table_edit::{

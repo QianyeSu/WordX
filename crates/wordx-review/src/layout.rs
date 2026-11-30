@@ -90,10 +90,10 @@ struct SectChild {
 }
 
 #[derive(Debug, Clone)]
-struct SectPrSlot {
-    span: ByteSpan,
-    is_body_trailing: bool,
-    para_idx: Option<usize>,
+pub(crate) struct SectPrSlot {
+    pub(crate) span: ByteSpan,
+    pub(crate) is_body_trailing: bool,
+    pub(crate) para_idx: Option<usize>,
 }
 
 /// ECMA-376 `CT_SectPr` child element ordering rank.
@@ -249,7 +249,7 @@ fn parse_sect_children(sect_xml: &str) -> Result<(String, Vec<SectChild>), Revie
     Ok((open_tag, children))
 }
 
-fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, ReviewError> {
+pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, ReviewError> {
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
 
@@ -589,7 +589,7 @@ pub fn insert_page_break(doc_xml: &str, after_para: &ParaSelector) -> Result<Str
     Ok(patches.apply(doc_xml)?)
 }
 
-fn build_typed_sect_pr(base_sect_xml: &str, sect_type: Option<&str>) -> Result<String, ReviewError> {
+pub(crate) fn build_typed_sect_pr(base_sect_xml: &str, sect_type: Option<&str>) -> Result<String, ReviewError> {
     let (open_tag, mut children) = parse_sect_children(base_sect_xml)?;
     if let Some(ty) = sect_type {
         upsert_sect_child(
@@ -714,7 +714,7 @@ fn build_oriented_sect_pr(base_sect_xml: &str, landscape: bool) -> Result<String
     Ok(format!("{open_tag}{inner}</w:sectPr>"))
 }
 
-fn find_body_bounds(doc_xml: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_body_bounds(doc_xml: &str) -> Option<(usize, usize)> {
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
     let mut body_open_end = None;
