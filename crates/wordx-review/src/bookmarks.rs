@@ -527,40 +527,6 @@ pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
     let mut para_stack: Vec<usize> = Vec::new();
     let mut fallback_depth = 0usize;
 
-    let mut handle_start = |e: &quick_xml::events::BytesStart<'_>, cur_p: Option<usize>| {
-        let Some(id) = attr_str(e, b"w:id") else {
-            return;
-        };
-        let name = attr_str(e, b"w:name");
-        if !seen_start_ids.insert(id.clone()) {
-            issues.push(BookmarkIssue {
-                kind: "duplicate_id".to_string(),
-                id: id.clone(),
-                name: name.clone(),
-                para_idx: cur_p,
-                message: format!("duplicate <w:bookmarkStart w:id='{id}'/>"),
-            });
-        }
-        open_starts.push((id, name, cur_p));
-    };
-
-    let mut handle_end = |e: &quick_xml::events::BytesStart<'_>, cur_p: Option<usize>| {
-        let Some(id) = attr_str(e, b"w:id") else {
-            return;
-        };
-        if let Some(pos) = open_starts.iter().rposition(|(sid, _, _)| *sid == id) {
-            open_starts.remove(pos);
-        } else {
-            issues.push(BookmarkIssue {
-                kind: "unpaired_end".to_string(),
-                id: id.clone(),
-                name: None,
-                para_idx: cur_p,
-                message: format!("unpaired <w:bookmarkEnd w:id='{id}'/> without matching <w:bookmarkStart>"),
-            });
-        }
-    };
-
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
@@ -579,8 +545,19 @@ pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
                         next_para_idx += 1;
                         para_stack.push(idx);
                     }
-                    b"w:bookmarkStart" => handle_start(e, para_stack.last().copied()),
-                    b"w:bookmarkEnd" => handle_end(e, para_stack.last().copied()),
+                    b"w:bookmarkStart" => validate_handle_start(
+                        e,
+                        para_stack.last().copied(),
+                        &mut seen_start_ids,
+                        &mut open_starts,
+                        &mut issues,
+                    ),
+                    b"w:bookmarkEnd" => validate_handle_end(
+                        e,
+                        para_stack.last().copied(),
+                        &mut open_starts,
+                        &mut issues,
+                    ),
                     _ => {}
                 }
             }
@@ -590,8 +567,19 @@ pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
                 }
                 match e.name().as_ref() {
                     b"w:p" => next_para_idx += 1,
-                    b"w:bookmarkStart" => handle_start(e, para_stack.last().copied()),
-                    b"w:bookmarkEnd" => handle_end(e, para_stack.last().copied()),
+                    b"w:bookmarkStart" => validate_handle_start(
+                        e,
+                        para_stack.last().copied(),
+                        &mut seen_start_ids,
+                        &mut open_starts,
+                        &mut issues,
+                    ),
+                    b"w:bookmarkEnd" => validate_handle_end(
+                        e,
+                        para_stack.last().copied(),
+                        &mut open_starts,
+                        &mut issues,
+                    ),
                     _ => {}
                 }
             }
@@ -629,6 +617,53 @@ pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
     }
 
     issues
+}
+
+fn validate_handle_start(
+    e: &quick_xml::events::BytesStart<'_>,
+    cur_p: Option<usize>,
+    seen_start_ids: &mut HashSet<String>,
+    open_starts: &mut Vec<(String, Option<String>, Option<usize>)>,
+    issues: &mut Vec<BookmarkIssue>,
+) {
+    let Some(id) = attr_str(e, b"w:id") else {
+        return;
+    };
+    let name = attr_str(e, b"w:name");
+    if !seen_start_ids.insert(id.clone()) {
+        issues.push(BookmarkIssue {
+            kind: "duplicate_id".to_string(),
+            id: id.clone(),
+            name: name.clone(),
+            para_idx: cur_p,
+            message: format!("duplicate <w:bookmarkStart w:id='{id}'/>"),
+        });
+    }
+    open_starts.push((id, name, cur_p));
+}
+
+fn validate_handle_end(
+    e: &quick_xml::events::BytesStart<'_>,
+    cur_p: Option<usize>,
+    open_starts: &mut Vec<(String, Option<String>, Option<usize>)>,
+    issues: &mut Vec<BookmarkIssue>,
+) {
+    let Some(id) = attr_str(e, b"w:id") else {
+        return;
+    };
+    if let Some(pos) = open_starts.iter().rposition(|(sid, _, _)| *sid == id) {
+        open_starts.remove(pos);
+    } else {
+        issues.push(BookmarkIssue {
+            kind: "unpaired_end".to_string(),
+            id: id.clone(),
+            name: None,
+            para_idx: cur_p,
+            message: format!(
+                "unpaired <w:bookmarkEnd w:id='{id}'/> without matching <w:bookmarkStart>"
+            ),
+        });
+    }
 }
 
 fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {

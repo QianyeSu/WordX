@@ -2230,17 +2230,17 @@ mod tests {
         assert!(
             out.bookmark_errors
                 .iter()
-                .any(|e| e.kind == "duplicate_bookmark_id" && e.id == "1")
+                .any(|e| e.kind == "duplicate_id" && e.id == "1")
         );
         assert!(
             out.bookmark_errors
                 .iter()
-                .any(|e| e.kind == "unpaired_bookmark_start" && e.id == "2")
+                .any(|e| e.kind == "unpaired_start" && e.id == "2")
         );
         assert!(
             out.bookmark_errors
                 .iter()
-                .any(|e| e.kind == "unpaired_bookmark_end" && e.id == "99")
+                .any(|e| e.kind == "unpaired_end" && e.id == "99")
         );
     }
 }

@@ -550,7 +550,6 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                     _ => {}
                 }
             }
-            Err(e) => return Err(ReviewError::Xml(e.to_string())),
             _ => {}
         }
     }
