@@ -603,7 +603,302 @@ pub fn lint_document_with_styles(
     let font_audit = finalize_font_audit(font_acc);
     issues.extend(font_audit.drift_warnings);
 
+    // PAG001 / PAG002: Heading keepNext and widow/orphan control checks resolving styles.xml basedOn chains.
+    check_pagination_rules(xml, styles_xml, index, &mut issues);
+
     issues
+}
+
+#[derive(Default)]
+struct StylePaginationNode {
+    name: Option<String>,
+    based_on: Option<String>,
+    outline_lvl: Option<u8>,
+    keep_next: Option<bool>,
+    widow_control: Option<bool>,
+}
+
+#[derive(Default)]
+struct StylesPaginationInfo {
+    default_keep_next: Option<bool>,
+    default_widow_control: Option<bool>,
+    styles: BTreeMap<String, StylePaginationNode>,
+}
+
+#[derive(Default)]
+struct InlineParaPagination {
+    outline_lvl: Option<u8>,
+    keep_next: Option<bool>,
+    widow_control: Option<bool>,
+}
+
+fn parse_w_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref() == b"w:val" {
+            let v = String::from_utf8_lossy(&a.value).trim().to_ascii_lowercase();
+            return !matches!(v.as_str(), "0" | "false" | "off");
+        }
+    }
+    true
+}
+
+fn parse_styles_pagination_info(styles_xml: &str) -> StylesPaginationInfo {
+    let mut info = StylesPaginationInfo::default();
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut in_doc_defaults = false;
+    let mut in_ppr_default = false;
+    let mut in_default_ppr = false;
+    let mut cur_style_id: Option<String> = None;
+    let mut cur_node = StylePaginationNode::default();
+    let mut in_style_ppr = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"w:docDefaults" => in_doc_defaults = true,
+                b"w:pPrDefault" if in_doc_defaults => in_ppr_default = true,
+                b"w:pPr" if in_ppr_default => in_default_ppr = true,
+                b"w:style" => {
+                    let mut is_para = true;
+                    let mut sid = None;
+                    for a in e.attributes().flatten() {
+                        match a.key.as_ref() {
+                            b"w:type" => is_para = a.value.as_ref() == b"paragraph",
+                            b"w:styleId" => {
+                                sid = Some(String::from_utf8_lossy(&a.value).into_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    cur_style_id = if is_para { sid } else { None };
+                    cur_node = StylePaginationNode::default();
+                    in_style_ppr = false;
+                }
+                b"w:pPr" if cur_style_id.is_some() => in_style_ppr = true,
+                b"w:keepNext" if in_default_ppr => {
+                    info.default_keep_next = Some(parse_w_on_off(e));
+                }
+                b"w:widowControl" if in_default_ppr => {
+                    info.default_widow_control = Some(parse_w_on_off(e));
+                }
+                b"w:keepNext" if in_style_ppr => {
+                    cur_node.keep_next = Some(parse_w_on_off(e));
+                }
+                b"w:widowControl" if in_style_ppr => {
+                    cur_node.widow_control = Some(parse_w_on_off(e));
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => match e.name().as_ref() {
+                b"w:name" if cur_style_id.is_some() => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val" {
+                            cur_node.name = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        }
+                    }
+                }
+                b"w:basedOn" if cur_style_id.is_some() => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val" {
+                            cur_node.based_on =
+                                Some(String::from_utf8_lossy(&a.value).into_owned());
+                        }
+                    }
+                }
+                b"w:outlineLvl" if in_style_ppr => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val"
+                            && let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>()
+                        {
+                            cur_node.outline_lvl = Some(v);
+                        }
+                    }
+                }
+                b"w:keepNext" if in_default_ppr => {
+                    info.default_keep_next = Some(parse_w_on_off(e));
+                }
+                b"w:widowControl" if in_default_ppr => {
+                    info.default_widow_control = Some(parse_w_on_off(e));
+                }
+                b"w:keepNext" if in_style_ppr => {
+                    cur_node.keep_next = Some(parse_w_on_off(e));
+                }
+                b"w:widowControl" if in_style_ppr => {
+                    cur_node.widow_control = Some(parse_w_on_off(e));
+                }
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                b"w:pPr" if in_default_ppr => in_default_ppr = false,
+                b"w:pPrDefault" => in_ppr_default = false,
+                b"w:docDefaults" => in_doc_defaults = false,
+                b"w:pPr" if in_style_ppr => in_style_ppr = false,
+                b"w:style" => {
+                    if let Some(id) = cur_style_id.take() {
+                        info.styles.insert(id, std::mem::take(&mut cur_node));
+                    }
+                    in_style_ppr = false;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    info
+}
+
+fn scan_inline_para_pagination(para_xml: &str) -> InlineParaPagination {
+    let mut inline = InlineParaPagination::default();
+    if !para_xml.contains("<w:pPr") {
+        return inline;
+    }
+    let mut reader = Reader::from_str(para_xml);
+    let mut in_ppr = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"w:pPr" => in_ppr = true,
+                b"w:keepNext" if in_ppr => inline.keep_next = Some(parse_w_on_off(e)),
+                b"w:widowControl" if in_ppr => inline.widow_control = Some(parse_w_on_off(e)),
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) if in_ppr => match e.name().as_ref() {
+                b"w:keepNext" => inline.keep_next = Some(parse_w_on_off(e)),
+                b"w:widowControl" => inline.widow_control = Some(parse_w_on_off(e)),
+                b"w:outlineLvl" => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val"
+                            && let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>()
+                        {
+                            inline.outline_lvl = Some(v);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:pPr" => break,
+            _ => {}
+        }
+    }
+    inline
+}
+
+impl StylesPaginationInfo {
+    fn resolve_para_pagination(
+        &self,
+        style_id: Option<&str>,
+        inline: &InlineParaPagination,
+    ) -> (bool, bool, bool) {
+        let mut chain_outline_lvl: Option<u8> = None;
+        let mut chain_heading_name = false;
+        let mut chain_keep_next: Option<bool> = None;
+        let mut chain_widow_control: Option<bool> = None;
+
+        if let Some(mut cur) = style_id {
+            let mut visited: BTreeSet<&str> = BTreeSet::new();
+            for _ in 0..32 {
+                if !visited.insert(cur) {
+                    break;
+                }
+                if crate::stats::infer_heading_level_from_name(cur).is_some() {
+                    chain_heading_name = true;
+                }
+                let Some(node) = self.styles.get(cur) else {
+                    break;
+                };
+                if node
+                    .name
+                    .as_deref()
+                    .and_then(crate::stats::infer_heading_level_from_name)
+                    .is_some()
+                {
+                    chain_heading_name = true;
+                }
+                if chain_outline_lvl.is_none() {
+                    chain_outline_lvl = node.outline_lvl;
+                }
+                if chain_keep_next.is_none() {
+                    chain_keep_next = node.keep_next;
+                }
+                if chain_widow_control.is_none() {
+                    chain_widow_control = node.widow_control;
+                }
+                match node.based_on.as_deref() {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+        }
+
+        let is_heading = if let Some(lvl) = inline.outline_lvl {
+            lvl <= 8
+        } else if let Some(lvl) = chain_outline_lvl {
+            lvl <= 8
+        } else {
+            chain_heading_name
+        };
+
+        let effective_keep_next = inline
+            .keep_next
+            .or(chain_keep_next)
+            .or(self.default_keep_next)
+            .unwrap_or(false);
+        let effective_widow_control = inline
+            .widow_control
+            .or(chain_widow_control)
+            .or(self.default_widow_control)
+            .unwrap_or(true);
+
+        (is_heading, effective_keep_next, effective_widow_control)
+    }
+}
+
+fn check_pagination_rules(
+    xml: &str,
+    styles_xml: Option<&str>,
+    index: &DocumentIndex,
+    issues: &mut Vec<LintIssue>,
+) {
+    let styles_info = styles_xml
+        .map(parse_styles_pagination_info)
+        .unwrap_or_default();
+
+    for p in &index.paragraphs {
+        let p_xml = p.span.slice(xml);
+        let inline = scan_inline_para_pagination(p_xml);
+        let (is_heading, effective_keep_next, effective_widow_control) =
+            styles_info.resolve_para_pagination(p.style.as_deref(), &inline);
+        let text = p.final_text.trim();
+
+        if !text.is_empty() && is_heading && !effective_keep_next {
+            issues.push(LintIssue {
+                code: "PAG001".to_string(),
+                severity: LintSeverity::Warning,
+                para_idx: Some(p.index),
+                message: "heading paragraph missing <w:keepNext/> (may orphan at page bottom); run `wordx format para --keep-next true`".to_string(),
+                snippet: text.chars().take(100).collect(),
+            });
+        }
+
+        if !effective_widow_control && (!text.is_empty() || inline.widow_control == Some(false)) {
+            issues.push(LintIssue {
+                code: "PAG002".to_string(),
+                severity: LintSeverity::Warning,
+                para_idx: Some(p.index),
+                message: "widow/orphan control disabled (<w:widowControl w:val=\"0\"/>); run `wordx format para --widow-control true`".to_string(),
+                snippet: if text.is_empty() {
+                    "<w:widowControl w:val=\"0\"/>".to_string()
+                } else {
+                    text.chars().take(100).collect()
+                },
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -704,5 +999,45 @@ mod tests {
         assert!(issues.iter().all(|i| i.para_idx == Some(1)));
         assert_eq!(issues.iter().filter(|i| i.code == "W005").count(), 2);
         assert_eq!(issues.iter().filter(|i| i.code == "W006").count(), 1);
+    }
+
+    #[test]
+    fn pagination_lint_pag001_and_pag002_resolve_based_on_inheritance() {
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="CustomHeadingGood"><w:name w:val="Custom Heading Good"/><w:basedOn w:val="Heading1"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="CustomHeadingBad"><w:name w:val="Custom Heading Bad"/><w:basedOn w:val="Heading2"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="NoWidowBase"><w:name w:val="No Widow Base"/><w:pPr><w:widowControl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="NoWidowChild"><w:name w:val="No Widow Child"/><w:basedOn w:val="NoWidowBase"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="CustomHeadingGood"/></w:pPr><w:r><w:t>1. Inherited KeepNext Heading</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="CustomHeadingBad"/></w:pPr><w:r><w:t>1.1 Missing KeepNext Heading</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="CustomHeadingGood"/><w:keepNext w:val="0"/></w:pPr><w:r><w:t>2. Overridden Off Heading</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="NoWidowChild"/></w:pPr><w:r><w:t>Inherited widowControl=0 body.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="NoWidowChild"/><w:widowControl w:val="1"/></w:pPr><w:r><w:t>Overridden widowControl=1 body.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::Academic);
+
+        let pag001_paras: Vec<Option<usize>> = issues
+            .iter()
+            .filter(|i| i.code == "PAG001")
+            .map(|i| i.para_idx)
+            .collect();
+        assert_eq!(pag001_paras, vec![Some(1), Some(2)]);
+
+        let pag002_paras: Vec<Option<usize>> = issues
+            .iter()
+            .filter(|i| i.code == "PAG002")
+            .map(|i| i.para_idx)
+            .collect();
+        assert_eq!(pag002_paras, vec![Some(3)]);
     }
 }

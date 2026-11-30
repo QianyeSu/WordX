@@ -389,6 +389,8 @@ pub struct ParaFormatSpec {
     pub set_style: Option<String>,
     pub keep_next: Option<bool>,
     pub keep_lines: Option<bool>,
+    pub page_break_before: Option<bool>,
+    pub widow_control: Option<bool>,
     pub auto_space_cjk: Option<bool>,
     pub kinsoku: Option<bool>,
     pub overflow_punct: Option<bool>,
@@ -453,6 +455,9 @@ pub struct ParaFormatSummary {
     pub line: Option<String>,
     pub line_rule: Option<String>,
     pub first_line: Option<String>,
+    pub keep_next: Option<bool>,
+    pub page_break_before: Option<bool>,
+    pub widow_control: Option<bool>,
     pub auto_space_de: Option<bool>,
     pub auto_space_dn: Option<bool>,
     pub kinsoku: Option<bool>,
@@ -638,6 +643,8 @@ fn ppr_rank(name: &str) -> u8 {
         "w:keepNext" => 2,
         "w:keepLines" => 3,
         "w:pageBreakBefore" => 4,
+        "w:framePr" => 5,
+        "w:widowControl" => 6,
         "w:numPr" => 9,
         "w:pBdr" => 11,
         "w:shd" => 12,
@@ -762,6 +769,9 @@ pub fn inspect_formatting(
                 line: info.line,
                 line_rule: info.line_rule,
                 first_line: info.first_line,
+                keep_next: info.keep_next,
+                page_break_before: info.page_break_before,
+                widow_control: info.widow_control,
                 auto_space_de: info.auto_space_de,
                 auto_space_dn: info.auto_space_dn,
                 kinsoku: info.kinsoku,
@@ -789,6 +799,9 @@ struct ScannedParaFmt {
     line: Option<String>,
     line_rule: Option<String>,
     first_line: Option<String>,
+    keep_next: Option<bool>,
+    page_break_before: Option<bool>,
+    widow_control: Option<bool>,
     auto_space_de: Option<bool>,
     auto_space_dn: Option<bool>,
     kinsoku: Option<bool>,
@@ -828,6 +841,9 @@ fn scan_para_formatting(
         line: None,
         line_rule: None,
         first_line: None,
+        keep_next: None,
+        page_break_before: None,
+        widow_control: None,
         auto_space_de: None,
         auto_space_dn: None,
         kinsoku: None,
@@ -880,6 +896,9 @@ fn scan_para_formatting(
                                 }
                             }
                         }
+                        b"w:keepNext" => out.keep_next = Some(parse_on_off(e)),
+                        b"w:pageBreakBefore" => out.page_break_before = Some(parse_on_off(e)),
+                        b"w:widowControl" => out.widow_control = Some(parse_on_off(e)),
                         b"w:autoSpaceDE" => out.auto_space_de = Some(parse_on_off(e)),
                         b"w:autoSpaceDN" => out.auto_space_dn = Some(parse_on_off(e)),
                         b"w:kinsoku" => out.kinsoku = Some(parse_on_off(e)),
@@ -1480,6 +1499,13 @@ fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, Re
         );
     };
 
+    if let Some(pbb) = spec.page_break_before {
+        set_on_off(&mut children, "w:pageBreakBefore", pbb);
+    }
+    if let Some(wc) = spec.widow_control {
+        set_on_off(&mut children, "w:widowControl", wc);
+    }
+
     if let Some(kn) = spec.kinsoku {
         set_on_off(&mut children, "w:kinsoku", kn);
     }
@@ -2057,5 +2083,48 @@ mod tests {
         )
         .unwrap();
         assert!(reset_doc.contains(r#"<w:docGrid w:type="default"/>"#));
+    }
+
+    #[test]
+    fn pagination_controls_respect_ct_ppr_schema_order_and_inspect() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:numPr><w:ilvl w:val="0"/></w:numPr><w:jc w:val="left"/></w:pPr><w:r><w:t>Section</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (updated, rep) = format_para(
+            doc,
+            &idx,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                keep_next: Some(true),
+                keep_lines: Some(true),
+                page_break_before: Some(true),
+                widow_control: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 1);
+
+        let ppr_start = updated.find("<w:pPr>").unwrap();
+        let ppr_end = updated.find("</w:pPr>").unwrap();
+        let ppr = &updated[ppr_start..ppr_end];
+        let pos = |tag: &str| ppr.find(tag).unwrap();
+        assert!(pos("<w:pStyle") < pos("<w:keepNext"));
+        assert!(pos("<w:keepNext") < pos("<w:keepLines"));
+        assert!(pos("<w:keepLines") < pos("<w:pageBreakBefore"));
+        assert!(pos("<w:pageBreakBefore") < pos("<w:widowControl"));
+        assert!(pos("<w:widowControl") < pos("<w:numPr"));
+        assert!(pos("<w:numPr") < pos("<w:jc"));
+        assert!(ppr.contains(r#"<w:pageBreakBefore w:val="1"/>"#));
+        assert!(ppr.contains(r#"<w:widowControl w:val="0"/>"#));
+
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        let insp = inspect_formatting(&updated, &idx2, None).unwrap();
+        assert_eq!(insp.paragraphs[0].keep_next, Some(true));
+        assert_eq!(insp.paragraphs[0].page_break_before, Some(true));
+        assert_eq!(insp.paragraphs[0].widow_control, Some(false));
     }
 }

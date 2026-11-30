@@ -2039,6 +2039,8 @@ fn dispatch_tool(
                         set_style: opt_str(args, "set_style").map(str::to_string),
                         keep_next: args.get("keep_next").and_then(|v| v.as_bool()),
                         keep_lines: args.get("keep_lines").and_then(|v| v.as_bool()),
+                        page_break_before: args.get("page_break_before").and_then(|v| v.as_bool()),
+                        widow_control: args.get("widow_control").and_then(|v| v.as_bool()),
                         auto_space_cjk: args.get("auto_space_cjk").and_then(|v| v.as_bool()),
                         kinsoku: args.get("kinsoku").and_then(|v| v.as_bool()),
                         overflow_punct: args.get("overflow_punct").and_then(|v| v.as_bool()),
@@ -3688,6 +3690,8 @@ fn build_tool_definitions() -> Vec<Value> {
                     "set_style": { "type": "string" },
                     "keep_next": { "type": "boolean" },
                     "keep_lines": { "type": "boolean" },
+                    "page_break_before": { "type": "boolean" },
+                    "widow_control": { "type": "boolean" },
                     "auto_space_cjk": { "type": "boolean" },
                     "kinsoku": { "type": "boolean" },
                     "overflow_punct": { "type": "boolean" },
@@ -5165,6 +5169,100 @@ mod tests {
         let val_out: Value =
             serde_json::from_str(r4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(val_out["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_pagination_format_and_lint_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_pag_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("pag.docx");
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/styles.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="SubHead"><w:name w:val="SubHead"/><w:basedOn w:val="Heading1"/></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="SubHead"/></w:pPr><w:r><w:t>1. Methods</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Body text.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p_s = docx_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_lint", "arguments": { "file": &p_s, "profile": "academic" } }
+            })).unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "para", "para": "p0", "keep_next": true, "page_break_before": true, "widow_control": false } }
+            })).unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_lint", "arguments": { "file": &p_s, "profile": "academic" } }
+            })).unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_format_inspect", "arguments": { "file": &p_s, "action": "inspect" } }
+            })).unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 4);
+
+        let l1: Value = serde_json::from_str(lines[0]).unwrap();
+        let lint1: Value = serde_json::from_str(l1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let items1 = lint1["items"].as_array().unwrap();
+        assert!(items1.iter().any(|i| i["code"] == "PAG001" && i["para_idx"] == 0));
+
+        let l3: Value = serde_json::from_str(lines[2]).unwrap();
+        let lint2: Value = serde_json::from_str(l3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let items2 = lint2["items"].as_array().unwrap();
+        assert!(!items2.iter().any(|i| i["code"] == "PAG001"));
+        assert!(items2.iter().any(|i| i["code"] == "PAG002" && i["para_idx"] == 0));
+
+        let l4: Value = serde_json::from_str(lines[3]).unwrap();
+        let insp: Value = serde_json::from_str(l4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(insp["paragraphs"][0]["page_break_before"], true);
+        assert_eq!(insp["paragraphs"][0]["widow_control"], false);
 
         let _ = fs::remove_dir_all(&dir);
     }
