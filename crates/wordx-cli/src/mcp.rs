@@ -9,11 +9,11 @@ use wordx_cite::{ZoteroSqliteBackend, detect_citations, unlink_citations};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AlignKind, EditOptions, FormatPreset, IndentSpec, LineNumberMode, LineSpacingSpec,
-    LintProfile, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
-    ParaSelector, RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph,
-    edit_insert_paragraph, edit_replace_text, format_page, format_para, format_preset,
-    format_text, inspect_formatting, list_figures, list_hyperlinks, list_notes,
+    AlignKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
+    LineSpacingSpec, LintProfile, NoteKind, OrientationKind, PageLayoutSpec, PaperKind,
+    ParaFormatSpec, ParaSelector, RichMode, TextFormatSpec, accept_all_revisions,
+    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text, format_page, format_para,
+    format_preset, format_text, inspect_formatting, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_xrefs,
     normalize_color, parse_comments_with_anchors, parse_font_size_pt, parse_length_twips,
     table_append_row, table_set_cell, toggle_checkbox,
@@ -44,7 +44,8 @@ use crate::figure_cmds::{
 };
 use crate::format_cmds::{
     apply_format_clear, apply_format_landscape, apply_format_page_break, apply_format_page_num,
-    apply_format_style_set, apply_format_toc, build_para_scope,
+    apply_format_style_set, apply_format_toc, apply_header_footer_list, apply_header_footer_set,
+    apply_header_footer_unlink, build_para_scope,
 };
 use crate::review_cmds::{
     apply_comments_resolve, apply_diff, apply_review_accept, apply_review_reject,
@@ -209,7 +210,7 @@ fn tool_group(name: &str) -> &'static str {
         | "wordx_diff"
         | "wordx_footnote"
         | "wordx_sanitize" => "review",
-        "wordx_format_inspect" | "wordx_format_apply" => "layout",
+        "wordx_format_inspect" | "wordx_format_apply" | "wordx_header_footer" => "layout",
         _ => "core",
     }
 }
@@ -2442,6 +2443,91 @@ fn dispatch_tool(
                 )),
             }
         }
+        "wordx_header_footer" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = req_str(args, "action")?;
+            let slot_raw = opt_str(args, "slot").unwrap_or("header");
+            let slot = HeaderFooterSlot::parse(slot_raw).map_err(|e| e.to_string())?;
+            let section_idx = opt_usize(args, "section").unwrap_or(0);
+            let kind_raw = opt_str(args, "kind").unwrap_or("default");
+
+            match action {
+                "list" => {
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_header_footer_list(&pkg)?;
+                    Ok(json!(rep))
+                }
+                "set" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_header_footer_set(
+                        &mut pkg,
+                        section_idx,
+                        slot,
+                        kind_raw,
+                        opt_str(args, "text"),
+                        opt_str(args, "align"),
+                        opt_bool(args, "page_num", false),
+                        opt_bool(args, "num_pages", false),
+                        opt_str(args, "style_ref"),
+                        args.get("title_pg").and_then(|v| v.as_bool()),
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "section_idx": res.section_idx,
+                        "slot": res.slot,
+                        "kind": res.kind,
+                        "r_id": res.r_id,
+                        "part_path": res.part_path,
+                        "created_new_part": res.created_new_part,
+                        "title_pg_enabled": res.title_pg_enabled,
+                        "even_and_odd_enabled": res.even_and_odd_enabled,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "unlink" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_header_footer_unlink(&mut pkg, section_idx, slot, kind_raw)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "section_idx": res.section_idx,
+                        "slot": res.slot,
+                        "kind": res.kind,
+                        "old_r_id": res.old_r_id,
+                        "old_part_path": res.old_part_path,
+                        "new_r_id": res.new_r_id,
+                        "new_part_path": res.new_part_path,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_header_footer action '{other}' (expected list|set|unlink)"
+                )),
+            }
+        }
         other => Err(format!("unknown wordx MCP tool '{other}'")),
     }
 }
@@ -3051,6 +3137,27 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
             &["file", "action"],
         ),
+        tool_def(
+            "wordx_header_footer",
+            "List, create/edit, or unlink per-section headers and footers (default/first/even) with PAGE/NUMPAGES/STYLEREF fields.",
+            json!({
+                "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "set", "unlink"] },
+                "slot": { "type": "string", "enum": ["header", "footer"] },
+                "section": { "type": "integer", "minimum": 0 },
+                "kind": { "type": "string", "enum": ["default", "first", "even"] },
+                "text": { "type": "string" },
+                "align": { "type": "string", "enum": ["left", "center", "right", "both"] },
+                "page_num": { "type": "boolean" },
+                "num_pages": { "type": "boolean" },
+                "style_ref": { "type": "string" },
+                "title_pg": { "type": "boolean" },
+                "output": { "type": "string" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
     ]
 }
 
@@ -3105,7 +3212,7 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 40);
+        assert_eq!(tools.len(), 41);
         assert!(tools.len() <= 45);
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -3335,6 +3442,88 @@ mod tests {
         assert_eq!(rev_page["offset"], 2);
         assert_eq!(rev_page["returned"], 3);
         assert_eq!(rev_page["next_offset"], 5);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_header_footer_roundtrip_works() {
+        let dir = std::env::temp_dir().join("wordx_mcp_hf_test");
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("hf.docx");
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Sec 0</w:t></w:r></w:p><w:p><w:r><w:t>Sec 1</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+        );
+        pkg.set_part_string(
+            "word/settings.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: vec!["layout".to_string()],
+            untrusted_fence: false,
+        };
+        let path_s = docx_path.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_header_footer", "arguments": { "file": path_s, "action": "set", "slot": "header", "section": 0, "kind": "default", "text": "Sec0 {{PAGE}}", "align": "right" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": path_s, "target": "landscape", "range": "p1..p1" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_header_footer", "arguments": { "file": path_s, "action": "unlink", "slot": "header", "section": 1, "kind": "default" } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_header_footer", "arguments": { "file": path_s, "action": "set", "slot": "header", "section": 1, "kind": "even", "text": "Even Page", "page_num": true } }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_header_footer", "arguments": { "file": path_s, "action": "list", "slot": "header" } }
+            }),
+        );
+
+        let mut output = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
+            .unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 5);
+        for line in &lines {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["result"]["isError"], false, "unexpected error: {v}");
+        }
+
+        let r5: Value = serde_json::from_str(lines[4]).unwrap();
+        let list_val: Value =
+            serde_json::from_str(r5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list_val["even_and_odd_headers"], true);
+        assert_eq!(list_val["sections"].as_array().unwrap().len(), 2);
+        assert_eq!(list_val["sections"][0]["headers"][0]["shared"], false);
+        assert_eq!(list_val["sections"][1]["headers"][0]["shared"], false);
 
         let _ = fs::remove_dir_all(&dir);
     }

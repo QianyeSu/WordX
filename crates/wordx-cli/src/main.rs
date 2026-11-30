@@ -39,8 +39,9 @@ use format_cmds::{
     cmd_format_clear, cmd_format_inspect, cmd_format_landscape, cmd_format_page,
     cmd_format_page_break, cmd_format_page_num, cmd_format_para, cmd_format_preset,
     cmd_format_sections, cmd_format_style_set, cmd_format_styles, cmd_format_text,
-    cmd_format_toc,
+    cmd_format_toc, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
 };
+use wordx_review::HeaderFooterSlot;
 use review_cmds::{
     cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_list, cmd_review_reject,
 };
@@ -267,6 +268,16 @@ enum Commands {
     List {
         #[command(subcommand)]
         action: ListCmd,
+    },
+    /// Inspect, create/edit, or unlink per-section headers (default/first/even)
+    Header {
+        #[command(subcommand)]
+        action: HeaderFooterCmd,
+    },
+    /// Inspect, create/edit, or unlink per-section footers (default/first/even)
+    Footer {
+        #[command(subcommand)]
+        action: HeaderFooterCmd,
     },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
@@ -1631,6 +1642,64 @@ enum ListCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum HeaderFooterCmd {
+    /// List per-section header/footer bindings, sharing status, titlePg, and evenAndOddHeaders
+    List {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create or update a section header/footer (supports {{PAGE}}, {{NUMPAGES}}, {{STYLEREF:...}})
+    Set {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        section: usize,
+        #[arg(long, default_value = "default")]
+        kind: String,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        align: Option<String>,
+        #[arg(long)]
+        page_num: bool,
+        #[arg(long)]
+        num_pages: bool,
+        #[arg(long)]
+        style_ref: Option<String>,
+        #[arg(long)]
+        title_pg: Option<bool>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unlink a section header/footer from earlier sections by cloning into a fresh part
+    Unlink {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        section: usize,
+        #[arg(long, default_value = "default")]
+        kind: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn make_commit(
     dry_run: bool,
     word_sync: bool,
@@ -2954,6 +3023,8 @@ fn main() {
                 json,
             ),
         },
+        Commands::Header { action } => dispatch_header_footer(action, HeaderFooterSlot::Header, &cfg),
+        Commands::Footer { action } => dispatch_header_footer(action, HeaderFooterSlot::Footer, &cfg),
         Commands::Mcp {
             allow_dirs,
             read_only,
@@ -2965,5 +3036,63 @@ fn main() {
     if let Err(err) = result {
         eprintln!("error: {err}");
         std::process::exit(1);
+    }
+}
+
+fn dispatch_header_footer(
+    action: HeaderFooterCmd,
+    slot: HeaderFooterSlot,
+    cfg: &WordxConfig,
+) -> Result<(), String> {
+    match action {
+        HeaderFooterCmd::List { file, json } => cmd_header_footer_list(&file, slot, json),
+        HeaderFooterCmd::Set {
+            file,
+            section,
+            kind,
+            text,
+            align,
+            page_num,
+            num_pages,
+            style_ref,
+            title_pg,
+            output,
+            dry_run,
+            word_sync,
+            if_match,
+            json,
+        } => cmd_header_footer_set(
+            &file,
+            output.as_deref(),
+            section,
+            slot,
+            &kind,
+            text.as_deref(),
+            align.as_deref(),
+            page_num,
+            num_pages,
+            style_ref.as_deref(),
+            title_pg,
+            make_commit(dry_run, word_sync, cfg, if_match),
+            json,
+        ),
+        HeaderFooterCmd::Unlink {
+            file,
+            section,
+            kind,
+            output,
+            dry_run,
+            word_sync,
+            if_match,
+            json,
+        } => cmd_header_footer_unlink(
+            &file,
+            output.as_deref(),
+            section,
+            slot,
+            &kind,
+            make_commit(dry_run, word_sync, cfg, if_match),
+            json,
+        ),
     }
 }

@@ -1,15 +1,18 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AlignKind, FormatPreset, IndentSpec, LineNumberMode, LineSpacingSpec, OrientationKind,
-    PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector,
-    StyleDef, StyleSpec, TextFormatSpec, TocKind, apply_paragraph_style, clear_direct_formatting,
-    create_or_update_style, format_page, format_para, format_preset, format_text,
-    insert_page_break, insert_toc_field, inspect_formatting, list_sections, list_styles,
-    normalize_color, parse_font_size_pt, parse_length_twips, resolve_style_id,
-    set_section_page_numbers, wrap_range_as_landscape_section,
+    AlignKind, FormatPreset, HeaderFooterKind, HeaderFooterListReport, HeaderFooterSlot,
+    IndentSpec, LineNumberMode, LineSpacingSpec, OrientationKind, PageLayoutSpec, PageNumberFormat,
+    PaperKind, ParaFormatSpec, ParaScope, ParaSelector, SetHeaderFooterResult, SetHeaderFooterSpec,
+    StyleDef, StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult, apply_paragraph_style,
+    clear_direct_formatting, create_or_update_style, format_page, format_para, format_preset,
+    format_text, insert_page_break, insert_toc_field, inspect_formatting, list_headers_footers,
+    list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
+    resolve_style_id, set_header_footer, set_section_page_numbers, unlink_header_footer,
+    wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 
@@ -832,6 +835,351 @@ pub fn cmd_format_toc(
             "{prefix} Inserted {:?} field (updateFields=true){}",
             rep.kind,
             rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn collect_hf_parts(pkg: &DocxPackage) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for name in pkg.part_names() {
+        if name.starts_with("word/header")
+            || name.starts_with("word/footer")
+            || name.starts_with("word/_rels/header")
+            || name.starts_with("word/_rels/footer")
+        {
+            if let Ok(xml) = pkg.read_part_string(&name) {
+                map.insert(name, xml);
+            }
+        }
+    }
+    map
+}
+
+const MINIMAL_DOC_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+
+pub fn apply_header_footer_list(pkg: &DocxPackage) -> Result<HeaderFooterListReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+    let parts = collect_hf_parts(pkg);
+    list_headers_footers(
+        &doc_xml,
+        rels_xml.as_deref(),
+        settings_xml.as_deref(),
+        &parts,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_header_footer_set(
+    pkg: &mut DocxPackage,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind_raw: &str,
+    text: Option<&str>,
+    align: Option<&str>,
+    page_num: bool,
+    num_pages: bool,
+    style_ref: Option<&str>,
+    title_pg: Option<bool>,
+) -> Result<SetHeaderFooterResult, String> {
+    let kind = HeaderFooterKind::parse(kind_raw).map_err(|e| e.to_string())?;
+    let align_kind = align
+        .map(AlignKind::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg
+        .read_part_string("word/_rels/document.xml.rels")
+        .unwrap_or_else(|_| MINIMAL_DOC_RELS.to_string());
+    let ct_xml = pkg
+        .read_part_string("[Content_Types].xml")
+        .map_err(|e| e.to_string())?;
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+    let part_names = pkg.part_names();
+    let parts = collect_hf_parts(pkg);
+
+    let spec = SetHeaderFooterSpec {
+        text: text.map(str::to_string),
+        align: align_kind,
+        page_num,
+        num_pages,
+        style_ref: style_ref.map(str::to_string),
+        title_pg,
+    };
+
+    let res = set_header_footer(
+        &doc_xml,
+        &rels_xml,
+        &ct_xml,
+        settings_xml.as_deref(),
+        &part_names,
+        &parts,
+        section_idx,
+        slot,
+        kind,
+        &spec,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string(&res.part_path, &res.updated_part_xml);
+    if let Some(ref ct) = res.updated_content_types_xml {
+        pkg.set_part_string("[Content_Types].xml", ct);
+    }
+    if let Some(ref rels) = res.updated_rels_xml {
+        pkg.set_part_string("word/_rels/document.xml.rels", rels);
+    }
+    if let Some(ref settings) = res.updated_settings_xml {
+        pkg.set_part_string("word/settings.xml", settings);
+    }
+
+    Ok(res)
+}
+
+pub fn apply_header_footer_unlink(
+    pkg: &mut DocxPackage,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind_raw: &str,
+) -> Result<UnlinkHeaderFooterResult, String> {
+    let kind = HeaderFooterKind::parse(kind_raw).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg
+        .read_part_string("word/_rels/document.xml.rels")
+        .unwrap_or_else(|_| MINIMAL_DOC_RELS.to_string());
+    let ct_xml = pkg
+        .read_part_string("[Content_Types].xml")
+        .map_err(|e| e.to_string())?;
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+    let part_names = pkg.part_names();
+    let parts = collect_hf_parts(pkg);
+
+    let res = unlink_header_footer(
+        &doc_xml,
+        &rels_xml,
+        &ct_xml,
+        settings_xml.as_deref(),
+        &part_names,
+        &parts,
+        section_idx,
+        slot,
+        kind,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string(&res.new_part_path, &res.new_part_xml);
+    if let Some((ref rels_path, ref rels_content)) = res.cloned_rels_part {
+        pkg.set_part_string(rels_path, rels_content);
+    }
+    if let Some(ref ct) = res.updated_content_types_xml {
+        pkg.set_part_string("[Content_Types].xml", ct);
+    }
+    if let Some(ref rels) = res.updated_rels_xml {
+        pkg.set_part_string("word/_rels/document.xml.rels", rels);
+    }
+    if let Some(ref settings) = res.updated_settings_xml {
+        pkg.set_part_string("word/settings.xml", settings);
+    }
+
+    Ok(res)
+}
+
+pub fn cmd_header_footer_list(
+    path: &Path,
+    slot: HeaderFooterSlot,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_header_footer_list(&pkg)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let slot_label = match slot {
+        HeaderFooterSlot::Header => "Headers",
+        HeaderFooterSlot::Footer => "Footers",
+    };
+    println!(
+        "{slot_label} across {} section(s) (evenAndOddHeaders={}):",
+        rep.sections.len(),
+        rep.even_and_odd_headers
+    );
+    for sec in &rep.sections {
+        println!(
+            "  [section {}] trailing={} titlePg={}",
+            sec.section_idx, sec.is_body_trailing, sec.title_pg
+        );
+        let refs = match slot {
+            HeaderFooterSlot::Header => &sec.headers,
+            HeaderFooterSlot::Footer => &sec.footers,
+        };
+        if refs.is_empty() {
+            println!("    (none)");
+        } else {
+            for r in refs {
+                println!(
+                    "    type={:?} rId={} part={:?} shared={} ({:?}) preview={:?}",
+                    r.kind, r.r_id, r.part_path, r.shared, r.shared_sections, r.text_preview
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_header_footer_set(
+    input: &Path,
+    output: Option<&Path>,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind_raw: &str,
+    text: Option<&str>,
+    align: Option<&str>,
+    page_num: bool,
+    num_pages: bool,
+    style_ref: Option<&str>,
+    title_pg: Option<bool>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_header_footer_set(
+        &mut pkg,
+        section_idx,
+        slot,
+        kind_raw,
+        text,
+        align,
+        page_num,
+        num_pages,
+        style_ref,
+        title_pg,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct SetCliReport {
+        section_idx: usize,
+        slot: HeaderFooterSlot,
+        kind: HeaderFooterKind,
+        r_id: String,
+        part_path: String,
+        created_new_part: bool,
+        title_pg_enabled: bool,
+        even_and_odd_enabled: bool,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = SetCliReport {
+        section_idx: res.section_idx,
+        slot: res.slot,
+        kind: res.kind,
+        r_id: res.r_id,
+        part_path: res.part_path,
+        created_new_part: res.created_new_part,
+        title_pg_enabled: res.title_pg_enabled,
+        even_and_odd_enabled: res.even_and_odd_enabled,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Set section {} {:?} ({:?}) -> {} ({}){}",
+            out.section_idx,
+            out.slot,
+            out.kind,
+            out.part_path,
+            out.r_id,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_header_footer_unlink(
+    input: &Path,
+    output: Option<&Path>,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind_raw: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_header_footer_unlink(&mut pkg, section_idx, slot, kind_raw)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct UnlinkCliReport {
+        section_idx: usize,
+        slot: HeaderFooterSlot,
+        kind: HeaderFooterKind,
+        old_r_id: Option<String>,
+        old_part_path: Option<String>,
+        new_r_id: String,
+        new_part_path: String,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = UnlinkCliReport {
+        section_idx: res.section_idx,
+        slot: res.slot,
+        kind: res.kind,
+        old_r_id: res.old_r_id,
+        old_part_path: res.old_part_path,
+        new_r_id: res.new_r_id,
+        new_part_path: res.new_part_path,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Unlinked section {} {:?} ({:?}) -> {} ({}){}",
+            out.section_idx,
+            out.slot,
+            out.kind,
+            out.new_part_path,
+            out.new_r_id,
+            out.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()
