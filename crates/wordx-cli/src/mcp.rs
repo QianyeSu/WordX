@@ -7,7 +7,9 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wordx_cite::{ZoteroPrefsPatch, ZoteroSqliteBackend, detect_citations, unlink_citations};
+use wordx_cite::{
+    ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend, detect_citations, unlink_citations,
+};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
@@ -29,7 +31,8 @@ use crate::cite_cmds::{
     apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs,
     apply_cite_inject_with_specs, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
     apply_cite_sync_preview, build_inject_item_specs, parse_citation_mode,
-    parse_preview_cite_style, resolve_inject_display_and_locator_label, search_citations_data,
+    parse_preview_cite_style, resolve_inject_display_and_locator_label,
+    search_citations_data_filtered,
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_new,
@@ -370,7 +373,6 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         | "wordx_outline"
         | "wordx_comments_list"
         | "wordx_table_read"
-        | "wordx_cite_list"
         | "wordx_cite_audit"
         | "wordx_stats"
         | "wordx_figure_list"
@@ -379,6 +381,7 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         | "wordx_inspect"
         | "wordx_lint"
         | "wordx_validate" => true,
+        "wordx_cite_list" => opt_str(args, "file").is_some(),
         "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" | "wordx_xref_sync" => {
             opt_str(args, "action") == Some("list")
         }
@@ -902,6 +905,25 @@ fn opt_usize(args: &Value, field: &str) -> Option<usize> {
         .map(|n| n as usize)
 }
 
+fn parse_str_list_arg(args: &Value, field: &str) -> Vec<String> {
+    match args.get(field) {
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 const DEFAULT_MCP_LIMIT: usize = 200;
 const DEFAULT_MCP_MAX_BYTES: usize = 48_000;
 
@@ -1246,12 +1268,59 @@ fn dispatch_tool(
             }
         }
         "wordx_cite_list" => {
-            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let (offset, limit, max_bytes) = parse_pagination_args(args);
-            let cached = doc_cache.get_or_load(&file)?;
-            let cites = detect_citations(&cached.doc_xml, &cached.doc_index);
-            let paged = paginate_items(cites, offset, limit, max_bytes);
-            serde_json::to_value(paged).map_err(|e| e.to_string())
+            let tags = parse_str_list_arg(args, "tag");
+            let item_types = parse_str_list_arg(args, "type");
+            let collection = opt_str(args, "collection").map(str::to_string);
+            let recursive = opt_bool(args, "recursive", false);
+            let has_lib_filters = opt_str(args, "db").is_some()
+                || opt_str(args, "bib").is_some()
+                || collection.is_some()
+                || recursive
+                || !tags.is_empty()
+                || !item_types.is_empty();
+            if let Some(file_raw) = opt_str(args, "file") {
+                if has_lib_filters {
+                    return Err(
+                        "specify either 'file' or Zotero library filters ('db'/'bib'/'collection'/'tag'/'type'), not both"
+                            .to_string(),
+                    );
+                }
+                let file = sandbox.check_read_path(Path::new(file_raw))?;
+                let cached = doc_cache.get_or_load(&file)?;
+                let cites = detect_citations(&cached.doc_xml, &cached.doc_index);
+                let paged = paginate_items(cites, offset, limit, max_bytes);
+                serde_json::to_value(paged).map_err(|e| e.to_string())
+            } else if has_lib_filters {
+                let explicit_db = match opt_str(args, "db") {
+                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                    None => None,
+                };
+                let bib_file = match opt_str(args, "bib") {
+                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                    None => None,
+                };
+                let filter = ZoteroSearchFilter {
+                    collection,
+                    recursive,
+                    tags,
+                    item_types,
+                };
+                let (_, hits) = search_citations_data_filtered(
+                    "",
+                    limit.max(50),
+                    explicit_db.as_deref(),
+                    cfg.zotero_db_path.as_deref(),
+                    bib_file.as_deref(),
+                    &filter,
+                )?;
+                let paged = paginate_items(hits, offset, limit, max_bytes);
+                serde_json::to_value(paged).map_err(|e| e.to_string())
+            } else {
+                Err(
+                    "missing required string argument 'file' (or Zotero library filter)".to_string(),
+                )
+            }
         }
         "wordx_cite_db_info" => {
             let explicit_db = match opt_str(args, "db") {
@@ -1267,7 +1336,7 @@ fn dispatch_tool(
             serde_json::to_value(info).map_err(|e| e.to_string())
         }
         "wordx_cite_search" => {
-            let query = req_str(args, "query")?;
+            let query = opt_str(args, "query").unwrap_or("");
             let limit = opt_usize(args, "limit").unwrap_or(10);
             let explicit_db = match opt_str(args, "db") {
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
@@ -1277,12 +1346,19 @@ fn dispatch_tool(
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                 None => None,
             };
-            let (source, hits) = search_citations_data(
+            let filter = ZoteroSearchFilter {
+                collection: opt_str(args, "collection").map(str::to_string),
+                recursive: opt_bool(args, "recursive", false),
+                tags: parse_str_list_arg(args, "tag"),
+                item_types: parse_str_list_arg(args, "type"),
+            };
+            let (source, hits) = search_citations_data_filtered(
                 query,
                 limit,
                 explicit_db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib_file.as_deref(),
+                &filter,
             )?;
             Ok(json!({ "source": source, "hits": hits }))
         }
@@ -3715,15 +3791,21 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_list",
-            "List detected citation and bibliography fields across Zotero, EndNote, Mendeley, and NoteExpress with cursor/byte-budget pagination.",
+            "List detected citation and bibliography fields in a .docx file, or filtered Zotero/bib library entries with cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
+                "db": { "type": "string" },
+                "bib": { "type": "string" },
+                "collection": { "type": "string" },
+                "recursive": { "type": "boolean" },
+                "tag": { "description": "Filter by tag name or array of tag names" },
+                "type": { "description": "Filter by Zotero itemType name or array of itemType names" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
                 "max_bytes": { "type": "integer", "minimum": 256 }
             }),
-            &["file"],
+            &[],
         ),
         tool_def(
             "wordx_cite_db_info",
@@ -3733,14 +3815,18 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_search",
-            "Search local Zotero SQLite or an external .bib/.ris file (read-only).",
+            "Search local Zotero SQLite (including extra field DOI/PMID/PMCID/arXiv/Citation Key, recursive collection, tag, and item type filters) or an external .bib/.ris file (read-only).",
             json!({
                 "query": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "db": { "type": "string" },
-                "bib": { "type": "string" }
+                "bib": { "type": "string" },
+                "collection": { "type": "string" },
+                "recursive": { "type": "boolean" },
+                "tag": { "description": "Filter by Zotero tag name or array of tag names" },
+                "type": { "description": "Filter by Zotero itemType name or array of itemType names" }
             }),
-            &["query"],
+            &[],
         ),
         tool_def(
             "wordx_cite_audit",
@@ -6451,6 +6537,106 @@ mod tests {
         assert_eq!(r4_json["text"], "Final Box");
         assert_eq!(r4_json["fallback_text"], "Final Box");
         assert_eq!(r4_json["choice_fallback_in_sync"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_search_and_list_filters_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_cite_filters_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bib_path = dir.join("refs.bib");
+        fs::write(
+            &bib_path,
+            concat!(
+                "@article{alpha2024,\n",
+                "  author = {Alpha, Ada},\n",
+                "  title = {Tropical Rainbelt Shifts},\n",
+                "  year = {2024}\n",
+                "}\n",
+                "@book{beta2023,\n",
+                "  author = {Beta, Bob},\n",
+                "  title = {Climate Textbook},\n",
+                "  year = {2023}\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: Vec::new(),
+            untrusted_fence: true,
+        };
+        let bib_s = bib_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_search",
+                    "arguments": { "bib": &bib_s, "type": ["book"] }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_list",
+                    "arguments": { "bib": &bib_s, "type": "article-journal" }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_search",
+                    "arguments": { "bib": &bib_s, "collection": "Hadley", "tag": "review" }
+                }
+            }))
+            .unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+
+        // 1: filtered search with omitted query + array type
+        assert_eq!(resps[0]["result"]["isError"], false);
+        let r1: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let hits = r1["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["key"], "beta2023");
+
+        // 2: wordx_cite_list in library mode (not fenced as untrusted docx)
+        assert_eq!(resps[1]["result"]["isError"], false);
+        let r2_text = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!r2_text.contains("<untrusted_docx_content>"));
+        let r2: Value = serde_json::from_str(r2_text).unwrap();
+        let items = r2["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["key"], "alpha2024");
+
+        // 3: --collection / --tag cleanly rejected with --bib
+        assert_eq!(resps[2]["result"]["isError"], true);
+        assert!(
+            resps[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Zotero SQLite")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

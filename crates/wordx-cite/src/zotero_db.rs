@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fmt::Write;
 use std::fs;
@@ -33,6 +33,27 @@ pub struct ZoteroDbInfo {
     pub citable_items: usize,
     pub total_items: usize,
     pub immutable_fallback: bool,
+}
+
+/// Metadata parsed from Zotero 7's `extra` field ("cheater syntax") lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoteroExtraMetadata {
+    pub doi: Option<String>,
+    pub pmid: Option<String>,
+    pub pmcid: Option<String>,
+    pub arxiv: Option<String>,
+    pub citation_key: Option<String>,
+    pub csl_vars: BTreeMap<String, String>,
+    pub notes: Vec<String>,
+}
+
+/// Optional SQLite query filters for `ZoteroSqliteBackend::search_entries_filtered`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoteroSearchFilter {
+    pub collection: Option<String>,
+    pub recursive: bool,
+    pub tags: Vec<String>,
+    pub item_types: Vec<String>,
 }
 
 /// Expands a leading `~/` or `~\` to the current user's home directory.
@@ -607,8 +628,19 @@ impl ZoteroSqliteBackend {
         Ok(out)
     }
 
-    /// Searches Zotero items across key, title, creators, date, journal, and DOI.
+    /// Searches Zotero items across key, title, creators, date, journal, DOI, and extra.
     pub fn search_entries(&self, query: &str, limit: usize) -> Result<Vec<BibEntry>, CiteError> {
+        self.search_entries_filtered(query, limit, &ZoteroSearchFilter::default())
+    }
+
+    /// Searches Zotero items across key, title, creators, date, journal, DOI, and `extra`,
+    /// with optional collection (direct or recursive CTE), tag, and item-type filtering.
+    pub fn search_entries_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        filter: &ZoteroSearchFilter,
+    ) -> Result<Vec<BibEntry>, CiteError> {
         let tokens: Vec<String> = query
             .split_whitespace()
             .map(|t| t.to_lowercase())
@@ -626,7 +658,76 @@ impl ZoteroSqliteBackend {
             }
         }
 
-        let mut sql = String::from(
+        let mut sql = String::new();
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(sql_tokens.len() + 6);
+
+        let col_needle = filter
+            .collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut col_deleted_root = "";
+
+        if let Some(needle) = col_needle {
+            let has_collections: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collections')
+                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collectionItems')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_collections {
+                return Err(CiteError::BibParse(format!(
+                    "Zotero database does not contain collections tables (cannot resolve '{needle}')"
+                )));
+            }
+
+            let has_deleted_cols: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='deletedCollections')",
+                [],
+                |r| r.get(0),
+            )?;
+            col_deleted_root = if has_deleted_cols {
+                " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = c.collectionID)"
+            } else {
+                ""
+            };
+            let col_deleted_child = if has_deleted_cols {
+                " WHERE NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = child.collectionID)"
+            } else {
+                ""
+            };
+
+            let root_sql = format!(
+                "SELECT c.collectionID
+                 FROM collections c
+                 WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){col_deleted_root}"
+            );
+            let mut root_stmt = self.conn.prepare(&root_sql)?;
+            if !root_stmt.exists(params![needle])? {
+                return Err(CiteError::BibParse(format!(
+                    "Zotero collection not found: {needle}"
+                )));
+            }
+
+            if filter.recursive {
+                let p_idx = sql_params.len() + 1;
+                sql_params.push(rusqlite::types::Value::Text(needle.to_string()));
+                let _ = write!(
+                    sql,
+                    "WITH RECURSIVE target_cols(collectionID) AS (
+                         SELECT c.collectionID
+                         FROM collections c
+                         WHERE (c.key = ?{p_idx} OR LOWER(c.collectionName) = LOWER(?{p_idx})){col_deleted_root}
+                         UNION
+                         SELECT child.collectionID
+                         FROM collections child
+                         JOIN target_cols parent ON child.parentCollectionID = parent.collectionID{col_deleted_child}
+                     ) "
+                );
+            }
+        }
+
+        sql.push_str(
             "SELECT i.itemID, i.key
              FROM items i
              JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
@@ -634,7 +735,89 @@ impl ZoteroSqliteBackend {
              WHERE di.itemID IS NULL
                AND it.typeName NOT IN ('attachment', 'note', 'annotation')",
         );
-        let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(sql_tokens.len() + 1);
+
+        if let Some(needle) = col_needle {
+            if filter.recursive {
+                sql.push_str(
+                    " AND i.itemID IN (
+                         SELECT ci.itemID
+                         FROM collectionItems ci
+                         JOIN target_cols tc ON ci.collectionID = tc.collectionID
+                     )",
+                );
+            } else {
+                let p_idx = sql_params.len() + 1;
+                sql_params.push(rusqlite::types::Value::Text(needle.to_string()));
+                let _ = write!(
+                    sql,
+                    " AND i.itemID IN (
+                         SELECT ci.itemID
+                         FROM collectionItems ci
+                         JOIN collections c ON ci.collectionID = c.collectionID
+                         WHERE (c.key = ?{p_idx} OR LOWER(c.collectionName) = LOWER(?{p_idx})){col_deleted_root}
+                     )"
+                );
+            }
+        }
+
+        let mut unicode_tags: Vec<String> = Vec::new();
+        let clean_tags: Vec<&str> = filter
+            .tags
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !clean_tags.is_empty() {
+            let has_tags: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tags')
+                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='itemTags')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_tags {
+                return Err(CiteError::BibParse(
+                    "Zotero database does not contain tags/itemTags tables".to_string(),
+                ));
+            }
+            for tag in clean_tags {
+                if tag.is_ascii() {
+                    let p_idx = sql_params.len() + 1;
+                    sql_params.push(rusqlite::types::Value::Text(tag.to_string()));
+                    let _ = write!(
+                        sql,
+                        " AND EXISTS (
+                             SELECT 1
+                             FROM itemTags itag
+                             JOIN tags tg ON itag.tagID = tg.tagID
+                             WHERE itag.itemID = i.itemID
+                               AND LOWER(tg.name) = LOWER(?{p_idx})
+                         )"
+                    );
+                } else {
+                    unicode_tags.push(tag.to_lowercase());
+                }
+            }
+        }
+
+        let clean_types: Vec<String> = filter
+            .item_types
+            .iter()
+            .map(|t| normalize_filter_item_type(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !clean_types.is_empty() {
+            let mut placeholders = Vec::with_capacity(clean_types.len());
+            for ty in clean_types {
+                let p_idx = sql_params.len() + 1;
+                sql_params.push(rusqlite::types::Value::Text(ty));
+                placeholders.push(format!("?{p_idx}"));
+            }
+            let _ = write!(
+                sql,
+                " AND LOWER(it.typeName) IN ({})",
+                placeholders.join(", ")
+            );
+        }
 
         for tok in &sql_tokens {
             let pattern = escape_like_pattern(tok);
@@ -650,7 +833,7 @@ impl ZoteroSqliteBackend {
                         JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
                         JOIN itemDataValues v ON idata.valueID = v.valueID
                         WHERE idata.itemID = i.itemID
-                          AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle')
+                          AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle', 'extra')
                           AND CAST(v.value AS TEXT) LIKE ?{p_idx} ESCAPE '\\'
                     )
                     OR EXISTS (
@@ -668,7 +851,7 @@ impl ZoteroSqliteBackend {
         }
 
         sql.push_str(" ORDER BY i.dateModified DESC, i.itemID DESC");
-        if unicode_tokens.is_empty() {
+        if unicode_tokens.is_empty() && unicode_tags.is_empty() {
             let limit_idx = sql_params.len() + 1;
             sql_params.push(rusqlite::types::Value::Integer(effective_limit as i64));
             let _ = write!(sql, " LIMIT ?{limit_idx}");
@@ -680,7 +863,7 @@ impl ZoteroSqliteBackend {
         })?;
 
         let mut matched_ids = Vec::with_capacity(effective_limit.min(64));
-        if unicode_tokens.is_empty() {
+        if unicode_tokens.is_empty() && unicode_tags.is_empty() {
             for row_res in rows {
                 let (id, _) = row_res?;
                 matched_ids.push(id);
@@ -692,7 +875,7 @@ impl ZoteroSqliteBackend {
                  JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
                  JOIN itemDataValues v ON idata.valueID = v.valueID
                  WHERE idata.itemID = ?1
-                   AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle')",
+                   AND fc.fieldName IN ('title', 'date', 'DOI', 'publicationTitle', 'journalAbbreviation', 'bookTitle', 'extra')",
             )?;
             let mut stmt_creators = self.conn.prepare(
                 "SELECT COALESCE(c.firstName, ''), COALESCE(c.lastName, '')
@@ -700,16 +883,35 @@ impl ZoteroSqliteBackend {
                  JOIN creators c ON ic.creatorID = c.creatorID
                  WHERE ic.itemID = ?1",
             )?;
+            let mut stmt_tags = if unicode_tags.is_empty() {
+                None
+            } else {
+                Some(self.conn.prepare(
+                    "SELECT tg.name
+                     FROM itemTags itag
+                     JOIN tags tg ON itag.tagID = tg.tagID
+                     WHERE itag.itemID = ?1",
+                )?)
+            };
 
             for row_res in rows {
                 let (id, key) = row_res?;
-                if item_matches_unicode_tokens(
-                    id,
-                    &key,
-                    &unicode_tokens,
-                    &mut stmt_fields,
-                    &mut stmt_creators,
-                )? {
+                let tok_ok = if unicode_tokens.is_empty() {
+                    true
+                } else {
+                    item_matches_unicode_tokens(
+                        id,
+                        &key,
+                        &unicode_tokens,
+                        &mut stmt_fields,
+                        &mut stmt_creators,
+                    )?
+                };
+                let tag_ok = match stmt_tags {
+                    Some(ref mut st) if tok_ok => item_matches_unicode_tags(id, &unicode_tags, st)?,
+                    _ => tok_ok,
+                };
+                if tok_ok && tag_ok {
                     matched_ids.push(id);
                     if matched_ids.len() >= effective_limit {
                         break;
@@ -818,7 +1020,16 @@ impl ZoteroSqliteBackend {
 
         let title = fields.get("title").cloned().unwrap_or_default();
         let raw_date = fields.get("date").cloned().unwrap_or_default();
-        let year = extract_year(&raw_date).unwrap_or_default();
+        let extra_meta = fields
+            .get("extra")
+            .map(|s| parse_zotero_extra(s))
+            .unwrap_or_default();
+        let mut year = extract_year(&raw_date).unwrap_or_default();
+        if year.is_empty() {
+            if let Some(orig) = extra_meta.csl_vars.get("original-date") {
+                year = extract_year(orig).unwrap_or_default();
+            }
+        }
         if first_author.is_empty() {
             first_author = "Unknown".to_string();
         }
@@ -840,6 +1051,8 @@ impl ZoteroSqliteBackend {
         insert_opt_str(&mut csl, "publisher-place", fields.get("place"));
         insert_opt_str(&mut csl, "ISBN", fields.get("ISBN"));
         insert_opt_str(&mut csl, "ISSN", fields.get("ISSN"));
+
+        apply_extra_metadata_to_csl(&mut csl, &extra_meta);
 
         if !authors.is_empty() {
             csl.insert("author".to_string(), Value::Array(authors));
@@ -923,6 +1136,154 @@ impl CitationBackend for ZoteroSqliteBackend {
             ),
         }
     }
+}
+
+/// Parses Zotero 7's `extra` field ("cheater syntax") key-value lines such as
+/// `DOI:`, `PMID:`, `PMCID:`, `arXiv:`, `Citation Key:`, `Status:`, and `Original Date:`.
+pub fn parse_zotero_extra(extra: &str) -> ZoteroExtraMetadata {
+    let mut out = ZoteroExtraMetadata::default();
+    for raw_line in extra.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((raw_k, raw_v)) = line.split_once(':') {
+            let k = raw_k.trim();
+            let v = raw_v.trim();
+            let k_lower = k.to_ascii_lowercase();
+            let is_plausible_key = !k.is_empty()
+                && !v.is_empty()
+                && k.len() <= 64
+                && !matches!(k_lower.as_str(), "http" | "https" | "ftp" | "mailto")
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'));
+            if is_plausible_key {
+                let norm = k_lower.replace([' ', '_'], "-");
+                match norm.as_str() {
+                    "doi" => {
+                        if out.doi.is_none() {
+                            out.doi = Some(v.to_string());
+                        }
+                        out.csl_vars.insert("DOI".to_string(), v.to_string());
+                    }
+                    "pmid" => {
+                        if out.pmid.is_none() {
+                            out.pmid = Some(v.to_string());
+                        }
+                        out.csl_vars.insert("PMID".to_string(), v.to_string());
+                    }
+                    "pmcid" => {
+                        if out.pmcid.is_none() {
+                            out.pmcid = Some(v.to_string());
+                        }
+                        out.csl_vars.insert("PMCID".to_string(), v.to_string());
+                    }
+                    "arxiv" | "eprint" => {
+                        if out.arxiv.is_none() {
+                            out.arxiv = Some(v.to_string());
+                        }
+                        out.csl_vars.insert("arXiv".to_string(), v.to_string());
+                    }
+                    "citation-key" | "tex.citekey" => {
+                        if out.citation_key.is_none() {
+                            out.citation_key = Some(v.to_string());
+                        }
+                        out.csl_vars
+                            .insert("citation-key".to_string(), v.to_string());
+                    }
+                    "short-title" => {
+                        out.csl_vars
+                            .insert("title-short".to_string(), v.to_string());
+                    }
+                    "pages" => {
+                        out.csl_vars.insert("page".to_string(), v.to_string());
+                    }
+                    "url" => {
+                        out.csl_vars.insert("URL".to_string(), v.to_string());
+                    }
+                    "isbn" => {
+                        out.csl_vars.insert("ISBN".to_string(), v.to_string());
+                    }
+                    "issn" => {
+                        out.csl_vars.insert("ISSN".to_string(), v.to_string());
+                    }
+                    _ => {
+                        out.csl_vars.insert(norm, v.to_string());
+                    }
+                }
+                continue;
+            }
+        }
+        out.notes.push(line.to_string());
+    }
+    out
+}
+
+fn apply_extra_metadata_to_csl(csl: &mut Map<String, Value>, meta: &ZoteroExtraMetadata) {
+    if let Some(ref doi) = meta.doi {
+        csl.entry("DOI".to_string()).or_insert_with(|| json!(doi));
+    }
+    if let Some(ref pmid) = meta.pmid {
+        csl.insert("PMID".to_string(), json!(pmid));
+    }
+    if let Some(ref pmcid) = meta.pmcid {
+        csl.insert("PMCID".to_string(), json!(pmcid));
+    }
+    if let Some(ref arxiv) = meta.arxiv {
+        csl.insert("arXiv".to_string(), json!(arxiv));
+    }
+    if let Some(ref ck) = meta.citation_key {
+        csl.insert("citation-key".to_string(), json!(ck));
+    }
+
+    for (k, v) in &meta.csl_vars {
+        match k.as_str() {
+            "DOI" | "PMID" | "PMCID" | "arXiv" | "citation-key" => {}
+            "original-date" => {
+                if let Some(y_str) = extract_year(v) {
+                    if let Ok(y_num) = y_str.parse::<i64>() {
+                        csl.insert("original-date".to_string(), json!({ "date-parts": [[y_num]] }));
+                        continue;
+                    }
+                }
+                csl.insert("original-date".to_string(), json!({ "literal": v }));
+            }
+            "URL" | "ISBN" | "ISSN" | "publisher" | "publisher-place" | "volume" | "issue"
+            | "page" | "container-title" => {
+                csl.entry(k.clone()).or_insert_with(|| json!(v));
+            }
+            other if !other.starts_with("tex.") => {
+                csl.insert(k.clone(), json!(v));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn normalize_filter_item_type(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "article-journal" => "journalarticle".to_string(),
+        "paper-conference" => "conferencepaper".to_string(),
+        "chapter" => "booksection".to_string(),
+        _ => trimmed,
+    }
+}
+
+fn item_matches_unicode_tags(
+    item_id: i64,
+    tags_lower: &[String],
+    stmt_tags: &mut rusqlite::Statement<'_>,
+) -> Result<bool, CiteError> {
+    let mut item_tags: Vec<String> = Vec::new();
+    let mut rows = stmt_tags.query(params![item_id])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        item_tags.push(name.to_lowercase());
+    }
+    Ok(tags_lower
+        .iter()
+        .all(|needle| item_tags.iter().any(|t| t == needle)))
 }
 
 fn can_push_sqlite_like(tok_lower: &str) -> bool {
@@ -1472,6 +1833,216 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert!(err.to_string().contains("not found"));
 
         drop(backend);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_zotero_extra_and_filters_by_collection_recursive_tag_type_and_readonly() {
+        let parsed = parse_zotero_extra(concat!(
+            "DOI: 10.1038/s41586-024-00001-x\n",
+            "PMID: 38123456\n",
+            "PMCID: PMC10987654\n",
+            "arXiv: 2401.12345\n",
+            "Citation Key: Chemke2020Hadley\n",
+            "Status: in press\n",
+            "Original Date: 1995-03-01\n",
+            "See https://example.org/note for details\n",
+        ));
+        assert_eq!(parsed.doi.as_deref(), Some("10.1038/s41586-024-00001-x"));
+        assert_eq!(parsed.pmid.as_deref(), Some("38123456"));
+        assert_eq!(parsed.pmcid.as_deref(), Some("PMC10987654"));
+        assert_eq!(parsed.arxiv.as_deref(), Some("2401.12345"));
+        assert_eq!(parsed.citation_key.as_deref(), Some("Chemke2020Hadley"));
+        assert_eq!(
+            parsed.csl_vars.get("status").map(String::as_str),
+            Some("in press")
+        );
+        assert_eq!(
+            parsed.csl_vars.get("original-date").map(String::as_str),
+            Some("1995-03-01")
+        );
+        assert_eq!(
+            parsed.notes,
+            vec!["See https://example.org/note for details".to_string()]
+        );
+
+        let dir = env::temp_dir().join(format!("wordx_zotero7_extra_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("zotero.sqlite");
+        create_sample_zotero_db(&db_file);
+
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE collections (
+                    collectionID INTEGER PRIMARY KEY,
+                    collectionName TEXT NOT NULL,
+                    parentCollectionID INTEGER,
+                    key TEXT NOT NULL
+                );
+                CREATE TABLE deletedCollections (
+                    collectionID INTEGER PRIMARY KEY
+                );
+                CREATE TABLE collectionItems (
+                    collectionID INTEGER NOT NULL,
+                    itemID INTEGER NOT NULL
+                );
+                CREATE TABLE tags (
+                    tagID INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL
+                );
+                CREATE TABLE itemTags (
+                    itemID INTEGER NOT NULL,
+                    tagID INTEGER NOT NULL,
+                    type INT
+                );
+
+                INSERT INTO itemTypes VALUES (3, 'preprint');
+                INSERT INTO fieldsCombined VALUES (8, 'extra');
+
+                -- Item 14: preprint in child collection with Zotero 7 extra metadata + tags
+                INSERT INTO items VALUES (14, 3, '2026-03-05T00:00:00Z', '2026-03-05T00:00:00Z', 'PREPR014');
+                INSERT INTO itemDataValues VALUES
+                    (201, 'Tropical Contraction Preprint'),
+                    (202, '2024'),
+                    (203, 'DOI: 10.48550/arXiv.2401.12345\nPMID: 99887766\nPMCID: PMC5544332\narXiv: 2401.12345\nCitation Key: Tropical2024\nStatus: in press\nOriginal Date: 2023');
+                INSERT INTO itemData VALUES (14, 1, 201), (14, 2, 202), (14, 8, 203);
+
+                -- Item 15: journalArticle in root collection
+                INSERT INTO items VALUES (15, 1, '2026-03-06T00:00:00Z', '2026-03-06T00:00:00Z', 'JOUR0015');
+                INSERT INTO itemDataValues VALUES (204, 'Root Journal Study'), (205, '2025');
+                INSERT INTO itemData VALUES (15, 1, 204), (15, 2, 205);
+
+                INSERT INTO collections VALUES
+                    (1, 'Climate', NULL, 'COLCLIM1'),
+                    (2, 'Subtropics', 1, 'COLSUBT2');
+                INSERT INTO collectionItems VALUES (1, 15), (2, 14);
+
+                INSERT INTO tags VALUES (1, 'hadley'), (2, 'review'), (3, '气候');
+                INSERT INTO itemTags VALUES (14, 1, 0), (14, 2, 0), (14, 3, 0), (15, 1, 0);
+                ",
+            )
+            .unwrap();
+        }
+
+        // Verify read-only SQLite access (?mode=ro + immutable=1 fallback)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&db_file).unwrap().permissions();
+            perms.set_mode(0o444);
+            fs::set_permissions(&db_file, perms).unwrap();
+        }
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "extra-test").unwrap();
+        assert!(
+            backend
+                .conn
+                .execute_batch("CREATE TABLE should_fail (x INT);")
+                .is_err()
+        );
+
+        // Search matches inside `extra` (arXiv / Citation Key / PMID) and populates CSL JSON
+        let extra_hits = backend.search_entries("2401.12345", 10).unwrap();
+        assert_eq!(extra_hits.len(), 1);
+        assert_eq!(extra_hits[0].key, "PREPR014");
+        assert_eq!(
+            extra_hits[0].csl_json["DOI"].as_str(),
+            Some("10.48550/arXiv.2401.12345")
+        );
+        assert_eq!(extra_hits[0].csl_json["PMID"].as_str(), Some("99887766"));
+        assert_eq!(
+            extra_hits[0].csl_json["PMCID"].as_str(),
+            Some("PMC5544332")
+        );
+        assert_eq!(extra_hits[0].csl_json["arXiv"].as_str(), Some("2401.12345"));
+        assert_eq!(
+            extra_hits[0].csl_json["citation-key"].as_str(),
+            Some("Tropical2024")
+        );
+        assert_eq!(extra_hits[0].csl_json["status"].as_str(), Some("in press"));
+        assert_eq!(
+            extra_hits[0].csl_json["original-date"],
+            json!({ "date-parts": [[2023]] })
+        );
+
+        // Non-recursive collection filter sees only direct item 15 (JOUR0015)
+        let non_rec = backend
+            .search_entries_filtered(
+                "",
+                10,
+                &ZoteroSearchFilter {
+                    collection: Some("Climate".to_string()),
+                    recursive: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            non_rec.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            vec!["JOUR0015"]
+        );
+
+        // Recursive CTE collection filter sees both 15 and child item 14
+        let rec = backend
+            .search_entries_filtered(
+                "",
+                10,
+                &ZoteroSearchFilter {
+                    collection: Some("Climate".to_string()),
+                    recursive: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rec.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            vec!["JOUR0015", "PREPR014"]
+        );
+
+        // Tag (including Unicode tag) + Type + Recursive collection combined
+        let filtered = backend
+            .search_entries_filtered(
+                "Tropical2024",
+                10,
+                &ZoteroSearchFilter {
+                    collection: Some("COLCLIM1".to_string()),
+                    recursive: true,
+                    tags: vec!["Review".to_string(), "气候".to_string()],
+                    item_types: vec!["preprint".to_string()],
+                },
+            )
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].key, "PREPR014");
+
+        // Immutable fallback mode (?mode=ro&immutable=1) works cleanly on read-only DB
+        let imm_uri = format!(
+            "file:{}?mode=ro&immutable=1",
+            db_file.display().to_string().replace('?', "%3F").replace('#', "%23")
+        );
+        let imm_conn = Connection::open_with_flags(
+            imm_uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        assert!(
+            imm_conn
+                .execute_batch("CREATE TABLE should_fail (x INT);")
+                .is_err()
+        );
+
+        drop(imm_conn);
+        drop(backend);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&db_file).unwrap().permissions();
+            perms.set_mode(0o644);
+            let _ = fs::set_permissions(&db_file, perms);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

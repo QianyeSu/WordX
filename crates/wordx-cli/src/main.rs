@@ -46,6 +46,7 @@ use format_cmds::{
     cmd_format_text, cmd_format_toc, cmd_header_footer_list, cmd_header_footer_set,
     cmd_header_footer_unlink,
 };
+use wordx_cite::ZoteroSearchFilter;
 use wordx_review::HeaderFooterSlot;
 use review_cmds::{
     cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_list, cmd_review_reject,
@@ -981,9 +982,23 @@ enum CommentsCmd {
 
 #[derive(Subcommand)]
 enum CiteCmd {
-    /// List detected citation and bibliography fields
+    /// List detected citation fields in a .docx file, or filtered Zotero/bib library entries
     List {
-        file: PathBuf,
+        file: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        bib: Option<PathBuf>,
+        #[arg(long)]
+        collection: Option<String>,
+        #[arg(long)]
+        recursive: bool,
+        #[arg(long = "tag", value_delimiter = ',')]
+        tags: Vec<String>,
+        #[arg(long = "type", value_delimiter = ',')]
+        item_types: Vec<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },
@@ -1045,6 +1060,7 @@ enum CiteCmd {
     },
     /// Search local Zotero SQLite or external .bib/.ris file (read-only)
     Search {
+        #[arg(default_value = "")]
         query: String,
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -1052,6 +1068,14 @@ enum CiteCmd {
         db: Option<PathBuf>,
         #[arg(long)]
         bib: Option<PathBuf>,
+        #[arg(long)]
+        collection: Option<String>,
+        #[arg(long)]
+        recursive: bool,
+        #[arg(long = "tag", value_delimiter = ',')]
+        tags: Vec<String>,
+        #[arg(long = "type", value_delimiter = ',')]
+        item_types: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -3186,7 +3210,49 @@ fn main() {
             ),
         },
         Commands::Cite { action } => match action {
-            CiteCmd::List { file, json } => cmd_cite_list(&file, json),
+            CiteCmd::List {
+                file,
+                db,
+                bib,
+                collection,
+                recursive,
+                tags,
+                item_types,
+                limit,
+                json,
+            } => {
+                let has_lib_filters = db.is_some()
+                    || bib.is_some()
+                    || collection.is_some()
+                    || recursive
+                    || !tags.is_empty()
+                    || !item_types.is_empty();
+                match file {
+                    Some(path) if !has_lib_filters => cmd_cite_list(&path, json),
+                    Some(_) => Err(
+                        "specify either a .docx <FILE> or library filters (--db/--bib/--collection/--tag/--type), not both"
+                            .to_string(),
+                    ),
+                    None if has_lib_filters => cmd_cite_search(
+                        "",
+                        limit,
+                        db.as_deref(),
+                        cfg.zotero_db_path.as_deref(),
+                        bib.as_deref(),
+                        &ZoteroSearchFilter {
+                            collection,
+                            recursive,
+                            tags,
+                            item_types,
+                        },
+                        json,
+                    ),
+                    None => Err(
+                        "provide a .docx <FILE> or Zotero library filters (--db/--bib/--collection/--tag/--type)"
+                            .to_string(),
+                    ),
+                }
+            }
             CiteCmd::Validate { file, json } => cmd_validate(&file, json),
             CiteCmd::Audit {
                 file,
@@ -3236,6 +3302,10 @@ fn main() {
                 limit,
                 db,
                 bib,
+                collection,
+                recursive,
+                tags,
+                item_types,
                 json,
             } => cmd_cite_search(
                 &query,
@@ -3243,6 +3313,12 @@ fn main() {
                 db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib.as_deref(),
+                &ZoteroSearchFilter {
+                    collection,
+                    recursive,
+                    tags,
+                    item_types,
+                },
                 json,
             ),
             CiteCmd::Inject {

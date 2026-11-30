@@ -45,9 +45,9 @@ pub use repair::{
 pub use unlink::{UnlinkReport, UnlinkScope, unlink_citations};
 pub use validate::{CitationErrorItem, CitationValidationReport, validate_citations};
 pub use zotero_db::{
-    ZoteroDbDiscovery, ZoteroDbInfo, ZoteroSqliteBackend, discover_zotero_db,
-    discover_zotero_db_with_roots, open_zotero_readonly, parse_profiles_ini,
-    parse_zotero_data_dir_from_prefs, resolve_db_candidate,
+    ZoteroDbDiscovery, ZoteroDbInfo, ZoteroExtraMetadata, ZoteroSearchFilter, ZoteroSqliteBackend,
+    discover_zotero_db, discover_zotero_db_with_roots, open_zotero_readonly, parse_profiles_ini,
+    parse_zotero_data_dir_from_prefs, parse_zotero_extra, resolve_db_candidate,
 };
 
 #[derive(Debug, Error)]
