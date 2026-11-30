@@ -257,11 +257,119 @@ pub fn read_image_info(bytes: &[u8]) -> Result<ImageInfo, ReviewError> {
     ))
 }
 
-/// Computes target `(cx_emu, cy_emu)` preserving image aspect ratio.
-pub fn compute_target_emu(
+/// Text-wrapping mode for DrawingML figures (`<wp:inline>` vs. floating `<wp:anchor>`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FigureWrapMode {
+    #[default]
+    Inline,
+    TopBottom,
+    Square,
+    Tight,
+    Behind,
+    InFront,
+}
+
+impl FigureWrapMode {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "inline" => Ok(Self::Inline),
+            "top-bottom" | "top_bottom" | "topandbottom" | "top-and-bottom" => Ok(Self::TopBottom),
+            "square" => Ok(Self::Square),
+            "tight" => Ok(Self::Tight),
+            "behind" | "behind-text" | "behind_text" => Ok(Self::Behind),
+            "in-front" | "in_front" | "infront" | "in-front-of-text" | "infrontoftext" => {
+                Ok(Self::InFront)
+            }
+            other => Err(ReviewError::Edit(format!(
+                "invalid wrap mode '{other}' (expected inline|top-bottom|square|tight|behind|in-front)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::TopBottom => "top-bottom",
+            Self::Square => "square",
+            Self::Tight => "tight",
+            Self::Behind => "behind",
+            Self::InFront => "in-front",
+        }
+    }
+}
+
+/// Horizontal alignment for floating `<wp:anchor>` drawings (`relativeFrom="column"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FigureHAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl FigureHAlign {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Ok(Self::Left),
+            "center" | "centre" => Ok(Self::Center),
+            "right" => Ok(Self::Right),
+            other => Err(ReviewError::Edit(format!(
+                "invalid horizontal alignment '{other}' (expected left|center|right)"
+            ))),
+        }
+    }
+
+    pub fn as_wp_align(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// Computes printable text width in EMUs for the `<w:sectPr>` enclosing `target_para_idx`
+/// (`(pg_w - mar_left - mar_right) * 635`), falling back to `MAX_TEXTWIDTH_EMU` if absent.
+pub fn section_textwidth_emu(doc_xml: &str, target_para_idx: Option<usize>) -> u64 {
+    let Ok(sections) = crate::layout::list_sections(doc_xml) else {
+        return MAX_TEXTWIDTH_EMU;
+    };
+    let sect = match target_para_idx {
+        Some(p_idx) => sections
+            .iter()
+            .find(|s| s.para_idx.is_none_or(|end_p| p_idx <= end_p))
+            .or_else(|| sections.last()),
+        None => sections
+            .iter()
+            .rev()
+            .find(|s| s.is_body_trailing)
+            .or_else(|| sections.last()),
+    };
+    let Some(sect) = sect else {
+        return MAX_TEXTWIDTH_EMU;
+    };
+    let (Some(pg_w), Some(left), Some(right)) =
+        (sect.width_twips, sect.margins.left, sect.margins.right)
+    else {
+        return MAX_TEXTWIDTH_EMU;
+    };
+    let usable_twips = pg_w.saturating_sub(left.saturating_add(right)) as u64;
+    if usable_twips == 0 {
+        MAX_TEXTWIDTH_EMU
+    } else {
+        usable_twips * 635
+    }
+}
+
+/// Computes target `(cx_emu, cy_emu)` preserving image aspect ratio, clamping automatic
+/// widths to `max_width_emu`.
+pub fn compute_target_emu_with_max_width(
     info: &ImageInfo,
     width_cm: Option<f64>,
     height_cm: Option<f64>,
+    max_width_emu: u64,
 ) -> (u64, u64) {
     let aspect = info.width_px as f64 / info.height_px as f64;
     match (width_cm, height_cm) {
@@ -280,16 +388,27 @@ pub fn compute_target_emu(
             (cx as u64, cy as u64)
         }
         (None, None) => {
+            let cap = max_width_emu.max(1) as f64;
             let mut cx = (info.width_px as f64 / DEFAULT_DPI) * EMU_PER_INCH;
             let mut cy = (info.height_px as f64 / DEFAULT_DPI) * EMU_PER_INCH;
-            if cx > MAX_TEXTWIDTH_EMU as f64 {
-                let scale = MAX_TEXTWIDTH_EMU as f64 / cx;
-                cx = MAX_TEXTWIDTH_EMU as f64;
+            if cx > cap {
+                let scale = cap / cx;
+                cx = cap;
                 cy *= scale;
             }
             (cx.round().max(1.0) as u64, cy.round().max(1.0) as u64)
         }
     }
+}
+
+/// Computes target `(cx_emu, cy_emu)` preserving image aspect ratio, clamping automatic
+/// widths to `MAX_TEXTWIDTH_EMU`.
+pub fn compute_target_emu(
+    info: &ImageInfo,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+) -> (u64, u64) {
+    compute_target_emu_with_max_width(info, width_cm, height_cm, MAX_TEXTWIDTH_EMU)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,8 +431,12 @@ pub struct FigureEntry {
     pub descr: Option<String>,
     pub cx_emu: Option<u64>,
     pub cy_emu: Option<u64>,
+    pub is_floating: bool,
+    pub wrap_mode: Option<String>,
     #[serde(skip)]
     pub extent_spans: Vec<ExtentSpan>,
+    #[serde(skip)]
+    pub blip_span: Option<ByteSpan>,
 }
 
 /// Parses `word/_rels/document.xml.rels` into `rId -> normalized archive path`.
@@ -376,6 +499,12 @@ pub fn list_figures(
         let mut doc_pr_descr: Option<String> = None;
         let mut primary_cx: Option<u64> = None;
         let mut primary_cy: Option<u64> = None;
+        let mut is_floating = false;
+        let mut anchor_behind_doc = false;
+        let mut wrap_mode: Option<String> = None;
+        let mut blip_depth = 0usize;
+        let mut blip_start = 0usize;
+        let mut blip_span: Option<ByteSpan> = None;
         let mut extents: Vec<ExtentSpan> = Vec::new();
 
         loop {
@@ -395,6 +524,12 @@ pub fn list_figures(
                         doc_pr_descr = None;
                         primary_cx = None;
                         primary_cy = None;
+                        is_floating = false;
+                        anchor_behind_doc = false;
+                        wrap_mode = None;
+                        blip_depth = 0;
+                        blip_start = 0;
+                        blip_span = None;
                         extents.clear();
                     }
                     drawing_depth += 1;
@@ -417,14 +552,66 @@ pub fn list_figures(
                             descr: doc_pr_descr.take(),
                             cx_emu: primary_cx.take(),
                             cy_emu: primary_cy.take(),
+                            is_floating,
+                            wrap_mode: wrap_mode.take(),
                             extent_spans: std::mem::take(&mut extents),
+                            blip_span: blip_span.take(),
+                        });
+                    }
+                }
+                Event::End(ref e)
+                    if drawing_depth > 0
+                        && e.local_name().as_ref() == b"blip"
+                        && blip_depth > 0 =>
+                {
+                    blip_depth -= 1;
+                    if blip_depth == 0 && blip_span.is_none() {
+                        blip_span = Some(ByteSpan {
+                            start: para.span.start + blip_start,
+                            end: para.span.start + ev_end,
                         });
                     }
                 }
                 Event::Start(ref e) | Event::Empty(ref e) if drawing_depth > 0 => {
+                    let is_empty = matches!(ev, Event::Empty(_));
                     let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                     let local = e.local_name();
-                    if local.as_ref() == b"blip" {
+                    if local.as_ref() == b"anchor" {
+                        is_floating = true;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"behindDoc" {
+                                let v = String::from_utf8_lossy(&attr.value);
+                                anchor_behind_doc = matches!(v.trim(), "1" | "true");
+                            }
+                        }
+                    } else if local.as_ref() == b"inline" && !is_floating && wrap_mode.is_none() {
+                        wrap_mode = Some("inline".to_string());
+                    } else if local.as_ref() == b"wrapNone" && wrap_mode.is_none() {
+                        wrap_mode = Some(if anchor_behind_doc {
+                            "behind".to_string()
+                        } else {
+                            "in-front".to_string()
+                        });
+                    } else if local.as_ref() == b"wrapSquare" && wrap_mode.is_none() {
+                        wrap_mode = Some("square".to_string());
+                    } else if local.as_ref() == b"wrapTight" && wrap_mode.is_none() {
+                        wrap_mode = Some("tight".to_string());
+                    } else if local.as_ref() == b"wrapTopAndBottom" && wrap_mode.is_none() {
+                        wrap_mode = Some("top-bottom".to_string());
+                    } else if local.as_ref() == b"blip" {
+                        if is_empty {
+                            if blip_span.is_none() {
+                                blip_span = Some(ByteSpan {
+                                    start: para.span.start + ev_start,
+                                    end: para.span.start + ev_end,
+                                });
+                            }
+                        } else {
+                            if blip_depth == 0 {
+                                blip_start = ev_start;
+                            }
+                            blip_depth += 1;
+                        }
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"r:embed" || attr.key.as_ref() == b"embed" {
                                 blip_rid = Some(String::from_utf8_lossy(&attr.value).into_owned());
@@ -630,6 +817,16 @@ pub fn next_doc_pr_id(doc_xml: &str) -> u64 {
     next_doc_pr_id_across_parts(&[doc_xml])
 }
 
+fn build_svg_blip_xml(png_rid: Option<&str>, svg_rid: &str) -> String {
+    let esc_svg_rid = escape_xml_attr(svg_rid);
+    let base_rid = png_rid
+        .map(escape_xml_attr)
+        .unwrap_or_else(|| esc_svg_rid.clone());
+    format!(
+        r#"<a:blip r:embed="{base_rid}"><a:extLst><a:ext uri="{{96DAC541-7B7A-43D3-8B79-37D633B846F1}}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="{esc_svg_rid}"/></a:ext></a:extLst></a:blip>"#
+    )
+}
+
 fn build_drawing_with_blip_xml(
     blip_xml: &str,
     cx_emu: u64,
@@ -637,14 +834,79 @@ fn build_drawing_with_blip_xml(
     doc_pr_id: u64,
     name: &str,
     descr: Option<&str>,
+    wrap: FigureWrapMode,
+    h_align: FigureHAlign,
 ) -> String {
     let descr_attr = descr
         .map(|d| format!(r#" descr="{}""#, escape_xml_attr(d)))
         .unwrap_or_default();
     let esc_name = escape_xml_attr(name);
+    let inner_common = format!(
+        r#"<wp:extent cx="{cx_emu}" cy="{cy_emu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>"#
+    );
+    let doc_pr_and_graphic = format!(
+        r#"<wp:docPr id="{doc_pr_id}" name="{esc_name}"{descr_attr}/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="{esc_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill>{blip_xml}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx_emu}" cy="{cy_emu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>"#
+    );
+
+    let body_xml = match wrap {
+        FigureWrapMode::Inline => {
+            format!(
+                r#"<wp:inline distT="0" distB="0" distL="0" distR="0">{inner_common}{doc_pr_and_graphic}</wp:inline>"#
+            )
+        }
+        other => {
+            let behind_doc = if matches!(other, FigureWrapMode::Behind) {
+                "1"
+            } else {
+                "0"
+            };
+            let align = h_align.as_wp_align();
+            let wrap_xml = match other {
+                FigureWrapMode::Inline => unreachable!(),
+                FigureWrapMode::TopBottom => "<wp:wrapTopAndBottom/>",
+                FigureWrapMode::Square => r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+                FigureWrapMode::Tight => {
+                    r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#
+                }
+                FigureWrapMode::Behind | FigureWrapMode::InFront => "<wp:wrapNone/>",
+            };
+            // ECMA-376 CT_Anchor strict child order:
+            // simplePos -> positionH -> positionV -> extent -> effectExtent -> wrap* -> docPr -> cNvGraphicFramePr -> graphic
+            format!(
+                r#"<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="251658240" behindDoc="{behind_doc}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:align>{align}</wp:align></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>{inner_common}{wrap_xml}{doc_pr_and_graphic}</wp:anchor>"#
+            )
+        }
+    };
 
     format!(
-        r#"<w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx_emu}" cy="{cy_emu}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="{doc_pr_id}" name="{esc_name}"{descr_attr}/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="{esc_name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill>{blip_xml}<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{cx_emu}" cy="{cy_emu}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#
+        r#"<w:drawing xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">{body_xml}</w:drawing>"#
+    )
+}
+
+/// Builds a self-contained `<w:drawing ...>` XML block (`<wp:inline>` or floating `<wp:anchor>`)
+/// with in-place namespace declarations (`xmlns:wp`, `xmlns:a`, `xmlns:pic`, `xmlns:r`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_drawing_xml(
+    rid: &str,
+    cx_emu: u64,
+    cy_emu: u64,
+    doc_pr_id: u64,
+    name: &str,
+    descr: Option<&str>,
+    wrap: FigureWrapMode,
+    h_align: FigureHAlign,
+) -> String {
+    let esc_rid = escape_xml_attr(rid);
+    let blip_xml = format!(r#"<a:blip r:embed="{esc_rid}"/>"#);
+    build_drawing_with_blip_xml(
+        &blip_xml,
+        cx_emu,
+        cy_emu,
+        doc_pr_id,
+        name,
+        descr,
+        wrap,
+        h_align,
     )
 }
 
@@ -658,9 +920,43 @@ pub fn build_inline_drawing_xml(
     name: &str,
     descr: Option<&str>,
 ) -> String {
-    let esc_rid = escape_xml_attr(rid);
-    let blip_xml = format!(r#"<a:blip r:embed="{esc_rid}"/>"#);
-    build_drawing_with_blip_xml(&blip_xml, cx_emu, cy_emu, doc_pr_id, name, descr)
+    build_drawing_xml(
+        rid,
+        cx_emu,
+        cy_emu,
+        doc_pr_id,
+        name,
+        descr,
+        FigureWrapMode::Inline,
+        FigureHAlign::Center,
+    )
+}
+
+/// Builds a self-contained `<w:drawing ...>` XML block (`<wp:inline>` or `<wp:anchor>`) for vector
+/// SVG graphics with optional PNG fallback (`r:embed="{png_rid}"` + `<asvg:svgBlip r:embed="{svg_rid}"/>`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_svg_drawing_xml_with_wrap(
+    png_rid: Option<&str>,
+    svg_rid: &str,
+    cx_emu: u64,
+    cy_emu: u64,
+    doc_pr_id: u64,
+    name: &str,
+    descr: Option<&str>,
+    wrap: FigureWrapMode,
+    h_align: FigureHAlign,
+) -> String {
+    let blip_xml = build_svg_blip_xml(png_rid, svg_rid);
+    build_drawing_with_blip_xml(
+        &blip_xml,
+        cx_emu,
+        cy_emu,
+        doc_pr_id,
+        name,
+        descr,
+        wrap,
+        h_align,
+    )
 }
 
 /// Builds a self-contained `<w:drawing ...>` XML block for vector SVG graphics with optional PNG
@@ -675,12 +971,49 @@ pub fn build_svg_drawing_xml(
     name: &str,
     descr: Option<&str>,
 ) -> String {
-    let esc_svg_rid = escape_xml_attr(svg_rid);
-    let base_rid = png_rid.map(escape_xml_attr).unwrap_or_else(|| esc_svg_rid.clone());
-    let blip_xml = format!(
-        r#"<a:blip r:embed="{base_rid}"><a:extLst><a:ext uri="{{96DAC541-7B7A-43D3-8B79-37D633B846F1}}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="{esc_svg_rid}"/></a:ext></a:extLst></a:blip>"#
-    );
-    build_drawing_with_blip_xml(&blip_xml, cx_emu, cy_emu, doc_pr_id, name, descr)
+    build_svg_drawing_xml_with_wrap(
+        png_rid,
+        svg_rid,
+        cx_emu,
+        cy_emu,
+        doc_pr_id,
+        name,
+        descr,
+        FigureWrapMode::Inline,
+        FigureHAlign::Center,
+    )
+}
+
+/// Replaces `<a:blip ...>` inside an existing figure via `PatchSet` while preserving `<wp:anchor>`
+/// or `<wp:inline>` wrapper attributes, positioning, wrapping, and `<wp:docPr>`.
+pub fn replace_figure_media_in_drawing(
+    doc_xml: &str,
+    figure: &FigureEntry,
+    new_rid: &str,
+    is_svg: bool,
+) -> Result<String, ReviewError> {
+    let new_blip = if is_svg {
+        build_svg_blip_xml(None, new_rid)
+    } else {
+        format!(r#"<a:blip r:embed="{}"/>"#, escape_xml_attr(new_rid))
+    };
+
+    let mut patches = PatchSet::new();
+    if let Some(blip_span) = figure.blip_span {
+        patches.replace(blip_span, new_blip);
+    } else if let Some(ref old_rid) = figure.blip_rid {
+        let d_slice = figure.drawing_span.slice(doc_xml);
+        let old_attr = format!(r#"r:embed="{}""#, escape_xml_attr(old_rid));
+        let new_attr = format!(r#"r:embed="{}""#, escape_xml_attr(new_rid));
+        if d_slice.contains(&old_attr) {
+            patches.replace(figure.drawing_span, d_slice.replacen(&old_attr, &new_attr, 1));
+        } else {
+            return Ok(doc_xml.to_string());
+        }
+    } else {
+        return Ok(doc_xml.to_string());
+    }
+    Ok(patches.apply(doc_xml)?)
 }
 
 /// Updates `<wp:extent>` and `<a:ext>` inside an existing figure span with new `(cx_emu, cy_emu)`.
@@ -1178,5 +1511,150 @@ mod tests {
         let idx = DocumentIndex::parse(&out).unwrap();
         assert_eq!(idx.paragraphs[0].final_text, "No figure mentions here at all, 2024.");
         assert_eq!(idx.paragraphs[1].final_text, "See Fig. 5b and Extended Data Fig. 2.");
+    }
+
+    #[test]
+    fn builds_floating_anchor_drawings_with_ecma376_order_and_wrap_modes() {
+        let cases = [
+            (FigureWrapMode::Inline, FigureHAlign::Center, false, "inline", "<wp:inline"),
+            (FigureWrapMode::TopBottom, FigureHAlign::Center, true, "top-bottom", "<wp:wrapTopAndBottom/>"),
+            (FigureWrapMode::Square, FigureHAlign::Left, true, "square", r#"<wp:wrapSquare wrapText="bothSides"/>"#),
+            (FigureWrapMode::Tight, FigureHAlign::Right, true, "tight", r#"<wp:wrapTight wrapText="bothSides">"#),
+            (FigureWrapMode::Behind, FigureHAlign::Left, true, "behind", r#"behindDoc="1""#),
+            (FigureWrapMode::InFront, FigureHAlign::Right, true, "in-front", r#"behindDoc="0""#),
+        ];
+
+        for (wrap, align, expected_floating, expected_mode, expected_token) in cases {
+            let drawing = build_drawing_xml(
+                "rId5",
+                3_600_000,
+                1_800_000,
+                42,
+                "AnchorFig",
+                Some("Floating test"),
+                wrap,
+                align,
+            );
+            verify_well_formed_xml(&drawing).unwrap();
+            assert!(drawing.contains(expected_token), "mode={expected_mode}: {drawing}");
+
+            if expected_floating {
+                assert!(drawing.contains("<wp:anchor "));
+                assert!(!drawing.contains("<wp:inline"));
+                assert!(drawing.contains(&format!(
+                    r#"<wp:positionH relativeFrom="column"><wp:align>{}</wp:align></wp:positionH>"#,
+                    align.as_wp_align()
+                )));
+                assert!(drawing.contains(r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>"#));
+
+                // Strict ECMA-376 CT_Anchor child ordering
+                let p_simple = drawing.find("<wp:simplePos").unwrap();
+                let p_pos_h = drawing.find("<wp:positionH").unwrap();
+                let p_pos_v = drawing.find("<wp:positionV").unwrap();
+                let p_ext = drawing.find("<wp:extent").unwrap();
+                let p_eff = drawing.find("<wp:effectExtent").unwrap();
+                let p_wrap = drawing
+                    .find("<wp:wrap")
+                    .expect("expected wrap* element in wp:anchor");
+                let p_docpr = drawing.find("<wp:docPr").unwrap();
+                let p_cnv = drawing.find("<wp:cNvGraphicFramePr").unwrap();
+                let p_graph = drawing.find("<a:graphic>").unwrap();
+                assert!(p_simple < p_pos_h);
+                assert!(p_pos_h < p_pos_v);
+                assert!(p_pos_v < p_ext);
+                assert!(p_ext < p_eff);
+                assert!(p_eff < p_wrap);
+                assert!(p_wrap < p_docpr);
+                assert!(p_docpr < p_cnv);
+                assert!(p_cnv < p_graph);
+            }
+
+            let doc = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{drawing}</w:r></w:p><w:sectPr/></w:body></w:document>"#
+            );
+            let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Type="t" Target="media/image1.png"/></Relationships>"#;
+            let figs = list_figures(&doc, Some(rels)).unwrap();
+            assert_eq!(figs.len(), 1);
+            assert_eq!(figs[0].is_floating, expected_floating);
+            assert_eq!(figs[0].wrap_mode.as_deref(), Some(expected_mode));
+        }
+    }
+
+    #[test]
+    fn replace_figure_media_preserves_wp_anchor_and_positioning() {
+        let mut drawing = build_drawing_xml(
+            "rId4",
+            3_600_000,
+            1_800_000,
+            9,
+            "FloatFig",
+            None,
+            FigureWrapMode::Behind,
+            FigureHAlign::Right,
+        );
+        drawing = drawing.replacen("<wp:posOffset>0</wp:posOffset>", "<wp:posOffset>123456</wp:posOffset>", 1);
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{drawing}</w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId4" Type="t" Target="media/image1.png"/><Relationship Id="rId9" Type="t" Target="media/image2.svg"/><Relationship Id="rId10" Type="t" Target="media/image3.jpg"/></Relationships>"#;
+
+        let figs = list_figures(&doc, Some(rels)).unwrap();
+        assert!(figs[0].is_floating);
+
+        // Replace PNG anchor with SVG -> anchor + behindDoc + posOffset preserved!
+        let doc_svg = replace_figure_media_in_drawing(&doc, &figs[0], "rId9", true).unwrap();
+        let figs_svg = list_figures(&doc_svg, Some(rels)).unwrap();
+        let doc_svg_resized = patch_drawing_dimensions(&doc_svg, &figs_svg[0], 4_000_000, 2_000_000).unwrap();
+        verify_well_formed_xml(&doc_svg_resized).unwrap();
+        assert!(doc_svg_resized.contains(r#"<wp:anchor "#));
+        assert!(doc_svg_resized.contains(r#"behindDoc="1""#));
+        assert!(doc_svg_resized.contains(r#"<wp:posOffset>123456</wp:posOffset>"#));
+        assert!(doc_svg_resized.contains(r#"<asvg:svgBlip"#));
+        assert!(doc_svg_resized.contains(r#"r:embed="rId9""#));
+
+        // Replace SVG anchor back with raster JPEG -> asvg:svgBlip cleanly stripped, anchor preserved!
+        let figs_before_jpg = list_figures(&doc_svg_resized, Some(rels)).unwrap();
+        let doc_jpg = replace_figure_media_in_drawing(&doc_svg_resized, &figs_before_jpg[0], "rId10", false).unwrap();
+        verify_well_formed_xml(&doc_jpg).unwrap();
+        assert!(doc_jpg.contains(r#"<wp:anchor "#));
+        assert!(doc_jpg.contains(r#"<wp:posOffset>123456</wp:posOffset>"#));
+        assert!(!doc_jpg.contains("asvg:svgBlip"));
+        assert!(doc_jpg.contains(r#"<a:blip r:embed="rId10"/>"#));
+    }
+
+    #[test]
+    fn section_textwidth_emu_clamps_wide_images_per_portrait_and_landscape_sections() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr><w:r><w:t>Portrait sect</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Landscape body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let portrait_cap = section_textwidth_emu(doc, Some(0));
+        let landscape_cap = section_textwidth_emu(doc, Some(1));
+        let trailing_cap = section_textwidth_emu(doc, None);
+        assert_eq!(portrait_cap, (11906 - 2880) * 635); // 5_731_510
+        assert_eq!(landscape_cap, (16838 - 2880) * 635); // 8_863_330
+        assert_eq!(trailing_cap, landscape_cap);
+
+        let wide_info = ImageInfo {
+            format: ImageFormat::Png,
+            width_px: 1000,
+            height_px: 500,
+        };
+        let (p_cx, p_cy) = compute_target_emu_with_max_width(&wide_info, None, None, portrait_cap);
+        assert_eq!(p_cx, 5_731_510);
+        assert_eq!(p_cy, 2_865_755);
+
+        let (l_cx, l_cy) = compute_target_emu_with_max_width(&wide_info, None, None, landscape_cap);
+        assert_eq!(l_cx, 8_863_330);
+        assert_eq!(l_cy, 4_431_665);
+
+        // Missing pgSz/pgMar falls back cleanly to MAX_TEXTWIDTH_EMU
+        let bare = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>X</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        assert_eq!(section_textwidth_emu(bare, Some(0)), MAX_TEXTWIDTH_EMU);
     }
 }

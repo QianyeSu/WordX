@@ -5,16 +5,17 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    EditOptions, FigureReorderReport, FigureScope, FigureSyncReport, ImageFormat, LinkXrefReport,
-    NumberingMode, ParaSelector, RenumberReport, RenumberRule, RichMode, XrefOptions,
-    XrefSyncReport, append_image_relationship, build_inline_drawing_xml, build_svg_drawing_xml,
-    compute_target_emu, ensure_image_content_type, ensure_svg_content_type,
-    insert_figure_paragraph, link_figure_xrefs_with_opts, list_figures, list_xrefs,
-    next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions, read_image_info,
-    renumber_figures, reorder_figures_by_label, resolve_paragraph, sync_figures_auto_with_opts,
-    sync_native_xrefs,
+    EditOptions, FigureHAlign, FigureReorderReport, FigureScope, FigureSyncReport,
+    FigureWrapMode, ImageFormat, LinkXrefReport, NumberingMode, ParaSelector, RenumberReport,
+    RenumberRule, RichMode, XrefOptions, XrefSyncReport, append_image_relationship,
+    build_drawing_xml, build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width,
+    ensure_image_content_type, ensure_svg_content_type, insert_figure_paragraph,
+    link_figure_xrefs_with_opts, list_figures, list_xrefs, next_doc_pr_id_across_parts,
+    next_media_paths, patch_drawing_dimensions, read_image_info, renumber_figures,
+    reorder_figures_by_label, replace_figure_media_in_drawing, resolve_paragraph,
+    section_textwidth_emu, sync_figures_auto_with_opts, sync_native_xrefs,
 };
-use wordx_span::{DocumentIndex, PatchSet, ensure_update_fields, escape_xml_attr};
+use wordx_span::{DocumentIndex, ensure_update_fields};
 
 use crate::commands::{CommitOptions, commit_package};
 
@@ -30,6 +31,8 @@ pub struct FigureListItem {
     pub height_cm: Option<f64>,
     pub cx_emu: Option<u64>,
     pub cy_emu: Option<u64>,
+    pub is_floating: bool,
+    pub wrap_mode: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -41,6 +44,10 @@ pub struct FigureActionReport {
     pub rid: String,
     pub cx_emu: u64,
     pub cy_emu: u64,
+    pub is_floating: bool,
+    pub wrap_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h_align: Option<String>,
     pub dry_run: bool,
     pub destination: Option<String>,
 }
@@ -66,6 +73,8 @@ pub fn cmd_figure_list(path: &Path, json_out: bool) -> Result<(), String> {
             height_cm: f.cy_emu.map(|cy| ((cy as f64 / 360_000.0) * 100.0).round() / 100.0),
             cx_emu: f.cx_emu,
             cy_emu: f.cy_emu,
+            is_floating: f.is_floating,
+            wrap_mode: f.wrap_mode,
         })
         .collect();
 
@@ -126,16 +135,17 @@ pub fn apply_figure_replace(
 
     // Compute dimensions: if neither width_cm nor height_cm was specified and
     // existing figure has a width, preserve existing width and adapt height by aspect ratio.
+    let max_width_emu = section_textwidth_emu(&doc_xml, Some(fig.para_index));
     let (cx_emu, cy_emu) = if width_cm.is_none() && height_cm.is_none() {
         if let Some(old_cx) = fig.cx_emu {
             let aspect = info.width_px as f64 / info.height_px as f64;
             let new_cy = ((old_cx as f64) / aspect).round().max(1.0) as u64;
             (old_cx, new_cy)
         } else {
-            compute_target_emu(&info, None, None)
+            compute_target_emu_with_max_width(&info, None, None, max_width_emu)
         }
     } else {
-        compute_target_emu(&info, width_cm, height_cm)
+        compute_target_emu_with_max_width(&info, width_cm, height_cm, max_width_emu)
     };
 
     let (ct2, ct_changed) = if info.format == ImageFormat::Svg {
@@ -179,38 +189,13 @@ pub fn apply_figure_replace(
                 append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
             pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
 
-            let updated_doc = if info.format == ImageFormat::Svg {
-                let doc_pr_id = next_doc_pr_id_across_parts(&[&doc_xml]);
-                let fig_name = image_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Figure");
-                let svg_drawing = build_svg_drawing_xml(
-                    None,
-                    &new_rid,
-                    cx_emu,
-                    cy_emu,
-                    doc_pr_id,
-                    fig.name.as_deref().unwrap_or(fig_name),
-                    fig.descr.as_deref(),
-                );
-                let mut patches = PatchSet::new();
-                patches.replace(fig.drawing_span, svg_drawing);
-                patches.apply(&doc_xml).map_err(|e| e.to_string())?
-            } else if let Some(ref old_rid) = fig.blip_rid {
-                let d_slice = fig.drawing_span.slice(&doc_xml);
-                let old_attr = format!(r#"r:embed="{}""#, escape_xml_attr(old_rid));
-                let new_attr = format!(r#"r:embed="{}""#, escape_xml_attr(&new_rid));
-                let mut patches = PatchSet::new();
-                if d_slice.contains(&old_attr) {
-                    patches.replace(fig.drawing_span, d_slice.replacen(&old_attr, &new_attr, 1));
-                    patches.apply(&doc_xml).map_err(|e| e.to_string())?
-                } else {
-                    doc_xml
-                }
-            } else {
-                doc_xml
-            };
+            let updated_doc = replace_figure_media_in_drawing(
+                &doc_xml,
+                fig,
+                &new_rid,
+                info.format == ImageFormat::Svg,
+            )
+            .map_err(|e| e.to_string())?;
             (mpath, new_rid, updated_doc)
         };
 
@@ -235,6 +220,12 @@ pub fn apply_figure_replace(
         rid: used_rid,
         cx_emu,
         cy_emu,
+        is_floating: fig_after.is_floating,
+        wrap_mode: fig_after
+            .wrap_mode
+            .clone()
+            .unwrap_or_else(|| if fig_after.is_floating { "anchor" } else { "inline" }.to_string()),
+        h_align: None,
         dry_run: false,
         destination: None,
     })
@@ -251,10 +242,36 @@ pub fn apply_figure_insert(
     caption: Option<&str>,
     descr: Option<&str>,
 ) -> Result<FigureActionReport, String> {
+    apply_figure_insert_with_opts(
+        pkg,
+        image_path,
+        para,
+        anchor,
+        width_cm,
+        height_cm,
+        caption,
+        descr,
+        FigureWrapMode::Inline,
+        FigureHAlign::Center,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_figure_insert_with_opts(
+    pkg: &mut DocxPackage,
+    image_path: &Path,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+    caption: Option<&str>,
+    descr: Option<&str>,
+    wrap: FigureWrapMode,
+    h_align: FigureHAlign,
+) -> Result<FigureActionReport, String> {
     let image_bytes =
         fs::read(image_path).map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
     let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
-    let (cx_emu, cy_emu) = compute_target_emu(&info, width_cm, height_cm);
 
     let doc_xml = pkg
         .read_part_string("word/document.xml")
@@ -274,6 +291,10 @@ pub fn apply_figure_insert(
     } else {
         None
     };
+
+    let max_width_emu = section_textwidth_emu(&doc_xml, after_para_idx);
+    let (cx_emu, cy_emu) =
+        compute_target_emu_with_max_width(&info, width_cm, height_cm, max_width_emu);
 
     let (ct2, ct_changed) = if info.format == ImageFormat::Svg {
         ensure_svg_content_type(&ct_xml).map_err(|e| e.to_string())?
@@ -313,9 +334,13 @@ pub fn apply_figure_insert(
         .and_then(|s| s.to_str())
         .unwrap_or("Figure");
     let drawing_xml = if info.format == ImageFormat::Svg {
-        build_svg_drawing_xml(None, &rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr)
+        build_svg_drawing_xml_with_wrap(
+            None, &rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr, wrap, h_align,
+        )
     } else {
-        build_inline_drawing_xml(&rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr)
+        build_drawing_xml(
+            &rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr, wrap, h_align,
+        )
     };
     let (final_doc, inserted_para_idx) =
         insert_figure_paragraph(&doc_xml, &drawing_xml, caption, after_para_idx)
@@ -327,6 +352,7 @@ pub fn apply_figure_insert(
         .iter()
         .position(|f| f.para_index == inserted_para_idx)
         .unwrap_or_else(|| figs_now.len().saturating_sub(1));
+    let is_floating = wrap != FigureWrapMode::Inline;
 
     Ok(FigureActionReport {
         action: "insert".to_string(),
@@ -336,6 +362,9 @@ pub fn apply_figure_insert(
         rid,
         cx_emu,
         cy_emu,
+        is_floating,
+        wrap_mode: wrap.as_str().to_string(),
+        h_align: is_floating.then(|| h_align.as_wp_align().to_string()),
         dry_run: false,
         destination: None,
     })
@@ -450,12 +479,16 @@ pub fn cmd_figure_insert(
     height_cm: Option<f64>,
     caption: Option<&str>,
     descr: Option<&str>,
+    wrap_raw: &str,
+    h_align_raw: &str,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    let wrap = FigureWrapMode::parse(wrap_raw).map_err(|e| e.to_string())?;
+    let h_align = FigureHAlign::parse(h_align_raw).map_err(|e| e.to_string())?;
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let mut rep = apply_figure_insert(
+    let mut rep = apply_figure_insert_with_opts(
         &mut pkg,
         image_path,
         para,
@@ -464,6 +497,8 @@ pub fn cmd_figure_insert(
         height_cm,
         caption,
         descr,
+        wrap,
+        h_align,
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
     rep.dry_run = commit.dry_run;
@@ -876,4 +911,91 @@ pub fn cmd_xref_sync(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_floating_anchor_and_replace_preserving_anchor_in_landscape_section() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_figure_anchor_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1200x600 PNG header (96 DPI -> natural width 12.5" = 11,430,000 EMUs)
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&1200u32.to_be_bytes());
+        png_bytes.extend_from_slice(&600u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let png_path = dir.join("wide.png");
+        std::fs::write(&png_path, &png_bytes).unwrap();
+
+        let svg_path = dir.join("wide.svg");
+        std::fs::write(
+            &svg_path,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 500"><rect width="1000" height="500"/></svg>"#,
+        )
+        .unwrap();
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr><w:r><w:t>Portrait</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Landscape</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+
+        let ins = apply_figure_insert_with_opts(
+            &mut pkg,
+            &png_path,
+            Some("p1"),
+            None,
+            None,
+            None,
+            Some("Figure 1 | Wide landscape panel."),
+            Some("Wide diagram"),
+            FigureWrapMode::Square,
+            FigureHAlign::Right,
+        )
+        .unwrap();
+        assert!(ins.is_floating);
+        assert_eq!(ins.wrap_mode, "square");
+        assert_eq!(ins.h_align.as_deref(), Some("right"));
+        assert_eq!(ins.cx_emu, (16838 - 2880) * 635); // 8,863,330 EMUs (> 5.94M portrait cap!)
+
+        let doc_after_ins = pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_after_ins.contains("<wp:anchor "));
+        assert!(doc_after_ins.contains(r#"<wp:wrapSquare wrapText="bothSides"/>"#));
+        assert!(doc_after_ins.contains(r#"<wp:align>right</wp:align>"#));
+
+        // Replace PNG anchor with SVG -> must preserve <wp:anchor>, wrapSquare, align right!
+        let rep = apply_figure_replace(&mut pkg, 0, &svg_path, None, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(rep.is_floating);
+        let doc_after_rep = pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_after_rep.contains("<wp:anchor "));
+        assert!(doc_after_rep.contains(r#"<wp:wrapSquare wrapText="bothSides"/>"#));
+        assert!(doc_after_rep.contains(r#"<wp:align>right</wp:align>"#));
+        assert!(doc_after_rep.contains("<asvg:svgBlip"));
+    }
 }

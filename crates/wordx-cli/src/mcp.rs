@@ -41,7 +41,7 @@ use crate::doc_cmds::{
 };
 use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
-    apply_figure_insert, apply_figure_link, apply_figure_renumber, apply_figure_reorder,
+    apply_figure_insert_with_opts, apply_figure_link, apply_figure_renumber, apply_figure_reorder,
     apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
 };
 use crate::format_cmds::{
@@ -1426,7 +1426,17 @@ fn dispatch_tool(
                 }
                 "insert" => {
                     let img = sandbox.check_read_path(Path::new(req_str(args, "image")?))?;
-                    let mut rep = apply_figure_insert(
+                    let wrap = opt_str(args, "wrap")
+                        .map(wordx_review::FigureWrapMode::parse)
+                        .transpose()
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_default();
+                    let h_align = opt_str(args, "h_align")
+                        .map(wordx_review::FigureHAlign::parse)
+                        .transpose()
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_default();
+                    let mut rep = apply_figure_insert_with_opts(
                         &mut pkg,
                         &img,
                         opt_str(args, "para"),
@@ -1435,6 +1445,8 @@ fn dispatch_tool(
                         height_cm,
                         opt_str(args, "caption"),
                         opt_str(args, "descr"),
+                        wrap,
+                        h_align,
                     )?;
                     let sr = commit_package(
                         &mut pkg,
@@ -3068,6 +3080,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 "height_cm": { "type": "number" },
                 "caption": { "type": "string" },
                 "descr": { "type": "string" },
+                "wrap": { "type": "string", "enum": ["inline", "top-bottom", "square", "tight", "behind", "in-front"] },
+                "h_align": { "type": "string", "enum": ["left", "center", "right"] },
                 "from": { "type": "integer" },
                 "delta": { "type": "integer" },
                 "map": { "type": "string" },
