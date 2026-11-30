@@ -1236,11 +1236,13 @@ enum CiteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Recompute offline Zotero display labels (nature numeric or author-year) in document order
+    /// Recompute offline Zotero display labels (nature, author-year, gbt7714-numeric, gbt7714-author-year, ieee, apa7)
     SyncPreview {
         file: PathBuf,
         #[arg(long, default_value = "nature")]
         style_mode: String,
+        #[arg(long)]
+        with_bib: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3542,6 +3544,7 @@ fn main() {
             CiteCmd::SyncPreview {
                 file,
                 style_mode,
+                with_bib,
                 output,
                 dry_run,
                 word_sync,
@@ -3551,6 +3554,7 @@ fn main() {
                 &file,
                 output.as_deref(),
                 &style_mode,
+                with_bib,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

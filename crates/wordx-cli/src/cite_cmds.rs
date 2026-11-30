@@ -13,7 +13,7 @@ use wordx_cite::{
     format_author_year_items, generate_citation_id, inspect_custom_xml_zotero_metadata,
     mark_zotero_has_bibliography, mutate_zotero_citation_items_with_specs, read_zotero_prefs,
     repair_citations_in_parts, resolved_item_to_citation_item,
-    sync_zotero_citation_previews_in_parts, write_zotero_prefs,
+    sync_zotero_citation_previews_in_parts_with_opts, write_zotero_prefs,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
@@ -1424,9 +1424,17 @@ pub fn parse_preview_cite_style(raw: &str) -> Result<PreviewCiteStyle, String> {
         "nature" | "nature-numeric" | "nature_numeric" | "numeric" => {
             Ok(PreviewCiteStyle::NatureNumeric)
         }
-        "author-year" | "author_year" | "authoryear" | "apa" => Ok(PreviewCiteStyle::AuthorYear),
+        "author-year" | "author_year" | "authoryear" => Ok(PreviewCiteStyle::AuthorYear),
+        "gbt7714" | "gbt7714-numeric" | "gbt7714_numeric" | "gb/t7714" => {
+            Ok(PreviewCiteStyle::Gbt7714Numeric)
+        }
+        "gbt7714-author-year" | "gbt7714_author_year" | "gbt7714-ay" => {
+            Ok(PreviewCiteStyle::Gbt7714AuthorYear)
+        }
+        "ieee" | "ieee-numeric" | "ieee_numeric" => Ok(PreviewCiteStyle::IeeeNumeric),
+        "apa7" | "apa-7" | "apa_7" | "apa" => Ok(PreviewCiteStyle::Apa7),
         other => Err(format!(
-            "unknown citation preview style '{other}' (expected nature|author-year)"
+            "unknown citation preview style '{other}' (expected nature|author-year|gbt7714-numeric|gbt7714-author-year|ieee|apa7)"
         )),
     }
 }
@@ -1434,6 +1442,14 @@ pub fn parse_preview_cite_style(raw: &str) -> Result<PreviewCiteStyle, String> {
 pub fn apply_cite_sync_preview(
     pkg: &mut DocxPackage,
     style_mode: PreviewCiteStyle,
+) -> Result<SyncPreviewReport, String> {
+    apply_cite_sync_preview_with_opts(pkg, style_mode, false)
+}
+
+pub fn apply_cite_sync_preview_with_opts(
+    pkg: &mut DocxPackage,
+    style_mode: PreviewCiteStyle,
+    with_bib: bool,
 ) -> Result<SyncPreviewReport, String> {
     let mut part_pairs = Vec::new();
     for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
@@ -1447,7 +1463,8 @@ pub fn apply_cite_sync_preview(
         .map(|(n, x)| (n.as_str(), x.as_str()))
         .collect();
     let (updated_parts, rep) =
-        sync_zotero_citation_previews_in_parts(&parts_ref, style_mode).map_err(|e| e.to_string())?;
+        sync_zotero_citation_previews_in_parts_with_opts(&parts_ref, style_mode, with_bib)
+            .map_err(|e| e.to_string())?;
     for (part_name, updated_xml) in updated_parts {
         pkg.set_part_string(&part_name, &updated_xml);
     }
@@ -1458,6 +1475,7 @@ pub fn cmd_cite_sync_preview(
     input: &Path,
     output: Option<&Path>,
     style_mode_raw: &str,
+    with_bib: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -1465,7 +1483,7 @@ pub fn cmd_cite_sync_preview(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_cite_sync_preview(&mut pkg, style_mode)?;
+    let rep = apply_cite_sync_preview_with_opts(&mut pkg, style_mode, with_bib)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
@@ -1475,8 +1493,13 @@ pub fn cmd_cite_sync_preview(
         );
     } else {
         let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let bib_note = if rep.bib_entries_updated > 0 {
+            format!(", bib_entries={}", rep.bib_entries_updated)
+        } else {
+            String::new()
+        };
         println!(
-            "{prefix} Synced {} of {} Zotero citation preview(s) ({} unique reference(s), mode={:?}){}",
+            "{prefix} Synced {} of {} Zotero citation preview(s) ({} unique reference(s), mode={:?}{bib_note}){}",
             rep.fields_updated,
             rep.fields_scanned,
             rep.unique_references,

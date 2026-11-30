@@ -4,7 +4,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wordx_span::{DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_text};
+use wordx_span::{ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_text};
 
 use crate::CiteError;
 use crate::backend::{BibEntry, CitationItemSpec, ResolvedCitationItem, resolved_item_to_citation_item};
@@ -16,6 +16,10 @@ use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
 pub enum PreviewCiteStyle {
     NatureNumeric,
     AuthorYear,
+    Gbt7714Numeric,
+    Gbt7714AuthorYear,
+    IeeeNumeric,
+    Apa7,
 }
 
 /// A single citation field updated during `sync_zotero_citation_previews`.
@@ -36,6 +40,8 @@ pub struct SyncPreviewReport {
     pub fields_scanned: usize,
     pub fields_updated: usize,
     pub unique_references: usize,
+    #[serde(default)]
+    pub bib_entries_updated: usize,
     pub changes: Vec<SyncPreviewItem>,
 }
 
@@ -343,8 +349,20 @@ pub fn sync_zotero_citation_previews(
     doc_xml: &str,
     style_mode: PreviewCiteStyle,
 ) -> Result<(String, SyncPreviewReport), CiteError> {
-    let (mut updated_parts, mut report) =
-        sync_zotero_citation_previews_in_parts(&[("word/document.xml", doc_xml)], style_mode)?;
+    sync_zotero_citation_previews_with_opts(doc_xml, style_mode, false)
+}
+
+/// Same as `sync_zotero_citation_previews`, with optional `ADDIN ZOTERO_BIBL` preview refresh.
+pub fn sync_zotero_citation_previews_with_opts(
+    doc_xml: &str,
+    style_mode: PreviewCiteStyle,
+    with_bib: bool,
+) -> Result<(String, SyncPreviewReport), CiteError> {
+    let (mut updated_parts, mut report) = sync_zotero_citation_previews_in_parts_with_opts(
+        &[("word/document.xml", doc_xml)],
+        style_mode,
+        with_bib,
+    )?;
     for c in &mut report.changes {
         c.part = None;
     }
@@ -362,62 +380,98 @@ pub fn sync_zotero_citation_previews_in_parts(
     parts: &[(&str, &str)],
     style_mode: PreviewCiteStyle,
 ) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
+    sync_zotero_citation_previews_in_parts_with_opts(parts, style_mode, false)
+}
+
+struct UniqueRef {
+    key: String,
+    item: Value,
+    first_num: usize,
+}
+
+/// Recomputes `ZOTERO_ITEM CSL_CITATION` display previews (and optionally
+/// `ADDIN ZOTERO_BIBL` bibliography display text when `with_bib` is true)
+/// consistently across multiple OOXML parts.
+pub fn sync_zotero_citation_previews_in_parts_with_opts(
+    parts: &[(&str, &str)],
+    style_mode: PreviewCiteStyle,
+    with_bib: bool,
+) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
     struct ParsedPartField {
         part_idx: usize,
         field: wordx_span::FieldSpan,
         payload: Value,
         items: Vec<Value>,
     }
+    struct ParsedBibField {
+        part_idx: usize,
+        field: wordx_span::FieldSpan,
+    }
 
     let mut parsed_fields = Vec::new();
+    let mut bib_fields = Vec::new();
     let mut ref_to_num: HashMap<String, usize> = HashMap::new();
+    let mut unique_refs: Vec<UniqueRef> = Vec::new();
     let mut next_num = 1usize;
 
     for (part_idx, &(_, xml)) in parts.iter().enumerate() {
         let index = DocumentIndex::parse(xml)?;
         for field in index.fields {
-            if classify_instr(&field.instr_text) != CitationKind::ZoteroItem {
-                continue;
-            }
-            if !field.balanced {
-                return Err(CiteError::UnbalancedField(field.index));
-            }
-            let json_str = extract_zotero_json_slice(&field.instr_text).ok_or_else(|| {
-                CiteError::BibParse(format!(
-                    "Zotero field {} missing CSL_CITATION JSON payload",
-                    field.index
-                ))
-            })?;
-            let payload: Value = serde_json::from_str(json_str)?;
-            let items = payload
-                .get("citationItems")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .ok_or_else(|| {
-                    CiteError::BibParse(format!(
-                        "Zotero field {} missing 'citationItems' array",
-                        field.index
-                    ))
-                })?;
+            match classify_instr(&field.instr_text) {
+                CitationKind::ZoteroItem => {
+                    if !field.balanced {
+                        return Err(CiteError::UnbalancedField(field.index));
+                    }
+                    let json_str = extract_zotero_json_slice(&field.instr_text).ok_or_else(|| {
+                        CiteError::BibParse(format!(
+                            "Zotero field {} missing CSL_CITATION JSON payload",
+                            field.index
+                        ))
+                    })?;
+                    let payload: Value = serde_json::from_str(json_str)?;
+                    let items = payload
+                        .get("citationItems")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .ok_or_else(|| {
+                            CiteError::BibParse(format!(
+                                "Zotero field {} missing 'citationItems' array",
+                                field.index
+                            ))
+                        })?;
 
-            for item in &items {
-                let key = canonical_item_key(item);
-                ref_to_num.entry(key).or_insert_with(|| {
-                    let num = next_num;
-                    next_num += 1;
-                    num
-                });
-            }
+                    for item in &items {
+                        let key = canonical_item_key(item);
+                        if !ref_to_num.contains_key(&key) {
+                            let num = next_num;
+                            next_num += 1;
+                            ref_to_num.insert(key.clone(), num);
+                            unique_refs.push(UniqueRef {
+                                key,
+                                item: item.clone(),
+                                first_num: num,
+                            });
+                        }
+                    }
 
-            parsed_fields.push(ParsedPartField {
-                part_idx,
-                field,
-                payload,
-                items,
-            });
+                    parsed_fields.push(ParsedPartField {
+                        part_idx,
+                        field,
+                        payload,
+                        items,
+                    });
+                }
+                CitationKind::ZoteroBibl if with_bib => {
+                    if field.balanced {
+                        bib_fields.push(ParsedBibField { part_idx, field });
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
+    let year_disambig = build_year_disambiguation(&unique_refs, style_mode);
     let fields_scanned = parsed_fields.len();
     let unique_references = ref_to_num.len();
     let mut part_patches: Vec<PatchSet> = (0..parts.len()).map(|_| PatchSet::new()).collect();
@@ -435,7 +489,34 @@ pub fn sync_zotero_citation_previews_in_parts(
                     .collect();
                 (format_nature_numbers(&nums), true)
             }
-            PreviewCiteStyle::AuthorYear => (format_author_year_items(&pf.items), false),
+            PreviewCiteStyle::Gbt7714Numeric => {
+                let nums: BTreeSet<usize> = pf
+                    .items
+                    .iter()
+                    .filter_map(|item| ref_to_num.get(&canonical_item_key(item)).copied())
+                    .collect();
+                let inner = format_nature_numbers(&nums);
+                let label = if inner.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{inner}]")
+                };
+                (label, true)
+            }
+            PreviewCiteStyle::IeeeNumeric => {
+                let nums: BTreeSet<usize> = pf
+                    .items
+                    .iter()
+                    .filter_map(|item| ref_to_num.get(&canonical_item_key(item)).copied())
+                    .collect();
+                (format_ieee_numbers(&nums), false)
+            }
+            PreviewCiteStyle::AuthorYear
+            | PreviewCiteStyle::Gbt7714AuthorYear
+            | PreviewCiteStyle::Apa7 => (
+                format_author_year_items_with_style(&pf.items, style_mode, &year_disambig),
+                false,
+            ),
         };
 
         let expected_formatted = if superscript {
@@ -488,6 +569,53 @@ pub fn sync_zotero_citation_previews_in_parts(
         }
     }
 
+    let mut bib_entries_updated = 0usize;
+    if with_bib && !bib_fields.is_empty() {
+        let bib_lines = format_bibliography_entries(&unique_refs, style_mode, &year_disambig);
+        for bf in bib_fields {
+            let (Some(sep), Some(end)) = (bf.field.separate_run_span, bf.field.end_run_span) else {
+                continue;
+            };
+            let part_xml = parts[bf.part_idx].1;
+            let run_style = extract_field_run_style(bf.field.full_span.slice(part_xml));
+            let rpr = RunBuilder::from_style("", &run_style).build_rpr_xml();
+            let same_para = bf.field.para_idx == bf.field.end_para_idx;
+            let replacement_xml = if bib_lines.is_empty() {
+                if same_para {
+                    RunBuilder::from_style(" ", &run_style).build_xml()
+                } else {
+                    "</w:p><w:p>".to_string()
+                }
+            } else {
+                let runs: Vec<String> = bib_lines
+                    .iter()
+                    .map(|line| {
+                        format!(
+                            "<w:r>{rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r>",
+                            escape_xml_text(line)
+                        )
+                    })
+                    .collect();
+                let joiner = if same_para {
+                    format!("<w:r>{rpr}<w:br/></w:r>")
+                } else {
+                    "</w:p><w:p>".to_string()
+                };
+                runs.join(&joiner)
+            };
+            if sep.end <= end.start && &part_xml[sep.end..end.start] != replacement_xml {
+                part_patches[bf.part_idx].replace(
+                    ByteSpan {
+                        start: sep.end,
+                        end: end.start,
+                    },
+                    replacement_xml,
+                );
+                bib_entries_updated += bib_lines.len();
+            }
+        }
+    }
+
     let fields_updated = changes.len();
     let mut updated_parts = Vec::new();
     for (idx, patches) in part_patches.into_iter().enumerate() {
@@ -504,6 +632,7 @@ pub fn sync_zotero_citation_previews_in_parts(
             fields_scanned,
             fields_updated,
             unique_references,
+            bib_entries_updated,
             changes,
         },
     ))
@@ -648,12 +777,9 @@ fn canonical_item_key(item: &Value) -> String {
     format!("meta:{author}:{year}")
 }
 
-fn format_nature_numbers(nums: &BTreeSet<usize>) -> String {
+fn group_contiguous_runs(nums: &BTreeSet<usize>) -> Vec<(usize, usize)> {
     let ordered: Vec<usize> = nums.iter().copied().collect();
-    if ordered.is_empty() {
-        return String::new();
-    }
-    let mut parts = Vec::new();
+    let mut runs = Vec::new();
     let mut i = 0usize;
     while i < ordered.len() {
         let start = ordered[i];
@@ -662,6 +788,18 @@ fn format_nature_numbers(nums: &BTreeSet<usize>) -> String {
             i += 1;
             end = ordered[i];
         }
+        runs.push((start, end));
+        i += 1;
+    }
+    runs
+}
+
+fn format_nature_numbers(nums: &BTreeSet<usize>) -> String {
+    if nums.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for (start, end) in group_contiguous_runs(nums) {
         let span_len = end - start + 1;
         if span_len >= 3 {
             parts.push(format!("{start}\u{2013}{end}"));
@@ -671,9 +809,27 @@ fn format_nature_numbers(nums: &BTreeSet<usize>) -> String {
         } else {
             parts.push(start.to_string());
         }
-        i += 1;
     }
     parts.join(",")
+}
+
+fn format_ieee_numbers(nums: &BTreeSet<usize>) -> String {
+    if nums.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for (start, end) in group_contiguous_runs(nums) {
+        let span_len = end - start + 1;
+        if span_len >= 3 {
+            parts.push(format!("[{start}]\u{2013}[{end}]"));
+        } else if span_len == 2 {
+            parts.push(format!("[{start}]"));
+            parts.push(format!("[{end}]"));
+        } else {
+            parts.push(format!("[{start}]"));
+        }
+    }
+    parts.join(", ")
 }
 
 fn abbrev_locator_label(raw: &str) -> &str {
@@ -697,6 +853,14 @@ fn abbrev_locator_label(raw: &str) -> &str {
 /// Formats CSL `citationItems[]` in author-year style:
 /// `([prefix][Author, ]year[, <abbrev_label> locator][suffix]; ...)`.
 pub fn format_author_year_items(items: &[Value]) -> String {
+    format_author_year_items_with_style(items, PreviewCiteStyle::AuthorYear, &HashMap::new())
+}
+
+fn format_author_year_items_with_style(
+    items: &[Value],
+    style: PreviewCiteStyle,
+    year_disambig: &HashMap<String, String>,
+) -> String {
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
         let mut buf = String::new();
@@ -715,11 +879,15 @@ pub fn format_author_year_items(items: &[Value]) -> String {
             .get("suppress-author")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let year = extract_year_label(item);
+        let key = canonical_item_key(item);
+        let year = year_disambig
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| extract_year_label(item));
         if suppress_author {
             buf.push_str(&year);
         } else {
-            let author = extract_author_label(item);
+            let author = extract_author_label_for_style(item, style);
             buf.push_str(&format!("{author}, {year}"));
         }
 
@@ -756,13 +924,78 @@ pub fn format_author_year_items(items: &[Value]) -> String {
     format!("({})", entries.join("; "))
 }
 
-fn extract_author_label(item: &Value) -> String {
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x4E00..=0x9FFF
+                | 0x3400..=0x4DBF
+                | 0x20000..=0x2A6DF
+                | 0xF900..=0xFAFF
+                | 0x3040..=0x30FF
+                | 0xAC00..=0xD7AF
+        )
+    })
+}
+
+#[derive(Clone)]
+struct ParsedAuthor {
+    family: String,
+    given: String,
+    is_cjk: bool,
+}
+
+impl ParsedAuthor {
+    fn in_text_name(&self) -> String {
+        if self.is_cjk && !self.given.is_empty() {
+            format!("{}{}", self.family, self.given)
+        } else {
+            self.family.clone()
+        }
+    }
+}
+
+fn extract_parsed_authors(item: &Value) -> Vec<ParsedAuthor> {
     let data = item.get("itemData").unwrap_or(item);
-    let authors = data
+    let Some(arr) = data
         .get("author")
         .or_else(|| data.get("editor"))
-        .and_then(|v| v.as_array());
-    let Some(arr) = authors else {
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|a| {
+            let family = a
+                .get("family")
+                .and_then(|v| v.as_str())
+                .or_else(|| a.get("literal").and_then(|v| v.as_str()))
+                .or_else(|| a.get("name").and_then(|v| v.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())?;
+            let given = a
+                .get("given")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let is_cjk = contains_cjk(&family) || contains_cjk(&given);
+            Some(ParsedAuthor {
+                family,
+                given,
+                is_cjk,
+            })
+        })
+        .collect()
+}
+
+fn extract_author_label(item: &Value) -> String {
+    extract_author_label_for_style(item, PreviewCiteStyle::AuthorYear)
+}
+
+fn extract_author_label_for_style(item: &Value, style: PreviewCiteStyle) -> String {
+    let authors = extract_parsed_authors(item);
+    if authors.is_empty() {
+        let data = item.get("itemData").unwrap_or(item);
         return data
             .get("container-title-short")
             .or_else(|| data.get("container-title"))
@@ -770,26 +1003,346 @@ fn extract_author_label(item: &Value) -> String {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Unknown")
             .to_string();
-    };
+    }
 
-    let names: Vec<String> = arr
-        .iter()
-        .filter_map(|a| {
-            a.get("family")
-                .and_then(|v| v.as_str())
-                .or_else(|| a.get("literal").and_then(|v| v.as_str()))
-                .or_else(|| a.get("name").and_then(|v| v.as_str()))
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+    let names: Vec<String> = authors.iter().map(ParsedAuthor::in_text_name).collect();
+    let is_cjk = authors.iter().any(|a| a.is_cjk);
+    match style {
+        PreviewCiteStyle::Gbt7714AuthorYear => match names.len() {
+            1 => names[0].clone(),
+            2 if is_cjk => format!("{}, {}", names[0], names[1]),
+            2 => format!("{} & {}", names[0], names[1]),
+            _ if is_cjk => format!("{} 等", names[0]),
+            _ => format!("{} et al.", names[0]),
+        },
+        _ => match names.len() {
+            1 => names[0].clone(),
+            2 => format!("{} & {}", names[0], names[1]),
+            _ => format!("{} et al.", names[0]),
+        },
+    }
+}
+
+fn extract_str_or_num(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn extract_title(item: &Value) -> String {
+    let data = item.get("itemData").unwrap_or(item);
+    let raw = data
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled");
+    raw.trim_end_matches('.').to_string()
+}
+
+fn build_year_disambiguation(
+    unique_refs: &[UniqueRef],
+    style: PreviewCiteStyle,
+) -> HashMap<String, String> {
+    if !matches!(
+        style,
+        PreviewCiteStyle::Apa7 | PreviewCiteStyle::Gbt7714AuthorYear | PreviewCiteStyle::AuthorYear
+    ) {
+        return HashMap::new();
+    }
+    let mut groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (idx, u) in unique_refs.iter().enumerate() {
+        let author = extract_author_label_for_style(&u.item, style);
+        let year = extract_year_label(&u.item);
+        groups.entry((author, year)).or_default().push(idx);
+    }
+    let mut map = HashMap::new();
+    for ((_, base_year), mut indices) in groups {
+        if indices.len() < 2 {
+            continue;
+        }
+        indices.sort_by(|&a, &b| {
+            let ta = extract_title(&unique_refs[a].item).to_ascii_lowercase();
+            let tb = extract_title(&unique_refs[b].item).to_ascii_lowercase();
+            ta.cmp(&tb)
+                .then_with(|| unique_refs[a].first_num.cmp(&unique_refs[b].first_num))
+        });
+        for (pos, idx) in indices.into_iter().enumerate() {
+            let suffix = if pos < 26 {
+                ((b'a' + pos as u8) as char).to_string()
+            } else {
+                format!("_{pos}")
+            };
+            let labeled = if base_year == "n.d." {
+                format!("n.d.-{suffix}")
+            } else {
+                format!("{base_year}{suffix}")
+            };
+            map.insert(unique_refs[idx].key.clone(), labeled);
+        }
+    }
+    map
+}
+
+fn format_initials(given: &str, with_dots: bool) -> String {
+    let parts: Vec<String> = given
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|s| !s.is_empty())
+        .filter_map(|token| token.chars().next())
+        .map(|ch| {
+            let up = ch.to_ascii_uppercase();
+            if with_dots {
+                format!("{up}.")
+            } else {
+                up.to_string()
+            }
         })
         .collect();
+    parts.join(" ")
+}
 
-    match names.len() {
-        0 => "Unknown".to_string(),
-        1 => names[0].clone(),
-        2 => format!("{} & {}", names[0], names[1]),
-        _ => format!("{} et al.", names[0]),
+fn format_gbt_author(a: &ParsedAuthor) -> String {
+    if a.is_cjk {
+        a.in_text_name()
+    } else if a.given.is_empty() {
+        a.family.to_ascii_uppercase()
+    } else {
+        format!(
+            "{} {}",
+            a.family.to_ascii_uppercase(),
+            format_initials(&a.given, false)
+        )
     }
+}
+
+fn format_apa_author(a: &ParsedAuthor) -> String {
+    if a.is_cjk || a.given.is_empty() {
+        a.in_text_name()
+    } else {
+        format!("{}, {}", a.family, format_initials(&a.given, true))
+    }
+}
+
+fn format_ieee_author(a: &ParsedAuthor) -> String {
+    if a.is_cjk || a.given.is_empty() {
+        a.in_text_name()
+    } else {
+        format!("{} {}", format_initials(&a.given, true), a.family)
+    }
+}
+
+fn gbt_doc_type_marker(data: &Value) -> &'static str {
+    match data
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "article-journal" | "article" | "article-magazine" | "article-newspaper" => "[J]",
+        "book" | "chapter" => "[M]",
+        "paper-conference" => "[C]",
+        "thesis" => "[D]",
+        "report" => "[R]",
+        "standard" | "legislation" => "[S]",
+        "patent" => "[P]",
+        "webpage" | "post-weblog" | "software" | "dataset" => "[EB/OL]",
+        _ => "[Z]",
+    }
+}
+
+fn format_bib_authors(authors: &[ParsedAuthor], style: PreviewCiteStyle) -> String {
+    if authors.is_empty() {
+        return "Unknown".to_string();
+    }
+    let is_cjk = authors.iter().any(|a| a.is_cjk);
+    match style {
+        PreviewCiteStyle::Gbt7714Numeric | PreviewCiteStyle::Gbt7714AuthorYear => {
+            let shown: Vec<String> = authors.iter().take(3).map(format_gbt_author).collect();
+            let mut s = shown.join(", ");
+            if authors.len() > 3 {
+                s.push_str(if is_cjk { ", 等" } else { ", et al." });
+            }
+            s
+        }
+        PreviewCiteStyle::IeeeNumeric => {
+            if authors.len() > 6 {
+                format!("{} et al.", format_ieee_author(&authors[0]))
+            } else {
+                let list: Vec<String> = authors.iter().map(format_ieee_author).collect();
+                match list.len() {
+                    1 => list[0].clone(),
+                    2 => format!("{} and {}", list[0], list[1]),
+                    _ => format!("{}, and {}", list[..list.len() - 1].join(", "), list[list.len() - 1]),
+                }
+            }
+        }
+        PreviewCiteStyle::NatureNumeric => {
+            let list: Vec<String> = authors.iter().map(format_apa_author).collect();
+            if list.len() > 5 {
+                format!("{} et al.", list[0])
+            } else if list.len() == 2 {
+                format!("{} & {}", list[0], list[1])
+            } else if list.len() > 2 {
+                format!("{}, & {}", list[..list.len() - 1].join(", "), list[list.len() - 1])
+            } else {
+                list[0].clone()
+            }
+        }
+        PreviewCiteStyle::AuthorYear | PreviewCiteStyle::Apa7 => {
+            let capped = authors.len().min(20);
+            let list: Vec<String> = authors[..capped].iter().map(format_apa_author).collect();
+            match list.len() {
+                1 => list[0].clone(),
+                2 => format!("{}, & {}", list[0], list[1]),
+                _ => format!("{}, & {}", list[..list.len() - 1].join(", "), list[list.len() - 1]),
+            }
+        }
+    }
+}
+
+fn format_bibliography_entries(
+    unique_refs: &[UniqueRef],
+    style: PreviewCiteStyle,
+    year_disambig: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut ordered: Vec<&UniqueRef> = unique_refs.iter().collect();
+    if matches!(
+        style,
+        PreviewCiteStyle::AuthorYear | PreviewCiteStyle::Gbt7714AuthorYear | PreviewCiteStyle::Apa7
+    ) {
+        ordered.sort_by(|a, b| {
+            let aa = extract_author_label_for_style(&a.item, style).to_ascii_lowercase();
+            let ab = extract_author_label_for_style(&b.item, style).to_ascii_lowercase();
+            let ya = year_disambig
+                .get(&a.key)
+                .cloned()
+                .unwrap_or_else(|| extract_year_label(&a.item));
+            let yb = year_disambig
+                .get(&b.key)
+                .cloned()
+                .unwrap_or_else(|| extract_year_label(&b.item));
+            let ta = extract_title(&a.item).to_ascii_lowercase();
+            let tb = extract_title(&b.item).to_ascii_lowercase();
+            aa.cmp(&ab)
+                .then_with(|| ya.cmp(&yb))
+                .then_with(|| ta.cmp(&tb))
+                .then_with(|| a.first_num.cmp(&b.first_num))
+        });
+    } else {
+        ordered.sort_by_key(|u| u.first_num);
+    }
+
+    ordered
+        .into_iter()
+        .map(|u| {
+            let data = u.item.get("itemData").unwrap_or(&u.item);
+            let authors = extract_parsed_authors(&u.item);
+            let author_str = format_bib_authors(&authors, style);
+            let title = extract_title(&u.item);
+            let year = year_disambig
+                .get(&u.key)
+                .cloned()
+                .unwrap_or_else(|| extract_year_label(&u.item));
+            let container = extract_str_or_num(
+                data.get("container-title")
+                    .or_else(|| data.get("container-title-short"))
+                    .or_else(|| data.get("publisher")),
+            );
+            let volume = extract_str_or_num(data.get("volume"));
+            let issue = extract_str_or_num(data.get("issue"));
+            let page = extract_str_or_num(data.get("page"));
+            let marker = gbt_doc_type_marker(data);
+
+            match style {
+                PreviewCiteStyle::NatureNumeric => {
+                    let mut out = format!("{}. {author_str}. {title}.", u.first_num);
+                    if !container.is_empty() {
+                        out.push_str(&format!(" {container}"));
+                        if !volume.is_empty() {
+                            out.push_str(&format!(" {volume}"));
+                        }
+                        if !page.is_empty() {
+                            out.push_str(&format!(", {page}"));
+                        }
+                    }
+                    out.push_str(&format!(" ({year})."));
+                    out
+                }
+                PreviewCiteStyle::Gbt7714Numeric => {
+                    let mut out = format!("[{}] {author_str}. {title}{marker}.", u.first_num);
+                    if !container.is_empty() {
+                        out.push_str(&format!(" {container}, {year}"));
+                    } else {
+                        out.push_str(&format!(" {year}"));
+                    }
+                    if !volume.is_empty() && !issue.is_empty() {
+                        out.push_str(&format!(", {volume}({issue})"));
+                    } else if !volume.is_empty() {
+                        out.push_str(&format!(", {volume}"));
+                    }
+                    if !page.is_empty() {
+                        out.push_str(&format!(": {page}"));
+                    }
+                    out.push('.');
+                    out
+                }
+                PreviewCiteStyle::Gbt7714AuthorYear => {
+                    let mut out = format!("{author_str}, {year}. {title}{marker}.");
+                    if !container.is_empty() {
+                        out.push_str(&format!(" {container}"));
+                    }
+                    if !volume.is_empty() && !issue.is_empty() {
+                        out.push_str(&format!(", {volume}({issue})"));
+                    } else if !volume.is_empty() {
+                        out.push_str(&format!(", {volume}"));
+                    }
+                    if !page.is_empty() {
+                        out.push_str(&format!(": {page}"));
+                    }
+                    out.push('.');
+                    out
+                }
+                PreviewCiteStyle::IeeeNumeric => {
+                    let mut parts = vec![format!("[{}] {author_str}", u.first_num)];
+                    if !container.is_empty() {
+                        parts.push(format!("\"{title},\" {container}"));
+                    } else {
+                        parts.push(format!("\"{title},\""));
+                    }
+                    if !volume.is_empty() {
+                        parts.push(format!("vol. {volume}"));
+                    }
+                    if !issue.is_empty() {
+                        parts.push(format!("no. {issue}"));
+                    }
+                    if !page.is_empty() {
+                        parts.push(format!("pp. {page}"));
+                    }
+                    parts.push(year);
+                    format!("{}.", parts.join(", "))
+                }
+                PreviewCiteStyle::AuthorYear | PreviewCiteStyle::Apa7 => {
+                    let mut out = format!("{author_str} ({year}). {title}.");
+                    if !container.is_empty() {
+                        out.push_str(&format!(" {container}"));
+                        if !volume.is_empty() && !issue.is_empty() {
+                            out.push_str(&format!(", {volume}({issue})"));
+                        } else if !volume.is_empty() {
+                            out.push_str(&format!(", {volume}"));
+                        }
+                        if !page.is_empty() {
+                            out.push_str(&format!(", {page}"));
+                        }
+                        out.push('.');
+                    }
+                    out
+                }
+            }
+        })
+        .collect()
 }
 
 fn extract_year_label(item: &Value) -> String {
@@ -1202,5 +1755,252 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bib_upd.display_text, "(cf. 2024, sec. 7)");
+    }
+
+    fn rich_entry(
+        key: &str,
+        csl_type: &str,
+        title: &str,
+        authors: &[(&str, &str)],
+        container: &str,
+        year: &str,
+        volume: &str,
+        issue: &str,
+        page: &str,
+    ) -> BibEntry {
+        let author_json: Vec<Value> = authors
+            .iter()
+            .map(|(f, g)| {
+                if g.is_empty() {
+                    json!({ "family": f })
+                } else {
+                    json!({ "family": f, "given": g })
+                }
+            })
+            .collect();
+        BibEntry {
+            key: key.to_string(),
+            uri: format!("http://zotero.org/users/999/items/{key}"),
+            title: title.to_string(),
+            first_author: authors.first().map(|a| a.0).unwrap_or("Unknown").to_string(),
+            year: year.to_string(),
+            csl_json: json!({
+                "id": key,
+                "type": csl_type,
+                "title": title,
+                "author": author_json,
+                "container-title": container,
+                "volume": volume,
+                "issue": issue,
+                "page": page,
+                "issued": { "date-parts": [[year.parse::<i64>().unwrap_or(2024)]] }
+            }),
+        }
+    }
+
+    #[test]
+    fn syncs_gbt7714_numeric_ieee_and_bibliography_preview() {
+        let e1 = rich_entry(
+            "ZH1",
+            "article-journal",
+            "大气环流变化",
+            &[("张", "三"), ("李", "四")],
+            "气象学报",
+            "2024",
+            "82",
+            "1",
+            "10-20",
+        );
+        let e2 = rich_entry(
+            "BK2",
+            "book",
+            "Climate Dynamics",
+            &[("Chemke", "Rei")],
+            "Springer",
+            "2022",
+            "",
+            "",
+            "",
+        );
+        let e3 = rich_entry(
+            "CF3",
+            "paper-conference",
+            "Neural Weather",
+            &[("Smith", "Alice"), ("Jones", "Bob"), ("Lee", "Carol")],
+            "ICML",
+            "2023",
+            "",
+            "",
+            "100-108",
+        );
+
+        let f1 = ZoteroLiveBuilder::build_field_xml("cid1", &[e1.clone()], "?", false).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml(
+            "cid2",
+            &[e1.clone(), e2.clone(), e3.clone()],
+            "?",
+            false,
+        )
+        .unwrap();
+        let f3 = ZoteroLiveBuilder::build_field_xml(
+            "cid3",
+            &[e1.clone(), e3.clone()],
+            "?",
+            false,
+        )
+        .unwrap();
+        let bib = build_zotero_bib_field_xml(&RunStyle::default());
+
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>A</w:t></w:r>{f1}<w:r><w:t xml:space="preserve"> B</w:t></w:r>{f2}<w:r><w:t xml:space="preserve"> C</w:t></w:r>{f3}</w:p><w:p>{bib}</w:p></w:body></w:document>"#
+        );
+
+        // GB/T 7714-2015 numeric + bibliography preview
+        let (gbt_doc, gbt_rep) =
+            sync_zotero_citation_previews_with_opts(&doc, PreviewCiteStyle::Gbt7714Numeric, true)
+                .unwrap();
+        assert_eq!(gbt_rep.fields_updated, 3);
+        assert_eq!(gbt_rep.bib_entries_updated, 3);
+        let g_idx = DocumentIndex::parse(&gbt_doc).unwrap();
+        assert!(validate_citations(&gbt_doc, &g_idx).is_ok());
+        assert_eq!(g_idx.fields[0].display_text, "[1]");
+        assert_eq!(g_idx.fields[1].display_text, "[1\u{2013}3]");
+        assert_eq!(g_idx.fields[2].display_text, "[1,3]");
+        assert!(gbt_doc.contains("[J]"));
+        assert!(gbt_doc.contains("[M]"));
+        assert!(gbt_doc.contains("[C]"));
+
+        // Re-running is a clean no-op
+        let (_, gbt_noop) = sync_zotero_citation_previews_with_opts(
+            &gbt_doc,
+            PreviewCiteStyle::Gbt7714Numeric,
+            true,
+        )
+        .unwrap();
+        assert_eq!(gbt_noop.fields_updated, 0);
+        assert_eq!(gbt_noop.bib_entries_updated, 0);
+
+        // IEEE numeric (non-superscript, [1], [1]–[3], [1], [3])
+        let (ieee_doc, ieee_rep) =
+            sync_zotero_citation_previews_with_opts(&gbt_doc, PreviewCiteStyle::IeeeNumeric, true)
+                .unwrap();
+        assert_eq!(ieee_rep.fields_updated, 3);
+        assert_eq!(ieee_rep.bib_entries_updated, 3);
+        let i_idx = DocumentIndex::parse(&ieee_doc).unwrap();
+        assert!(validate_citations(&ieee_doc, &i_idx).is_ok());
+        assert_eq!(i_idx.fields[0].display_text, "[1]");
+        assert_eq!(i_idx.fields[1].display_text, "[1]\u{2013}[3]");
+        assert_eq!(i_idx.fields[2].display_text, "[1], [3]");
+        assert!(!i_idx.fields[0].full_span.slice(&ieee_doc).contains("superscript"));
+        assert!(ieee_doc.contains("vol. 82"));
+    }
+
+    #[test]
+    fn syncs_gbt7714_author_year_cjk_and_apa7_disambiguation() {
+        let zh_two = rich_entry(
+            "ZH2",
+            "article-journal",
+            "东亚季风",
+            &[("张", "三"), ("李", "四")],
+            "科学通报",
+            "2024",
+            "69",
+            "",
+            "1-8",
+        );
+        let zh_three = rich_entry(
+            "ZH3",
+            "thesis",
+            "热带辐合带",
+            &[("王", "五"), ("赵", "六"), ("孙", "七")],
+            "清华大学",
+            "2023",
+            "",
+            "",
+            "",
+        );
+        let smith_b = rich_entry(
+            "SMB",
+            "article-journal",
+            "Zonal Winds",
+            &[("Smith", "Jane")],
+            "J. Climate",
+            "2024",
+            "37",
+            "4",
+            "200-215",
+        );
+        let smith_a = rich_entry(
+            "SMA",
+            "webpage",
+            "Arctic Amplification Dataset",
+            &[("Smith", "Jane")],
+            "Zenodo",
+            "2024",
+            "",
+            "",
+            "",
+        );
+        let pair_two = rich_entry(
+            "SJ",
+            "report",
+            "Climate Report",
+            &[("Smith", "Jane"), ("Jones", "Bob")],
+            "WMO",
+            "2022",
+            "",
+            "",
+            "",
+        );
+
+        let f1 = ZoteroLiveBuilder::build_field_xml(
+            "cidZH",
+            &[zh_two.clone(), zh_three.clone()],
+            "?",
+            false,
+        )
+        .unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml(
+            "cidEn",
+            &[smith_b.clone(), smith_a.clone(), pair_two.clone()],
+            "?",
+            false,
+        )
+        .unwrap();
+        let bib = build_zotero_bib_field_xml(&RunStyle::default());
+
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f1}{f2}</w:p><w:p>{bib}</w:p></w:body></w:document>"#
+        );
+
+        // GB/T 7714 author-year: CJK uses ", " + "等", Latin uses "&" / "et al."
+        let (gbt_ay_doc, gbt_ay_rep) = sync_zotero_citation_previews_with_opts(
+            &doc,
+            PreviewCiteStyle::Gbt7714AuthorYear,
+            true,
+        )
+        .unwrap();
+        assert_eq!(gbt_ay_rep.fields_updated, 2);
+        assert_eq!(gbt_ay_rep.bib_entries_updated, 5);
+        let g_idx = DocumentIndex::parse(&gbt_ay_doc).unwrap();
+        assert!(validate_citations(&gbt_ay_doc, &g_idx).is_ok());
+        assert_eq!(g_idx.fields[0].display_text, "(张三, 李四, 2024; 王五 等, 2023)");
+        assert!(gbt_ay_doc.contains("[D]"));
+        assert!(gbt_ay_doc.contains("[EB/OL]"));
+        assert!(gbt_ay_doc.contains("[R]"));
+
+        // APA 7th: 2024a / 2024b disambiguation by title + "&"
+        let (apa_doc, apa_rep) =
+            sync_zotero_citation_previews_with_opts(&doc, PreviewCiteStyle::Apa7, true).unwrap();
+        assert_eq!(apa_rep.fields_updated, 2);
+        assert_eq!(apa_rep.bib_entries_updated, 5);
+        let a_idx = DocumentIndex::parse(&apa_doc).unwrap();
+        assert!(validate_citations(&apa_doc, &a_idx).is_ok());
+        assert_eq!(
+            a_idx.fields[1].display_text,
+            "(Smith, 2024b; Smith, 2024a; Smith & Jones, 2022)"
+        );
+        assert!(apa_doc.contains("Smith, J. (2024a). Arctic Amplification Dataset."));
+        assert!(apa_doc.contains("Smith, J. (2024b). Zonal Winds."));
     }
 }
