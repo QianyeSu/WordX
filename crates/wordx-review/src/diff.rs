@@ -2513,9 +2513,20 @@ mod tests {
         let diff_idx = DocumentIndex::parse(&diffed).unwrap();
         let (accepted, _) = accept_all_revisions(&diffed, &diff_idx).unwrap();
         let acc_idx = DocumentIndex::parse(&accepted).unwrap();
+        let acc_texts: Vec<&str> = acc_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
         assert_eq!(
-            acc_idx.paragraphs[2].final_text,
-            "Climate sensitivity depends on aerosol feedback."
+            acc_texts,
+            vec![
+                "Anchor start",
+                long_para.as_str(),
+                "Climate sensitivity depends on aerosol feedback.",
+                "Anchor end",
+            ]
         );
 
         // Parity check for compute_word_diff: multi-word replacement merges whitespace & puts Delete before Insert.
