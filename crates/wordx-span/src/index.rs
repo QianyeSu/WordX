@@ -262,10 +262,10 @@ impl DocumentIndex {
             match event {
                 Event::Eof => break,
                 Event::Start(ref e) => {
-                    let qname_bytes = e.name().as_ref().to_vec();
-                    let qname = String::from_utf8_lossy(&qname_bytes);
+                    let qn = e.name();
+                    let qname = qn.as_ref();
 
-                    if qname.as_ref() == "mc:Fallback" {
+                    if qname == b"mc:Fallback" {
                         fallback_depth += 1;
                         continue;
                     }
@@ -275,13 +275,13 @@ impl DocumentIndex {
 
                     if !found_root
                         && matches!(
-                            qname.as_ref(),
-                            "w:document"
-                                | "w:hdr"
-                                | "w:ftr"
-                                | "w:footnotes"
-                                | "w:endnotes"
-                                | "w:comments"
+                            qname,
+                            b"w:document"
+                                | b"w:hdr"
+                                | b"w:ftr"
+                                | b"w:footnotes"
+                                | b"w:endnotes"
+                                | b"w:comments"
                         )
                     {
                         found_root = true;
@@ -290,24 +290,27 @@ impl DocumentIndex {
                             end: ev_end,
                         };
                         for attr in e.attributes().flatten() {
-                            let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                            let k = attr.key.as_ref();
                             let v = attr_str(&attr);
-                            if let Some(prefix) = k.strip_prefix("xmlns:") {
-                                namespaces.push((prefix.to_string(), v));
-                            } else if k == "xmlns" {
+                            if let Some(prefix) = k.strip_prefix(b"xmlns:") {
+                                namespaces.push((
+                                    String::from_utf8_lossy(prefix).into_owned(),
+                                    v,
+                                ));
+                            } else if k == b"xmlns" {
                                 namespaces.push((String::new(), v));
-                            } else if k == "mc:Ignorable" {
+                            } else if k == b"mc:Ignorable" {
                                 mc_ignorable =
                                     v.split_whitespace().map(|s| s.to_string()).collect();
                             }
                         }
                     }
 
-                    match qname.as_ref() {
-                        "w:txbxContent" => {
+                    match qname {
+                        b"w:txbxContent" => {
                             txbx_depth += 1;
                         }
-                        "w:tbl" => {
+                        b"w:tbl" => {
                             let idx = next_table_idx;
                             next_table_idx += 1;
                             tbl_stack.push(ActiveTable {
@@ -318,13 +321,13 @@ impl DocumentIndex {
                                 max_cols: 0,
                             });
                         }
-                        "w:tr" => {
+                        b"w:tr" => {
                             if let Some(t) = tbl_stack.last_mut() {
                                 t.rows += 1;
                                 t.current_row_cols = 0;
                             }
                         }
-                        "w:tc" => {
+                        b"w:tc" => {
                             if let Some(t) = tbl_stack.last_mut() {
                                 t.current_row_cols += 1;
                                 if t.current_row_cols > t.max_cols {
@@ -332,7 +335,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:p" => {
+                        b"w:p" => {
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
@@ -376,46 +379,52 @@ impl DocumentIndex {
                                 has_drawings: false,
                             });
                         }
-                        "w:pPr" => {
+                        b"w:pPr" => {
                             if let Some(p) = p_stack.last_mut() {
                                 p.ppr_depth += 1;
                             }
                         }
-                        "w:ins" => {
+                        b"w:ins" => {
                             ins_depth += 1;
                             revision_stats.ins_count += 1;
                             for attr in e.attributes().flatten() {
-                                let k = String::from_utf8_lossy(attr.key.as_ref());
-                                if k.as_ref() == "w:id" {
-                                    if let Ok(id) = attr_str(&attr).parse::<u64>() {
-                                        revision_stats.max_id = revision_stats.max_id.max(id);
+                                match attr.key.as_ref() {
+                                    b"w:id" => {
+                                        if let Ok(id) = attr_str(&attr).parse::<u64>() {
+                                            revision_stats.max_id = revision_stats.max_id.max(id);
+                                        }
                                     }
-                                } else if k.as_ref() == "w:author" {
-                                    push_unique(&mut revision_stats.authors, attr_str(&attr));
+                                    b"w:author" => {
+                                        push_unique(&mut revision_stats.authors, attr_str(&attr));
+                                    }
+                                    _ => {}
                                 }
                             }
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
                         }
-                        "w:del" => {
+                        b"w:del" => {
                             del_depth += 1;
                             revision_stats.del_count += 1;
                             for attr in e.attributes().flatten() {
-                                let k = String::from_utf8_lossy(attr.key.as_ref());
-                                if k.as_ref() == "w:id" {
-                                    if let Ok(id) = attr_str(&attr).parse::<u64>() {
-                                        revision_stats.max_id = revision_stats.max_id.max(id);
+                                match attr.key.as_ref() {
+                                    b"w:id" => {
+                                        if let Ok(id) = attr_str(&attr).parse::<u64>() {
+                                            revision_stats.max_id = revision_stats.max_id.max(id);
+                                        }
                                     }
-                                } else if k.as_ref() == "w:author" {
-                                    push_unique(&mut revision_stats.authors, attr_str(&attr));
+                                    b"w:author" => {
+                                        push_unique(&mut revision_stats.authors, attr_str(&attr));
+                                    }
+                                    _ => {}
                                 }
                             }
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
                         }
-                        "w:r" => {
+                        b"w:r" => {
                             current_run = Some(ActiveRun {
                                 start: ev_start,
                                 is_fld_char_begin: false,
@@ -424,19 +433,19 @@ impl DocumentIndex {
                                 has_instr_text: false,
                             });
                         }
-                        "w:t" => {
+                        b"w:t" => {
                             in_text = true;
                         }
-                        "w:delText" => {
+                        b"w:delText" => {
                             in_del_text = true;
                         }
-                        "w:instrText" => {
+                        b"w:instrText" => {
                             in_instr_text = true;
                             if let Some(r) = current_run.as_mut() {
                                 r.has_instr_text = true;
                             }
                         }
-                        "w:fldChar" => {
+                        b"w:fldChar" => {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:fldCharType" {
                                     let val = attr_str(&attr);
@@ -451,19 +460,19 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:fldSimple" => {
+                        b"w:fldSimple" => {
                             simple_fields_count += 1;
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_citations = true;
                             }
                         }
-                        "w:sdt" => {
+                        b"w:sdt" => {
                             sdt_stack.push(ActiveSdt {
                                 start: ev_start,
                                 is_citation: false,
                             });
                         }
-                        "m:oMathPara" => {
+                        b"m:oMathPara" => {
                             let para_idx = p_stack.last().map(|p| p.index);
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_math = true;
@@ -479,7 +488,7 @@ impl DocumentIndex {
                                 contains_slash_text: false,
                             });
                         }
-                        "m:oMath" => {
+                        b"m:oMath" => {
                             // Only open a standalone MathSpan if not already inside m:oMathPara.
                             let inside_para_math = math_stack.last().is_some_and(|m| m.is_display);
                             if !inside_para_math {
@@ -499,16 +508,16 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        "m:t" => {
+                        b"m:t" => {
                             in_math_text = true;
                         }
-                        "w:drawing" => {
+                        b"w:drawing" => {
                             drawing_count += 1;
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_drawings = true;
                             }
                         }
-                        "w:bookmarkStart" => {
+                        b"w:bookmarkStart" => {
                             let mut bm_id = None;
                             let mut bm_name = None;
                             for attr in e.attributes().flatten() {
@@ -531,7 +540,7 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        "w:bookmarkEnd" => {
+                        b"w:bookmarkEnd" => {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:id" {
                                     let id = attr_str(&attr);
@@ -555,11 +564,11 @@ impl DocumentIndex {
                     if fallback_depth > 0 {
                         continue;
                     }
-                    let qname_bytes = e.name().as_ref().to_vec();
-                    let qname = String::from_utf8_lossy(&qname_bytes);
+                    let qn = e.name();
+                    let qname = qn.as_ref();
 
-                    match qname.as_ref() {
-                        "w:p" => {
+                    match qname {
+                        b"w:p" => {
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
@@ -605,7 +614,7 @@ impl DocumentIndex {
                                 has_drawings: false,
                             });
                         }
-                        "w:pStyle" => {
+                        b"w:pStyle" => {
                             if let Some(p) = p_stack.last_mut() {
                                 if p.ppr_depth == 1 && p.style.is_none() {
                                     for attr in e.attributes().flatten() {
@@ -616,7 +625,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:fldChar" => {
+                        b"w:fldChar" => {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:fldCharType" {
                                     let val = attr_str(&attr);
@@ -631,7 +640,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:tag" => {
+                        b"w:tag" => {
                             if let Some(sdt) = sdt_stack.last_mut() {
                                 for attr in e.attributes().flatten() {
                                     if attr.key.as_ref() == b"w:val" {
@@ -646,11 +655,11 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:commentRangeStart" | "w:commentReference" => {
+                        b"w:commentRangeStart" | b"w:commentReference" => {
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_comments = true;
                             }
-                            if qname.as_ref() == "w:commentReference" {
+                            if qname == b"w:commentReference" {
                                 for attr in e.attributes().flatten() {
                                     if attr.key.as_ref() == b"w:id" {
                                         comment_refs.push(CommentRef {
@@ -661,24 +670,24 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:pPr" => {
+                        b"w:pPr" => {
                             if let Some(p) = p_stack.last_mut() {
                                 p.ppr_depth += 1;
                             }
                         }
-                        "w:ins" => {
+                        b"w:ins" => {
                             revision_stats.ins_count += 1;
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
                         }
-                        "w:del" => {
+                        b"w:del" => {
                             revision_stats.del_count += 1;
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
                         }
-                        "w:br" | "w:cr" => {
+                        b"w:br" | b"w:cr" => {
                             if in_del_text || del_depth > 0 {
                                 if let Some(p) = p_stack.last_mut() {
                                     p.original_text.push('\n');
@@ -691,7 +700,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:tab" => {
+                        b"w:tab" => {
                             if let Some(p) = p_stack.last_mut() {
                                 if del_depth == 0 {
                                     p.plain_text.push('\t');
@@ -702,7 +711,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:bookmarkStart" => {
+                        b"w:bookmarkStart" => {
                             let mut bm_id = None;
                             let mut bm_name = None;
                             for attr in e.attributes().flatten() {
@@ -725,7 +734,7 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        "w:bookmarkEnd" => {
+                        b"w:bookmarkEnd" => {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:id" {
                                     let id = attr_str(&attr);
@@ -787,9 +796,9 @@ impl DocumentIndex {
                     }
                 }
                 Event::End(ref e) => {
-                    let qname_bytes = e.name().as_ref().to_vec();
-                    let qname = String::from_utf8_lossy(&qname_bytes);
-                    if qname.as_ref() == "mc:Fallback" {
+                    let qn = e.name();
+                    let qname = qn.as_ref();
+                    if qname == b"mc:Fallback" {
                         fallback_depth = fallback_depth.saturating_sub(1);
                         continue;
                     }
@@ -797,15 +806,15 @@ impl DocumentIndex {
                         continue;
                     }
 
-                    match qname.as_ref() {
-                        "w:txbxContent" => {
+                    match qname {
+                        b"w:txbxContent" => {
                             txbx_depth = txbx_depth.saturating_sub(1);
                         }
-                        "w:t" => in_text = false,
-                        "w:delText" => in_del_text = false,
-                        "w:instrText" => in_instr_text = false,
-                        "m:t" => in_math_text = false,
-                        "w:pPr" => {
+                        b"w:t" => in_text = false,
+                        b"w:delText" => in_del_text = false,
+                        b"w:instrText" => in_instr_text = false,
+                        b"m:t" => in_math_text = false,
+                        b"w:pPr" => {
                             if let Some(p) = p_stack.last_mut() {
                                 p.ppr_depth = p.ppr_depth.saturating_sub(1);
                                 if p.ppr_depth == 0 && p.p_pr_end.is_none() {
@@ -813,7 +822,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:r" => {
+                        b"w:r" => {
                             if let Some(r) = current_run.take() {
                                 let run_span = ByteSpan {
                                     start: r.start,
@@ -861,13 +870,13 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:ins" => {
+                        b"w:ins" => {
                             ins_depth = ins_depth.saturating_sub(1);
                         }
-                        "w:del" => {
+                        b"w:del" => {
                             del_depth = del_depth.saturating_sub(1);
                         }
-                        "w:sdt" => {
+                        b"w:sdt" => {
                             if let Some(sdt) = sdt_stack.pop() {
                                 if sdt.is_citation {
                                     sdt_citation_spans.push(ByteSpan {
@@ -880,7 +889,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "m:oMathPara" => {
+                        b"m:oMathPara" => {
                             if let Some(m) = math_stack.pop() {
                                 math_spans.push(MathSpan {
                                     index: m.index,
@@ -895,7 +904,7 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        "m:oMath" => {
+                        b"m:oMath" => {
                             if let Some(last) = math_stack.last() {
                                 if !last.is_display {
                                     let m = math_stack.pop().unwrap();
@@ -913,7 +922,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        "w:p" => {
+                        b"w:p" => {
                             if let Some(p) = p_stack.pop() {
                                 paragraphs.push(ParagraphSpan {
                                     index: p.index,
@@ -940,7 +949,7 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        "w:tbl" => {
+                        b"w:tbl" => {
                             if let Some(t) = tbl_stack.pop() {
                                 tables.push(TableSpan {
                                     index: t.index,

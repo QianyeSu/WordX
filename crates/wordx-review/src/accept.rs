@@ -378,7 +378,7 @@ pub fn accept_revisions(
 
 fn accept_revisions_impl(
     doc_xml: &str,
-    _index: &DocumentIndex,
+    index: &DocumentIndex,
     filter: Option<&RevisionFilter>,
 ) -> Result<(String, AcceptReport), ReviewError> {
     let mut reader = Reader::from_str(doc_xml);
@@ -554,8 +554,9 @@ fn accept_revisions_impl(
         }
     }
 
+    let had_mutations = !patches.is_empty();
     let updated = patches.apply(doc_xml)?;
-    let hazards = audit_post_revision_hazards(doc_xml, &updated, false)?;
+    let hazards = audit_post_revision_hazards(index, &updated, had_mutations, false)?;
 
     Ok((
         updated,
@@ -575,7 +576,7 @@ fn accept_revisions_impl(
 /// and restores matching property change (`*PrChange`) snapshots via a `RevFrame` stack.
 pub fn reject_revisions(
     doc_xml: &str,
-    _index: &DocumentIndex,
+    index: &DocumentIndex,
     filter: &RevisionFilter,
     reject_all: bool,
 ) -> Result<(String, RejectReport), ReviewError> {
@@ -913,8 +914,9 @@ pub fn reject_revisions(
         patches.replace(sp, repl);
     }
 
+    let had_mutations = !patches.is_empty();
     let updated = patches.apply(doc_xml)?;
-    let hazards = audit_post_revision_hazards(doc_xml, &updated, true)?;
+    let hazards = audit_post_revision_hazards(index, &updated, had_mutations, true)?;
 
     Ok((
         updated,
@@ -1031,13 +1033,19 @@ fn guard_ins_slice(ins_slice: &str, id: &str) -> Result<(), ReviewError> {
 }
 
 fn audit_post_revision_hazards(
-    orig_xml: &str,
+    orig_idx: &DocumentIndex,
     updated: &str,
+    had_mutations: bool,
     is_reject: bool,
 ) -> Result<Vec<AcceptHazard>, ReviewError> {
     let mut hazards = Vec::new();
-    let post_idx = DocumentIndex::parse(updated)?;
-    let orig_idx = DocumentIndex::parse(orig_xml)?;
+    let parsed_post;
+    let post_idx = if had_mutations {
+        parsed_post = DocumentIndex::parse(updated)?;
+        &parsed_post
+    } else {
+        orig_idx
+    };
     let verb = if is_reject { "rejecting" } else { "accepting" };
 
     for p in &post_idx.paragraphs {
@@ -1449,5 +1457,41 @@ mod tests {
         assert_eq!(idx2.revision_stats.ins_count, 0);
         assert_eq!(idx2.revision_stats.del_count, 0);
         assert_eq!(idx2.paragraphs[0].final_text, "keep ");
+    }
+
+    #[test]
+    fn no_op_accept_and_reject_reuse_orig_index_for_hazard_audit() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Double  space .</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (acc_out, acc_rep) = accept_revisions(
+            doc,
+            &idx,
+            &RevisionFilter {
+                ids: vec!["999".to_string()],
+                author: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(acc_out, doc);
+        assert!(acc_rep.hazards.iter().any(|h| h.code == "H002"));
+        assert!(acc_rep.hazards.iter().any(|h| h.code == "H003"));
+
+        let (rej_out, rej_rep) = reject_revisions(
+            doc,
+            &idx,
+            &RevisionFilter {
+                ids: vec!["999".to_string()],
+                author: None,
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(rej_out, doc);
+        assert!(rej_rep.hazards.iter().any(|h| h.code == "H002"));
+        assert!(rej_rep.hazards.iter().any(|h| h.code == "H003"));
     }
 }

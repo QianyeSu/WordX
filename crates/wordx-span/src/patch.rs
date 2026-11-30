@@ -1,7 +1,7 @@
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::{ByteSpan, DocumentIndex, SpanError};
+use crate::{ByteSpan, SpanError};
 
 /// A single byte-span mutation to splice onto the original XML string.
 #[derive(Debug, Clone)]
@@ -98,11 +98,20 @@ impl PatchSet {
 
         let orig_root = extract_root_open_tag(original);
 
-        let mut buf = original.to_string();
-        // Apply strictly in descending order.
-        for op in sorted.into_iter().rev() {
-            buf.replace_range(op.span.start..op.span.end, &op.replacement);
+        // Single-pass O(N + sum(replacements)) forward splice instead of O(K*L) memmoves.
+        let mut total_delta: isize = 0;
+        for op in &sorted {
+            total_delta += op.replacement.len() as isize - (op.span.end - op.span.start) as isize;
         }
+        let cap = (original.len() as isize + total_delta).max(0) as usize;
+        let mut buf = String::with_capacity(cap);
+        let mut cursor = 0usize;
+        for op in sorted {
+            buf.push_str(&original[cursor..op.span.start]);
+            buf.push_str(&op.replacement);
+            cursor = op.span.end;
+        }
+        buf.push_str(&original[cursor..]);
 
         verify_well_formed_xml(&buf)?;
 
@@ -111,15 +120,55 @@ impl PatchSet {
             if new_root.as_deref() != Some(expected_root) {
                 return Err(SpanError::RootTagMutated);
             }
-            let new_idx = DocumentIndex::parse(&buf)?;
-            if !new_idx.ignorable_ok {
-                return Err(SpanError::IgnorableNamespacesMissing(
-                    new_idx.missing_ignorable_prefixes.join(", "),
-                ));
-            }
+            check_root_ignorable(expected_root)?;
         }
 
         Ok(buf)
+    }
+}
+
+/// O(1) validation of `mc:Ignorable` prefixes against declared `xmlns:*` attributes
+/// on the root opening tag without re-parsing the entire document.
+fn check_root_ignorable(root_open_tag: &str) -> Result<(), SpanError> {
+    let mut reader = Reader::from_str(root_open_tag);
+    reader.config_mut().trim_text(false);
+    loop {
+        let pos = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => {
+                let mut namespaces: Vec<String> = Vec::new();
+                let mut ignorable_raw: Option<String> = None;
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    if let Some(prefix) = key.strip_prefix(b"xmlns:") {
+                        namespaces.push(String::from_utf8_lossy(prefix).into_owned());
+                    } else if key == b"xmlns" {
+                        namespaces.push(String::new());
+                    } else if key == b"mc:Ignorable" {
+                        ignorable_raw = Some(String::from_utf8_lossy(&attr.value).into_owned());
+                    }
+                }
+                if let Some(raw) = ignorable_raw {
+                    let missing: Vec<String> = raw
+                        .split_whitespace()
+                        .filter(|p| !namespaces.iter().any(|ns| ns == p))
+                        .map(str::to_string)
+                        .collect();
+                    if !missing.is_empty() {
+                        return Err(SpanError::IgnorableNamespacesMissing(missing.join(", ")));
+                    }
+                }
+                return Ok(());
+            }
+            Ok(Event::Eof) => return Ok(()),
+            Err(e) => {
+                return Err(SpanError::XmlParse {
+                    offset: pos,
+                    detail: e.to_string(),
+                });
+            }
+            Ok(_) => {}
+        }
     }
 }
 
@@ -165,5 +214,51 @@ fn extract_root_open_tag(xml: &str) -> Option<&str> {
             Ok(Event::Eof) | Err(_) => return None,
             Ok(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_pass_handles_hundreds_of_mixed_patches_and_checks_ignorable() {
+        let mut body = String::from(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14"><w:body>"#,
+        );
+        let mut patches = PatchSet::new();
+        for i in 0..500usize {
+            let p_start = body.len();
+            let item = format!(r#"<w:p><w:r><w:t>item_{i:03}</w:t></w:r></w:p>"#);
+            body.push_str(&item);
+            let tok = format!("item_{i:03}");
+            let rel = item.find(&tok).unwrap();
+            let span = ByteSpan {
+                start: p_start + rel,
+                end: p_start + rel + tok.len(),
+            };
+            if i % 3 == 0 {
+                patches.replace(span, format!("NEW_{i:03}"));
+            } else if i % 3 == 1 {
+                patches.delete(span);
+            } else {
+                patches.insert_at(span.end, "_TAIL");
+            }
+        }
+        body.push_str("</w:body></w:document>");
+
+        let out = patches.apply(&body).unwrap();
+        assert!(out.contains("NEW_000"));
+        assert!(!out.contains("item_001"));
+        assert!(out.contains("item_002_TAIL"));
+        assert!(out.contains("NEW_498"));
+
+        // Invalid mc:Ignorable prefix must still be caught in O(1) without full re-parse.
+        let bad_doc = r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" mc:Ignorable="w14 w99"><w:body><w:p><w:r><w:t>a</w:t></w:r></w:p></w:body></w:document>"#;
+        let pos = bad_doc.find(">a<").unwrap() + 1;
+        let mut bad_patch = PatchSet::new();
+        bad_patch.replace(ByteSpan { start: pos, end: pos + 1 }, "b");
+        let err = bad_patch.apply(bad_doc).unwrap_err();
+        assert!(matches!(err, SpanError::IgnorableNamespacesMissing(ref m) if m.contains("w14") && m.contains("w99")));
     }
 }

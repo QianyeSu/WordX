@@ -600,6 +600,20 @@ pub fn cmd_batch(
     Ok(())
 }
 
+fn ensure_doc_cache<'a>(
+    pkg: &DocxPackage,
+    cache: &'a mut Option<(String, DocumentIndex)>,
+) -> Result<&'a (String, DocumentIndex), String> {
+    if cache.is_none() {
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        *cache = Some((doc_xml, idx));
+    }
+    Ok(cache.as_ref().unwrap())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_batch_script(
     input: &Path,
@@ -618,13 +632,9 @@ pub fn execute_batch_script(
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let mut track_used = false;
     let mut details = Vec::with_capacity(script.ops.len());
+    let mut cached_doc: Option<(String, DocumentIndex)> = None;
 
     for (step_idx, op) in script.ops.into_iter().enumerate() {
-        let doc_xml = pkg
-            .read_part_string("word/document.xml")
-            .map_err(|e| e.to_string())?;
-        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-
         match op {
             BatchOp::ReplaceText {
                 part,
@@ -639,16 +649,6 @@ pub fn execute_batch_script(
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
                 let part_path = resolve_part_path(part.as_deref());
-                let (part_xml, part_idx) = if part_path == "word/document.xml" {
-                    (doc_xml.clone(), idx.clone())
-                } else {
-                    let px = pkg
-                        .read_part_string(&part_path)
-                        .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
-                    let pidx = DocumentIndex::parse(&px)
-                        .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
-                    (px, pidx)
-                };
                 let selector = ParaSelector::from_args(para.as_deref(), anchor.as_deref())
                     .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
                 let opts = EditOptions {
@@ -658,10 +658,21 @@ pub fn execute_batch_script(
                     mode: if plain { RichMode::Plain } else { RichMode::Markup },
                     allow_citation_delete: false,
                 };
-                let (updated, rep) =
-                    edit_replace_text(&part_xml, &part_idx, &selector, &old, &new, all, &opts)
+                let (updated, rep) = if part_path == "word/document.xml" {
+                    let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
+                    let res = edit_replace_text(doc_xml, idx, &selector, &old, &new, all, &opts)
                         .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
-                if part_path != "word/document.xml" {
+                    cached_doc = None;
+                    res
+                } else {
+                    let px = pkg
+                        .read_part_string(&part_path)
+                        .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
+                    let pidx = DocumentIndex::parse(&px)
+                        .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
+                    let (updated, rep) =
+                        edit_replace_text(&px, &pidx, &selector, &old, &new, all, &opts)
+                            .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
                     let updated_idx = DocumentIndex::parse(&updated)
                         .map_err(|e| format!("op[{step_idx}] replace_text: {e}"))?;
                     if !updated_idx.ignorable_ok {
@@ -669,7 +680,8 @@ pub fn execute_batch_script(
                             "op[{step_idx}] replace_text: {part_path} failed mc:Ignorable check"
                         ));
                     }
-                }
+                    (updated, rep)
+                };
                 pkg.set_part_string(&part_path, &updated);
                 details.push(format!(
                     "replace_text ({part_path}) p{}: {} replacement(s)",
@@ -694,10 +706,12 @@ pub fn execute_batch_script(
                     mode: if plain { RichMode::Plain } else { RichMode::Markup },
                     allow_citation_delete: false,
                 };
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) =
-                    edit_insert_paragraph(&doc_xml, &idx, &selector, false, &text, &opts)
+                    edit_insert_paragraph(doc_xml, idx, &selector, false, &text, &opts)
                         .map_err(|e| format!("op[{step_idx}] insert_after: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("insert_after p{}", rep.para_idx));
             }
             BatchOp::InsertBefore {
@@ -718,10 +732,12 @@ pub fn execute_batch_script(
                     mode: if plain { RichMode::Plain } else { RichMode::Markup },
                     allow_citation_delete: false,
                 };
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) =
-                    edit_insert_paragraph(&doc_xml, &idx, &selector, true, &text, &opts)
+                    edit_insert_paragraph(doc_xml, idx, &selector, true, &text, &opts)
                         .map_err(|e| format!("op[{step_idx}] insert_before: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("insert_before p{}", rep.para_idx));
             }
             BatchOp::DeletePara {
@@ -741,9 +757,11 @@ pub fn execute_batch_script(
                     mode: RichMode::Plain,
                     allow_citation_delete,
                 };
-                let (updated, rep) = edit_delete_paragraph(&doc_xml, &idx, &selector, &opts)
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
+                let (updated, rep) = edit_delete_paragraph(doc_xml, idx, &selector, &opts)
                     .map_err(|e| format!("op[{step_idx}] delete_para: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("delete_para p{}", rep.para_idx));
             }
             BatchOp::TableSetCell {
@@ -763,10 +781,12 @@ pub fn execute_batch_script(
                     mode: if markup { RichMode::Markup } else { RichMode::Plain },
                     allow_citation_delete: false,
                 };
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, _) =
-                    table_set_cell(&doc_xml, &idx, table, row, col, &text, &opts)
+                    table_set_cell(doc_xml, idx, table, row, col, &text, &opts)
                         .map_err(|e| format!("op[{step_idx}] table_set_cell: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("table_set_cell t{table} ({row},{col})"));
             }
             BatchOp::TableAppendRow {
@@ -784,9 +804,11 @@ pub fn execute_batch_script(
                     mode: if markup { RichMode::Markup } else { RichMode::Plain },
                     allow_citation_delete: false,
                 };
-                let (updated, _) = table_append_row(&doc_xml, &idx, table, &cells, &opts)
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
+                let (updated, _) = table_append_row(doc_xml, idx, table, &cells, &opts)
                     .map_err(|e| format!("op[{step_idx}] table_append_row: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("table_append_row t{table} ({} cells)", cells.len()));
             }
             BatchOp::Checkbox {
@@ -803,15 +825,19 @@ pub fn execute_batch_script(
                     mode: RichMode::Plain,
                     allow_citation_delete: false,
                 };
-                let (updated, rep) = toggle_checkbox(&doc_xml, &idx, &label, checked, &opts)
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
+                let (updated, rep) = toggle_checkbox(doc_xml, idx, &label, checked, &opts)
                     .map_err(|e| format!("op[{step_idx}] checkbox: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("checkbox '{label}'={checked} (p{})", rep.para_idx));
             }
             BatchOp::AcceptAll { strip_comments } => {
-                let (updated, rep) = accept_all_revisions(&doc_xml, &idx)
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
+                let (updated, rep) = accept_all_revisions(doc_xml, idx)
                     .map_err(|e| format!("op[{step_idx}] accept_all: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 let mut c_cnt = 0usize;
                 if strip_comments {
                     c_cnt = strip_comments_from_package(&mut pkg)?;
@@ -823,13 +849,16 @@ pub fn execute_batch_script(
             }
             BatchOp::StripComments => {
                 let c_cnt = strip_comments_from_package(&mut pkg)?;
+                cached_doc = None;
                 details.push(format!("strip_comments ({c_cnt} markers)"));
             }
             BatchOp::UnlinkCitations { kinds } => {
                 let scope = parse_unlink_scope(&kinds)?;
-                let (updated, rep) = unlink_citations(&doc_xml, &idx, scope)
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
+                let (updated, rep) = unlink_citations(doc_xml, idx, scope)
                     .map_err(|e| format!("op[{step_idx}] unlink_citations: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!(
                     "unlink_citations (fields={}, sdt={})",
                     rep.fields_unlinked, rep.sdt_unlinked
@@ -849,6 +878,7 @@ pub fn execute_batch_script(
                 bold,
                 italic,
             } => {
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let scope = build_para_scope(
                     idx.paragraphs.len(),
                     all,
@@ -876,9 +906,10 @@ pub fn execute_batch_script(
                     italic,
                     ..Default::default()
                 };
-                let (updated, rep) = format_text(&doc_xml, &idx, &scope, &spec)
+                let (updated, rep) = format_text(doc_xml, idx, &scope, &spec)
                     .map_err(|e| format!("op[{step_idx}] format_text: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("format_text ({} runs)", rep.items_updated));
             }
             BatchOp::FormatPara {
@@ -895,6 +926,7 @@ pub fn execute_batch_script(
                 first_line,
                 set_style,
             } => {
+                let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let scope = build_para_scope(
                     idx.paragraphs.len(),
                     all,
@@ -926,9 +958,10 @@ pub fn execute_batch_script(
                     set_style,
                     ..Default::default()
                 };
-                let (updated, rep) = format_para(&doc_xml, &idx, &scope, &spec)
+                let (updated, rep) = format_para(doc_xml, idx, &scope, &spec)
                     .map_err(|e| format!("op[{step_idx}] format_para: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("format_para ({} paras)", rep.items_updated));
             }
             BatchOp::FormatPage {
@@ -963,17 +996,21 @@ pub fn execute_batch_script(
                         .transpose()
                         .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?,
                 };
-                let (updated, rep) = format_page(&doc_xml, &spec)
+                let (doc_xml, _) = ensure_doc_cache(&pkg, &mut cached_doc)?;
+                let (updated, rep) = format_page(doc_xml, &spec)
                     .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("format_page ({} sections)", rep.items_updated));
             }
             BatchOp::FormatPreset { preset } => {
                 let p = FormatPreset::parse(&preset)
                     .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
-                let (updated, rep) = format_preset(&doc_xml, p)
+                let (doc_xml, _) = ensure_doc_cache(&pkg, &mut cached_doc)?;
+                let (updated, rep) = format_preset(doc_xml, p)
                     .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
+                cached_doc = None;
                 details.push(format!("format_preset {preset} ({} updates)", rep.items_updated));
             }
             BatchOp::CiteInject {
@@ -1013,6 +1050,7 @@ pub fn execute_batch_script(
                     &author,
                 )
                 .map_err(|e| format!("op[{step_idx}] cite_inject: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "cite_inject p{}: [{}]",
                     rep.para_index,
@@ -1027,6 +1065,7 @@ pub fn execute_batch_script(
             } => {
                 let rep = apply_figure_replace(&mut pkg, figure, &image, width_cm, height_cm)
                     .map_err(|e| format!("op[{step_idx}] figure_replace: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "figure_replace fig{} -> {}",
                     rep.figure_index, rep.media_path
@@ -1052,6 +1091,7 @@ pub fn execute_batch_script(
                     descr.as_deref(),
                 )
                 .map_err(|e| format!("op[{step_idx}] figure_insert: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "figure_insert p{} -> {}",
                     rep.para_index, rep.media_path
@@ -1069,6 +1109,7 @@ pub fn execute_batch_script(
                     .map_err(|e| format!("op[{step_idx}] figure_renumber: {e}"))?;
                 let rep = apply_figure_renumber(&mut pkg, &rule, use_track, &author)
                     .map_err(|e| format!("op[{step_idx}] figure_renumber: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "figure_renumber ({} replacements)",
                     rep.replacements
@@ -1093,6 +1134,7 @@ pub fn execute_batch_script(
                     &author,
                 )
                 .map_err(|e| format!("op[{step_idx}] figure_sync: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "figure_sync ({} figures, {} replacements, {} dangling)",
                     rep.figures_detected,
@@ -1123,6 +1165,7 @@ pub fn execute_batch_script(
                     &author,
                 )
                 .map_err(|e| format!("op[{step_idx}] figure_reorder: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "figure_reorder (deleted={:?}, remaining={}, sync={})",
                     rep.deleted_labels, rep.sync.figures_detected, rep.sync.replacements
@@ -1147,6 +1190,7 @@ pub fn execute_batch_script(
                     reply_to.as_deref(),
                 )
                 .map_err(|e| format!("op[{step_idx}] comments_add: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "comments_add #{} on p{}",
                     rep.comment_id, rep.para_idx
@@ -1179,6 +1223,7 @@ pub fn execute_batch_script(
                     &author,
                 )
                 .map_err(|e| format!("op[{step_idx}] table_sync: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "table_sync ({} tables, {} replacements)",
                     rep.tables_detected, rep.replacements
@@ -1207,6 +1252,7 @@ pub fn execute_batch_script(
                     &author,
                 )
                 .map_err(|e| format!("op[{step_idx}] table_reorder: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "table_reorder (deleted={:?}, remaining={}, sync={})",
                     rep.deleted_labels, rep.sync.tables_detected, rep.sync.replacements
@@ -1224,6 +1270,7 @@ pub fn execute_batch_script(
                     label.as_deref(),
                 )
                 .map_err(|e| format!("op[{step_idx}] table_link: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "table_link (captions={}, refs={})",
                     rep.captions_linked, rep.prose_refs_linked
@@ -1232,6 +1279,7 @@ pub fn execute_batch_script(
             BatchOp::TableStyle { table, preset } => {
                 let rep = apply_table_style(&mut pkg, table, &preset)
                     .map_err(|e| format!("op[{step_idx}] table_style: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "table_style t{table} {preset} ({} cells)",
                     rep.replacements
@@ -1256,6 +1304,7 @@ pub fn execute_batch_script(
                     &author,
                 )
                 .map_err(|e| format!("op[{step_idx}] table_insert_row: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "table_insert_row t{table} before={before_row} ({} cells)",
                     rep.replacements
@@ -1264,6 +1313,7 @@ pub fn execute_batch_script(
             BatchOp::TableDeleteRow { table, row } => {
                 apply_table_delete_row(&mut pkg, table, row)
                     .map_err(|e| format!("op[{step_idx}] table_delete_row: {e}"))?;
+                cached_doc = None;
                 details.push(format!("table_delete_row t{table} row={row}"));
             }
             BatchOp::EqSync { numbering, track } => {
@@ -1271,6 +1321,7 @@ pub fn execute_batch_script(
                 track_used |= use_track;
                 let rep = apply_eq_sync(&mut pkg, numbering.as_deref(), use_track, &author)
                     .map_err(|e| format!("op[{step_idx}] eq_sync: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "eq_sync ({} eqs, {} replacements)",
                     rep.equations_detected, rep.replacements
@@ -1279,6 +1330,7 @@ pub fn execute_batch_script(
             BatchOp::EqLink { numbering } => {
                 let rep = apply_eq_link(&mut pkg, numbering.as_deref())
                     .map_err(|e| format!("op[{step_idx}] eq_link: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "eq_link (eqs={}, refs={})",
                     rep.equations_linked, rep.prose_refs_linked
@@ -1287,6 +1339,7 @@ pub fn execute_batch_script(
             BatchOp::ReviewAccept { ids, author } => {
                 let rep = apply_review_accept(&mut pkg, ids, author)
                     .map_err(|e| format!("op[{step_idx}] review_accept: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "review_accept (ins={}, del={})",
                     rep.ins_unwrapped, rep.del_removed
@@ -1295,6 +1348,7 @@ pub fn execute_batch_script(
             BatchOp::ReviewReject { ids, author, all } => {
                 let rep = apply_review_reject(&mut pkg, ids, author, all)
                     .map_err(|e| format!("op[{step_idx}] review_reject: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "review_reject (ins_removed={}, del_restored={})",
                     rep.ins_removed, rep.del_restored
@@ -1316,6 +1370,7 @@ pub fn execute_batch_script(
                     endnote,
                 )
                 .map_err(|e| format!("op[{step_idx}] footnote_add: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "footnote_add #{} (endnote={endnote}, p{})",
                     rep.id, rep.para_idx
@@ -1324,6 +1379,7 @@ pub fn execute_batch_script(
             BatchOp::FootnoteDelete { id, endnote } => {
                 apply_footnote_delete(&mut pkg, id, endnote)
                     .map_err(|e| format!("op[{step_idx}] footnote_delete: {e}"))?;
+                cached_doc = None;
                 details.push(format!("footnote_delete #{id} (endnote={endnote})"));
             }
             BatchOp::LinkAdd {
@@ -1340,6 +1396,7 @@ pub fn execute_batch_script(
                     &url,
                 )
                 .map_err(|e| format!("op[{step_idx}] link_add: {e}"))?;
+                cached_doc = None;
                 details.push(format!("link_add {} -> {}", rep.r_id, rep.url));
             }
             BatchOp::Sanitize {
@@ -1348,6 +1405,7 @@ pub fn execute_batch_script(
             } => {
                 let rep = apply_sanitize(&mut pkg, anonymize_authors.as_deref(), strip_rsids)
                     .map_err(|e| format!("op[{step_idx}] sanitize: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "sanitize (authors={}, rsids={})",
                     rep.authors_anonymized, rep.rsids_removed
@@ -1356,6 +1414,7 @@ pub fn execute_batch_script(
             BatchOp::CiteBibInit { after, style } => {
                 let rep = apply_cite_bib_init(&mut pkg, after.as_deref(), style.as_deref())
                     .map_err(|e| format!("op[{step_idx}] cite_bib_init: {e}"))?;
+                cached_doc = None;
                 details.push(format!("cite_bib_init p{}", rep.para_index));
             }
             BatchOp::CiteEdit {
@@ -1375,6 +1434,7 @@ pub fn execute_batch_script(
                     bib.as_deref(),
                 )
                 .map_err(|e| format!("op[{step_idx}] cite_edit: {e}"))?;
+                cached_doc = None;
                 details.push(format!("cite_edit #{} ({:?})", rep.field_index, rep.item_keys));
             }
             BatchOp::CiteSyncPreview { style_mode } => {
@@ -1382,16 +1442,19 @@ pub fn execute_batch_script(
                     .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
                 let rep = apply_cite_sync_preview(&mut pkg, mode)
                     .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
+                cached_doc = None;
                 details.push(format!("cite_sync_preview ({} updated)", rep.fields_updated));
             }
             BatchOp::FormatPageBreak { after } => {
                 apply_format_page_break(&mut pkg, &after)
                     .map_err(|e| format!("op[{step_idx}] format_page_break: {e}"))?;
+                cached_doc = None;
                 details.push(format!("format_page_break after '{after}'"));
             }
             BatchOp::FormatLandscape { range } => {
                 let (s, e) = apply_format_landscape(&mut pkg, &range)
                     .map_err(|err| format!("op[{step_idx}] format_landscape: {err}"))?;
+                cached_doc = None;
                 details.push(format!("format_landscape p{s}..p{e}"));
             }
             BatchOp::FormatPageNum {
@@ -1402,6 +1465,7 @@ pub fn execute_batch_script(
             } => {
                 apply_format_page_num(&mut pkg, section, format.as_deref(), restart, title_pg)
                     .map_err(|e| format!("op[{step_idx}] format_page_num: {e}"))?;
+                cached_doc = None;
                 details.push(format!("format_page_num s{section}"));
             }
             BatchOp::FormatStyleSet {
@@ -1428,6 +1492,7 @@ pub fn execute_batch_script(
                     align.as_deref(),
                 )
                 .map_err(|e| format!("op[{step_idx}] format_style_set: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "format_style_set '{}' ({} paras)",
                     rep.resolved_style_id, rep.paragraphs_updated
@@ -1436,11 +1501,13 @@ pub fn execute_batch_script(
             BatchOp::FormatClear { range } => {
                 let cnt = apply_format_clear(&mut pkg, &range)
                     .map_err(|e| format!("op[{step_idx}] format_clear: {e}"))?;
+                cached_doc = None;
                 details.push(format!("format_clear ({cnt} paras)"));
             }
             BatchOp::FormatToc { kind, after, title } => {
                 let k = apply_format_toc(&mut pkg, &kind, after.as_deref(), title.as_deref())
                     .map_err(|e| format!("op[{step_idx}] format_toc: {e}"))?;
+                cached_doc = None;
                 details.push(format!("format_toc {k:?}"));
             }
             BatchOp::TableMerge {
@@ -1452,11 +1519,13 @@ pub fn execute_batch_script(
             } => {
                 apply_table_merge(&mut pkg, table, r1, c1, r2, c2)
                     .map_err(|e| format!("op[{step_idx}] table_merge: {e}"))?;
+                cached_doc = None;
                 details.push(format!("table_merge t{table} ({r1},{c1})..({r2},{c2})"));
             }
             BatchOp::TableSplit { table, row, col } => {
                 apply_table_split(&mut pkg, table, row, col)
                     .map_err(|e| format!("op[{step_idx}] table_split: {e}"))?;
+                cached_doc = None;
                 details.push(format!("table_split t{table} ({row},{col})"));
             }
             BatchOp::TableWidths {
@@ -1466,6 +1535,7 @@ pub fn execute_batch_script(
             } => {
                 apply_table_widths(&mut pkg, table, &widths, percent)
                     .map_err(|e| format!("op[{step_idx}] table_widths: {e}"))?;
+                cached_doc = None;
                 details.push(format!("table_widths t{table} ({} cols)", widths.len()));
             }
             BatchOp::ListAdd { kind, after, items } => {
@@ -1473,6 +1543,7 @@ pub fn execute_batch_script(
                     .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;
                 let (rep, _) = apply_list_add(&mut pkg, &kind, after.as_deref(), &parsed)
                     .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;
+                cached_doc = None;
                 details.push(format!(
                     "list_add numId={} ({} items)",
                     rep.num_id, rep.items_inserted
@@ -1492,4 +1563,75 @@ pub fn execute_batch_script(
         rewritten_entries: save_rep.as_ref().map(|r| r.rewritten_entries),
         details,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_script_cache_invalidates_across_body_and_header_edits() {
+        let base = std::env::temp_dir().join(format!("wordx_batch_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("in.docx");
+        let out = base.join("out.docx");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First old</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Draft Header</w:t></w:r></w:p></w:hdr>"#,
+        );
+        pkg.save_atomic(
+            &src,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let script: BatchScript = serde_json::from_str(
+            r#"{
+                "track_changes": false,
+                "ops": [
+                    {"op": "insert_after", "para": "p0", "text": "Second para"},
+                    {"op": "replace_text", "part": "header1.xml", "para": "p0", "old": "Draft", "new": "Final"},
+                    {"op": "replace_text", "para": "p1", "old": "Second para", "new": "Second updated"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let rep = execute_batch_script(
+            &src,
+            Some(&out),
+            script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.ops_executed, 3);
+
+        let pkg = DocxPackage::open(&out).unwrap();
+        let doc_idx =
+            DocumentIndex::parse(&pkg.read_part_string("word/document.xml").unwrap()).unwrap();
+        assert_eq!(doc_idx.paragraphs.len(), 2);
+        assert_eq!(doc_idx.paragraphs[1].final_text, "Second updated");
+        let hdr_idx =
+            DocumentIndex::parse(&pkg.read_part_string("word/header1.xml").unwrap()).unwrap();
+        assert_eq!(hdr_idx.paragraphs[0].final_text, "Final Header");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
