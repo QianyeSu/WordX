@@ -13,8 +13,8 @@ mod table_cmds;
 use std::path::PathBuf;
 
 use cite_cmds::{
-    cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_inject, cmd_cite_search,
-    cmd_cite_sync_preview, parse_citation_mode,
+    cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_inject, cmd_cite_prefs_get,
+    cmd_cite_prefs_set, cmd_cite_search, cmd_cite_sync_preview, parse_citation_mode,
 };
 use clap::{Parser, Subcommand};
 use commands::{
@@ -1101,6 +1101,51 @@ enum CiteCmd {
         file: PathBuf,
         #[arg(long, default_value = "nature")]
         style_mode: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or update Zotero document preferences (ZOTERO_PREF_*) in docProps/custom.xml
+    Prefs {
+        #[command(subcommand)]
+        action: CitePrefsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CitePrefsCmd {
+    /// Read ZOTERO_PREF_* document preferences and customXml metadata
+    Get {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update ZOTERO_PREF_* style, locale, fieldType, noteType, and boolean flags
+    Set {
+        file: PathBuf,
+        #[arg(long)]
+        style: Option<String>,
+        #[arg(long)]
+        locale: Option<String>,
+        #[arg(long)]
+        has_bibliography: Option<bool>,
+        #[arg(long)]
+        delay_citation_updates: Option<bool>,
+        #[arg(long)]
+        automatic_journal_abbreviations: Option<bool>,
+        #[arg(long)]
+        store_references: Option<bool>,
+        #[arg(long)]
+        field_type: Option<String>,
+        #[arg(long)]
+        note_type: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3084,6 +3129,40 @@ fn main() {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
+            CiteCmd::Prefs { action } => match action {
+                CitePrefsCmd::Get { file, json } => cmd_cite_prefs_get(&file, json),
+                CitePrefsCmd::Set {
+                    file,
+                    style,
+                    locale,
+                    has_bibliography,
+                    delay_citation_updates,
+                    automatic_journal_abbreviations,
+                    store_references,
+                    field_type,
+                    note_type,
+                    output,
+                    dry_run,
+                    word_sync,
+                    if_match,
+                    json,
+                } => cmd_cite_prefs_set(
+                    &file,
+                    output.as_deref(),
+                    &wordx_cite::ZoteroPrefsPatch {
+                        style_id: style,
+                        locale,
+                        has_bibliography,
+                        delay_citation_updates,
+                        automatic_journal_abbreviations,
+                        store_references,
+                        field_type,
+                        note_type,
+                    },
+                    make_commit(dry_run, word_sync, &cfg, if_match),
+                    json,
+                ),
+            },
         },
         Commands::Math { action } => match action {
             MathCmd::Render { latex, display } => cmd_math_render(&latex, display),
