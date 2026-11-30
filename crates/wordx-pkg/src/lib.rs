@@ -90,16 +90,18 @@ pub fn normalize_part_name(name: &str) -> String {
 }
 
 fn build_entry_index<R: Read + Seek>(
-    archive: &ZipArchive<R>,
-) -> (Vec<String>, HashMap<String, usize>) {
-    let mut original_order = Vec::with_capacity(archive.len());
-    let mut entry_index = HashMap::with_capacity(archive.len());
-    for (i, raw_name) in archive.file_names().enumerate() {
-        let norm = normalize_part_name(raw_name);
+    archive: &mut ZipArchive<R>,
+) -> Result<(Vec<String>, HashMap<String, usize>), PkgError> {
+    let len = archive.len();
+    let mut original_order = Vec::with_capacity(len);
+    let mut entry_index = HashMap::with_capacity(len);
+    for i in 0..len {
+        let raw_file = archive.by_index_raw(i)?;
+        let norm = normalize_part_name(raw_file.name());
         entry_index.entry(norm.clone()).or_insert(i);
         original_order.push(norm);
     }
-    (original_order, entry_index)
+    Ok((original_order, entry_index))
 }
 
 impl DocxPackage {
@@ -108,8 +110,8 @@ impl DocxPackage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PkgError> {
         let path = path.as_ref().to_path_buf();
         let file = BufReader::new(fs::File::open(&path)?);
-        let archive = ZipArchive::new(file)?;
-        let (original_order, entry_index) = build_entry_index(&archive);
+        let mut archive = ZipArchive::new(file)?;
+        let (original_order, entry_index) = build_entry_index(&mut archive)?;
         drop(archive);
         Ok(Self {
             source: PackageSource::File(path),
@@ -122,8 +124,8 @@ impl DocxPackage {
 
     /// Loads a `.docx` container from raw ZIP bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, PkgError> {
-        let archive = ZipArchive::new(Cursor::new(&bytes))?;
-        let (original_order, entry_index) = build_entry_index(&archive);
+        let mut archive = ZipArchive::new(Cursor::new(&bytes))?;
+        let (original_order, entry_index) = build_entry_index(&mut archive)?;
         drop(archive);
         Ok(Self {
             source: PackageSource::Bytes(bytes),
