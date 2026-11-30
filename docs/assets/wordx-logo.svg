@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="wordx cobalt emblem">
+  <defs>
+    <linearGradient id="squircleBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="52%" stop-color="#2B579A"/>
+      <stop offset="100%" stop-color="#173B73"/>
+    </linearGradient>
+    <linearGradient id="bezelSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.38"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#07142b" stop-opacity="0.36"/>
+    </linearGradient>
+    <linearGradient id="sheetSil" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer squircle tile -->
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#squircleBg)"/>
+  <rect x="13.5" y="13.5" width="229" height="229" rx="50.5" fill="none" stroke="url(#bezelSheen)" stroke-width="3"/>
+
+  <!-- Inner engraved architectural bezel -->
+  <rect x="30" y="30" width="196" height="196" rx="36" fill="none" stroke="#faf9f6" stroke-opacity="0.22" stroke-width="1.5"/>
+
+  <!-- Subtle folded manuscript corner silhouette -->
+  <path d="M58 52 L166 52 L198 84 L198 192 C198 198.6 192.6 204 186 204 L70 204 C63.4 204 58 198.6 58 192 Z" fill="url(#sheetSil)" stroke="#faf9f6" stroke-opacity="0.18" stroke-width="1.2"/>
+  <path d="M166 52 L166 78 C166 81.3 168.7 84 172 84 L198 84 Z" fill="#faf9f6" fill-opacity="0.18"/>
+
+  <!-- Top & bottom surgical byte-span registration ticks -->
+  <line x1="128" y1="38" x2="128" y2="52" stroke="#93C5FD" stroke-width="2.5" stroke-linecap="round" stroke-opacity="0.85"/>
+  <line x1="128" y1="204" x2="128" y2="218" stroke="#93C5FD" stroke-width="2.5" stroke-linecap="round" stroke-opacity="0.85"/>
+  <line x1="38" y1="128" x2="48" y2="128" stroke="#93C5FD" stroke-width="2" stroke-linecap="round" stroke-opacity="0.55"/>
+  <line x1="208" y1="128" x2="218" y2="128" stroke="#93C5FD" stroke-width="2" stroke-linecap="round" stroke-opacity="0.55"/>
+
+  <!-- Surgical < > byte-span brackets -->
+  <path d="M74 92 L54 128 L74 164" fill="none" stroke="#DBEAFE" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M182 92 L202 128 L182 164" fill="none" stroke="#DBEAFE" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Engraved precision W glyph -->
+  <path d="M90 95 L108.5 161 L128 112 L147.5 161 L166 95" fill="none" stroke="#faf9f6" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
