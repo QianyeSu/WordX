@@ -843,6 +843,7 @@ mod tests {
     #[test]
     fn detects_duplicate_zip_entries_and_reports_part_sizes() {
         let mut raw_bytes = build_sample_docx_bytes(&[
+            ("word/media/unique.png", b"1234567", CompressionMethod::Stored),
             ("word/media/dup.png", b"abc", CompressionMethod::Stored),
             ("word/media/duq.png", b"defg", CompressionMethod::Stored),
             ("word/media/slash.png", b"12345", CompressionMethod::Deflated),
@@ -869,10 +870,10 @@ mod tests {
             ]
         );
 
-        assert_eq!(pkg.part_size("word/media/dup.png").unwrap(), 3);
+        assert_eq!(pkg.part_size("word/media/unique.png").unwrap(), 7);
         pkg.set_part_bytes("word/media/new.bin", vec![9u8; 11]);
         let sizes = pkg.part_sizes().unwrap();
-        assert_eq!(sizes.get("word/media/dup.png").copied(), Some(3));
+        assert_eq!(sizes.get("word/media/unique.png").copied(), Some(7));
         assert_eq!(sizes.get("word/media/new.bin").copied(), Some(11));
 
         pkg.remove_part("word/media/dup.png");
