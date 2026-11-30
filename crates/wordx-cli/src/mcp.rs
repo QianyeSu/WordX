@@ -5208,7 +5208,7 @@ mod tests {
         );
         pkg.save_atomic(
             &docx_path,
-            SaveOptions {
+            wordx_pkg::SaveOptions {
                 session_backup: false,
                 strip_quarantine: false,
                 expected_sha256: None,
