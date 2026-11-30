@@ -4,15 +4,15 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AlignKind, FormatPreset, HeaderFooterKind, HeaderFooterListReport, HeaderFooterSlot,
-    IndentSpec, LineNumberMode, LineSpacingSpec, OrientationKind, PageLayoutSpec, PageNumberFormat,
-    PaperKind, ParaFormatSpec, ParaScope, ParaSelector, SetHeaderFooterResult, SetHeaderFooterSpec,
-    StyleDef, StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult, apply_paragraph_style,
-    clear_direct_formatting, create_or_update_style, format_page, format_para, format_preset,
-    format_text, insert_page_break, insert_toc_field, inspect_formatting, list_headers_footers,
-    list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
-    resolve_style_id, set_header_footer, set_section_page_numbers, unlink_header_footer,
-    wrap_range_as_landscape_section,
+    AlignKind, DocGridKind, FormatPreset, HeaderFooterKind, HeaderFooterListReport,
+    HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, OrientationKind, PageLayoutSpec,
+    PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, SetHeaderFooterResult,
+    SetHeaderFooterSpec, StyleDef, StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult,
+    apply_paragraph_style, clear_direct_formatting, create_or_update_style, format_page,
+    format_para, format_preset, format_text, insert_page_break, insert_toc_field,
+    inspect_formatting, list_headers_footers, list_sections, list_styles, normalize_color,
+    parse_font_size_pt, parse_length_twips, resolve_style_id, set_header_footer,
+    set_section_page_numbers, unlink_header_footer, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 
@@ -79,7 +79,7 @@ pub fn cmd_format_inspect(path: &Path, range: Option<&str>, json_out: bool) -> R
     } else {
         if let Some(pg) = &rep.page_layout {
             println!(
-                "Page: w={:?} h={:?} orient={} margins(T/B/L/R)={:?}/{:?}/{:?}/{:?} twips lineNums={:?}",
+                "Page: w={:?} h={:?} orient={} margins(T/B/L/R)={:?}/{:?}/{:?}/{:?} twips lineNums={:?} docGrid={:?} linePitch={:?} charSpace={:?}",
                 pg.width_twips,
                 pg.height_twips,
                 pg.orientation,
@@ -87,7 +87,10 @@ pub fn cmd_format_inspect(path: &Path, range: Option<&str>, json_out: bool) -> R
                 pg.margin_bottom_twips,
                 pg.margin_left_twips,
                 pg.margin_right_twips,
-                pg.line_numbers
+                pg.line_numbers,
+                pg.doc_grid_type,
+                pg.doc_grid_line_pitch,
+                pg.doc_grid_char_space
             );
         }
         println!("Fonts: {:?}", rep.font_counts);
@@ -187,6 +190,10 @@ pub fn cmd_format_para(
     set_style: Option<&str>,
     keep_next: Option<bool>,
     keep_lines: Option<bool>,
+    auto_space_cjk: Option<bool>,
+    kinsoku: Option<bool>,
+    overflow_punct: Option<bool>,
+    bidi: Option<bool>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -210,6 +217,10 @@ pub fn cmd_format_para(
         set_style: set_style.map(|s| s.to_string()),
         keep_next,
         keep_lines,
+        auto_space_cjk,
+        kinsoku,
+        overflow_punct,
+        bidi,
     };
 
     let (updated, rep) = format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
@@ -238,6 +249,9 @@ pub fn cmd_format_page(
     margin_left: Option<&str>,
     margin_right: Option<&str>,
     line_numbers: Option<&str>,
+    doc_grid: Option<&str>,
+    lines_per_page: Option<u32>,
+    chars_per_line: Option<u32>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -256,6 +270,9 @@ pub fn cmd_format_page(
         margin_left: margin_left.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
         margin_right: margin_right.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
         line_numbers: line_numbers.map(LineNumberMode::parse).transpose().map_err(|e| e.to_string())?,
+        doc_grid: doc_grid.map(DocGridKind::parse).transpose().map_err(|e| e.to_string())?,
+        lines_per_page,
+        chars_per_line,
     };
 
     let (updated, rep) = format_page(&doc_xml, &spec).map_err(|e| e.to_string())?;

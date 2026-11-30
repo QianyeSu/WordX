@@ -1195,12 +1195,7 @@ fn build_header_footer_paragraphs_xml(spec: &SetHeaderFooterSpec) -> String {
 
     let ppr_xml = match spec.align {
         Some(al) => {
-            let jc = match al {
-                AlignKind::Left => "left",
-                AlignKind::Center => "center",
-                AlignKind::Right => "right",
-                AlignKind::Both => "both",
-            };
+            let jc = al.as_w_val();
             format!(r#"<w:pPr><w:jc w:val="{jc}"/></w:pPr>"#)
         }
         None => String::new(),

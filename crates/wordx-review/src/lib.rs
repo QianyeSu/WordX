@@ -81,10 +81,10 @@ pub use xref::{
     sync_native_xrefs, sync_tables_auto, sync_tables_auto_with_opts,
 };
 pub use format::{
-    AlignKind, FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode,
-    LineSpacingSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope,
-    TextFormatSpec, format_page, format_para, format_preset, format_text, inspect_formatting,
-    normalize_color, parse_font_size_pt, parse_length_twips,
+    AlignKind, DocGridKind, FormatInspectReport, FormatPreset, FormatReport, IndentSpec,
+    LineNumberMode, LineSpacingSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
+    ParaScope, TextFormatSpec, format_page, format_para, format_preset, format_text,
+    inspect_formatting, normalize_color, parse_font_size_pt, parse_length_twips,
 };
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,

@@ -196,6 +196,7 @@ pub enum AlignKind {
     Center,
     Right,
     Both,
+    Distribute,
 }
 
 impl AlignKind {
@@ -205,18 +206,52 @@ impl AlignKind {
             "center" => Ok(Self::Center),
             "right" | "end" => Ok(Self::Right),
             "justify" | "both" => Ok(Self::Both),
+            "distribute" => Ok(Self::Distribute),
             _ => Err(ReviewError::Edit(format!(
-                "invalid alignment '{raw}': expected left|center|right|justify"
+                "invalid alignment '{raw}': expected left|center|right|justify|distribute"
             ))),
         }
     }
 
-    fn as_w_val(self) -> &'static str {
+    pub fn as_w_val(self) -> &'static str {
         match self {
             Self::Left => "left",
             Self::Center => "center",
             Self::Right => "right",
             Self::Both => "both",
+            Self::Distribute => "distribute",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocGridKind {
+    Default,
+    Lines,
+    LinesAndChars,
+    SnapToChars,
+}
+
+impl DocGridKind {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" | "none" => Ok(Self::Default),
+            "lines" => Ok(Self::Lines),
+            "lines-and-chars" | "lines_and_chars" | "linesandchars" => Ok(Self::LinesAndChars),
+            "snap-to-chars" | "snap_to_chars" | "snaptochars" => Ok(Self::SnapToChars),
+            _ => Err(ReviewError::Edit(format!(
+                "invalid doc-grid '{raw}': expected default|lines|lines-and-chars|snap-to-chars"
+            ))),
+        }
+    }
+
+    pub fn as_w_val(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Lines => "lines",
+            Self::LinesAndChars => "linesAndChars",
+            Self::SnapToChars => "snapToChars",
         }
     }
 }
@@ -354,6 +389,10 @@ pub struct ParaFormatSpec {
     pub set_style: Option<String>,
     pub keep_next: Option<bool>,
     pub keep_lines: Option<bool>,
+    pub auto_space_cjk: Option<bool>,
+    pub kinsoku: Option<bool>,
+    pub overflow_punct: Option<bool>,
+    pub bidi: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -365,6 +404,9 @@ pub struct PageLayoutSpec {
     pub margin_left: Option<u32>,
     pub margin_right: Option<u32>,
     pub line_numbers: Option<LineNumberMode>,
+    pub doc_grid: Option<DocGridKind>,
+    pub lines_per_page: Option<u32>,
+    pub chars_per_line: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,6 +440,9 @@ pub struct PageLayoutSummary {
     pub margin_left_twips: Option<u32>,
     pub margin_right_twips: Option<u32>,
     pub line_numbers: Option<String>,
+    pub doc_grid_type: Option<String>,
+    pub doc_grid_line_pitch: Option<u32>,
+    pub doc_grid_char_space: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +453,11 @@ pub struct ParaFormatSummary {
     pub line: Option<String>,
     pub line_rule: Option<String>,
     pub first_line: Option<String>,
+    pub auto_space_de: Option<bool>,
+    pub auto_space_dn: Option<bool>,
+    pub kinsoku: Option<bool>,
+    pub overflow_punct: Option<bool>,
+    pub bidi: Option<bool>,
     pub fonts: Vec<String>,
     pub sizes_pt: Vec<f32>,
     pub colors: Vec<String>,
@@ -592,8 +642,12 @@ fn ppr_rank(name: &str) -> u8 {
         "w:pBdr" => 11,
         "w:shd" => 12,
         "w:tabs" => 13,
+        "w:kinsoku" => 15,
+        "w:wordWrap" => 16,
+        "w:overflowPunct" => 17,
         "w:autoSpaceDE" => 18,
         "w:autoSpaceDN" => 19,
+        "w:bidi" => 20,
         "w:adjustRightInd" => 22,
         "w:snapToGrid" => 23,
         "w:spacing" => 24,
@@ -605,6 +659,7 @@ fn ppr_rank(name: &str) -> u8 {
         "w:outlineLvl" => 32,
         "w:rPr" => 40,
         "w:sectPr" => 45,
+        "w:pPrChange" => 48,
         _ => 35,
     }
 }
@@ -645,7 +700,10 @@ fn sect_rank(name: &str) -> u8 {
         "w:lnNumType" => 10,
         "w:pgNumType" => 11,
         "w:cols" => 12,
+        "w:titlePg" => 16,
+        "w:textDirection" => 17,
         "w:docGrid" => 25,
+        "w:printerSettings" => 28,
         "w:sectPrChange" => 30,
         _ => 18,
     }
@@ -708,6 +766,11 @@ pub fn inspect_formatting(
                 line: info.line,
                 line_rule: info.line_rule,
                 first_line: info.first_line,
+                auto_space_de: info.auto_space_de,
+                auto_space_dn: info.auto_space_dn,
+                kinsoku: info.kinsoku,
+                overflow_punct: info.overflow_punct,
+                bidi: info.bidi,
                 fonts: info.unique_fonts,
                 sizes_pt: info.unique_sizes_pt,
                 colors: info.unique_colors,
@@ -730,6 +793,11 @@ struct ScannedParaFmt {
     line: Option<String>,
     line_rule: Option<String>,
     first_line: Option<String>,
+    auto_space_de: Option<bool>,
+    auto_space_dn: Option<bool>,
+    kinsoku: Option<bool>,
+    overflow_punct: Option<bool>,
+    bidi: Option<bool>,
     unique_fonts: Vec<String>,
     unique_sizes_pt: Vec<f32>,
     unique_colors: Vec<String>,
@@ -744,6 +812,16 @@ fn push_uniq<T: PartialEq>(v: &mut Vec<T>, item: T) {
     }
 }
 
+fn parse_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref() == b"w:val" {
+            let v = String::from_utf8_lossy(&a.value).trim().to_ascii_lowercase();
+            return !matches!(v.as_str(), "0" | "false" | "off");
+        }
+    }
+    true
+}
+
 fn scan_para_formatting(para_xml: &str) -> Result<ScannedParaFmt, ReviewError> {
     let mut reader = Reader::from_str(para_xml);
     reader.config_mut().trim_text(false);
@@ -752,6 +830,11 @@ fn scan_para_formatting(para_xml: &str) -> Result<ScannedParaFmt, ReviewError> {
         line: None,
         line_rule: None,
         first_line: None,
+        auto_space_de: None,
+        auto_space_dn: None,
+        kinsoku: None,
+        overflow_punct: None,
+        bidi: None,
         unique_fonts: Vec::new(),
         unique_sizes_pt: Vec::new(),
         unique_colors: Vec::new(),
@@ -802,6 +885,11 @@ fn scan_para_formatting(para_xml: &str) -> Result<ScannedParaFmt, ReviewError> {
                                 }
                             }
                         }
+                        b"w:autoSpaceDE" => out.auto_space_de = Some(parse_on_off(e)),
+                        b"w:autoSpaceDN" => out.auto_space_dn = Some(parse_on_off(e)),
+                        b"w:kinsoku" => out.kinsoku = Some(parse_on_off(e)),
+                        b"w:overflowPunct" => out.overflow_punct = Some(parse_on_off(e)),
+                        b"w:bidi" => out.bidi = Some(parse_on_off(e)),
                         b"w:spacing" => {
                             for a in e.attributes().flatten() {
                                 match a.key.as_ref() {
@@ -944,6 +1032,9 @@ fn extract_last_sect_summary(doc_xml: &str) -> Result<Option<PageLayoutSummary>,
         margin_left_twips: None,
         margin_right_twips: None,
         line_numbers: None,
+        doc_grid_type: None,
+        doc_grid_line_pitch: None,
+        doc_grid_char_space: None,
     };
 
     for ch in children {
@@ -976,6 +1067,16 @@ fn extract_last_sect_summary(doc_xml: &str) -> Result<Option<PageLayoutSummary>,
                     .find(|(k, _)| k == "w:restart")
                     .map(|(_, v)| v)
                     .or_else(|| Some("page".to_string()));
+            }
+            "w:docGrid" => {
+                for (k, v) in ch.attrs {
+                    match k.as_str() {
+                        "w:type" => summary.doc_grid_type = Some(v),
+                        "w:linePitch" => summary.doc_grid_line_pitch = v.parse().ok(),
+                        "w:charSpace" => summary.doc_grid_char_space = v.parse().ok(),
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
@@ -1368,6 +1469,28 @@ fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, Re
         }
     }
 
+    let set_on_off = |children: &mut Vec<XmlChildElem>, tag: &str, val: bool| {
+        upsert_ppr_child(
+            children,
+            tag,
+            vec![("w:val".to_string(), if val { "1" } else { "0" }.to_string())],
+        );
+    };
+
+    if let Some(kn) = spec.kinsoku {
+        set_on_off(&mut children, "w:kinsoku", kn);
+    }
+    if let Some(op) = spec.overflow_punct {
+        set_on_off(&mut children, "w:overflowPunct", op);
+    }
+    if let Some(as_cjk) = spec.auto_space_cjk {
+        set_on_off(&mut children, "w:autoSpaceDE", as_cjk);
+        set_on_off(&mut children, "w:autoSpaceDN", as_cjk);
+    }
+    if let Some(bd) = spec.bidi {
+        set_on_off(&mut children, "w:bidi", bd);
+    }
+
     if spec.line_spacing.is_some() || spec.space_before_pt.is_some() || spec.space_after_pt.is_some()
     {
         let mut attrs = children
@@ -1602,6 +1725,128 @@ fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> Result<Strin
         }
     }
 
+    if spec.doc_grid.is_some() || spec.lines_per_page.is_some() || spec.chars_per_line.is_some() {
+        let mut pg_w = 11906u32;
+        let mut pg_h = 16838u32;
+        if let Some(pg_sz) = children.iter().find(|c| c.name == "w:pgSz") {
+            for (k, v) in &pg_sz.attrs {
+                match k.as_str() {
+                    "w:w" => {
+                        if let Ok(parsed) = v.parse::<u32>() {
+                            pg_w = parsed;
+                        }
+                    }
+                    "w:h" => {
+                        if let Ok(parsed) = v.parse::<u32>() {
+                            pg_h = parsed;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut mar_top = 1440u32;
+        let mut mar_bottom = 1440u32;
+        let mut mar_left = 1440u32;
+        let mut mar_right = 1440u32;
+        if let Some(pg_mar) = children.iter().find(|c| c.name == "w:pgMar") {
+            for (k, v) in &pg_mar.attrs {
+                match k.as_str() {
+                    "w:top" => {
+                        if let Ok(parsed) = v.parse::<u32>() {
+                            mar_top = parsed;
+                        }
+                    }
+                    "w:bottom" => {
+                        if let Ok(parsed) = v.parse::<u32>() {
+                            mar_bottom = parsed;
+                        }
+                    }
+                    "w:left" => {
+                        if let Ok(parsed) = v.parse::<u32>() {
+                            mar_left = parsed;
+                        }
+                    }
+                    "w:right" => {
+                        if let Ok(parsed) = v.parse::<u32>() {
+                            mar_right = parsed;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let line_pitch = if let Some(lines) = spec.lines_per_page {
+            if lines == 0 {
+                return Err(ReviewError::Edit(
+                    "lines_per_page must be greater than zero".to_string(),
+                ));
+            }
+            let usable_h = pg_h.saturating_sub(mar_top.saturating_add(mar_bottom));
+            if usable_h == 0 {
+                return Err(ReviewError::Edit(
+                    "usable page height is zero; check page size and top/bottom margins".to_string(),
+                ));
+            }
+            Some(((usable_h as f64) / (lines as f64)).round().max(1.0) as u32)
+        } else {
+            None
+        };
+
+        let char_space = if let Some(chars) = spec.chars_per_line {
+            if chars == 0 {
+                return Err(ReviewError::Edit(
+                    "chars_per_line must be greater than zero".to_string(),
+                ));
+            }
+            let usable_w = pg_w.saturating_sub(mar_left.saturating_add(mar_right));
+            if usable_w == 0 {
+                return Err(ReviewError::Edit(
+                    "usable page width is zero; check page size and left/right margins".to_string(),
+                ));
+            }
+            let pitch_pt = (usable_w as f64) / 20.0 / (chars as f64);
+            Some(((pitch_pt - 10.5) * 4096.0).round() as i32)
+        } else {
+            None
+        };
+
+        let mut attrs = children
+            .iter()
+            .find(|c| c.name == "w:docGrid")
+            .map(|c| c.attrs.clone())
+            .unwrap_or_default();
+
+        if let Some(grid) = spec.doc_grid {
+            if grid == DocGridKind::Default && line_pitch.is_none() && char_space.is_none() {
+                attrs.retain(|(k, _)| k == "w:type");
+            }
+            upsert_attr(&mut attrs, "w:type", grid.as_w_val());
+        } else {
+            let cur_type = attrs
+                .iter()
+                .find(|(k, _)| k == "w:type")
+                .map(|(_, v)| v.as_str());
+            if char_space.is_some()
+                && matches!(cur_type, None | Some("default") | Some("lines"))
+            {
+                upsert_attr(&mut attrs, "w:type", DocGridKind::LinesAndChars.as_w_val());
+            } else if line_pitch.is_some() && matches!(cur_type, None | Some("default")) {
+                upsert_attr(&mut attrs, "w:type", DocGridKind::Lines.as_w_val());
+            }
+        }
+
+        if let Some(lp) = line_pitch {
+            upsert_attr(&mut attrs, "w:linePitch", &lp.to_string());
+        }
+        if let Some(cs) = char_space {
+            upsert_attr(&mut attrs, "w:charSpace", &cs.to_string());
+        }
+        upsert_sect_child(&mut children, "w:docGrid", attrs);
+    }
+
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
     if open_tag.ends_with("/>") {
         let base_open = format!("{}>", open_tag.trim_end_matches("/>"));
@@ -1701,4 +1946,113 @@ pub fn format_preset(doc_xml: &str, preset: FormatPreset) -> Result<(String, For
             items_updated: r1.items_updated + r2.items_updated + r3.items_updated,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn east_asian_para_controls_respect_ct_ppr_schema_order_and_inspect() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="BodyText"/><w:spacing w:line="360"/><w:ind w:firstLine="480"/><w:jc w:val="both"/><w:rPr><w:sz w:val="24"/></w:rPr></w:pPr><w:r><w:t>中文段落测试。</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (updated, rep) = format_para(
+            doc,
+            &idx,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                align: Some(AlignKind::parse("distribute").unwrap()),
+                auto_space_cjk: Some(true),
+                kinsoku: Some(false),
+                overflow_punct: Some(true),
+                bidi: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 1);
+
+        let ppr_start = updated.find("<w:pPr>").unwrap();
+        let ppr_end = updated.find("</w:pPr>").unwrap();
+        let ppr = &updated[ppr_start..ppr_end];
+        let pos = |tag: &str| ppr.find(tag).unwrap();
+        assert!(pos("<w:pStyle") < pos("<w:kinsoku"));
+        assert!(pos("<w:kinsoku") < pos("<w:overflowPunct"));
+        assert!(pos("<w:overflowPunct") < pos("<w:autoSpaceDE"));
+        assert!(pos("<w:autoSpaceDE") < pos("<w:autoSpaceDN"));
+        assert!(pos("<w:autoSpaceDN") < pos("<w:bidi"));
+        assert!(pos("<w:bidi") < pos("<w:spacing"));
+        assert!(pos("<w:spacing") < pos("<w:ind"));
+        assert!(pos("<w:ind") < pos("<w:jc"));
+        assert!(pos("<w:jc") < pos("<w:rPr"));
+        assert!(ppr.contains(r#"<w:jc w:val="distribute"/>"#));
+        assert!(ppr.contains(r#"<w:kinsoku w:val="0"/>"#));
+        assert!(ppr.contains(r#"<w:overflowPunct w:val="1"/>"#));
+        assert!(ppr.contains(r#"<w:autoSpaceDE w:val="1"/>"#));
+        assert!(ppr.contains(r#"<w:autoSpaceDN w:val="1"/>"#));
+        assert!(ppr.contains(r#"<w:bidi w:val="0"/>"#));
+
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        let insp = inspect_formatting(&updated, &idx2, None).unwrap();
+        let p0 = &insp.paragraphs[0];
+        assert_eq!(p0.align.as_deref(), Some("distribute"));
+        assert_eq!(p0.auto_space_de, Some(true));
+        assert_eq!(p0.auto_space_dn, Some(true));
+        assert_eq!(p0.kinsoku, Some(false));
+        assert_eq!(p0.overflow_punct, Some(true));
+        assert_eq!(p0.bidi, Some(false));
+    }
+
+    #[test]
+    fn doc_grid_calculates_line_pitch_and_char_space_in_ct_sectpr_order() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>版面网格测试。</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:bottom="1440" w:left="1440" w:right="1440"/><w:pgNumType w:fmt="decimal"/><w:cols w:space="425"/><w:sectPrChange w:id="9" w:author="A" w:date="2026-01-01T00:00:00Z"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let (updated, rep) = format_page(
+            doc,
+            &PageLayoutSpec {
+                doc_grid: Some(DocGridKind::parse("lines-and-chars").unwrap()),
+                lines_per_page: Some(44),
+                chars_per_line: Some(35),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 1);
+
+        let sect_start = updated.find("<w:sectPr>").unwrap();
+        let sect_end = updated.find("</w:sectPr>").unwrap();
+        let sect = &updated[sect_start..sect_end];
+        let pos = |tag: &str| sect.find(tag).unwrap();
+        assert!(pos("<w:pgSz") < pos("<w:pgMar"));
+        assert!(pos("<w:pgMar") < pos("<w:pgNumType"));
+        assert!(pos("<w:pgNumType") < pos("<w:cols"));
+        assert!(pos("<w:cols") < pos("<w:docGrid"));
+        assert!(pos("<w:docGrid") < pos("<w:sectPrChange"));
+
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        let insp = inspect_formatting(&updated, &idx, None).unwrap();
+        let pg = insp.page_layout.unwrap();
+        assert_eq!(pg.doc_grid_type.as_deref(), Some("linesAndChars"));
+        assert_eq!(pg.doc_grid_line_pitch, Some(317));
+        assert_eq!(pg.doc_grid_char_space, Some(9807));
+
+        let (reset_doc, _) = format_page(
+            &updated,
+            &PageLayoutSpec {
+                doc_grid: Some(DocGridKind::Default),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(reset_doc.contains(r#"<w:docGrid w:type="default"/>"#));
+    }
 }

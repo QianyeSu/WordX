@@ -107,9 +107,30 @@ fn classify_os_specific_font(name: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Default)]
+struct CjkLayoutStats {
+    total_cjk_chars: usize,
+    has_doc_grid: bool,
+    cjk_runs_missing_east_asia: usize,
+    first_missing_para: Option<usize>,
+    first_missing_snippet: String,
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0xF900..=0xFAFF
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0xAC00..=0xD7AF
+    )
+}
+
 fn scan_rfonts(xml: &str, is_doc: bool, acc: &mut BTreeMap<String, FontAccum>) {
     let mut dummy_issues = Vec::new();
-    scan_xml_spacing_and_rfonts(xml, is_doc, false, &mut dummy_issues, acc);
+    scan_xml_spacing_and_rfonts(xml, is_doc, false, &mut dummy_issues, acc, None);
 }
 
 fn scan_xml_spacing_and_rfonts(
@@ -118,6 +139,7 @@ fn scan_xml_spacing_and_rfonts(
     check_spacing: bool,
     issues: &mut Vec<LintIssue>,
     acc: &mut BTreeMap<String, FontAccum>,
+    mut cjk: Option<&mut CjkLayoutStats>,
 ) {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -125,6 +147,11 @@ fn scan_xml_spacing_and_rfonts(
     let mut p_stack: Vec<usize> = Vec::new();
     let mut next_para_idx = 0usize;
     let mut fallback_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut in_run = false;
+    let mut run_has_east_asia = false;
     let mut in_wt = false;
     let mut has_preserve = false;
 
@@ -145,18 +172,40 @@ fn scan_xml_spacing_and_rfonts(
                         p_stack.push(next_para_idx);
                         next_para_idx += 1;
                     }
+                    b"w:pPr" if !p_stack.is_empty() => ppr_depth += 1,
+                    b"m:oMath" | b"m:oMathPara" => math_depth += 1,
+                    b"w:del" if ppr_depth == 0 => del_depth += 1,
+                    b"w:r" if is_doc && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
+                        in_run = true;
+                        run_has_east_asia = false;
+                    }
+                    b"w:docGrid" => {
+                        if let Some(st) = cjk.as_deref_mut() {
+                            st.has_doc_grid = true;
+                        }
+                    }
                     b"w:rFonts" => {
+                        if is_doc
+                            && in_run
+                            && e.attributes().flatten().any(|a| {
+                                a.key.as_ref() == b"w:eastAsia"
+                                    && a.value.iter().any(|b| !b.is_ascii_whitespace())
+                            })
+                        {
+                            run_has_east_asia = true;
+                        }
                         record_rfonts_attrs(
                             e,
                             if is_doc { p_stack.last().copied() } else { None },
                             acc,
                         );
                     }
-                    b"w:t" if check_spacing => {
+                    b"w:t" if check_spacing || (is_doc && cjk.is_some()) => {
                         in_wt = true;
-                        has_preserve = e.attributes().flatten().any(|a| {
-                            a.key.as_ref() == b"xml:space" && a.value.as_ref() == b"preserve"
-                        });
+                        has_preserve = check_spacing
+                            && e.attributes().flatten().any(|a| {
+                                a.key.as_ref() == b"xml:space" && a.value.as_ref() == b"preserve"
+                            });
                     }
                     _ => {}
                 }
@@ -168,7 +217,20 @@ fn scan_xml_spacing_and_rfonts(
                 let qn = e.name();
                 if is_doc && qn.as_ref() == b"w:p" {
                     next_para_idx += 1;
+                } else if qn.as_ref() == b"w:docGrid" {
+                    if let Some(st) = cjk.as_deref_mut() {
+                        st.has_doc_grid = true;
+                    }
                 } else if qn.as_ref() == b"w:rFonts" {
+                    if is_doc
+                        && in_run
+                        && e.attributes().flatten().any(|a| {
+                            a.key.as_ref() == b"w:eastAsia"
+                                && a.value.iter().any(|b| !b.is_ascii_whitespace())
+                        })
+                    {
+                        run_has_east_asia = true;
+                    }
                     record_rfonts_attrs(
                         e,
                         if is_doc { p_stack.last().copied() } else { None },
@@ -176,17 +238,34 @@ fn scan_xml_spacing_and_rfonts(
                     );
                 }
             }
-            Ok(Event::Text(ref e)) if check_spacing && in_wt && fallback_depth == 0 => {
-                if !has_preserve {
-                    if let Ok(t) = e.unescape() {
-                        if t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace) {
-                            issues.push(LintIssue {
-                                code: "W001".to_string(),
-                                severity: LintSeverity::Warning,
-                                para_idx: p_stack.last().copied(),
-                                message: "<w:t> has boundary whitespace without xml:space=\"preserve\"".to_string(),
-                                snippet: t.chars().take(60).collect(),
-                            });
+            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 => {
+                if let Ok(t) = e.unescape() {
+                    if check_spacing
+                        && !has_preserve
+                        && (t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace))
+                    {
+                        issues.push(LintIssue {
+                            code: "W001".to_string(),
+                            severity: LintSeverity::Warning,
+                            para_idx: p_stack.last().copied(),
+                            message: "<w:t> has boundary whitespace without xml:space=\"preserve\""
+                                .to_string(),
+                            snippet: t.chars().take(60).collect(),
+                        });
+                    }
+                    if is_doc && ppr_depth == 0 && math_depth == 0 && del_depth == 0 {
+                        if let Some(st) = cjk.as_deref_mut() {
+                            let n_cjk = t.chars().filter(|&c| is_cjk_char(c)).count();
+                            if n_cjk > 0 {
+                                st.total_cjk_chars += n_cjk;
+                                if in_run && !run_has_east_asia {
+                                    st.cjk_runs_missing_east_asia += 1;
+                                    if st.first_missing_snippet.is_empty() {
+                                        st.first_missing_para = p_stack.last().copied();
+                                        st.first_missing_snippet = t.chars().take(60).collect();
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -196,11 +275,22 @@ fn scan_xml_spacing_and_rfonts(
                 if qn.as_ref() == b"mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                 } else if fallback_depth == 0 {
-                    if check_spacing && qn.as_ref() == b"w:t" {
-                        in_wt = false;
-                        has_preserve = false;
-                    } else if is_doc && qn.as_ref() == b"w:p" {
-                        p_stack.pop();
+                    match qn.as_ref() {
+                        b"w:t" if check_spacing || (is_doc && cjk.is_some()) => {
+                            in_wt = false;
+                            has_preserve = false;
+                        }
+                        b"w:r" if is_doc => {
+                            in_run = false;
+                            run_has_east_asia = false;
+                        }
+                        b"w:pPr" if !p_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
+                        b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                        b"w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                        b"w:p" if is_doc => {
+                            p_stack.pop();
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -344,9 +434,17 @@ pub fn lint_document_with_styles(
         });
     }
 
-    // Single pass over `xml`: W001 run-boundary spacing + w:rFonts extraction.
+    // Single pass over `xml`: W001 run-boundary spacing + w:rFonts + CJK docGrid/eastAsia extraction.
     let mut font_acc: BTreeMap<String, FontAccum> = BTreeMap::new();
-    scan_xml_spacing_and_rfonts(xml, true, true, &mut issues, &mut font_acc);
+    let mut cjk_stats = CjkLayoutStats::default();
+    scan_xml_spacing_and_rfonts(
+        xml,
+        true,
+        true,
+        &mut issues,
+        &mut font_acc,
+        Some(&mut cjk_stats),
+    );
     if let Some(sxml) = styles_xml {
         scan_rfonts(sxml, false, &mut font_acc);
     }
@@ -455,6 +553,30 @@ pub fn lint_document_with_styles(
                 });
             }
         }
+
+        if cjk_stats.total_cjk_chars >= 20 {
+            if !cjk_stats.has_doc_grid {
+                issues.push(LintIssue {
+                    code: "CJK_LAYOUT_DRIFT".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: None,
+                    message: "document contains >= 20 CJK characters without <w:docGrid> in <w:sectPr>; run `wordx format page --doc-grid lines-and-chars`".to_string(),
+                    snippet: format!("cjk_chars={}", cjk_stats.total_cjk_chars),
+                });
+            }
+            if cjk_stats.cjk_runs_missing_east_asia > 0 {
+                issues.push(LintIssue {
+                    code: "CJK_LAYOUT_DRIFT".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: cjk_stats.first_missing_para,
+                    message: format!(
+                        "{} CJK text run(s) lack w:eastAsia font attribute; run `wordx format text --east-asia 宋体`",
+                        cjk_stats.cjk_runs_missing_east_asia
+                    ),
+                    snippet: cjk_stats.first_missing_snippet,
+                });
+            }
+        }
     }
 
     // Cross-platform font drift check (using accumulated document + styles fonts).
@@ -518,5 +640,34 @@ mod tests {
         let combined = lint_document_with_styles(clean_doc, Some(styles), &idx_clean, LintProfile::General);
         assert!(combined.iter().any(|i| i.code == "W001"));
         assert!(combined.iter().any(|i| i.code == "FONT_PLATFORM_DRIFT" && i.snippet.contains("Segoe UI")));
+    }
+
+    #[test]
+    fn cjk_layout_drift_warns_without_doc_grid_or_east_asia_and_passes_when_fixed() {
+        let bad_cjk = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><w:t>这是一段用于跨平台学术排版网格与东亚字体检测的中文测试正文，超过二十个汉字字符。</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx_bad = DocumentIndex::parse(bad_cjk).unwrap();
+        let issues_bad = lint_document(bad_cjk, &idx_bad, LintProfile::Academic);
+        let cjk_warnings: Vec<&LintIssue> = issues_bad
+            .iter()
+            .filter(|i| i.code == "CJK_LAYOUT_DRIFT")
+            .collect();
+        assert_eq!(cjk_warnings.len(), 2);
+        assert!(cjk_warnings.iter().any(|i| i.message.contains("docGrid")));
+        assert!(cjk_warnings.iter().any(|i| i.message.contains("w:eastAsia")));
+
+        let good_cjk = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体"/></w:rPr><w:t>这是一段用于跨平台学术排版网格与东亚字体检测的中文测试正文，超过二十个汉字字符。</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:docGrid w:type="linesAndChars" w:linePitch="317" w:charSpace="9807"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx_good = DocumentIndex::parse(good_cjk).unwrap();
+        let issues_good = lint_document(good_cjk, &idx_good, LintProfile::Academic);
+        assert!(!issues_good.iter().any(|i| i.code == "CJK_LAYOUT_DRIFT"));
     }
 }
