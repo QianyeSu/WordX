@@ -285,8 +285,6 @@ pub fn edit_replace_text_with_opts(
     }
 
     let para = resolve_paragraph(index, selector)?;
-    let clusters = extract_editable_clusters_with_opts(doc_xml, para.span, include_sdt)?;
-    let tpl = extract_para_style_template(para.span.slice(doc_xml));
     let mut tb = if opts.track_changes {
         Some(TrackChangeBuilder::new(
             &opts.author,
@@ -298,6 +296,51 @@ pub fn edit_replace_text_with_opts(
     };
 
     let mut patches = PatchSet::new();
+    let count = replace_in_para_span(
+        doc_xml,
+        para.span,
+        old_text,
+        new_text,
+        replace_all,
+        include_sdt,
+        opts.mode,
+        tb.as_mut(),
+        &mut patches,
+    )?;
+
+    if count == 0 {
+        return Err(ReviewError::Edit(format!(
+            "text '{old_text}' not found in any editable segment of p{} (note: fields/math are protected barriers)",
+            para.index
+        )));
+    }
+
+    let updated = patches.apply(doc_xml)?;
+    Ok((
+        updated,
+        EditReport {
+            action: "replace_text".to_string(),
+            para_idx: para.index,
+            replacements: count,
+            track_changes: opts.track_changes,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replace_in_para_span(
+    doc_xml: &str,
+    para_span: ByteSpan,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+    include_sdt: bool,
+    mode: RichMode,
+    mut tb: Option<&mut TrackChangeBuilder>,
+    patches: &mut PatchSet,
+) -> Result<usize, ReviewError> {
+    let clusters = extract_editable_clusters_with_opts(doc_xml, para_span, include_sdt)?;
+    let tpl = extract_para_style_template(para_span.slice(doc_xml));
     let mut count = 0usize;
 
     'cluster_loop: for cluster in &clusters {
@@ -341,8 +384,8 @@ pub fn edit_replace_text_with_opts(
                 m_end,
                 new_text,
                 &tpl.run_style,
-                opts.mode,
-                tb.as_mut(),
+                mode,
+                tb.as_deref_mut(),
             )?;
             patches.replace(span, replacement);
             count += 1;
@@ -356,7 +399,7 @@ pub fn edit_replace_text_with_opts(
 
             if let Some(ins) = &cluster.ins_wrapper {
                 // Close outer <w:ins> only if we need tracked <w:del> or <m:oMath> splitting.
-                if opts.track_changes {
+                if let Some(tb_ref) = tb.as_deref_mut() {
                     for (m_start, m_end) in &match_ranges {
                         let seg_before = emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
                         if !seg_before.is_empty() {
@@ -368,12 +411,12 @@ pub fn edit_replace_text_with_opts(
                             rebuilt.push_str("</w:ins>");
                         }
                         let del_inner = emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
-                        rebuilt.push_str(&tb.as_mut().unwrap().wrap_deletion(&del_inner)?);
+                        rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
                         rebuilt.push_str(&compile_inline_xml(
                             new_text,
                             &tpl.run_style,
-                            opts.mode,
-                            tb.as_mut(),
+                            mode,
+                            Some(tb_ref),
                         )?);
                         rebuilt.push_str(&ins.open_tag);
                         cursor = *m_end;
@@ -407,20 +450,20 @@ pub fn edit_replace_text_with_opts(
                 if !seg_before.is_empty() {
                     rebuilt.push_str(&seg_before);
                 }
-                if let Some(tb_ref) = tb.as_mut() {
+                if let Some(tb_ref) = tb.as_deref_mut() {
                     let del_inner = emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
                     rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
                     rebuilt.push_str(&compile_inline_xml(
                         new_text,
                         &tpl.run_style,
-                        opts.mode,
+                        mode,
                         Some(tb_ref),
                     )?);
                 } else {
                     rebuilt.push_str(&compile_inline_xml(
                         new_text,
                         &tpl.run_style,
-                        opts.mode,
+                        mode,
                         None,
                     )?);
                 }
@@ -455,29 +498,13 @@ pub fn edit_replace_text_with_opts(
             new_text,
             replace_all,
             &tpl.run_style,
-            opts.mode,
-            tb.as_mut(),
-            &mut patches,
+            mode,
+            tb.as_deref_mut(),
+            patches,
         )?;
     }
 
-    if count == 0 {
-        return Err(ReviewError::Edit(format!(
-            "text '{old_text}' not found in any editable segment of p{} (note: fields/math are protected barriers)",
-            para.index
-        )));
-    }
-
-    let updated = patches.apply(doc_xml)?;
-    Ok((
-        updated,
-        EditReport {
-            action: "replace_text".to_string(),
-            para_idx: para.index,
-            replacements: count,
-            track_changes: opts.track_changes,
-        },
-    ))
+    Ok(count)
 }
 
 #[allow(clippy::too_many_arguments)]

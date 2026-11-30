@@ -125,6 +125,70 @@ pub struct BookmarkSpan {
     pub end_span: Option<ByteSpan>,
 }
 
+/// A `<w:p>` paragraph inside a textbox, capturing both its byte span and extracted text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextboxParagraphSpan {
+    /// 0-based index within this textbox (`0..paragraphs.len()`).
+    pub local_index: usize,
+    /// Global paragraph index in `DocumentIndex::paragraphs` (when in Choice or standalone).
+    #[serde(default)]
+    pub para_idx: Option<usize>,
+    /// Exact `<w:p>...</w:p>` UTF-8 byte span.
+    pub span: ByteSpan,
+    /// Plain text (reflecting non-deleted runs).
+    pub text: String,
+    /// Original text before Track Changes.
+    #[serde(default)]
+    pub original_text: String,
+    /// Final text after Track Changes.
+    #[serde(default)]
+    pub final_text: String,
+}
+
+/// Metadata and byte spans for a textbox (`<wps:txbx>` / `<v:textbox>` / `<w:txbxContent>`),
+/// pairing `<mc:Choice>` and `<mc:Fallback>` branches when inside `<mc:AlternateContent>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextboxSpan {
+    /// 0-based textbox index in document order.
+    pub index: usize,
+    /// Shape/drawing identifier from `<wp:docPr>`, `<wps:cNvPr>`, `<wps:txbx>`, or `<v:shape>`.
+    #[serde(default)]
+    pub textbox_id: Option<String>,
+    /// Shape/drawing name or title from `<wp:docPr>`, `<wps:cNvPr>`, or `<v:shape>`.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Enclosing `<mc:AlternateContent>` byte span when paired.
+    #[serde(default)]
+    pub alternate_content_span: Option<ByteSpan>,
+    /// `<mc:Choice>` `<wps:txbx>` container span, if present.
+    #[serde(default)]
+    pub choice_txbx_span: Option<ByteSpan>,
+    /// `<w:txbxContent>` span inside Choice (or standalone `<wps:txbx>`), if present.
+    #[serde(default)]
+    pub choice_content_span: Option<ByteSpan>,
+    /// `<mc:Fallback>` `<v:textbox>` (or standalone `<v:textbox>`) container span, if present.
+    #[serde(default)]
+    pub fallback_textbox_span: Option<ByteSpan>,
+    /// `<w:txbxContent>` span inside Fallback `<v:textbox>` (or standalone `<v:textbox>`), if present.
+    #[serde(default)]
+    pub fallback_content_span: Option<ByteSpan>,
+    /// Extracted `<w:p>` paragraphs inside the primary `<w:txbxContent>`.
+    #[serde(default)]
+    pub paragraphs: Vec<TextboxParagraphSpan>,
+    /// Concatenated primary paragraph text joined by `\n`.
+    #[serde(default)]
+    pub text: String,
+    /// Direct `<w:p>` byte spans inside `fallback_content_span`.
+    #[serde(default)]
+    pub fallback_para_spans: Vec<ByteSpan>,
+    /// Concatenated text of the Fallback `<w:txbxContent>` branch, if present.
+    #[serde(default)]
+    pub fallback_text: Option<String>,
+    /// Host paragraph index in `DocumentIndex::paragraphs` containing this textbox, if any.
+    #[serde(default)]
+    pub host_para_idx: Option<usize>,
+}
+
 /// Complete byte-span index over `word/document.xml` (or header/footer/note parts).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DocumentIndex {
@@ -145,6 +209,8 @@ pub struct DocumentIndex {
     pub comment_refs: Vec<CommentRef>,
     pub bookmarks: Vec<BookmarkSpan>,
     pub drawing_count: usize,
+    #[serde(default)]
+    pub textboxes: Vec<TextboxSpan>,
 }
 
 #[derive(Debug)]
@@ -213,6 +279,434 @@ struct ActiveMath {
 struct ActiveSdt {
     start: usize,
     is_citation: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ShapeMeta {
+    id: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Debug)]
+struct ActiveAlternateContent {
+    start: usize,
+    host_para_idx: Option<usize>,
+    in_fallback: bool,
+    textbox_indices: Vec<usize>,
+    fallback_matched_count: usize,
+}
+
+#[derive(Debug)]
+struct ActiveChoiceTextbox {
+    tb_idx: usize,
+    is_vml_standalone: bool,
+    content_start: usize,
+    paragraphs: Vec<TextboxParagraphSpan>,
+    fallback_para_spans: Vec<ByteSpan>,
+}
+
+#[derive(Debug)]
+struct ActiveFbPara {
+    start: usize,
+    plain_text: String,
+    original_text: String,
+    final_text: String,
+}
+
+#[derive(Debug)]
+struct ActiveFallbackTxbx {
+    content_start: usize,
+    textbox_start: Option<usize>,
+    p_stack: Vec<ActiveFbPara>,
+    para_spans: Vec<ByteSpan>,
+    paragraphs: Vec<TextboxParagraphSpan>,
+    ins_depth: usize,
+    del_depth: usize,
+    in_t: bool,
+    in_del_t: bool,
+}
+
+#[derive(Debug, Default)]
+struct FallbackTextboxTracker {
+    vml_stack: Vec<ShapeMeta>,
+    pending_v_textbox: Option<usize>,
+    stack: Vec<ActiveFallbackTxbx>,
+    last_matched_tb_idx: Option<usize>,
+}
+
+fn is_vml_shape_tag(qname: &[u8]) -> bool {
+    matches!(qname, b"v:shape" | b"v:rect" | b"v:roundrect" | b"v:oval")
+}
+
+impl FallbackTextboxTracker {
+    fn handle_start(
+        &mut self,
+        qname: &[u8],
+        e: &quick_xml::events::BytesStart<'_>,
+        ev_start: usize,
+    ) {
+        if is_vml_shape_tag(qname) {
+            self.vml_stack.push(extract_vml_shape_meta(e));
+        } else if qname == b"v:textbox" {
+            self.pending_v_textbox = Some(ev_start);
+            self.last_matched_tb_idx = None;
+        } else if qname == b"w:txbxContent" {
+            self.stack.push(ActiveFallbackTxbx {
+                content_start: ev_start,
+                textbox_start: self.pending_v_textbox.take(),
+                p_stack: Vec::new(),
+                para_spans: Vec::new(),
+                paragraphs: Vec::new(),
+                ins_depth: 0,
+                del_depth: 0,
+                in_t: false,
+                in_del_t: false,
+            });
+        } else if let Some(active) = self.stack.last_mut() {
+            match qname {
+                b"w:p" => active.p_stack.push(ActiveFbPara {
+                    start: ev_start,
+                    plain_text: String::new(),
+                    original_text: String::new(),
+                    final_text: String::new(),
+                }),
+                b"w:ins" | b"w:moveTo" => active.ins_depth += 1,
+                b"w:del" | b"w:moveFrom" => active.del_depth += 1,
+                b"w:t" => active.in_t = true,
+                b"w:delText" => active.in_del_t = true,
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_empty(
+        &mut self,
+        qname: &[u8],
+        ev_start: usize,
+        ev_end: usize,
+        ac_stack: &mut [ActiveAlternateContent],
+        textboxes: &mut Vec<TextboxSpan>,
+    ) {
+        if qname == b"v:textbox" {
+            self.pending_v_textbox = None;
+            self.last_matched_tb_idx = None;
+            return;
+        }
+        if qname == b"w:txbxContent" {
+            let vml_meta = self.vml_stack.last();
+            let tb_span = self.pending_v_textbox.take().map(|s| ByteSpan {
+                start: s,
+                end: ev_end,
+            });
+            let idx = attach_fallback_textbox_content(
+                Vec::new(),
+                Vec::new(),
+                ByteSpan {
+                    start: ev_start,
+                    end: ev_end,
+                },
+                tb_span,
+                vml_meta,
+                ac_stack,
+                textboxes,
+            );
+            self.last_matched_tb_idx = Some(idx);
+            return;
+        }
+        if let Some(active) = self.stack.last_mut() {
+            match qname {
+                b"w:p" => {
+                    let span = ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    };
+                    active.para_spans.push(span);
+                    active.paragraphs.push(TextboxParagraphSpan {
+                        local_index: active.paragraphs.len(),
+                        para_idx: None,
+                        span,
+                        text: String::new(),
+                        original_text: String::new(),
+                        final_text: String::new(),
+                    });
+                }
+                b"w:br" | b"w:cr" => {
+                    if let Some(p) = active.p_stack.last_mut() {
+                        if active.in_del_t || active.del_depth > 0 {
+                            p.original_text.push('\n');
+                        } else {
+                            p.plain_text.push(' ');
+                            p.final_text.push(' ');
+                            if active.ins_depth == 0 {
+                                p.original_text.push(' ');
+                            }
+                        }
+                    }
+                }
+                b"w:tab" => {
+                    if let Some(p) = active.p_stack.last_mut() {
+                        if active.del_depth == 0 {
+                            p.plain_text.push('\t');
+                            p.final_text.push('\t');
+                        }
+                        if active.ins_depth == 0 {
+                            p.original_text.push('\t');
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_text(&mut self, txt: &str) {
+        let Some(active) = self.stack.last_mut() else {
+            return;
+        };
+        let Some(p) = active.p_stack.last_mut() else {
+            return;
+        };
+        if active.in_del_t {
+            p.original_text.push_str(txt);
+        } else if active.in_t {
+            if active.del_depth == 0 {
+                p.plain_text.push_str(txt);
+                p.final_text.push_str(txt);
+            }
+            if active.ins_depth == 0 {
+                p.original_text.push_str(txt);
+            }
+        }
+    }
+
+    fn handle_end(
+        &mut self,
+        qname: &[u8],
+        ev_end: usize,
+        ac_stack: &mut [ActiveAlternateContent],
+        textboxes: &mut Vec<TextboxSpan>,
+    ) {
+        if is_vml_shape_tag(qname) {
+            self.vml_stack.pop();
+            self.last_matched_tb_idx = None;
+            return;
+        }
+        if qname == b"v:textbox" {
+            if let Some(tb_idx) = self.last_matched_tb_idx.take() {
+                if let Some(tb) = textboxes.get_mut(tb_idx) {
+                    if let Some(existing) = tb.fallback_textbox_span {
+                        tb.fallback_textbox_span = Some(ByteSpan {
+                            start: existing.start,
+                            end: ev_end,
+                        });
+                    }
+                }
+            }
+            self.pending_v_textbox = None;
+            return;
+        }
+        if qname == b"w:txbxContent" {
+            if let Some(mut done) = self.stack.pop() {
+                done.paragraphs.sort_by_key(|p| p.span.start);
+                for (i, p) in done.paragraphs.iter_mut().enumerate() {
+                    p.local_index = i;
+                }
+                done.para_spans.sort_by_key(|s| s.start);
+                let tb_span = done.textbox_start.map(|s| ByteSpan {
+                    start: s,
+                    end: ev_end,
+                });
+                let vml_meta = self.vml_stack.last();
+                let idx = attach_fallback_textbox_content(
+                    done.paragraphs,
+                    done.para_spans,
+                    ByteSpan {
+                        start: done.content_start,
+                        end: ev_end,
+                    },
+                    tb_span,
+                    vml_meta,
+                    ac_stack,
+                    textboxes,
+                );
+                self.last_matched_tb_idx = Some(idx);
+            }
+            return;
+        }
+        if let Some(active) = self.stack.last_mut() {
+            match qname {
+                b"w:t" => active.in_t = false,
+                b"w:delText" => active.in_del_t = false,
+                b"w:ins" | b"w:moveTo" => active.ins_depth = active.ins_depth.saturating_sub(1),
+                b"w:del" | b"w:moveFrom" => active.del_depth = active.del_depth.saturating_sub(1),
+                b"w:p" => {
+                    if let Some(p) = active.p_stack.pop() {
+                        let span = ByteSpan {
+                            start: p.start,
+                            end: ev_end,
+                        };
+                        active.para_spans.push(span);
+                        active.paragraphs.push(TextboxParagraphSpan {
+                            local_index: active.paragraphs.len(),
+                            para_idx: None,
+                            span,
+                            text: p.plain_text,
+                            original_text: p.original_text,
+                            final_text: p.final_text,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn extract_vml_shape_meta(e: &quick_xml::events::BytesStart<'_>) -> ShapeMeta {
+    let mut id = None;
+    let mut title = None;
+    let mut alt = None;
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"id" => {
+                let v = attr_str(&attr);
+                if !v.is_empty() {
+                    id = Some(v);
+                }
+            }
+            b"o:title" => {
+                let v = attr_str(&attr);
+                if !v.is_empty() {
+                    title = Some(v);
+                }
+            }
+            b"alt" => {
+                let v = attr_str(&attr);
+                if !v.is_empty() {
+                    alt = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    ShapeMeta {
+        id,
+        name: title.or(alt),
+    }
+}
+
+fn merge_shape_meta(
+    meta: &mut ShapeMeta,
+    e: &quick_xml::events::BytesStart<'_>,
+    prefer_existing_nonzero: bool,
+) {
+    let mut cand_id = None;
+    let mut cand_name = None;
+    for attr in e.attributes().flatten() {
+        match attr.key.as_ref() {
+            b"id" | b"w:id" => {
+                let v = attr_str(&attr);
+                if !v.is_empty() {
+                    cand_id = Some(v);
+                }
+            }
+            b"name" => {
+                let v = attr_str(&attr);
+                if !v.is_empty() {
+                    cand_name = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(id) = cand_id {
+        let should_replace = match &meta.id {
+            None => true,
+            Some(_) if prefer_existing_nonzero && id == "0" => false,
+            Some(prev) => prev == "0" && id != "0",
+        };
+        if should_replace {
+            meta.id = Some(id);
+        }
+    }
+    if let Some(name) = cand_name {
+        if meta.name.is_none() {
+            meta.name = Some(name);
+        }
+    }
+}
+
+fn attach_fallback_textbox_content(
+    fb_paragraphs: Vec<TextboxParagraphSpan>,
+    fb_para_spans: Vec<ByteSpan>,
+    content_span: ByteSpan,
+    textbox_span: Option<ByteSpan>,
+    vml_meta: Option<&ShapeMeta>,
+    ac_stack: &mut [ActiveAlternateContent],
+    textboxes: &mut Vec<TextboxSpan>,
+) -> usize {
+    let fb_text = fb_paragraphs
+        .iter()
+        .map(|p| p.final_text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if let Some(ac) = ac_stack.last_mut() {
+        if let Some(&tb_idx) = ac.textbox_indices.get(ac.fallback_matched_count) {
+            ac.fallback_matched_count += 1;
+            let tb = &mut textboxes[tb_idx];
+            tb.fallback_content_span = Some(content_span);
+            if textbox_span.is_some() {
+                tb.fallback_textbox_span = textbox_span;
+            }
+            tb.fallback_para_spans = fb_para_spans;
+            tb.fallback_text = Some(fb_text);
+            if tb.textbox_id.is_none() {
+                tb.textbox_id = vml_meta.and_then(|m| m.id.clone());
+            }
+            if tb.name.is_none() {
+                tb.name = vml_meta.and_then(|m| m.name.clone());
+            }
+            return tb_idx;
+        }
+        let tb_idx = textboxes.len();
+        textboxes.push(TextboxSpan {
+            index: tb_idx,
+            textbox_id: vml_meta.and_then(|m| m.id.clone()),
+            name: vml_meta.and_then(|m| m.name.clone()),
+            alternate_content_span: None,
+            choice_txbx_span: None,
+            choice_content_span: None,
+            fallback_textbox_span: textbox_span,
+            fallback_content_span: Some(content_span),
+            paragraphs: fb_paragraphs,
+            text: fb_text.clone(),
+            fallback_para_spans: fb_para_spans,
+            fallback_text: Some(fb_text),
+            host_para_idx: ac.host_para_idx,
+        });
+        ac.textbox_indices.push(tb_idx);
+        ac.fallback_matched_count += 1;
+        return tb_idx;
+    }
+
+    let tb_idx = textboxes.len();
+    textboxes.push(TextboxSpan {
+        index: tb_idx,
+        textbox_id: vml_meta.and_then(|m| m.id.clone()),
+        name: vml_meta.and_then(|m| m.name.clone()),
+        alternate_content_span: None,
+        choice_txbx_span: None,
+        choice_content_span: None,
+        fallback_textbox_span: textbox_span,
+        fallback_content_span: Some(content_span),
+        paragraphs: fb_paragraphs,
+        text: fb_text.clone(),
+        fallback_para_spans: fb_para_spans,
+        fallback_text: Some(fb_text),
+        host_para_idx: None,
+    });
+    tb_idx
 }
 
 fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
@@ -287,12 +781,21 @@ impl DocumentIndex {
         let mut comment_refs = Vec::new();
         let mut bookmarks: Vec<BookmarkSpan> = Vec::new();
         let mut drawing_count = 0usize;
+        let mut textboxes: Vec<TextboxSpan> = Vec::new();
 
         let mut p_stack: Vec<ActivePara> = Vec::new();
         let mut tbl_stack: Vec<ActiveTable> = Vec::new();
         let mut field_stack: Vec<ActiveField> = Vec::new();
         let mut math_stack: Vec<ActiveMath> = Vec::new();
         let mut sdt_stack: Vec<ActiveSdt> = Vec::new();
+        let mut ac_stack: Vec<ActiveAlternateContent> = Vec::new();
+        let mut drawing_meta_stack: Vec<ShapeMeta> = Vec::new();
+        let mut vml_choice_stack: Vec<ShapeMeta> = Vec::new();
+        let mut choice_txbx_stack: Vec<ActiveChoiceTextbox> = Vec::new();
+        let mut pending_wps_txbx: Option<(usize, Option<String>)> = None;
+        let mut pending_v_textbox_choice: Option<usize> = None;
+        let mut last_choice_tb_idx: Option<usize> = None;
+        let mut fb_tracker = FallbackTextboxTracker::default();
         let mut next_para_idx = 0usize;
         let mut next_table_idx = 0usize;
         let mut next_field_idx = 0usize;
@@ -329,9 +832,15 @@ impl DocumentIndex {
 
                     if qname == b"mc:Fallback" {
                         fallback_depth += 1;
+                        if fallback_depth == 1 {
+                            if let Some(ac) = ac_stack.last_mut() {
+                                ac.in_fallback = true;
+                            }
+                        }
                         continue;
                     }
                     if fallback_depth > 0 {
+                        fb_tracker.handle_start(qname, e, ev_start);
                         continue;
                     }
 
@@ -369,8 +878,96 @@ impl DocumentIndex {
                     }
 
                     match qname {
+                        b"mc:AlternateContent" => {
+                            ac_stack.push(ActiveAlternateContent {
+                                start: ev_start,
+                                host_para_idx: p_stack.last().map(|p| p.index),
+                                in_fallback: false,
+                                textbox_indices: Vec::new(),
+                                fallback_matched_count: 0,
+                            });
+                        }
+                        b"wps:txbx" => {
+                            let wps_id = e.attributes().flatten().find_map(|a| {
+                                if matches!(a.key.as_ref(), b"id" | b"w:id") {
+                                    let v = attr_str(&a);
+                                    if v.is_empty() { None } else { Some(v) }
+                                } else {
+                                    None
+                                }
+                            });
+                            pending_wps_txbx = Some((ev_start, wps_id));
+                            last_choice_tb_idx = None;
+                        }
+                        b"v:textbox" => {
+                            pending_v_textbox_choice = Some(ev_start);
+                            last_choice_tb_idx = None;
+                        }
+                        _ if is_vml_shape_tag(qname) => {
+                            vml_choice_stack.push(extract_vml_shape_meta(e));
+                        }
+                        b"wp:docPr" => {
+                            if let Some(meta) = drawing_meta_stack.last_mut() {
+                                merge_shape_meta(meta, e, false);
+                            }
+                        }
+                        b"wps:cNvPr" => {
+                            if let Some(meta) = drawing_meta_stack.last_mut() {
+                                merge_shape_meta(meta, e, true);
+                            }
+                        }
                         b"w:txbxContent" => {
                             txbx_depth += 1;
+                            let is_vml_standalone =
+                                pending_v_textbox_choice.is_some() && pending_wps_txbx.is_none();
+                            let wps_info = pending_wps_txbx.take();
+                            let v_start = pending_v_textbox_choice.take();
+                            let shape_meta = drawing_meta_stack
+                                .last()
+                                .or_else(|| vml_choice_stack.last());
+                            let textbox_id = shape_meta
+                                .and_then(|m| m.id.clone())
+                                .or_else(|| wps_info.as_ref().and_then(|(_, id)| id.clone()));
+                            let name = shape_meta.and_then(|m| m.name.clone());
+                            let host_para_idx = ac_stack
+                                .last()
+                                .filter(|ac| !ac.in_fallback)
+                                .and_then(|ac| ac.host_para_idx)
+                                .or_else(|| p_stack.last().map(|p| p.index));
+                            let tb_idx = textboxes.len();
+                            let choice_txbx_span = wps_info.map(|(s, _)| ByteSpan { start: s, end: s });
+                            let fallback_textbox_span = if is_vml_standalone {
+                                v_start.map(|s| ByteSpan { start: s, end: s })
+                            } else {
+                                None
+                            };
+                            textboxes.push(TextboxSpan {
+                                index: tb_idx,
+                                textbox_id,
+                                name,
+                                alternate_content_span: None,
+                                choice_txbx_span,
+                                choice_content_span: None,
+                                fallback_textbox_span,
+                                fallback_content_span: None,
+                                paragraphs: Vec::new(),
+                                text: String::new(),
+                                fallback_para_spans: Vec::new(),
+                                fallback_text: None,
+                                host_para_idx,
+                            });
+                            if let Some(ac) = ac_stack.last_mut() {
+                                if !ac.in_fallback {
+                                    ac.textbox_indices.push(tb_idx);
+                                }
+                            }
+                            choice_txbx_stack.push(ActiveChoiceTextbox {
+                                tb_idx,
+                                is_vml_standalone,
+                                content_start: ev_start,
+                                paragraphs: Vec::new(),
+                                fallback_para_spans: Vec::new(),
+                            });
                         }
                         b"w:tbl" => {
                             let idx = next_table_idx;
@@ -620,6 +1217,7 @@ impl DocumentIndex {
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_drawings = true;
                             }
+                            drawing_meta_stack.push(ShapeMeta::default());
                         }
                         b"w:bookmarkStart" => {
                             let mut bm_id = None;
@@ -665,13 +1263,104 @@ impl DocumentIndex {
                     }
                 }
                 Event::Empty(ref e) => {
-                    if fallback_depth > 0 {
-                        continue;
-                    }
                     let qn = e.name();
                     let qname = qn.as_ref();
+                    if fallback_depth > 0 {
+                        fb_tracker.handle_empty(
+                            qname,
+                            ev_start,
+                            ev_end,
+                            &mut ac_stack,
+                            &mut textboxes,
+                        );
+                        continue;
+                    }
 
                     match qname {
+                        b"wp:docPr" => {
+                            if let Some(meta) = drawing_meta_stack.last_mut() {
+                                merge_shape_meta(meta, e, false);
+                            }
+                        }
+                        b"wps:cNvPr" => {
+                            if let Some(meta) = drawing_meta_stack.last_mut() {
+                                merge_shape_meta(meta, e, true);
+                            }
+                        }
+                        b"v:textbox" => {
+                            pending_v_textbox_choice = None;
+                            last_choice_tb_idx = None;
+                        }
+                        b"wps:txbx" => {
+                            pending_wps_txbx = None;
+                            last_choice_tb_idx = None;
+                        }
+                        b"w:txbxContent" => {
+                            let is_vml_standalone =
+                                pending_v_textbox_choice.is_some() && pending_wps_txbx.is_none();
+                            let wps_info = pending_wps_txbx.take();
+                            let v_start = pending_v_textbox_choice.take();
+                            let shape_meta = drawing_meta_stack
+                                .last()
+                                .or_else(|| vml_choice_stack.last());
+                            let textbox_id = shape_meta
+                                .and_then(|m| m.id.clone())
+                                .or_else(|| wps_info.as_ref().and_then(|(_, id)| id.clone()));
+                            let name = shape_meta.and_then(|m| m.name.clone());
+                            let host_para_idx = ac_stack
+                                .last()
+                                .filter(|ac| !ac.in_fallback)
+                                .and_then(|ac| ac.host_para_idx)
+                                .or_else(|| p_stack.last().map(|p| p.index));
+                            let tb_idx = textboxes.len();
+                            let content_span = ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            };
+                            textboxes.push(TextboxSpan {
+                                index: tb_idx,
+                                textbox_id,
+                                name,
+                                alternate_content_span: None,
+                                choice_txbx_span: wps_info.map(|(s, _)| ByteSpan {
+                                    start: s,
+                                    end: ev_end,
+                                }),
+                                choice_content_span: if is_vml_standalone {
+                                    None
+                                } else {
+                                    Some(content_span)
+                                },
+                                fallback_textbox_span: if is_vml_standalone {
+                                    v_start.map(|s| ByteSpan {
+                                        start: s,
+                                        end: ev_end,
+                                    })
+                                } else {
+                                    None
+                                },
+                                fallback_content_span: if is_vml_standalone {
+                                    Some(content_span)
+                                } else {
+                                    None
+                                },
+                                paragraphs: Vec::new(),
+                                text: String::new(),
+                                fallback_para_spans: Vec::new(),
+                                fallback_text: if is_vml_standalone {
+                                    Some(String::new())
+                                } else {
+                                    None
+                                },
+                                host_para_idx,
+                            });
+                            if let Some(ac) = ac_stack.last_mut() {
+                                if !ac.in_fallback {
+                                    ac.textbox_indices.push(tb_idx);
+                                }
+                            }
+                            last_choice_tb_idx = Some(tb_idx);
+                        }
                         b"w:p" => {
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
@@ -694,12 +1383,13 @@ impl DocumentIndex {
                             };
                             let idx = next_para_idx;
                             next_para_idx += 1;
+                            let p_span = ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            };
                             paragraphs.push(ParagraphSpan {
                                 index: idx,
-                                span: ByteSpan {
-                                    start: ev_start,
-                                    end: ev_end,
-                                },
+                                span: p_span,
                                 p_pr_end: None,
                                 in_table,
                                 in_textbox,
@@ -717,6 +1407,22 @@ impl DocumentIndex {
                                 has_comments: false,
                                 has_drawings: false,
                             });
+                            if in_textbox {
+                                if let Some(tb) = choice_txbx_stack.last_mut() {
+                                    let local_idx = tb.paragraphs.len();
+                                    tb.paragraphs.push(TextboxParagraphSpan {
+                                        local_index: local_idx,
+                                        para_idx: Some(idx),
+                                        span: p_span,
+                                        text: String::new(),
+                                        original_text: String::new(),
+                                        final_text: String::new(),
+                                    });
+                                    if tb.is_vml_standalone {
+                                        tb.fallback_para_spans.push(p_span);
+                                    }
+                                }
+                            }
                         }
                         b"w:pStyle" => {
                             if let Some(p) = p_stack.last_mut() {
@@ -925,14 +1631,15 @@ impl DocumentIndex {
                     }
                 }
                 Event::Text(ref e) => {
-                    if fallback_depth > 0 {
-                        continue;
-                    }
                     let decoded = e.unescape().map_err(|err| SpanError::XmlParse {
                         offset: ev_start,
                         detail: err.to_string(),
                     })?;
                     let txt = decoded.as_ref();
+                    if fallback_depth > 0 {
+                        fb_tracker.handle_text(txt);
+                        continue;
+                    }
 
                     if in_instr_text {
                         if let Some(active_f) = field_stack.last_mut() {
@@ -970,15 +1677,101 @@ impl DocumentIndex {
                     let qname = qn.as_ref();
                     if qname == b"mc:Fallback" {
                         fallback_depth = fallback_depth.saturating_sub(1);
+                        if fallback_depth == 0 {
+                            if let Some(ac) = ac_stack.last_mut() {
+                                ac.in_fallback = false;
+                            }
+                        }
                         continue;
                     }
                     if fallback_depth > 0 {
+                        fb_tracker.handle_end(
+                            qname,
+                            ev_end,
+                            &mut ac_stack,
+                            &mut textboxes,
+                        );
                         continue;
                     }
 
                     match qname {
+                        b"mc:AlternateContent" => {
+                            if let Some(ac) = ac_stack.pop() {
+                                let ac_span = ByteSpan {
+                                    start: ac.start,
+                                    end: ev_end,
+                                };
+                                for tb_idx in ac.textbox_indices {
+                                    if let Some(tb) = textboxes.get_mut(tb_idx) {
+                                        tb.alternate_content_span = Some(ac_span);
+                                    }
+                                }
+                            }
+                        }
+                        b"w:drawing" => {
+                            drawing_meta_stack.pop();
+                        }
+                        _ if is_vml_shape_tag(qname) => {
+                            vml_choice_stack.pop();
+                            last_choice_tb_idx = None;
+                        }
+                        b"wps:txbx" => {
+                            if let Some(tb_idx) = last_choice_tb_idx.take() {
+                                if let Some(tb) = textboxes.get_mut(tb_idx) {
+                                    if let Some(existing) = tb.choice_txbx_span {
+                                        tb.choice_txbx_span = Some(ByteSpan {
+                                            start: existing.start,
+                                            end: ev_end,
+                                        });
+                                    }
+                                }
+                            }
+                            pending_wps_txbx = None;
+                        }
+                        b"v:textbox" => {
+                            if let Some(tb_idx) = last_choice_tb_idx.take() {
+                                if let Some(tb) = textboxes.get_mut(tb_idx) {
+                                    if let Some(existing) = tb.fallback_textbox_span {
+                                        tb.fallback_textbox_span = Some(ByteSpan {
+                                            start: existing.start,
+                                            end: ev_end,
+                                        });
+                                    }
+                                }
+                            }
+                            pending_v_textbox_choice = None;
+                        }
                         b"w:txbxContent" => {
                             txbx_depth = txbx_depth.saturating_sub(1);
+                            if let Some(mut done) = choice_txbx_stack.pop() {
+                                done.paragraphs.sort_by_key(|p| p.span.start);
+                                for (i, p) in done.paragraphs.iter_mut().enumerate() {
+                                    p.local_index = i;
+                                }
+                                done.fallback_para_spans.sort_by_key(|s| s.start);
+                                let text = done
+                                    .paragraphs
+                                    .iter()
+                                    .map(|p| p.final_text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let content_span = ByteSpan {
+                                    start: done.content_start,
+                                    end: ev_end,
+                                };
+                                if let Some(tb) = textboxes.get_mut(done.tb_idx) {
+                                    if done.is_vml_standalone {
+                                        tb.fallback_content_span = Some(content_span);
+                                        tb.fallback_para_spans = done.fallback_para_spans;
+                                        tb.fallback_text = Some(text.clone());
+                                    } else {
+                                        tb.choice_content_span = Some(content_span);
+                                    }
+                                    tb.paragraphs = done.paragraphs;
+                                    tb.text = text;
+                                }
+                                last_choice_tb_idx = Some(done.tb_idx);
+                            }
                         }
                         b"w:t" => in_text = false,
                         b"w:delText" => in_del_text = false,
@@ -1118,12 +1911,29 @@ impl DocumentIndex {
                         }
                         b"w:p" => {
                             if let Some(p) = p_stack.pop() {
+                                let p_span = ByteSpan {
+                                    start: p.start,
+                                    end: ev_end,
+                                };
+                                if p.in_textbox {
+                                    if let Some(tb) = choice_txbx_stack.last_mut() {
+                                        let local_idx = tb.paragraphs.len();
+                                        tb.paragraphs.push(TextboxParagraphSpan {
+                                            local_index: local_idx,
+                                            para_idx: Some(p.index),
+                                            span: p_span,
+                                            text: p.plain_text.clone(),
+                                            original_text: p.original_text.clone(),
+                                            final_text: p.final_text.clone(),
+                                        });
+                                        if tb.is_vml_standalone {
+                                            tb.fallback_para_spans.push(p_span);
+                                        }
+                                    }
+                                }
                                 paragraphs.push(ParagraphSpan {
                                     index: p.index,
-                                    span: ByteSpan {
-                                        start: p.start,
-                                        end: ev_end,
-                                    },
+                                    span: p_span,
                                     p_pr_end: p.p_pr_end,
                                     in_table: p.in_table,
                                     in_textbox: p.in_textbox,
@@ -1209,6 +2019,7 @@ impl DocumentIndex {
         fields.sort_by_key(|f| f.index);
         orphan_fld_chars.sort_by_key(|o| o.run_span.start);
         math_spans.sort_by_key(|m| m.index);
+        textboxes.sort_by_key(|t| t.index);
 
         let mut missing_ignorable_prefixes = Vec::new();
         for prefix in &mc_ignorable {
@@ -1235,6 +2046,7 @@ impl DocumentIndex {
             comment_refs,
             bookmarks,
             drawing_count,
+            textboxes,
         })
     }
 }
@@ -1242,6 +2054,55 @@ impl DocumentIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexes_paired_alternate_content_and_standalone_textboxes() {
+        let doc = concat!(
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:v="urn:schemas-microsoft-com:vml">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><mc:AlternateContent>"#,
+            r#"<mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="2" name="Box Alpha"/><wps:wsp><wps:cNvPr id="0" name=""/><wps:txbx><w:txbxContent><w:p><w:r><w:t>Line 1</w:t></w:r></w:p><w:p><w:r><w:t>Line 2</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></mc:Choice>"#,
+            r#"<mc:Fallback><w:pict><v:shape id="_x0000_s1026" alt="Box Alpha"><v:textbox><w:txbxContent><w:p><w:r><w:t>Line 1</w:t></w:r></w:p><w:p><w:r><w:t>Line 2</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>"#,
+            r#"</mc:AlternateContent></w:r></w:p>"#,
+            r#"<w:p><w:r><w:pict><v:rect id="VmlBox" alt="Legacy VML"><v:textbox><w:txbxContent><w:p><w:r><w:t>Legacy text</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="9" name="WpsOnly"/><wps:wsp><wps:txbx><w:txbxContent/></wps:txbx></wps:wsp></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.textboxes.len(), 3);
+
+        let tb0 = &idx.textboxes[0];
+        assert_eq!(tb0.textbox_id.as_deref(), Some("2"));
+        assert_eq!(tb0.name.as_deref(), Some("Box Alpha"));
+        assert_eq!(tb0.host_para_idx, Some(0));
+        assert!(tb0.alternate_content_span.is_some());
+        assert!(tb0.choice_txbx_span.unwrap().slice(doc).starts_with("<wps:txbx>"));
+        assert!(tb0.choice_content_span.unwrap().slice(doc).starts_with("<w:txbxContent>"));
+        assert!(tb0.fallback_textbox_span.unwrap().slice(doc).starts_with("<v:textbox>"));
+        assert!(tb0.fallback_content_span.unwrap().slice(doc).starts_with("<w:txbxContent>"));
+        assert_eq!(tb0.paragraphs.len(), 2);
+        assert_eq!(tb0.text, "Line 1\nLine 2");
+        assert_eq!(tb0.fallback_para_spans.len(), 2);
+        assert_eq!(tb0.fallback_text.as_deref(), Some("Line 1\nLine 2"));
+
+        let tb1 = &idx.textboxes[1];
+        assert_eq!(tb1.textbox_id.as_deref(), Some("VmlBox"));
+        assert_eq!(tb1.name.as_deref(), Some("Legacy VML"));
+        assert!(tb1.choice_content_span.is_none());
+        assert!(tb1.fallback_textbox_span.is_some());
+        assert!(tb1.fallback_content_span.is_some());
+        assert_eq!(tb1.text, "Legacy text");
+        assert_eq!(tb1.fallback_para_spans.len(), 1);
+
+        let tb2 = &idx.textboxes[2];
+        assert_eq!(tb2.textbox_id.as_deref(), Some("9"));
+        assert_eq!(tb2.name.as_deref(), Some("WpsOnly"));
+        assert!(tb2.choice_txbx_span.is_some());
+        assert!(tb2.choice_content_span.is_some());
+        assert!(tb2.fallback_content_span.is_none());
+        assert_eq!(tb2.paragraphs.len(), 0);
+        assert_eq!(tb2.text, "");
+    }
 
     #[test]
     fn indexes_move_tracking_range_markers_tbl_grid_change_and_duplicate_rev_ids() {

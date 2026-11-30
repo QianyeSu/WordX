@@ -14,13 +14,13 @@ use wordx_review::{
     AddListOptions, AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot,
     IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind,
     PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TextFormatSpec,
-    accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
+    TextboxSelector, accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
     edit_replace_text_with_opts, format_para, format_preset, format_text,
     inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
-    list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_xrefs,
-    normalize_color, parse_comments_full, parse_font_size_pt, parse_length_twips,
-    reject_all_revisions, sdt_get, sdt_list, table_append_row, table_set_cell, toggle_checkbox,
-    update_section_layout,
+    list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_textboxes,
+    list_xrefs, normalize_color, parse_comments_full, parse_font_size_pt, parse_length_twips,
+    read_textbox, reject_all_revisions, sdt_get, sdt_list, table_append_row, table_set_cell,
+    toggle_checkbox, update_section_layout,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -33,10 +33,10 @@ use crate::cite_cmds::{
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_new,
-    apply_stats_sync_app_xml, build_inspect_report, build_lint_issues, build_outline_report,
-    build_stats_report, build_validate_report, commit_package, paginate_items, parse_range,
-    parse_unlink_scope, render_paragraph_compact, resolve_part_path, search_paragraphs,
-    strip_comments_from_package,
+    apply_stats_sync_app_xml, apply_textbox_replace, build_inspect_report, build_lint_issues,
+    build_outline_report, build_stats_report, build_validate_report, commit_package,
+    paginate_items, parse_range, parse_unlink_scope, render_paragraph_compact, resolve_part_path,
+    search_paragraphs, strip_comments_from_package,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
@@ -1017,6 +1017,11 @@ fn dispatch_tool(
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let view = parse_view(opt_str(args, "view"))?;
             let part_path = resolve_part_path(opt_str(args, "part"));
+            let textbox_mode = opt_str(args, "textbox");
+            let has_textbox_selector = opt_usize(args, "textbox_idx").is_some()
+                || opt_str(args, "textbox_id").is_some()
+                || opt_str(args, "textbox_name").is_some()
+                || opt_str(args, "textbox_anchor").is_some();
             let (offset, limit, max_bytes) = parse_pagination_args(args);
             let cached = doc_cache.get_or_load(&file)?;
             let owned_xml: Option<String>;
@@ -1033,6 +1038,44 @@ fn dispatch_tool(
                 owned_idx = Some(parsed);
                 (owned_xml.as_deref().unwrap(), owned_idx.as_ref().unwrap())
             };
+            if let Some(mode) = textbox_mode {
+                match mode {
+                    "list" => {
+                        let items = list_textboxes(idx);
+                        return Ok(json!({
+                            "part": part_path,
+                            "textboxes": items,
+                        }));
+                    }
+                    "read" => {
+                        let selector = TextboxSelector::from_args(
+                            opt_usize(args, "textbox_idx"),
+                            opt_str(args, "textbox_id"),
+                            opt_str(args, "textbox_name"),
+                            opt_str(args, "textbox_anchor"),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let detail = read_textbox(idx, &selector).map_err(|e| e.to_string())?;
+                        return serde_json::to_value(detail).map_err(|e| e.to_string());
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown wordx_read textbox mode '{other}' (expected list|read)"
+                        ));
+                    }
+                }
+            }
+            if has_textbox_selector {
+                let selector = TextboxSelector::from_args(
+                    opt_usize(args, "textbox_idx"),
+                    opt_str(args, "textbox_id"),
+                    opt_str(args, "textbox_name"),
+                    opt_str(args, "textbox_anchor"),
+                )
+                .map_err(|e| e.to_string())?;
+                let detail = read_textbox(idx, &selector).map_err(|e| e.to_string())?;
+                return serde_json::to_value(detail).map_err(|e| e.to_string());
+            }
             let (start_p, end_p) = parse_range(opt_str(args, "range"), idx.paragraphs.len())?;
 
             let total = end_p.saturating_sub(start_p);
@@ -1334,14 +1377,11 @@ fn dispatch_tool(
             let track = opt_bool(args, "track", false);
             let author = opt_str(args, "author").unwrap_or(&cfg.author);
             let part_path = resolve_part_path(opt_str(args, "part"));
-            let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
-                .map_err(|e| e.to_string())?;
+            let has_textbox_selector = opt_usize(args, "textbox_idx").is_some()
+                || opt_str(args, "textbox_id").is_some()
+                || opt_str(args, "textbox_name").is_some()
+                || opt_str(args, "textbox_anchor").is_some();
 
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string(&part_path)
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
             let opts = EditOptions {
                 track_changes: track,
                 author: author.to_string(),
@@ -1353,6 +1393,52 @@ fn dispatch_tool(
                 },
                 allow_citation_delete: false,
             };
+
+            if has_textbox_selector {
+                if opt_str(args, "para").is_some() || opt_str(args, "anchor").is_some() {
+                    return Err(
+                        "specify either para/anchor OR textbox_* selector, not both".to_string()
+                    );
+                }
+                let selector = TextboxSelector::from_args(
+                    opt_usize(args, "textbox_idx"),
+                    opt_str(args, "textbox_id"),
+                    opt_str(args, "textbox_name"),
+                    opt_str(args, "textbox_anchor"),
+                )
+                .map_err(|e| e.to_string())?;
+                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let rep = apply_textbox_replace(
+                    &mut pkg,
+                    &part_path,
+                    &selector,
+                    opt_str(args, "old"),
+                    req_str(args, "new")?,
+                    opt_bool(args, "all", false),
+                    &opts,
+                )?;
+                let save_rep = commit_package(
+                    &mut pkg,
+                    &input,
+                    &dest,
+                    track,
+                    mcp_commit_opts(args, cfg, dry_run),
+                )?;
+                return Ok(json!({
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": save_rep.map(|r| r.destination.display().to_string())
+                }));
+            }
+
+            let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
+                .map_err(|e| e.to_string())?;
+
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string(&part_path)
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
             let (updated, rep) = edit_replace_text_with_opts(
                 &doc_xml,
                 &idx,
@@ -3552,12 +3638,17 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_read",
-            "Read .docx paragraphs in compact JSON format with view=final|original|markup, optional part, range, and cursor/byte-budget pagination.",
+            "Read .docx paragraphs or textboxes (textbox=list|read) in compact JSON format with view=final|original|markup, optional part, range, and cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
                 "range": { "type": "string", "description": "Optional range like p0..p40" },
                 "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] },
+                "textbox": { "type": "string", "enum": ["list", "read"], "description": "Optional textbox inspection mode (list all textboxes or read one selected textbox)" },
+                "textbox_idx": { "type": "integer", "minimum": 0 },
+                "textbox_id": { "type": "string" },
+                "textbox_name": { "type": "string" },
+                "textbox_anchor": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
@@ -3689,13 +3780,17 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_edit_replace_text",
-            "Surgically replace text inside a target paragraph (supports body/header/footer/footnotes, Track Changes, and inline LaTeX math).",
+            "Surgically replace text inside a target paragraph or textbox (syncing mc:Choice/mc:Fallback, supporting body/header/footer/footnotes, Track Changes, and inline LaTeX math).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "part": { "type": "string" },
                 "para": { "type": "string" },
                 "anchor": { "type": "string" },
+                "textbox_idx": { "type": "integer", "minimum": 0 },
+                "textbox_id": { "type": "string" },
+                "textbox_name": { "type": "string" },
+                "textbox_anchor": { "type": "string" },
                 "old": { "type": "string" },
                 "new": { "type": "string" },
                 "all": { "type": "boolean" },
@@ -3706,7 +3801,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
-            &["file", "old", "new"],
+            &["file", "new"],
         ),
         tool_def(
             "wordx_edit_insert_paragraph",
@@ -6264,6 +6359,98 @@ mod tests {
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_textbox_read_fenced_and_replace_text_with_if_match_syncs_choice_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_tb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tb.docx");
+        let p = path.display().to_string();
+
+        apply_new(&path, "blank", "a4", Some("TB"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:v="urn:schemas-microsoft-com:vml">"#,
+                r#"<w:body><w:p><w:r><mc:AlternateContent>"#,
+                r#"<mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:docPr id="1" name="NoteBox"/><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Draft Box</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></wp:anchor></w:drawing></mc:Choice>"#,
+                r#"<mc:Fallback><w:pict><v:shape id="_x0000_s1025" alt="NoteBox"><v:textbox><w:txbxContent><w:p><w:r><w:t>Draft Box</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback>"#,
+                r#"</mc:AlternateContent></w:r></w:p><w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        let sha = sha256_file_hex(&path).unwrap();
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: vec!["core".to_string()],
+            untrusted_fence: true,
+        };
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &p, "textbox": "list" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_edit_replace_text", "arguments": { "file": &p, "textbox_name": "NoteBox", "old": "Draft", "new": "Final", "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_edit_replace_text", "arguments": { "file": &p, "textbox_name": "NoteBox", "old": "Draft", "new": "Final", "if_match": &sha, "track": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &p, "textbox": "read", "textbox_idx": 0 } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+
+        let r1 = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(r1.starts_with("<untrusted_docx_content>\n"));
+        assert!(r1.contains("NoteBox"));
+
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+
+        assert_eq!(resps[2]["result"]["isError"], false);
+        let r3: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r3["report"]["choice_updated"], true);
+        assert_eq!(r3["report"]["fallback_updated"], true);
+        assert_eq!(r3["report"]["new_text"], "Final Box");
+
+        let r4 = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(r4.starts_with("<untrusted_docx_content>\n"));
+        let r4_inner = r4
+            .strip_prefix("<untrusted_docx_content>\n")
+            .unwrap()
+            .strip_suffix("\n</untrusted_docx_content>")
+            .unwrap();
+        let r4_json: Value = serde_json::from_str(r4_inner).unwrap();
+        assert_eq!(r4_json["text"], "Final Box");
+        assert_eq!(r4_json["fallback_text"], "Final Box");
+        assert_eq!(r4_json["choice_fallback_in_sync"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

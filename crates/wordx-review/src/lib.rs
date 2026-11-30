@@ -16,6 +16,7 @@ pub mod sdt;
 pub mod stats;
 pub mod styles;
 pub mod table_edit;
+pub mod textbox;
 pub mod track;
 pub mod xref;
 
@@ -118,6 +119,10 @@ pub use table_edit::{
     CellMarginsSpec, CellVAlign, TablePropsSpec, table_append_row, table_delete_row,
     table_insert_row, table_merge_cells, table_set_cell, table_set_col_widths, table_set_props,
     table_split_cell, table_style_three_line, table_style_three_line_with_opts, toggle_checkbox,
+};
+pub use textbox::{
+    TextboxDetail, TextboxInfo, TextboxReplaceReport, TextboxSelector, list_textboxes,
+    read_textbox, replace_textbox_text, resolve_textbox,
 };
 pub use track::TrackChangeBuilder;
 
