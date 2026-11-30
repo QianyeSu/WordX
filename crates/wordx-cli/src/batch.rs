@@ -995,6 +995,7 @@ pub fn execute_batch_script(
                         .map(LineNumberMode::parse)
                         .transpose()
                         .map_err(|e| format!("op[{step_idx}] format_page: {e}"))?,
+                    ..Default::default()
                 };
                 let (doc_xml, _) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) = format_page(doc_xml, &spec)

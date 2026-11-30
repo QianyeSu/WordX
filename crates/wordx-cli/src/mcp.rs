@@ -9,9 +9,9 @@ use wordx_cite::{ZoteroSqliteBackend, detect_citations, unlink_citations};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AlignKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
-    LineSpacingSpec, LintProfile, NoteKind, OrientationKind, PageLayoutSpec, PaperKind,
-    ParaFormatSpec, ParaSelector, RichMode, TextFormatSpec, accept_all_revisions,
+    AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec,
+    LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind, PageLayoutSpec,
+    PaperKind, ParaFormatSpec, ParaSelector, RichMode, TextFormatSpec, accept_all_revisions,
     edit_delete_paragraph, edit_insert_paragraph, edit_replace_text, format_page, format_para,
     format_preset, format_text, inspect_formatting, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_xrefs,
@@ -1644,6 +1644,10 @@ fn dispatch_tool(
                         set_style: opt_str(args, "set_style").map(str::to_string),
                         keep_next: args.get("keep_next").and_then(|v| v.as_bool()),
                         keep_lines: args.get("keep_lines").and_then(|v| v.as_bool()),
+                        auto_space_cjk: args.get("auto_space_cjk").and_then(|v| v.as_bool()),
+                        kinsoku: args.get("kinsoku").and_then(|v| v.as_bool()),
+                        overflow_punct: args.get("overflow_punct").and_then(|v| v.as_bool()),
+                        bidi: args.get("bidi").and_then(|v| v.as_bool()),
                     };
                     format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?
                 }
@@ -1685,6 +1689,18 @@ fn dispatch_tool(
                             .map(LineNumberMode::parse)
                             .transpose()
                             .map_err(|e| e.to_string())?,
+                        doc_grid: opt_str(args, "doc_grid")
+                            .map(DocGridKind::parse)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                        lines_per_page: args
+                            .get("lines_per_page")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.min(u32::MAX as u64) as u32),
+                        chars_per_line: args
+                            .get("chars_per_line")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.min(u32::MAX as u64) as u32),
                     };
                     format_page(&doc_xml, &spec).map_err(|e| e.to_string())?
                 }
@@ -2986,6 +3002,12 @@ pub fn tool_definitions() -> Vec<Value> {
                     "left_indent": { "type": "string" },
                     "right_indent": { "type": "string" },
                     "set_style": { "type": "string" },
+                    "keep_next": { "type": "boolean" },
+                    "keep_lines": { "type": "boolean" },
+                    "auto_space_cjk": { "type": "boolean" },
+                    "kinsoku": { "type": "boolean" },
+                    "overflow_punct": { "type": "boolean" },
+                    "bidi": { "type": "boolean" },
                     "paper": { "type": "string" },
                     "orientation": { "type": "string" },
                     "margin": { "type": "string" },
@@ -2994,6 +3016,9 @@ pub fn tool_definitions() -> Vec<Value> {
                     "margin_left": { "type": "string" },
                     "margin_right": { "type": "string" },
                     "line_numbers": { "type": "string" },
+                    "doc_grid": { "type": "string" },
+                    "lines_per_page": { "type": "integer", "minimum": 1 },
+                    "chars_per_line": { "type": "integer", "minimum": 1 },
                     "preset": { "type": "string" },
                     "section": { "type": "integer", "minimum": 0 },
                     "format": { "type": "string" },

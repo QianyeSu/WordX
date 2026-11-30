@@ -1460,6 +1460,14 @@ enum FormatCmd {
         keep_next: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         keep_lines: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        auto_space_cjk: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        kinsoku: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        overflow_punct: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        bidi: Option<bool>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1471,7 +1479,7 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Update paper size (a4|letter), orientation, margins, and line numbering
+    /// Update paper size (a4|letter), orientation, margins, line numbering, and CJK docGrid
     Page {
         file: PathBuf,
         #[arg(long)]
@@ -1490,6 +1498,12 @@ enum FormatCmd {
         margin_right: Option<String>,
         #[arg(long)]
         line_numbers: Option<String>,
+        #[arg(long)]
+        doc_grid: Option<String>,
+        #[arg(long)]
+        lines_per_page: Option<u32>,
+        #[arg(long)]
+        chars_per_line: Option<u32>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1984,6 +1998,10 @@ fn main() {
                 set_style,
                 keep_next,
                 keep_lines,
+                auto_space_cjk,
+                kinsoku,
+                overflow_punct,
+                bidi,
                 output,
                 dry_run,
                 word_sync,
@@ -2009,6 +2027,10 @@ fn main() {
                 set_style.as_deref(),
                 keep_next,
                 keep_lines,
+                auto_space_cjk,
+                kinsoku,
+                overflow_punct,
+                bidi,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -2022,6 +2044,9 @@ fn main() {
                 margin_left,
                 margin_right,
                 line_numbers,
+                doc_grid,
+                lines_per_page,
+                chars_per_line,
                 output,
                 dry_run,
                 word_sync,
@@ -2038,6 +2063,9 @@ fn main() {
                 margin_left.as_deref(),
                 margin_right.as_deref(),
                 line_numbers.as_deref(),
+                doc_grid.as_deref(),
+                lines_per_page,
+                chars_per_line,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

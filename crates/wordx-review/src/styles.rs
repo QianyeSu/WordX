@@ -364,12 +364,7 @@ fn build_style_ppr_inner(spec: &StyleSpec) -> String {
         out.push_str(&format!(r#"<w:ind w:firstLine="{fl}"/>"#));
     }
     if let Some(al) = spec.align {
-        let jc = match al {
-            AlignKind::Left => "left",
-            AlignKind::Center => "center",
-            AlignKind::Right => "right",
-            AlignKind::Both => "both",
-        };
+        let jc = al.as_w_val();
         out.push_str(&format!(r#"<w:jc w:val="{jc}"/>"#));
     }
     out
