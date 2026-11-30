@@ -16,6 +16,14 @@ const COMMENTS_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments";
 const COMMENTS_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
+const COMMENTS_EXT_REL_TYPE: &str =
+    "http://schemas.microsoft.com/office/2011/relationships/commentsExtended";
+const COMMENTS_EXT_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml";
+const COMMENTS_IDS_REL_TYPE: &str =
+    "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds";
+const COMMENTS_IDS_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsIds+xml";
 
 /// A single reviewer comment parsed from `word/comments.xml` (optionally enriched
 /// with anchored text range and paragraph index from `word/document.xml`).
@@ -327,12 +335,18 @@ pub fn add_comment(
 
     let mut used_hex: HashSet<String> = existing_comments
         .iter()
-        .filter_map(|c| c.para_id.clone())
+        .filter_map(|c| c.para_id.as_ref().map(|s| s.to_ascii_uppercase()))
         .collect();
     for p in &index.paragraphs {
         if let Some(ref pid) = p.para_id {
             used_hex.insert(pid.to_ascii_uppercase());
         }
+    }
+    if let Some(ext_xml) = existing_comments_ext_xml {
+        collect_hex_ids(ext_xml, &mut used_hex);
+    }
+    if let Some(ids_xml) = existing_comments_ids_xml {
+        collect_hex_ids(ids_xml, &mut used_hex);
     }
     let para_id_hex = alloc_unique_hex_id(&mut used_hex, comment_id ^ 0x1A2B_3C4D);
     let durable_id_hex = alloc_unique_hex_id(&mut used_hex, comment_id ^ 0x5E6F_7081);
@@ -474,15 +488,13 @@ pub fn add_comment(
 
     let updated_comments_xml = if let Some(existing) = existing_comments_xml {
         let patched_root = ensure_w14_ns_on_comments(existing);
-        let close = patched_root
-            .rfind("</w:comments>")
-            .ok_or_else(|| ReviewError::Xml("missing </w:comments> in word/comments.xml".into()))?;
-        let mut out = String::with_capacity(patched_root.len() + comment_el.len());
-        out.push_str(&patched_root[..close]);
-        out.push_str(&comment_el);
-        out.push_str(&patched_root[close..]);
-        verify_well_formed_xml(&out)?;
-        out
+        insert_before_closing_or_expand(
+            &patched_root,
+            "</w:comments>",
+            "<w:comments",
+            &comment_el,
+            "word/comments.xml",
+        )?
     } else {
         let created = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -492,42 +504,50 @@ pub fn add_comment(
         created
     };
 
+    let parent_attr = parent_para_id
+        .as_deref()
+        .map(|pid| format!(r#" w15:paraIdParent="{}""#, escape_xml_attr(pid)))
+        .unwrap_or_default();
+    let ext_entry = format!(
+        r#"<w15:commentEx w15:paraId="{para_id_hex}"{parent_attr} w15:done="0"/>"#
+    );
     let updated_comments_ext_xml = if let Some(ext_xml) = existing_comments_ext_xml {
-        let parent_attr = parent_para_id
-            .as_deref()
-            .map(|pid| format!(r#" w15:paraIdParent="{}""#, escape_xml_attr(pid)))
-            .unwrap_or_default();
-        let entry = format!(
-            r#"<w15:commentEx w15:paraId="{para_id_hex}"{parent_attr} w15:done="0"/>"#
-        );
-        let close = ext_xml.rfind("</w15:commentsEx>").ok_or_else(|| {
-            ReviewError::Xml("missing </w15:commentsEx> in word/commentsExtended.xml".into())
-        })?;
-        let mut out = String::with_capacity(ext_xml.len() + entry.len());
-        out.push_str(&ext_xml[..close]);
-        out.push_str(&entry);
-        out.push_str(&ext_xml[close..]);
-        verify_well_formed_xml(&out)?;
+        let out = insert_before_closing_or_expand(
+            ext_xml,
+            "</w15:commentsEx>",
+            "<w15:commentsEx",
+            &ext_entry,
+            "word/commentsExtended.xml",
+        )?;
         Some(out)
     } else {
-        None
+        let created = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w15">{ext_entry}</w15:commentsEx>"#
+        );
+        verify_well_formed_xml(&created)?;
+        Some(created)
     };
 
+    let ids_entry = format!(
+        r#"<w16cid:commentId w16cid:paraId="{para_id_hex}" w16cid:durableId="{durable_id_hex}"/>"#
+    );
     let updated_comments_ids_xml = if let Some(ids_xml) = existing_comments_ids_xml {
-        let entry = format!(
-            r#"<w16cid:commentId w16cid:paraId="{para_id_hex}" w16cid:durableId="{durable_id_hex}"/>"#
-        );
-        let close = ids_xml.rfind("</w16cid:commentsIds>").ok_or_else(|| {
-            ReviewError::Xml("missing </w16cid:commentsIds> in word/commentsIds.xml".into())
-        })?;
-        let mut out = String::with_capacity(ids_xml.len() + entry.len());
-        out.push_str(&ids_xml[..close]);
-        out.push_str(&entry);
-        out.push_str(&ids_xml[close..]);
-        verify_well_formed_xml(&out)?;
+        let out = insert_before_closing_or_expand(
+            ids_xml,
+            "</w16cid:commentsIds>",
+            "<w16cid:commentsIds",
+            &ids_entry,
+            "word/commentsIds.xml",
+        )?;
         Some(out)
     } else {
-        None
+        let created = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w16cid:commentsIds xmlns:w16cid="http://schemas.microsoft.com/office/word/2016/wordml/cid" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w16cid">{ids_entry}</w16cid:commentsIds>"#
+        );
+        verify_well_formed_xml(&created)?;
+        Some(created)
     };
 
     Ok(AddCommentResult {
@@ -543,43 +563,200 @@ pub fn add_comment(
     })
 }
 
-/// Ensures `[Content_Types].xml` declares `/word/comments.xml`.
+/// Toggles `w15:done="1"` / `"0"` on the `w15:commentEx` entry in `word/commentsExtended.xml`
+/// matching the comment's `w14:paraId` in `word/comments.xml`.
+pub fn resolve_comment(
+    comments_xml: &str,
+    comments_ext_xml: &str,
+    comment_id: &str,
+    done: bool,
+) -> Result<(String, bool), ReviewError> {
+    let comments = parse_comments(comments_xml)?;
+    let target = comments
+        .iter()
+        .find(|c| c.id == comment_id)
+        .ok_or_else(|| ReviewError::Edit(format!("comment w:id='{comment_id}' not found")))?;
+    let para_id = target.para_id.as_deref().ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "comment w:id='{comment_id}' has no w14:paraId in word/comments.xml"
+        ))
+    })?;
+
+    let desired_done = if done { "1" } else { "0" };
+    let mut reader = Reader::from_str(comments_ext_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut matched_span: Option<ByteSpan> = None;
+    let mut matched_self_closing = true;
+    let mut attrs: Vec<(String, String)> = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) | Event::Start(ref e) => {
+                if e.local_name().as_ref() == b"commentEx" {
+                    let mut entry_attrs = Vec::new();
+                    let mut entry_para_id = None;
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                        let v = attr
+                            .unescape_value()
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| {
+                                String::from_utf8_lossy(&attr.value).into_owned()
+                            });
+                        if attr.key.local_name().as_ref() == b"paraId" {
+                            entry_para_id = Some(v.clone());
+                        }
+                        entry_attrs.push((k, v));
+                    }
+                    if entry_para_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(para_id))
+                    {
+                        matched_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                        matched_self_closing = matches!(ev, Event::Empty(_));
+                        attrs = entry_attrs;
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let span = matched_span.ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "commentEx entry for paraId '{para_id}' (comment w:id='{comment_id}') not found in word/commentsExtended.xml"
+        ))
+    })?;
+
+    let existing_done = attrs
+        .iter()
+        .find(|(k, _)| k == "w15:done" || k.ends_with(":done") || k == "done")
+        .map(|(_, v)| v.as_str());
+    if existing_done == Some(desired_done) {
+        return Ok((comments_ext_xml.to_string(), false));
+    }
+
+    let mut replaced_done = false;
+    let mut rebuilt = String::from("<w15:commentEx");
+    for (k, v) in &attrs {
+        let val = if k == "w15:done" || k.ends_with(":done") || k == "done" {
+            replaced_done = true;
+            desired_done
+        } else {
+            v.as_str()
+        };
+        rebuilt.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(val)));
+    }
+    if !replaced_done {
+        rebuilt.push_str(&format!(r#" w15:done="{desired_done}""#));
+    }
+    if matched_self_closing {
+        rebuilt.push_str("/>");
+    } else {
+        rebuilt.push('>');
+    }
+
+    let mut patches = PatchSet::new();
+    patches.replace(span, rebuilt);
+    let updated = patches.apply(comments_ext_xml)?;
+    Ok((updated, true))
+}
+
+/// Ensures `[Content_Types].xml` idempotently declares `/word/comments.xml`,
+/// `/word/commentsExtended.xml`, and `/word/commentsIds.xml`.
 pub fn ensure_comments_in_content_types(ct_xml: &str) -> Result<(String, bool), ReviewError> {
-    if ct_xml.contains("/word/comments.xml") {
+    let mut reader = Reader::from_str(ct_xml);
+    reader.config_mut().trim_text(false);
+    let mut existing_parts: HashSet<String> = HashSet::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == b"Override" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == b"PartName" {
+                            existing_parts
+                                .insert(String::from_utf8_lossy(&attr.value).into_owned());
+                        }
+                    }
+                }
+            }
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+
+    let required = [
+        ("/word/comments.xml", COMMENTS_CONTENT_TYPE),
+        ("/word/commentsExtended.xml", COMMENTS_EXT_CONTENT_TYPE),
+        ("/word/commentsIds.xml", COMMENTS_IDS_CONTENT_TYPE),
+    ];
+
+    let mut additions = String::new();
+    for (part, ctype) in required {
+        if !existing_parts.contains(part) {
+            additions.push_str(&format!(
+                r#"<Override PartName="{part}" ContentType="{ctype}"/>"#
+            ));
+        }
+    }
+
+    if additions.is_empty() {
         return Ok((ct_xml.to_string(), false));
     }
-    let tag = format!(
-        r#"<Override PartName="/word/comments.xml" ContentType="{COMMENTS_CONTENT_TYPE}"/>"#
-    );
-    let close = ct_xml
-        .rfind("</Types>")
-        .ok_or_else(|| ReviewError::Xml("missing </Types> in [Content_Types].xml".into()))?;
-    let mut out = String::with_capacity(ct_xml.len() + tag.len());
-    out.push_str(&ct_xml[..close]);
-    out.push_str(&tag);
-    out.push_str(&ct_xml[close..]);
-    verify_well_formed_xml(&out)?;
+
+    let out = insert_before_closing_or_expand(
+        ct_xml,
+        "</Types>",
+        "<Types",
+        &additions,
+        "[Content_Types].xml",
+    )?;
     Ok((out, true))
 }
 
-/// Ensures `word/_rels/document.xml.rels` links `comments.xml`.
+/// Ensures `word/_rels/document.xml.rels` idempotently links `comments.xml`,
+/// `commentsExtended.xml`, and `commentsIds.xml`.
 pub fn ensure_comments_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewError> {
-    if rels_xml.contains("comments.xml") || rels_xml.contains(COMMENTS_REL_TYPE) {
-        return Ok((rels_xml.to_string(), false));
-    }
     let mut reader = Reader::from_str(rels_xml);
+    reader.config_mut().trim_text(false);
     let mut max_id = 0usize;
+    let mut existing_targets: HashSet<String> = HashSet::new();
+    let mut existing_types: HashSet<String> = HashSet::new();
+
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == b"Relationship" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"Id" {
-                            let val = String::from_utf8_lossy(&attr.value);
-                            if let Some(num) = val.strip_prefix("rId").and_then(|s| s.parse().ok())
-                            {
-                                max_id = max_id.max(num);
+                        let val = String::from_utf8_lossy(&attr.value).into_owned();
+                        match attr.key.as_ref() {
+                            b"Id" => {
+                                if let Some(num) = val.strip_prefix("rId").and_then(|s| s.parse().ok())
+                                {
+                                    max_id = max_id.max(num);
+                                }
                             }
+                            b"Target" => {
+                                existing_targets.insert(val);
+                            }
+                            b"Type" => {
+                                existing_types.insert(val);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -589,19 +766,91 @@ pub fn ensure_comments_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewE
             _ => {}
         }
     }
-    let tag = format!(
-        r#"<Relationship Id="rId{}" Type="{COMMENTS_REL_TYPE}" Target="comments.xml"/>"#,
-        max_id + 1
-    );
-    let close = rels_xml
-        .rfind("</Relationships>")
-        .ok_or_else(|| ReviewError::Xml("missing </Relationships>".into()))?;
-    let mut out = String::with_capacity(rels_xml.len() + tag.len());
-    out.push_str(&rels_xml[..close]);
-    out.push_str(&tag);
-    out.push_str(&rels_xml[close..]);
-    verify_well_formed_xml(&out)?;
+
+    let required = [
+        ("comments.xml", COMMENTS_REL_TYPE),
+        ("commentsExtended.xml", COMMENTS_EXT_REL_TYPE),
+        ("commentsIds.xml", COMMENTS_IDS_REL_TYPE),
+    ];
+
+    let mut additions = String::new();
+    let mut next_id = max_id + 1;
+    for (target, rel_type) in required {
+        let already = existing_types.contains(rel_type)
+            || existing_targets
+                .iter()
+                .any(|t| t == target || t == &format!("/word/{target}") || t.ends_with(&format!("/{target}")));
+        if !already {
+            additions.push_str(&format!(
+                r#"<Relationship Id="rId{next_id}" Type="{rel_type}" Target="{target}"/>"#
+            ));
+            next_id += 1;
+        }
+    }
+
+    if additions.is_empty() {
+        return Ok((rels_xml.to_string(), false));
+    }
+
+    let out = insert_before_closing_or_expand(
+        rels_xml,
+        "</Relationships>",
+        "<Relationships",
+        &additions,
+        "word/_rels/document.xml.rels",
+    )?;
     Ok((out, true))
+}
+
+fn insert_before_closing_or_expand(
+    xml: &str,
+    close_tag: &str,
+    open_prefix: &str,
+    fragment: &str,
+    part_label: &str,
+) -> Result<String, ReviewError> {
+    let mut patches = PatchSet::new();
+    if let Some(close) = xml.rfind(close_tag) {
+        patches.insert_at(close, fragment);
+        return Ok(patches.apply(xml)?);
+    }
+    if let Some(open_pos) = xml.find(open_prefix) {
+        if let Some(rel_end) = xml[open_pos..].find("/>") {
+            let slash_pos = open_pos + rel_end;
+            let tag_name = close_tag.trim_start_matches("</").trim_end_matches('>');
+            patches.replace(
+                ByteSpan {
+                    start: slash_pos,
+                    end: slash_pos + 2,
+                },
+                format!(">{fragment}</{tag_name}>"),
+            );
+            return Ok(patches.apply(xml)?);
+        }
+    }
+    Err(ReviewError::Xml(format!(
+        "missing {close_tag} in {part_label}"
+    )))
+}
+
+fn collect_hex_ids(xml: &str, used_hex: &mut HashSet<String>) {
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                for attr in e.attributes().flatten() {
+                    let lname = attr.key.local_name();
+                    if matches!(lname.as_ref(), b"paraId" | b"paraIdParent" | b"durableId") {
+                        used_hex.insert(
+                            String::from_utf8_lossy(&attr.value).to_ascii_uppercase(),
+                        );
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
 }
 
 fn ensure_w14_ns_on_comments(comments_xml: &str) -> String {
@@ -611,7 +860,10 @@ fn ensure_w14_ns_on_comments(comments_xml: &str) -> String {
     if let Some(pos) = comments_xml.find("<w:comments") {
         let rest = &comments_xml[pos..];
         if let Some(gt) = rest.find('>') {
-            let ins = pos + gt;
+            let mut ins = pos + gt;
+            if ins > pos && comments_xml.as_bytes()[ins - 1] == b'/' {
+                ins -= 1;
+            }
             let mut out = String::with_capacity(comments_xml.len() + 64);
             out.push_str(&comments_xml[..ins]);
             out.push_str(r#" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#);
@@ -691,5 +943,109 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].para_idx, Some(0));
         assert_eq!(parsed[0].anchored_text.as_deref(), Some("tropical circulation"));
+    }
+
+    #[test]
+    fn creates_comments_ext_and_ids_from_scratch_and_supports_threaded_reply_and_resolve() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First sentence here.</w:t></w:r></w:p></w:body></w:document>"#;
+
+        let res1 = add_comment(
+            doc,
+            None,
+            None,
+            None,
+            &ParaSelector::Index(0),
+            Some("First sentence"),
+            "Parent comment.",
+            "Reviewer 1",
+            None,
+            None,
+            Some("2026-11-30T00:00:00Z"),
+        )
+        .unwrap();
+
+        let ext1 = res1.updated_comments_ext_xml.as_deref().unwrap();
+        let ids1 = res1.updated_comments_ids_xml.as_deref().unwrap();
+        verify_well_formed_xml(ext1).unwrap();
+        verify_well_formed_xml(ids1).unwrap();
+        assert!(ext1.contains("<w15:commentsEx"));
+        assert!(ext1.contains(&format!(r#"w15:paraId="{}""#, res1.para_id_hex)));
+        assert!(ext1.contains(r#"w15:done="0""#));
+        assert!(ids1.contains("<w16cid:commentsIds"));
+        assert!(ids1.contains(&format!(r#"w16cid:durableId="{}""#, res1.durable_id_hex)));
+
+        let res2 = add_comment(
+            &res1.updated_doc_xml,
+            Some(&res1.updated_comments_xml),
+            Some(ext1),
+            Some(ids1),
+            &ParaSelector::Index(0),
+            Some("First sentence"),
+            "Threaded reply.",
+            "Author",
+            None,
+            Some("1"),
+            Some("2026-11-30T01:00:00Z"),
+        )
+        .unwrap();
+
+        let ext2 = res2.updated_comments_ext_xml.as_deref().unwrap();
+        assert!(ext2.contains(&format!(r#"w15:paraIdParent="{}""#, res1.para_id_hex)));
+
+        let (resolved_ext, changed) =
+            resolve_comment(&res2.updated_comments_xml, ext2, "1", true).unwrap();
+        assert!(changed);
+        assert!(resolved_ext.contains(&format!(
+            r#"w15:paraId="{}" w15:done="1""#,
+            res1.para_id_hex
+        )));
+
+        // Idempotent when already resolved
+        let (_, changed_again) =
+            resolve_comment(&res2.updated_comments_xml, &resolved_ext, "1", true).unwrap();
+        assert!(!changed_again);
+
+        // Reopen back to done="0"
+        let (reopened_ext, changed_reopen) =
+            resolve_comment(&res2.updated_comments_xml, &resolved_ext, "1", false).unwrap();
+        assert!(changed_reopen);
+        assert!(reopened_ext.contains(&format!(
+            r#"w15:paraId="{}" w15:done="0""#,
+            res1.para_id_hex
+        )));
+    }
+
+    #[test]
+    fn content_types_and_rels_idempotently_register_all_three_comment_parts() {
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+        let (ct1, changed1) = ensure_comments_in_content_types(ct).unwrap();
+        assert!(changed1);
+        assert!(ct1.contains("/word/comments.xml"));
+        assert!(ct1.contains("/word/commentsExtended.xml"));
+        assert!(ct1.contains("/word/commentsIds.xml"));
+        let (ct2, changed2) = ensure_comments_in_content_types(&ct1).unwrap();
+        assert!(!changed2);
+        assert_eq!(ct1, ct2);
+
+        // Partial existing (/word/comments.xml present, ext/ids missing)
+        let partial_ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/></Types>"#;
+        let (ct3, changed3) = ensure_comments_in_content_types(partial_ct).unwrap();
+        assert!(changed3);
+        assert_eq!(ct3.matches("/word/comments.xml").count(), 1);
+        assert!(ct3.contains("/word/commentsExtended.xml"));
+        assert!(ct3.contains("/word/commentsIds.xml"));
+
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+        let (rels1, rchanged1) = ensure_comments_in_rels(rels).unwrap();
+        assert!(rchanged1);
+        assert!(rels1.contains(r#"Id="rId2""#));
+        assert!(rels1.contains(r#"Target="comments.xml""#));
+        assert!(rels1.contains(r#"Id="rId3""#));
+        assert!(rels1.contains(r#"Target="commentsExtended.xml""#));
+        assert!(rels1.contains(r#"Id="rId4""#));
+        assert!(rels1.contains(r#"Target="commentsIds.xml""#));
+        let (rels2, rchanged2) = ensure_comments_in_rels(&rels1).unwrap();
+        assert!(!rchanged2);
+        assert_eq!(rels1, rels2);
     }
 }

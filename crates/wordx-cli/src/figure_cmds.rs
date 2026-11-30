@@ -496,7 +496,7 @@ pub fn cmd_figure_renumber(
     Ok(())
 }
 
-fn enable_update_fields_in_settings(pkg: &mut DocxPackage) -> Result<(), String> {
+pub fn enable_update_fields_in_settings(pkg: &mut DocxPackage) -> Result<(), String> {
     if pkg.has_part("word/settings.xml") {
         let settings_xml = pkg
             .read_part_string("word/settings.xml")
@@ -508,7 +508,7 @@ fn enable_update_fields_in_settings(pkg: &mut DocxPackage) -> Result<(), String>
     Ok(())
 }
 
-fn parse_usize_list(spec: Option<&str>, flag: &str) -> Result<Vec<usize>, String> {
+pub fn parse_usize_list(spec: Option<&str>, flag: &str) -> Result<Vec<usize>, String> {
     let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(Vec::new());
     };

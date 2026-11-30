@@ -12,9 +12,9 @@ use wordx_cite::{
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{DocxPackage, SaveOptions, SaveReport};
 use wordx_review::{
-    LintProfile, lint_document, parse_comments, parse_comments_with_anchors,
+    BrokenHyperlink, LintProfile, lint_document, parse_comments, parse_comments_with_anchors,
     strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_comments_from_document_xml,
+    strip_comments_from_document_xml, validate_hyperlinks,
 };
 use wordx_span::{DocumentIndex, ensure_track_revisions};
 
@@ -631,6 +631,7 @@ pub struct ValidateOut {
     pub ignorable_ok: bool,
     pub missing_ignorable_prefixes: Vec<String>,
     pub citation_report: wordx_cite::CitationValidationReport,
+    pub broken_hyperlinks: Vec<BrokenHyperlink>,
     pub part_errors: Vec<String>,
 }
 
@@ -652,6 +653,15 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let cite_rep = validate_citations(&doc_xml, &idx);
+
+    let broken_hyperlinks = if pkg.has_part("word/_rels/document.xml.rels") {
+        let rels_xml = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?;
+        validate_hyperlinks(&doc_xml, &rels_xml)
+    } else {
+        Vec::new()
+    };
 
     let mut part_errors = Vec::new();
     for part_name in pkg.part_names() {
@@ -693,12 +703,16 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         }
     }
 
-    let ok = idx.ignorable_ok && cite_rep.is_ok() && part_errors.is_empty();
+    let ok = idx.ignorable_ok
+        && cite_rep.is_ok()
+        && broken_hyperlinks.is_empty()
+        && part_errors.is_empty();
     Ok(ValidateOut {
         ok,
         ignorable_ok: idx.ignorable_ok,
         missing_ignorable_prefixes: idx.missing_ignorable_prefixes.clone(),
         citation_report: cite_rep,
+        broken_hyperlinks,
         part_errors,
     })
 }
@@ -714,7 +728,7 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
         );
     } else if ok {
         println!(
-            "[OK] XML well-formed across all checked parts, mc:Ignorable namespaces intact, citations valid (Zotero={}, EndNote={}, Mendeley={}, NoteExpress={}).",
+            "[OK] XML well-formed across all checked parts, mc:Ignorable namespaces intact, hyperlinks valid, citations valid (Zotero={}, EndNote={}, Mendeley={}, NoteExpress={}).",
             out.citation_report.zotero_items,
             out.citation_report.endnote_cites,
             out.citation_report.mendeley_cites,
@@ -732,6 +746,16 @@ pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
             eprintln!(
                 "  - Citation field {} ({:?}): {} | {}",
                 e.field_index, e.kind, e.message, e.snippet
+            );
+        }
+        for h in &out.broken_hyperlinks {
+            let loc = h
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            eprintln!(
+                "  - Broken hyperlink #{} ({loc}, rId='{}', text='{}'): {}",
+                h.index, h.r_id, h.text, h.reason
             );
         }
         for err in &out.part_errors {

@@ -1,0 +1,478 @@
+use std::path::Path;
+
+use wordx_pkg::DocxPackage;
+use wordx_review::{
+    EditOptions, EditReport, EquationSyncReport, LinkEquationXrefReport, LinkTableXrefReport,
+    RichMode, TableReorderReport, TableScope, TableSyncReport, link_equation_xrefs,
+    link_table_xrefs, reorder_tables, sync_equations_auto, sync_tables_auto, table_delete_row,
+    table_insert_row, table_style_three_line,
+};
+
+use crate::commands::{CommitOptions, commit_package};
+use crate::figure_cmds::{enable_update_fields_in_settings, parse_usize_list};
+
+pub fn apply_table_sync(
+    pkg: &mut DocxPackage,
+    scope: &str,
+    track: bool,
+    author: &str,
+) -> Result<TableSyncReport, String> {
+    let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: RichMode::Markup,
+        allow_citation_delete: false,
+    };
+    let (updated, rep) =
+        sync_tables_auto(&doc_xml, parsed_scope, &opts).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    if rep.native_xrefs_updated > 0 {
+        enable_update_fields_in_settings(pkg)?;
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_sync(
+    input: &Path,
+    output: Option<&Path>,
+    scope: &str,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_sync(&mut pkg, scope, track, author)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Synced {:?} table scope: {} table(s), {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
+            rep.scope,
+            rep.tables_detected,
+            rep.replacements,
+            rep.paragraphs_modified,
+            rep.native_xrefs_updated,
+            rep.dangling_refs.len()
+        );
+        for (old_n, new_n) in &rep.number_mapping {
+            println!("  mapping: {old_n} -> {new_n}");
+        }
+        for d in &rep.dangling_refs {
+            println!(
+                "  [DANGLING] p{}: ref '{}' ({})",
+                d.para_index, d.text, d.reason
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_table_reorder(
+    pkg: &mut DocxPackage,
+    scope: &str,
+    order_spec: Option<&str>,
+    delete_spec: Option<&str>,
+    track: bool,
+    author: &str,
+) -> Result<TableReorderReport, String> {
+    let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
+    let order_vec = parse_usize_list(order_spec, "--order")?;
+    let delete_vec = parse_usize_list(delete_spec, "--delete")?;
+    if order_vec.is_empty() && delete_vec.is_empty() {
+        return Err(
+            "specify at least one of --order <comma-list> or --delete <comma-list>".to_string(),
+        );
+    }
+    let new_order = if order_vec.is_empty() {
+        None
+    } else {
+        Some(order_vec.as_slice())
+    };
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: RichMode::Markup,
+        allow_citation_delete: false,
+    };
+    let (updated, rep) =
+        reorder_tables(&doc_xml, parsed_scope, new_order, &delete_vec, &opts)
+            .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    if rep.sync.native_xrefs_updated > 0 {
+        enable_update_fields_in_settings(pkg)?;
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_reorder(
+    input: &Path,
+    output: Option<&Path>,
+    scope: &str,
+    order_spec: Option<&str>,
+    delete_spec: Option<&str>,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_reorder(&mut pkg, scope, order_spec, delete_spec, track, author)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Reordered tables (deleted={:?}, remaining={}, sync replacements={})",
+            rep.deleted, rep.sync.tables_detected, rep.sync.replacements
+        );
+        for d in &rep.sync.dangling_refs {
+            println!(
+                "  [DANGLING] p{}: ref '{}' ({})",
+                d.para_index, d.text, d.reason
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_table_link(
+    pkg: &mut DocxPackage,
+    scope: &str,
+) -> Result<LinkTableXrefReport, String> {
+    let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = link_table_xrefs(&doc_xml, parsed_scope).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    enable_update_fields_in_settings(pkg)?;
+    Ok(rep)
+}
+
+pub fn cmd_table_link(
+    input: &Path,
+    output: Option<&Path>,
+    scope: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_link(&mut pkg, scope)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Linked {} table caption SEQ field(s) and {} prose REF field(s) (updateFields=true)",
+            rep.captions_linked, rep.prose_refs_linked
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_table_style(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    preset: &str,
+) -> Result<EditReport, String> {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "three-line" | "three_line" | "threeline" | "academic" => {}
+        other => {
+            return Err(format!(
+                "unsupported table style preset '{other}' (expected 'three-line')"
+            ));
+        }
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = table_style_three_line(&doc_xml, table_idx).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
+pub fn cmd_table_style(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    preset: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_style(&mut pkg, table_idx, preset)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if let Some(sr) = save_rep {
+        println!(
+            "[OK] Styled table {table_idx} with preset '{preset}' ({} cells updated) -> {}",
+            rep.replacements,
+            sr.destination.display()
+        );
+    } else {
+        println!(
+            "[DRY-RUN] Would style table {table_idx} with preset '{preset}' ({} cells).",
+            rep.replacements
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_table_insert_row(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    before_row: usize,
+    cells: &[String],
+    markup: bool,
+    track: bool,
+    author: &str,
+) -> Result<EditReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: if markup {
+            RichMode::Markup
+        } else {
+            RichMode::Plain
+        },
+        allow_citation_delete: false,
+    };
+    let (updated, rep) = table_insert_row(&doc_xml, table_idx, before_row, cells, &opts)
+        .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_insert_row(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    before_row: usize,
+    cells_raw: &str,
+    delimiter: &str,
+    markup: bool,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let cells: Vec<String> = cells_raw.split(delimiter).map(str::to_string).collect();
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_insert_row(
+        &mut pkg,
+        table_idx,
+        before_row,
+        &cells,
+        markup,
+        track,
+        author,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if let Some(sr) = save_rep {
+        println!(
+            "[OK] Inserted row before row {before_row} ({} cells) into table {table_idx} -> {}",
+            cells.len(),
+            sr.destination.display()
+        );
+    } else {
+        println!(
+            "[DRY-RUN] Would insert row before row {before_row} ({} cells) into table {table_idx}.",
+            cells.len()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_table_delete_row(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    row_idx: usize,
+) -> Result<EditReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        table_delete_row(&doc_xml, table_idx, row_idx).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
+pub fn cmd_table_delete_row(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    row_idx: usize,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_delete_row(&mut pkg, table_idx, row_idx)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if let Some(sr) = save_rep {
+        println!(
+            "[OK] Deleted row {row_idx} from table {table_idx} -> {}",
+            sr.destination.display()
+        );
+    } else {
+        println!("[DRY-RUN] Would delete row {row_idx} from table {table_idx}.");
+    }
+    Ok(())
+}
+
+pub fn apply_eq_sync(
+    pkg: &mut DocxPackage,
+    track: bool,
+    author: &str,
+) -> Result<EquationSyncReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: RichMode::Markup,
+        allow_citation_delete: false,
+    };
+    let (updated, rep) = sync_equations_auto(&doc_xml, &opts).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    if rep.native_xrefs_updated > 0 {
+        enable_update_fields_in_settings(pkg)?;
+    }
+    Ok(rep)
+}
+
+pub fn cmd_eq_sync(
+    input: &Path,
+    output: Option<&Path>,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_eq_sync(&mut pkg, track, author)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Synced {} equation(s): {} eqArr updated, {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
+            rep.equations_detected,
+            rep.eq_arr_updated,
+            rep.replacements,
+            rep.paragraphs_modified,
+            rep.native_xrefs_updated,
+            rep.dangling_refs.len()
+        );
+        for (old_n, new_n) in &rep.number_mapping {
+            println!("  mapping: ({old_n}) -> ({new_n})");
+        }
+        for d in &rep.dangling_refs {
+            println!(
+                "  [DANGLING] p{}: ref '{}' ({})",
+                d.para_index, d.text, d.reason
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_eq_link(pkg: &mut DocxPackage) -> Result<LinkEquationXrefReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = link_equation_xrefs(&doc_xml).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    enable_update_fields_in_settings(pkg)?;
+    Ok(rep)
+}
+
+pub fn cmd_eq_link(
+    input: &Path,
+    output: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_eq_link(&mut pkg)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Linked {} equation(s) and {} prose REF field(s) (updateFields=true)",
+            rep.equations_linked, rep.prose_refs_linked
+        );
+    }
+    Ok(())
+}

@@ -2,10 +2,13 @@ mod batch;
 mod cite_cmds;
 mod commands;
 mod config;
+mod doc_cmds;
 mod edit_cmds;
 mod figure_cmds;
 mod format_cmds;
 mod mcp;
+mod review_cmds;
+mod table_cmds;
 
 use std::path::PathBuf;
 
@@ -16,6 +19,10 @@ use commands::{
     cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_read, cmd_validate,
 };
 use config::WordxConfig;
+use doc_cmds::{
+    cmd_export_pages, cmd_export_pdf, cmd_footnote_add, cmd_footnote_delete, cmd_footnote_list,
+    cmd_link_add, cmd_link_check, cmd_link_list, cmd_sanitize,
+};
 use edit_cmds::{
     cmd_comments_add, cmd_comments_strip, cmd_edit_delete, cmd_edit_insert, cmd_edit_replace,
     cmd_review_accept_all, cmd_review_stats, cmd_search, cmd_table_append_row, cmd_table_checkbox,
@@ -27,6 +34,13 @@ use figure_cmds::{
 };
 use format_cmds::{
     cmd_format_inspect, cmd_format_page, cmd_format_para, cmd_format_preset, cmd_format_text,
+};
+use review_cmds::{
+    cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_list, cmd_review_reject,
+};
+use table_cmds::{
+    cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_insert_row, cmd_table_link,
+    cmd_table_reorder, cmd_table_style, cmd_table_sync,
 };
 
 use crate::batch::cmd_batch;
@@ -162,6 +176,59 @@ enum Commands {
     Xref {
         #[command(subcommand)]
         action: XrefCmd,
+    },
+    /// Auto-sync and link equation cross-references (<m:eqArr> #(n) and Eq. (N))
+    Eq {
+        #[command(subcommand)]
+        action: EqCmd,
+    },
+    /// Generate word-level Track Changes redline diff between two .docx manuscripts
+    Diff {
+        old: PathBuf,
+        new: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List, add, or delete footnotes and endnotes
+    Footnote {
+        #[command(subcommand)]
+        action: FootnoteCmd,
+    },
+    /// Inspect or strip identifying metadata, anonymize authors, and strip rsid attributes
+    Sanitize {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        inspect_only: bool,
+        #[arg(long)]
+        anonymize_authors: Option<String>,
+        #[arg(long)]
+        strip_rsids: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List, add, or validate external hyperlinks
+    Link {
+        #[command(subcommand)]
+        action: LinkCmd,
+    },
+    /// Export .docx to PDF or rasterized PNG page images
+    Export {
+        #[command(subcommand)]
+        action: ExportCmd,
     },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
@@ -356,6 +423,118 @@ enum TableCmd {
         #[arg(long)]
         word_sync: bool,
     },
+    /// Auto-sync table numbers 1..N across captions and prose mentions
+    Sync {
+        file: PathBuf,
+        #[arg(long, default_value = "main")]
+        scope: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Physically delete/reorder table+caption blocks and auto-sync all cross-references
+    Reorder {
+        file: PathBuf,
+        #[arg(long, default_value = "main")]
+        scope: String,
+        #[arg(long)]
+        order: Option<String>,
+        #[arg(long)]
+        delete: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Upgrade plain-text table captions & prose mentions into native bookmarks + SEQ/REF fields
+    Link {
+        file: PathBuf,
+        #[arg(long, default_value = "main")]
+        scope: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a table formatting preset (e.g. three-line academic borders)
+    Style {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
+        #[arg(long, default_value = "three-line")]
+        preset: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Insert a new row before --before-row cloning exact border and cell styles
+    InsertRow {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
+        #[arg(long, alias = "row")]
+        before_row: usize,
+        #[arg(long)]
+        cells: String,
+        #[arg(long, default_value = "|")]
+        delimiter: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        markup: bool,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a table row by index
+    DeleteRow {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
+        #[arg(long)]
+        row: usize,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -363,6 +542,46 @@ enum ReviewCmd {
     /// Summarize Track Changes and comments
     Stats {
         file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List every Track Changes revision with id, kind, author, date, paragraph, and text
+    List {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Selectively accept revisions by --id or --author
+    Accept {
+        file: PathBuf,
+        #[arg(long = "id", value_delimiter = ',')]
+        ids: Vec<String>,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Selectively reject revisions by --id or --author (or --all)
+    Reject {
+        file: PathBuf,
+        #[arg(long = "id", value_delimiter = ',')]
+        ids: Vec<String>,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
         #[arg(long)]
         json: bool,
     },
@@ -407,6 +626,22 @@ enum CommentsCmd {
         initials: Option<String>,
         #[arg(long)]
         reply_to: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a comment resolved (or --reopen to mark unresolved) in commentsExtended.xml
+    Resolve {
+        file: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        reopen: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -660,6 +895,146 @@ enum XrefCmd {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EqCmd {
+    /// Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions
+    Sync {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Link equation blocks and prose Eq. (N) mentions into bookmarks + SEQ/REF fields
+    Link {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FootnoteCmd {
+    /// List footnotes (or --endnote for endnotes) with paragraph reference index
+    List {
+        file: PathBuf,
+        #[arg(long)]
+        endnote: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a footnote (or --endnote) anchored to a paragraph or after --after text
+    Add {
+        file: PathBuf,
+        #[arg(long)]
+        para: Option<String>,
+        #[arg(long)]
+        anchor: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        endnote: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a footnote (or --endnote) by numeric ID
+    Delete {
+        file: PathBuf,
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        endnote: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LinkCmd {
+    /// List all hyperlinks and resolved URLs/anchors
+    List {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wrap target text in a paragraph as an external hyperlink
+    Add {
+        file: PathBuf,
+        #[arg(long)]
+        para: Option<String>,
+        #[arg(long)]
+        anchor: Option<String>,
+        #[arg(long, alias = "text")]
+        target_text: String,
+        #[arg(long)]
+        url: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate all hyperlinks against word/_rels/document.xml.rels
+    Check {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ExportCmd {
+    /// Export .docx to PDF via Word or headless LibreOffice
+    Pdf {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render .docx or .pdf pages to PNG images at --dpi
+    Pages {
+        file: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 150)]
+        dpi: u32,
         #[arg(long)]
         json: bool,
     },
@@ -1196,6 +1571,142 @@ fn main() {
                     session_backup: cfg.session_backup,
                 },
             ),
+            TableCmd::Sync {
+                file,
+                scope,
+                output,
+                track,
+                author,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_table_sync(
+                &file,
+                output.as_deref(),
+                &scope,
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            TableCmd::Reorder {
+                file,
+                scope,
+                order,
+                delete,
+                output,
+                track,
+                author,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_table_reorder(
+                &file,
+                output.as_deref(),
+                &scope,
+                order.as_deref(),
+                delete.as_deref(),
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            TableCmd::Link {
+                file,
+                scope,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_table_link(
+                &file,
+                output.as_deref(),
+                &scope,
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            TableCmd::Style {
+                file,
+                table,
+                preset,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_table_style(
+                &file,
+                output.as_deref(),
+                table,
+                &preset,
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            TableCmd::InsertRow {
+                file,
+                table,
+                before_row,
+                cells,
+                delimiter,
+                output,
+                markup,
+                track,
+                author,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_table_insert_row(
+                &file,
+                output.as_deref(),
+                table,
+                before_row,
+                &cells,
+                &delimiter,
+                markup,
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            TableCmd::DeleteRow {
+                file,
+                table,
+                row,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_table_delete_row(
+                &file,
+                output.as_deref(),
+                table,
+                row,
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
         },
         Commands::Batch {
             file,
@@ -1222,6 +1733,49 @@ fn main() {
         ),
         Commands::Review { action } => match action {
             ReviewCmd::Stats { file, json } => cmd_review_stats(&file, json),
+            ReviewCmd::List { file, json } => cmd_review_list(&file, json),
+            ReviewCmd::Accept {
+                file,
+                ids,
+                author,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_review_accept(
+                &file,
+                output.as_deref(),
+                ids,
+                author,
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            ReviewCmd::Reject {
+                file,
+                ids,
+                author,
+                all,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_review_reject(
+                &file,
+                output.as_deref(),
+                ids,
+                author,
+                all,
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
             ReviewCmd::AcceptAll {
                 file,
                 output,
@@ -1266,6 +1820,26 @@ fn main() {
                 author.as_deref().unwrap_or(&cfg.author),
                 initials.as_deref(),
                 reply_to.as_deref(),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            CommentsCmd::Resolve {
+                file,
+                id,
+                reopen,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_comments_resolve(
+                &file,
+                output.as_deref(),
+                &id,
+                reopen,
                 CommitOptions {
                     dry_run,
                     word_sync,
@@ -1551,6 +2125,176 @@ fn main() {
                 },
                 json,
             ),
+        },
+        Commands::Eq { action } => match action {
+            EqCmd::Sync {
+                file,
+                output,
+                track,
+                author,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_eq_sync(
+                &file,
+                output.as_deref(),
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            EqCmd::Link {
+                file,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_eq_link(
+                &file,
+                output.as_deref(),
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+        },
+        Commands::Diff {
+            old,
+            new,
+            output,
+            author,
+            dry_run,
+            word_sync,
+            json,
+        } => cmd_diff(
+            &old,
+            &new,
+            &output,
+            author.as_deref().unwrap_or(&cfg.author),
+            CommitOptions {
+                dry_run,
+                word_sync,
+                session_backup: cfg.session_backup,
+            },
+            json,
+        ),
+        Commands::Footnote { action } => match action {
+            FootnoteCmd::List {
+                file,
+                endnote,
+                json,
+            } => cmd_footnote_list(&file, endnote, json),
+            FootnoteCmd::Add {
+                file,
+                para,
+                anchor,
+                after,
+                text,
+                endnote,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_footnote_add(
+                &file,
+                output.as_deref(),
+                para.as_deref(),
+                anchor.as_deref(),
+                after.as_deref(),
+                &text,
+                endnote,
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            FootnoteCmd::Delete {
+                file,
+                id,
+                endnote,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_footnote_delete(
+                &file,
+                output.as_deref(),
+                id,
+                endnote,
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+        },
+        Commands::Sanitize {
+            file,
+            output,
+            inspect_only,
+            anonymize_authors,
+            strip_rsids,
+            dry_run,
+            word_sync,
+            json,
+        } => cmd_sanitize(
+            &file,
+            output.as_deref(),
+            inspect_only,
+            anonymize_authors.as_deref(),
+            strip_rsids,
+            CommitOptions {
+                dry_run,
+                word_sync,
+                session_backup: cfg.session_backup,
+            },
+            json,
+        ),
+        Commands::Link { action } => match action {
+            LinkCmd::List { file, json } => cmd_link_list(&file, json),
+            LinkCmd::Add {
+                file,
+                para,
+                anchor,
+                target_text,
+                url,
+                output,
+                dry_run,
+                word_sync,
+                json,
+            } => cmd_link_add(
+                &file,
+                output.as_deref(),
+                para.as_deref(),
+                anchor.as_deref(),
+                &target_text,
+                &url,
+                CommitOptions {
+                    dry_run,
+                    word_sync,
+                    session_backup: cfg.session_backup,
+                },
+                json,
+            ),
+            LinkCmd::Check { file, json } => cmd_link_check(&file, json),
+        },
+        Commands::Export { action } => match action {
+            ExportCmd::Pdf { file, output, json } => cmd_export_pdf(&file, &output, json),
+            ExportCmd::Pages {
+                file,
+                out_dir,
+                dpi,
+                json,
+            } => cmd_export_pages(&file, &out_dir, dpi, json),
         },
         Commands::Mcp {
             allow_dirs,

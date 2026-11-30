@@ -8,20 +8,24 @@
 
 - **Surgical Byte-Span Engine (`wordx-span`)**: Indexes paragraphs, tables, bookmarks, complex fields (`fldChar` stacks), math equations, and revisions by exact UTF-8 byte offsets across `document.xml`, `header*`, `footer*`, `footnotes`, `endnotes`, and `comments.xml`; skips `<mc:Fallback>` duplicates inside `<mc:AlternateContent>` text boxes; supports stable `id:<HEX>` (`w14:paraId`) and `bm:<NAME>` locators; applies non-overlapping descending patches while asserting byte-identical root declarations.
 - **Zero-Recompression Package Container (`wordx-pkg`)**: Streams untouched ZIP parts (images, fonts, themes) via `raw_copy_file`, maintains a single rolling `*.backup_session.docx`, performs same-filesystem atomic writes, and clears macOS `com.apple.quarantine` attributes.
-- **In-Place Editing, Tables & Batching (`wordx-review` / `wordx batch`)**:
+- **In-Place Editing, Tables, Notes, Hyperlinks & Batching (`wordx-review` / `wordx batch`)**:
   - `wordx edit replace-text | insert-after | insert-before | delete-para` (and `wordx read|search|edit replace-text --part header1|footer1|footnotes|endnotes`) with automatic style inheritance, inline `$latex$`/`*p*` markup, and safe `<w:ins>`/`<w:del>` Track Changes.
-  - `wordx table list | read | set-cell | append-row | checkbox` preserving `<w:tcPr>` borders/widths and toggling both Unicode boxes and modern `<w14:checkbox>` SDTs.
-  - `wordx comments list | add | strip` extracts paragraph anchors, inserts range-anchored comments and threaded replies across `comments.xml`, `commentsExtended.xml`, and `commentsIds.xml`.
+  - `wordx table list | read | set-cell | append-row | insert-row | delete-row | style | checkbox` preserving `<w:tcPr>` borders/widths, resolving `gridSpan` logical columns, applying `--preset three-line` academic borders, and toggling Unicode or `<w14:checkbox>` SDTs.
+  - `wordx comments list | add | resolve | strip` extracts paragraph anchors, inserts range-anchored comments and threaded replies across `comments.xml`, `commentsExtended.xml`, and `commentsIds.xml` (registering all three parts automatically), and resolves/reopens threads (`--id N [--reopen]`).
+  - `wordx footnote list | add | delete [--endnote]` lists, creates from scratch (with standard OOXML separators and `[Content_Types].xml`/`.rels` wiring), and deletes footnotes or endnotes.
+  - `wordx link list | add | check` manages external `<w:hyperlink r:id="...">` entries (`Hyperlink` style + `document.xml.rels`), and `wordx validate` verifies hyperlink integrity alongside `mc:Ignorable` and citations.
+  - `wordx sanitize <file> [--inspect-only] [--anonymize-authors "Author"] [--strip-rsids]` inspects or strips identifying `core.xml`/`app.xml` metadata, anonymizes Track Changes/comment authors, and removes `w:rsid*` attributes.
   - `wordx batch --script ops.json` executes multi-step edits as a single validated atomic transaction.
-  - `wordx review accept-all [--dry-run] [--strip-comments]` cleans revisions/comments while catching orphan `<m:oMath>` hazards.
+  - `wordx review stats | list | accept | reject | accept-all` lists Track Changes entries, selectively accepts or rejects revisions by `--id` or `--author`, and cleans revisions/comments while catching orphan `<m:oMath>` hazards.
+  - `wordx diff <old> <new> -o <out> [--author ...]` produces word-level Track Changes redlines via LCS paragraph alignment while keeping `<m:oMath>`, drawings, and citations strictly outside `<w:ins>`/`<w:del>`.
 - **Pluggable Citation Guard & Engine (`wordx-cite`)**: Read-only local Zotero SQLite and `.bib` / `.ris` library search & injection (`wordx cite db-info | search | inject`, supporting live Zotero CSL fields, yellow placeholders, and EndNote CWYW temporary citations `{Author, Year #Rec}`, with 6-level custom-DB discovery across `--db`, `WORDX_ZOTERO_DB`, `ZOTERO_DATA_DIR`, `config.toml`, Zotero `profiles.ini` + `prefs.js`, and `~/Zotero`); protects Zotero (`ADDIN ZOTERO_ITEM CSL_CITATION`), EndNote (`ADDIN EN.CITE`), Mendeley (`CSL_CITATION` / `<w:sdt>`), and NoteExpress (`ADDIN NE.Ref`) fields; runs pre-write JSON/XML validation gates across parts; performs lossless `unlink` for journal submission.
-- **DrawingML Figure Suite & Auto Cross-Ref Engine (`wordx figure` / `wordx xref`)**:
+- **DrawingML Figure Suite & Auto Cross-Ref Engine (`wordx figure` / `wordx table` / `wordx eq` / `wordx xref`)**:
   - `wordx figure list | replace | insert | renumber` parses PNG/JPEG dimensions natively, allocates `<wp:docPr>` IDs collision-free across `document.xml` and headers/footers, wires `[Content_Types].xml`, `word/_rels/document.xml.rels`, `word/media/`, and in-place namespaced `<w:drawing>` blocks.
-  - `wordx figure sync | reorder | link` and `wordx xref list | sync` provide Zotero-style automatic figure numbering: physically delete/reorder figure+caption blocks (`--delete 4 --order 1,7,2,3,...`), rewrite single refs, compound ranges (`Figs. 2–5`), lists (`Figs. 2, 4, and 7`), and Extended Data / Supplementary scopes (`--scope extended_data|supplementary`), flag dangling references, upgrade prose/captions to Word native bookmarks + `SEQ`/`REF \h` fields, and enable `<w:updateFields w:val="true"/>`.
+  - `wordx figure sync | reorder | link`, `wordx table sync | reorder | link`, `wordx eq sync | link`, and `wordx xref list | sync` provide Zotero-style automatic numbering across figures (splitting subpanels like `Fig. 1a`), tables (`--scope main|extended_data|supplementary`), and `<m:eqArr>` `#(n)` / caption equations (`Eq. (N)`), flag dangling references, upgrade prose/captions to Word native bookmarks + `SEQ`/`REF \h` fields, and enable `<w:updateFields w:val="true"/>`.
 - **LaTeX-subset ↔ OMML Math (`wordx-omml`)**: Compiles inline/display math into native Word `<m:oMath>` / `<m:oMathPara>` (`<m:f>` stacked fractions, `<m:d>` adaptive delimiters, Nature `<m:eqArr>` right-aligned `#(n)` equations) and rejects slash-degraded fractions.
 - **Academic & Review Linter (`wordx-review`)**: Inspects comments, Track Changes, `xml:space="preserve"` run boundaries, dash conventions (`-` / `–` / `−`, no prose `—`), lowercase italic *p*-values, and orphan math nodes.
-- **Cross-Platform Word Bridge (`wordx-bridge`)**: Coordinates with live Microsoft Word on macOS (AppleScript) and Windows (PowerShell COM) for safe save/close/reload (`--word-sync`) and real rendered page/line lookups (`wordx locate --query ...` or `wordx locate --para p18`), with clean offline fallback on Linux.
-- **Sandboxed Stdio MCP Server & Reusable Skill (`wordx mcp` / `skills/wordx/SKILL.md`)**: Zero-dependency JSON-RPC 2.0 MCP server over stdio exposing 25 read/write tools confined to explicit `--allow-dir` roots (plus `--read-only` mode).
+- **Cross-Platform Word Bridge & Export (`wordx-bridge` / `wordx export`)**: Coordinates with live Microsoft Word on macOS (AppleScript) and Windows (PowerShell COM) for safe save/close/reload (`--word-sync`), real rendered page/line lookups (`wordx locate --query ...` or `wordx locate --para p18`), PDF export (`wordx export pdf`), and PNG page rasterization (`wordx export pages --dpi 150`), with headless LibreOffice / `pdftoppm` fallback and quiet `Stdio::null()` child execution.
+- **Sandboxed Stdio MCP Server & Reusable Skill (`wordx mcp` / `skills/wordx/SKILL.md`)**: Zero-dependency JSON-RPC 2.0 MCP server over stdio exposing 35 read/write tools confined to explicit `--allow-dir` roots (plus `--read-only` mode).
 
 ## Quick Examples
 
@@ -30,10 +34,31 @@ wordx inspect paper.docx --json
 wordx search paper.docx "Hadley"
 wordx edit replace-text paper.docx --anchor "Hadley circulation" --old "old" --new "eddy \$u'v'\$ (*p* < 0.01)" --track
 wordx table set-cell form.docx --table 0 --row 1 --col 1 --text "Mouse"
+wordx table insert-row form.docx --table 0 --before-row 1 --cells "A|B|C"
+wordx table delete-row form.docx --table 0 --row 2
+wordx table style paper.docx --table 0 --preset three-line
+wordx table sync paper.docx --scope main --track
+wordx table reorder paper.docx --delete 2 --track
+wordx table link paper.docx --scope main
 wordx table checkbox form.docx --label "Online Purchase" --checked true
+wordx eq sync paper.docx --track
+wordx eq link paper.docx
 wordx batch paper.docx --script ops.json -o paper_out.docx
+wordx review list paper.docx --json
+wordx review accept paper.docx --id 3 --author "Reviewer"
+wordx review reject paper.docx --id 4
 wordx review accept-all paper.docx --dry-run
 wordx review accept-all paper.docx -o paper_clean.docx --strip-comments
+wordx diff v1.docx v2.docx -o redline.docx --author "Editor"
+wordx footnote add paper.docx --para p5 --after "dataset" --text "See Methods."
+wordx footnote list paper.docx --json
+wordx footnote delete paper.docx --id 1
+wordx link add paper.docx --para p10 --target-text "supplementary repository" --url "https://example.org/data"
+wordx link list paper.docx --json
+wordx link check paper.docx
+wordx sanitize paper.docx -o submit.docx --anonymize-authors "Author" --strip-rsids
+wordx export pdf paper.docx -o paper.pdf
+wordx export pages paper.docx --out-dir ./pages --dpi 150
 wordx cite unlink paper_clean.docx -o paper_submit.docx
 wordx cite db-info --json
 wordx cite search "Frierson" --db /custom/Zotero --limit 5
@@ -48,6 +73,7 @@ wordx read paper.docx --part header1
 wordx edit replace-text paper.docx --part header1 --para p0 --old "Draft" --new "Revised"
 wordx edit replace-text paper.docx --para id:1A2B3C4D --old "old" --new "new" --track
 wordx comments add paper.docx --para p12 --target-text "Hadley circulation" --text "Clarify seasonal average."
+wordx comments resolve paper.docx --id 1
 wordx figure renumber paper.docx --from 2 --delta 1 --track
 wordx figure reorder paper.docx --delete 4 --order 1,7,2,3,5,6,8,9,10 --track
 wordx figure sync paper.docx --scope extended_data --track

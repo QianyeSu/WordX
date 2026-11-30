@@ -12,15 +12,34 @@ pub struct TableRowSpan {
     pub cells: Vec<TableCellSpan>,
 }
 
+fn default_grid_span() -> usize {
+    1
+}
+
 /// Metadata for a single `<w:tc>` table cell with absolute byte offsets into `word/document.xml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableCellSpan {
     pub row_idx: usize,
     pub col_idx: usize,
+    #[serde(default = "default_grid_span")]
+    pub grid_span: usize,
+    #[serde(default)]
+    pub v_merge: Option<String>,
     pub span: ByteSpan,
     pub tc_pr_end: Option<usize>,
     pub paragraph_spans: Vec<ByteSpan>,
     pub text: String,
+}
+
+fn read_w_val(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == b"w:val" {
+            if let Ok(v) = attr.unescape_value() {
+                return Some(v.into_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Parses rows, cells, `<w:tcPr>` boundaries, and paragraph spans inside `table_span`
@@ -50,6 +69,9 @@ pub fn parse_table_structure(
 
     let mut cur_cell_start: Option<usize> = None;
     let mut cur_tc_pr_end: Option<usize> = None;
+    let mut in_tc_pr = false;
+    let mut cur_grid_span: usize = 1;
+    let mut cur_v_merge: Option<String> = None;
     let mut cur_para_spans: Vec<ByteSpan> = Vec::new();
     let mut cur_cell_text = String::new();
 
@@ -85,8 +107,29 @@ pub fn parse_table_structure(
                     b"w:tc" => {
                         cur_cell_start = Some(base + ev_start);
                         cur_tc_pr_end = None;
+                        in_tc_pr = false;
+                        cur_grid_span = 1;
+                        cur_v_merge = None;
                         cur_para_spans.clear();
                         cur_cell_text.clear();
+                    }
+                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                        in_tc_pr = true;
+                    }
+                    b"w:gridSpan" if in_tc_pr => {
+                        if let Some(val) = read_w_val(e) {
+                            if let Ok(n) = val.trim().parse::<usize>() {
+                                cur_grid_span = n.max(1);
+                            }
+                        }
+                    }
+                    b"w:vMerge" if in_tc_pr => {
+                        let val = read_w_val(e).unwrap_or_else(|| "continue".to_string());
+                        cur_v_merge = Some(if val.eq_ignore_ascii_case("restart") {
+                            "restart".to_string()
+                        } else {
+                            "continue".to_string()
+                        });
                     }
                     b"w:p" if cur_cell_start.is_some() => {
                         if para_depth == 0 {
@@ -107,8 +150,23 @@ pub fn parse_table_structure(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() => {
+                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
                         cur_tc_pr_end = Some(base + ev_end);
+                    }
+                    b"w:gridSpan" if in_tc_pr => {
+                        if let Some(val) = read_w_val(e) {
+                            if let Ok(n) = val.trim().parse::<usize>() {
+                                cur_grid_span = n.max(1);
+                            }
+                        }
+                    }
+                    b"w:vMerge" if in_tc_pr => {
+                        let val = read_w_val(e).unwrap_or_else(|| "continue".to_string());
+                        cur_v_merge = Some(if val.eq_ignore_ascii_case("restart") {
+                            "restart".to_string()
+                        } else {
+                            "continue".to_string()
+                        });
                     }
                     b"w:p" if cur_cell_start.is_some() && para_depth == 0 => {
                         if !cur_cell_text.is_empty() && !cur_cell_text.ends_with('\n') {
@@ -147,7 +205,8 @@ pub fn parse_table_structure(
                 match qn.as_ref() {
                     b"w:t" => in_wt = false,
                     b"w:del" => del_depth = del_depth.saturating_sub(1),
-                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() => {
+                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                        in_tc_pr = false;
                         cur_tc_pr_end = Some(base + ev_end);
                     }
                     b"w:p" if cur_cell_start.is_some() && para_depth > 0 => {
@@ -161,11 +220,14 @@ pub fn parse_table_structure(
                     }
                     b"w:tc" => {
                         if let Some(c_start) = cur_cell_start.take() {
+                            in_tc_pr = false;
                             let row_idx = rows.len();
                             let col_idx = cur_cells.len();
                             cur_cells.push(TableCellSpan {
                                 row_idx,
                                 col_idx,
+                                grid_span: cur_grid_span,
+                                v_merge: cur_v_merge.take(),
                                 span: ByteSpan {
                                     start: c_start,
                                     end: base + ev_end,
@@ -174,6 +236,7 @@ pub fn parse_table_structure(
                                 paragraph_spans: std::mem::take(&mut cur_para_spans),
                                 text: cur_cell_text.trim_end_matches('\n').to_string(),
                             });
+                            cur_grid_span = 1;
                             cur_cell_text.clear();
                         }
                     }
@@ -198,4 +261,38 @@ pub fn parse_table_structure(
     }
 
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DocumentIndex;
+
+    #[test]
+    fn parses_grid_span_and_v_merge_with_defaults() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Merged</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:tcPr><w:tcW w:w="1200"/></w:tcPr><w:p><w:r><w:t>Right</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"#,
+            r#"<w:tc><w:tcPr><w:vMerge w:val="continue"/></w:tcPr><w:p><w:r><w:t>B2</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>C2</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let rows = parse_table_structure(doc, idx.tables[0].span).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells[0].grid_span, 2);
+        assert_eq!(rows[0].cells[0].v_merge.as_deref(), Some("restart"));
+        assert_eq!(rows[0].cells[1].grid_span, 1);
+        assert_eq!(rows[0].cells[1].v_merge, None);
+        assert_eq!(rows[1].cells[0].grid_span, 1);
+        assert_eq!(rows[1].cells[0].v_merge.as_deref(), Some("continue"));
+        assert_eq!(rows[1].cells[1].v_merge.as_deref(), Some("continue"));
+        assert_eq!(rows[1].cells[2].v_merge, None);
+    }
 }

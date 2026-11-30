@@ -1,10 +1,14 @@
 pub mod accept;
 pub mod comments;
+pub mod diff;
 pub mod edit;
 pub mod figure;
+pub mod footnotes;
 pub mod format;
+pub mod hyperlinks;
 pub mod lint;
 pub mod rich;
+pub mod sanitize;
 pub mod table_edit;
 pub mod track;
 pub mod xref;
@@ -12,13 +16,15 @@ pub mod xref;
 use thiserror::Error;
 
 pub use accept::{
-    AcceptHazard, AcceptReport, accept_all_revisions, strip_comment_entries_from_content_types,
+    AcceptHazard, AcceptReport, RejectReport, RevisionEntry, RevisionFilter, accept_all_revisions,
+    accept_revisions, list_revisions, reject_revisions, strip_comment_entries_from_content_types,
     strip_comment_entries_from_rels, strip_comments_from_document_xml,
 };
 pub use comments::{
     AddCommentResult, CommentItem, add_comment, ensure_comments_in_content_types,
-    ensure_comments_in_rels, parse_comments, parse_comments_with_anchors,
+    ensure_comments_in_rels, parse_comments, parse_comments_with_anchors, resolve_comment,
 };
+pub use diff::{DiffReport, diff_documents};
 pub use edit::{
     EditOptions, EditReport, ParaSelector, edit_delete_paragraph, edit_insert_paragraph,
     edit_replace_text, resolve_paragraph,
@@ -30,10 +36,25 @@ pub use figure::{
     next_doc_pr_id_across_parts, next_media_paths, parse_image_rels, patch_drawing_dimensions,
     read_image_info, renumber_figures,
 };
+pub use footnotes::{
+    AddNoteResult, NoteItem, NoteKind, add_note, delete_note, ensure_notes_in_content_types,
+    ensure_notes_in_rels, list_notes,
+};
+pub use hyperlinks::{
+    AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, add_hyperlink, list_hyperlinks,
+    validate_hyperlinks,
+};
+pub use sanitize::{
+    MetadataReport, SanitizeReport, anonymize_authors_in_xml, inspect_metadata, sanitize_app_xml,
+    sanitize_core_xml, strip_rsids_in_xml,
+};
 pub use xref::{
-    DanglingRef, FigureBlock, FigureReorderReport, FigureScope, FigureSyncReport, LinkXrefReport,
-    RenumberEdit, XrefEntry, XrefSyncReport, detect_figure_blocks, link_figure_xrefs, list_xrefs,
-    reorder_figures, sync_figures_auto, sync_native_xrefs,
+    DanglingRef, EquationBlock, EquationKind, EquationSyncReport, FigureBlock, FigureReorderReport,
+    FigureScope, FigureSyncReport, LinkEquationXrefReport, LinkTableXrefReport, LinkXrefReport,
+    RenumberEdit, TableBlock, TableReorderReport, TableScope, TableSyncReport, XrefEntry,
+    XrefSyncReport, detect_equation_blocks, detect_figure_blocks, detect_table_blocks,
+    link_equation_xrefs, link_figure_xrefs, link_table_xrefs, list_xrefs, reorder_figures,
+    reorder_tables, sync_equations_auto, sync_figures_auto, sync_native_xrefs, sync_tables_auto,
 };
 pub use format::{
     AlignKind, FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode,
@@ -43,7 +64,10 @@ pub use format::{
 };
 pub use lint::{LintIssue, LintProfile, LintSeverity, lint_document};
 pub use rich::{RichMode, compile_inline_xml};
-pub use table_edit::{table_append_row, table_set_cell, toggle_checkbox};
+pub use table_edit::{
+    table_append_row, table_delete_row, table_insert_row, table_set_cell, table_style_three_line,
+    toggle_checkbox,
+};
 pub use track::TrackChangeBuilder;
 
 #[derive(Debug, Error)]

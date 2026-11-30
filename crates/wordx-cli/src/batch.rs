@@ -18,12 +18,18 @@ use crate::commands::{
     CommitOptions, commit_package, parse_unlink_scope, resolve_part_path,
     strip_comments_from_package,
 };
+use crate::doc_cmds::{apply_footnote_add, apply_footnote_delete, apply_link_add, apply_sanitize};
 use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
     apply_figure_insert, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
     apply_figure_sync, parse_renumber_rule,
 };
 use crate::format_cmds::build_para_scope;
+use crate::review_cmds::{apply_comments_resolve, apply_review_accept, apply_review_reject};
+use crate::table_cmds::{
+    apply_eq_link, apply_eq_sync, apply_table_delete_row, apply_table_insert_row, apply_table_link,
+    apply_table_reorder, apply_table_style, apply_table_sync,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct BatchScript {
@@ -268,6 +274,101 @@ pub enum BatchOp {
         #[serde(default)]
         reply_to: Option<String>,
     },
+    CommentsResolve {
+        id: String,
+        #[serde(default)]
+        reopen: bool,
+    },
+    TableSync {
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    TableReorder {
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        order: Option<String>,
+        #[serde(default)]
+        delete: Option<String>,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    TableLink {
+        #[serde(default)]
+        scope: Option<String>,
+    },
+    TableStyle {
+        #[serde(default)]
+        table: usize,
+        #[serde(default = "default_three_line")]
+        preset: String,
+    },
+    TableInsertRow {
+        #[serde(default)]
+        table: usize,
+        before_row: usize,
+        cells: Vec<String>,
+        #[serde(default)]
+        markup: bool,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    TableDeleteRow {
+        #[serde(default)]
+        table: usize,
+        row: usize,
+    },
+    EqSync {
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    EqLink,
+    ReviewAccept {
+        #[serde(default)]
+        ids: Vec<String>,
+        #[serde(default)]
+        author: Option<String>,
+    },
+    ReviewReject {
+        #[serde(default)]
+        ids: Vec<String>,
+        #[serde(default)]
+        author: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
+    FootnoteAdd {
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        #[serde(default)]
+        after: Option<String>,
+        text: String,
+        #[serde(default)]
+        endnote: bool,
+    },
+    FootnoteDelete {
+        id: u64,
+        #[serde(default)]
+        endnote: bool,
+    },
+    LinkAdd {
+        #[serde(default)]
+        para: Option<String>,
+        #[serde(default)]
+        anchor: Option<String>,
+        target_text: String,
+        url: String,
+    },
+    Sanitize {
+        #[serde(default)]
+        anonymize_authors: Option<String>,
+        #[serde(default)]
+        strip_rsids: bool,
+    },
 }
 
 fn default_true() -> bool {
@@ -276,6 +377,10 @@ fn default_true() -> bool {
 
 fn default_all_kinds() -> String {
     "all".to_string()
+}
+
+fn default_three_line() -> String {
+    "three-line".to_string()
 }
 
 #[derive(Debug, Serialize)]
@@ -884,6 +989,183 @@ pub fn execute_batch_script(
                 details.push(format!(
                     "comments_add #{} on p{}",
                     rep.comment_id, rep.para_idx
+                ));
+            }
+            BatchOp::CommentsResolve { id, reopen } => {
+                let changed = apply_comments_resolve(&mut pkg, &id, !reopen)
+                    .map_err(|e| format!("op[{step_idx}] comments_resolve: {e}"))?;
+                details.push(format!(
+                    "comments_resolve #{id} done={} (changed={changed})",
+                    !reopen
+                ));
+            }
+            BatchOp::TableSync { scope, track } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let rep = apply_table_sync(
+                    &mut pkg,
+                    scope.as_deref().unwrap_or("main"),
+                    use_track,
+                    &author,
+                )
+                .map_err(|e| format!("op[{step_idx}] table_sync: {e}"))?;
+                details.push(format!(
+                    "table_sync ({} tables, {} replacements)",
+                    rep.tables_detected, rep.replacements
+                ));
+            }
+            BatchOp::TableReorder {
+                scope,
+                order,
+                delete,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let rep = apply_table_reorder(
+                    &mut pkg,
+                    scope.as_deref().unwrap_or("main"),
+                    order.as_deref(),
+                    delete.as_deref(),
+                    use_track,
+                    &author,
+                )
+                .map_err(|e| format!("op[{step_idx}] table_reorder: {e}"))?;
+                details.push(format!(
+                    "table_reorder (deleted={:?}, remaining={}, sync={})",
+                    rep.deleted, rep.sync.tables_detected, rep.sync.replacements
+                ));
+            }
+            BatchOp::TableLink { scope } => {
+                let rep = apply_table_link(&mut pkg, scope.as_deref().unwrap_or("main"))
+                    .map_err(|e| format!("op[{step_idx}] table_link: {e}"))?;
+                details.push(format!(
+                    "table_link (captions={}, refs={})",
+                    rep.captions_linked, rep.prose_refs_linked
+                ));
+            }
+            BatchOp::TableStyle { table, preset } => {
+                let rep = apply_table_style(&mut pkg, table, &preset)
+                    .map_err(|e| format!("op[{step_idx}] table_style: {e}"))?;
+                details.push(format!(
+                    "table_style t{table} {preset} ({} cells)",
+                    rep.replacements
+                ));
+            }
+            BatchOp::TableInsertRow {
+                table,
+                before_row,
+                cells,
+                markup,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let rep = apply_table_insert_row(
+                    &mut pkg,
+                    table,
+                    before_row,
+                    &cells,
+                    markup,
+                    use_track,
+                    &author,
+                )
+                .map_err(|e| format!("op[{step_idx}] table_insert_row: {e}"))?;
+                details.push(format!(
+                    "table_insert_row t{table} before={before_row} ({} cells)",
+                    rep.replacements
+                ));
+            }
+            BatchOp::TableDeleteRow { table, row } => {
+                apply_table_delete_row(&mut pkg, table, row)
+                    .map_err(|e| format!("op[{step_idx}] table_delete_row: {e}"))?;
+                details.push(format!("table_delete_row t{table} row={row}"));
+            }
+            BatchOp::EqSync { track } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let rep = apply_eq_sync(&mut pkg, use_track, &author)
+                    .map_err(|e| format!("op[{step_idx}] eq_sync: {e}"))?;
+                details.push(format!(
+                    "eq_sync ({} eqs, {} replacements)",
+                    rep.equations_detected, rep.replacements
+                ));
+            }
+            BatchOp::EqLink => {
+                let rep = apply_eq_link(&mut pkg)
+                    .map_err(|e| format!("op[{step_idx}] eq_link: {e}"))?;
+                details.push(format!(
+                    "eq_link (eqs={}, refs={})",
+                    rep.equations_linked, rep.prose_refs_linked
+                ));
+            }
+            BatchOp::ReviewAccept { ids, author } => {
+                let rep = apply_review_accept(&mut pkg, ids, author)
+                    .map_err(|e| format!("op[{step_idx}] review_accept: {e}"))?;
+                details.push(format!(
+                    "review_accept (ins={}, del={})",
+                    rep.ins_unwrapped, rep.del_removed
+                ));
+            }
+            BatchOp::ReviewReject { ids, author, all } => {
+                let rep = apply_review_reject(&mut pkg, ids, author, all)
+                    .map_err(|e| format!("op[{step_idx}] review_reject: {e}"))?;
+                details.push(format!(
+                    "review_reject (ins_removed={}, del_restored={})",
+                    rep.ins_removed, rep.del_restored
+                ));
+            }
+            BatchOp::FootnoteAdd {
+                para,
+                anchor,
+                after,
+                text,
+                endnote,
+            } => {
+                let rep = apply_footnote_add(
+                    &mut pkg,
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    after.as_deref(),
+                    &text,
+                    endnote,
+                )
+                .map_err(|e| format!("op[{step_idx}] footnote_add: {e}"))?;
+                details.push(format!(
+                    "footnote_add #{} (endnote={endnote}, p{})",
+                    rep.id, rep.para_idx
+                ));
+            }
+            BatchOp::FootnoteDelete { id, endnote } => {
+                apply_footnote_delete(&mut pkg, id, endnote)
+                    .map_err(|e| format!("op[{step_idx}] footnote_delete: {e}"))?;
+                details.push(format!("footnote_delete #{id} (endnote={endnote})"));
+            }
+            BatchOp::LinkAdd {
+                para,
+                anchor,
+                target_text,
+                url,
+            } => {
+                let rep = apply_link_add(
+                    &mut pkg,
+                    para.as_deref(),
+                    anchor.as_deref(),
+                    &target_text,
+                    &url,
+                )
+                .map_err(|e| format!("op[{step_idx}] link_add: {e}"))?;
+                details.push(format!("link_add {} -> {}", rep.r_id, rep.url));
+            }
+            BatchOp::Sanitize {
+                anonymize_authors,
+                strip_rsids,
+            } => {
+                let rep = apply_sanitize(&mut pkg, anonymize_authors.as_deref(), strip_rsids)
+                    .map_err(|e| format!("op[{step_idx}] sanitize: {e}"))?;
+                details.push(format!(
+                    "sanitize (authors={}, rsids={})",
+                    rep.authors_anonymized, rep.rsids_removed
                 ));
             }
         }

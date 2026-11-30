@@ -10,11 +10,12 @@ use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     AlignKind, EditOptions, FormatPreset, IndentSpec, LineNumberMode, LineSpacingSpec,
-    LintProfile, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector,
-    RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text, format_page, format_para, format_preset, format_text, inspect_formatting,
-    lint_document, list_figures, list_xrefs, normalize_color, parse_comments_with_anchors,
-    parse_font_size_pt, parse_length_twips, table_append_row, table_set_cell, toggle_checkbox,
+    LintProfile, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
+    ParaSelector, RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph,
+    edit_insert_paragraph, edit_replace_text, format_page, format_para, format_preset,
+    format_text, inspect_formatting, lint_document, list_figures, list_hyperlinks, list_notes,
+    list_revisions, list_xrefs, normalize_color, parse_comments_with_anchors, parse_font_size_pt,
+    parse_length_twips, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -26,12 +27,23 @@ use crate::commands::{
     strip_comments_from_package,
 };
 use crate::config::WordxConfig;
+use crate::doc_cmds::{
+    apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_delete,
+    apply_link_add, apply_sanitize, build_link_check_report, inspect_package_metadata,
+};
 use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
     apply_figure_insert, apply_figure_link, apply_figure_renumber, apply_figure_reorder,
     apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
 };
 use crate::format_cmds::build_para_scope;
+use crate::review_cmds::{
+    apply_comments_resolve, apply_diff, apply_review_accept, apply_review_reject,
+};
+use crate::table_cmds::{
+    apply_eq_link, apply_eq_sync, apply_table_delete_row, apply_table_insert_row, apply_table_link,
+    apply_table_reorder, apply_table_style, apply_table_sync,
+};
 
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
 #[derive(Debug, Clone)]
@@ -768,76 +780,170 @@ fn dispatch_tool(
             let action = req_str(args, "action")?;
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-            let opts = EditOptions {
-                track_changes: track,
-                author: author.to_string(),
-                date_iso: None,
-                mode: if opt_bool(args, "markup", false) {
-                    RichMode::Markup
-                } else {
-                    RichMode::Plain
-                },
-                allow_citation_delete: false,
+            let commit_opts = CommitOptions {
+                dry_run,
+                word_sync: false,
+                session_backup: cfg.session_backup,
             };
 
-            let (updated, rep) = match action {
-                "set_cell" => {
-                    let table = opt_usize(args, "table")
-                        .ok_or_else(|| "missing 'table' for set_cell".to_string())?;
-                    let row = opt_usize(args, "row")
-                        .ok_or_else(|| "missing 'row' for set_cell".to_string())?;
-                    let col = opt_usize(args, "col")
-                        .ok_or_else(|| "missing 'col' for set_cell".to_string())?;
-                    let text = req_str(args, "text")?;
-                    table_set_cell(&doc_xml, &idx, table, row, col, text, &opts)
-                        .map_err(|e| e.to_string())?
+            match action {
+                "set_cell" | "append_row" | "checkbox" => {
+                    let doc_xml = pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| e.to_string())?;
+                    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+                    let opts = EditOptions {
+                        track_changes: track,
+                        author: author.to_string(),
+                        date_iso: None,
+                        mode: if opt_bool(args, "markup", false) {
+                            RichMode::Markup
+                        } else {
+                            RichMode::Plain
+                        },
+                        allow_citation_delete: false,
+                    };
+
+                    let (updated, rep) = match action {
+                        "set_cell" => {
+                            let table = opt_usize(args, "table")
+                                .ok_or_else(|| "missing 'table' for set_cell".to_string())?;
+                            let row = opt_usize(args, "row")
+                                .ok_or_else(|| "missing 'row' for set_cell".to_string())?;
+                            let col = opt_usize(args, "col")
+                                .ok_or_else(|| "missing 'col' for set_cell".to_string())?;
+                            let text = req_str(args, "text")?;
+                            table_set_cell(&doc_xml, &idx, table, row, col, text, &opts)
+                                .map_err(|e| e.to_string())?
+                        }
+                        "append_row" => {
+                            let table = opt_usize(args, "table")
+                                .ok_or_else(|| "missing 'table' for append_row".to_string())?;
+                            let cells_arr = args
+                                .get("cells")
+                                .and_then(|v| v.as_array())
+                                .ok_or_else(|| {
+                                    "missing string array 'cells' for append_row".to_string()
+                                })?;
+                            let cells: Vec<String> = cells_arr
+                                .iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect();
+                            table_append_row(&doc_xml, &idx, table, &cells, &opts)
+                                .map_err(|e| e.to_string())?
+                        }
+                        "checkbox" => {
+                            let label = req_str(args, "label")?;
+                            let checked = args
+                                .get("checked")
+                                .and_then(|v| v.as_bool())
+                                .ok_or_else(|| {
+                                    "missing boolean 'checked' for checkbox".to_string()
+                                })?;
+                            toggle_checkbox(&doc_xml, &idx, label, checked, &opts)
+                                .map_err(|e| e.to_string())?
+                        }
+                        _ => unreachable!(),
+                    };
+                    pkg.set_part_string("word/document.xml", &updated);
+                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
                 }
-                "append_row" => {
-                    let table = opt_usize(args, "table")
-                        .ok_or_else(|| "missing 'table' for append_row".to_string())?;
+                "insert_row" => {
+                    let table = opt_usize(args, "table").unwrap_or(0);
+                    let before_row = opt_usize(args, "before_row")
+                        .or_else(|| opt_usize(args, "row"))
+                        .ok_or_else(|| "missing 'before_row' for insert_row".to_string())?;
                     let cells_arr = args
                         .get("cells")
                         .and_then(|v| v.as_array())
-                        .ok_or_else(|| "missing string array 'cells' for append_row".to_string())?;
+                        .ok_or_else(|| "missing string array 'cells' for insert_row".to_string())?;
                     let cells: Vec<String> = cells_arr
                         .iter()
                         .filter_map(|v| v.as_str().map(str::to_string))
                         .collect();
-                    table_append_row(&doc_xml, &idx, table, &cells, &opts)
-                        .map_err(|e| e.to_string())?
+                    let rep = apply_table_insert_row(
+                        &mut pkg,
+                        table,
+                        before_row,
+                        &cells,
+                        opt_bool(args, "markup", false),
+                        track,
+                        author,
+                    )?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
                 }
-                "checkbox" => {
-                    let label = req_str(args, "label")?;
-                    let checked = args
-                        .get("checked")
-                        .and_then(|v| v.as_bool())
-                        .ok_or_else(|| "missing boolean 'checked' for checkbox".to_string())?;
-                    toggle_checkbox(&doc_xml, &idx, label, checked, &opts)
-                        .map_err(|e| e.to_string())?
+                "delete_row" => {
+                    let table = opt_usize(args, "table").unwrap_or(0);
+                    let row = opt_usize(args, "row")
+                        .ok_or_else(|| "missing 'row' for delete_row".to_string())?;
+                    let rep = apply_table_delete_row(&mut pkg, table, row)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
                 }
-                other => return Err(format!("unknown table_edit action '{other}'")),
-            };
-            pkg.set_part_string("word/document.xml", &updated);
-            let save_rep = commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                track,
-                CommitOptions {
-                    dry_run,
-                    word_sync: false,
-                    session_backup: cfg.session_backup,
-                },
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": save_rep.map(|r| r.destination.display().to_string())
-            }))
+                "style" => {
+                    let table = opt_usize(args, "table").unwrap_or(0);
+                    let preset = opt_str(args, "preset").unwrap_or("three-line");
+                    let rep = apply_table_style(&mut pkg, table, preset)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "sync" => {
+                    let scope = opt_str(args, "scope").unwrap_or("main");
+                    let rep = apply_table_sync(&mut pkg, scope, track, author)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "reorder" => {
+                    let scope = opt_str(args, "scope").unwrap_or("main");
+                    let rep = apply_table_reorder(
+                        &mut pkg,
+                        scope,
+                        opt_str(args, "order"),
+                        opt_str(args, "delete"),
+                        track,
+                        author,
+                    )?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "link" => {
+                    let scope = opt_str(args, "scope").unwrap_or("main");
+                    let rep = apply_table_link(&mut pkg, scope)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!("unknown table_edit action '{other}'")),
+            }
         }
         "wordx_cite_inject" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -1438,6 +1544,399 @@ fn dispatch_tool(
             )?;
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
+        "wordx_eq_xref" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let action = req_str(args, "action")?;
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let commit_opts = CommitOptions {
+                dry_run,
+                word_sync: false,
+                session_backup: cfg.session_backup,
+            };
+
+            match action {
+                "sync" => {
+                    let track = opt_bool(args, "track", false);
+                    let author = opt_str(args, "author").unwrap_or(&cfg.author);
+                    let rep = apply_eq_sync(&mut pkg, track, author)?;
+                    let sr = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "link" => {
+                    let rep = apply_eq_link(&mut pkg)?;
+                    let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!("unknown eq_xref action '{other}' (expected sync|link)")),
+            }
+        }
+        "wordx_review_list" => {
+            let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let items = list_revisions(&doc_xml, &idx);
+            serde_json::to_value(items).map_err(|e| e.to_string())
+        }
+        "wordx_review_accept" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let ids: Vec<String> = args
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let author = opt_str(args, "author").map(str::to_string);
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let rep = apply_review_accept(&mut pkg, ids, author)?;
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_review_reject" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let all = opt_bool(args, "all", false);
+            let ids: Vec<String> = args
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let author = opt_str(args, "author").map(str::to_string);
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let rep = apply_review_reject(&mut pkg, ids, author, all)?;
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_diff" => {
+            let old_raw = opt_str(args, "old_file")
+                .or_else(|| opt_str(args, "file"))
+                .ok_or_else(|| "missing required string argument 'old_file'".to_string())?;
+            let old_file = sandbox.check_read_path(Path::new(old_raw))?;
+            let new_file = sandbox.check_read_path(Path::new(req_str(args, "new_file")?))?;
+            let dest = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let author = opt_str(args, "author").unwrap_or(&cfg.author);
+
+            let mut pkg = DocxPackage::open(&old_file).map_err(|e| e.to_string())?;
+            let rep = apply_diff(&mut pkg, &new_file, author, None)?;
+            let has_changes = rep.insertions > 0 || rep.deletions > 0;
+            let sr = commit_package(
+                &mut pkg,
+                &old_file,
+                &dest,
+                has_changes,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_footnote" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = req_str(args, "action")?;
+            let endnote = opt_bool(args, "endnote", false);
+            match action {
+                "list" => {
+                    let kind = if endnote {
+                        NoteKind::Endnote
+                    } else {
+                        NoteKind::Footnote
+                    };
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let items = if pkg.has_part(kind.part_path()) {
+                        let notes_xml = pkg
+                            .read_part_string(kind.part_path())
+                            .map_err(|e| e.to_string())?;
+                        let doc_xml = pkg
+                            .read_part_string("word/document.xml")
+                            .map_err(|e| e.to_string())?;
+                        list_notes(&notes_xml, &doc_xml, kind).map_err(|e| e.to_string())?
+                    } else {
+                        Vec::new()
+                    };
+                    serde_json::to_value(items).map_err(|e| e.to_string())
+                }
+                "add" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_footnote_add(
+                        &mut pkg,
+                        opt_str(args, "para"),
+                        opt_str(args, "anchor"),
+                        opt_str(args, "after"),
+                        req_str(args, "text")?,
+                        endnote,
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    Ok(json!({
+                        "id": res.id,
+                        "kind": res.kind,
+                        "para_idx": res.para_idx,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "delete" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let id = args
+                        .get("id")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "missing integer 'id' for footnote delete".to_string())?;
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    apply_footnote_delete(&mut pkg, id, endnote)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    Ok(json!({
+                        "id": id,
+                        "endnote": endnote,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_footnote action '{other}' (expected list|add|delete)"
+                )),
+            }
+        }
+        "wordx_comments_resolve" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let comment_id = req_str(args, "id")?;
+            let reopen = opt_bool(args, "reopen", false);
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let changed = apply_comments_resolve(&mut pkg, comment_id, !reopen)?;
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "comment_id": comment_id,
+                "done": !reopen,
+                "changed": changed,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_sanitize" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let inspect_only = opt_bool(args, "inspect_only", false);
+            if inspect_only {
+                let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let rep = inspect_package_metadata(&pkg)?;
+                return serde_json::to_value(rep).map_err(|e| e.to_string());
+            }
+            let dest_raw = opt_str(args, "output")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| input.clone());
+            let dest = sandbox.check_write_path(&dest_raw)?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            let rep = apply_sanitize(
+                &mut pkg,
+                opt_str(args, "anonymize_authors"),
+                opt_bool(args, "strip_rsids", false),
+            )?;
+            let sr = commit_package(
+                &mut pkg,
+                &input,
+                &dest,
+                false,
+                CommitOptions {
+                    dry_run,
+                    word_sync: false,
+                    session_backup: cfg.session_backup,
+                },
+            )?;
+            Ok(json!({
+                "report": rep,
+                "dry_run": dry_run,
+                "destination": sr.map(|r| r.destination.display().to_string())
+            }))
+        }
+        "wordx_link" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = req_str(args, "action")?;
+            match action {
+                "list" => {
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let doc_xml = pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| e.to_string())?;
+                    let rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
+                        pkg.read_part_string("word/_rels/document.xml.rels")
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+                    };
+                    let items = list_hyperlinks(&doc_xml, &rels_xml).map_err(|e| e.to_string())?;
+                    serde_json::to_value(items).map_err(|e| e.to_string())
+                }
+                "check" => {
+                    let rep = build_link_check_report(&input)?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "add" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_link_add(
+                        &mut pkg,
+                        opt_str(args, "para"),
+                        opt_str(args, "anchor"),
+                        req_str(args, "target_text")?,
+                        req_str(args, "url")?,
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        CommitOptions {
+                            dry_run,
+                            word_sync: false,
+                            session_backup: cfg.session_backup,
+                        },
+                    )?;
+                    Ok(json!({
+                        "r_id": res.r_id,
+                        "url": res.url,
+                        "para_idx": res.para_idx,
+                        "target_text": res.target_text,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_link action '{other}' (expected list|add|check)"
+                )),
+            }
+        }
+        "wordx_export" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = req_str(args, "action")?;
+            match action {
+                "pdf" => {
+                    let out_pdf = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
+                    let rep = apply_export_pdf(&input, &out_pdf)?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "pages" => {
+                    let out_dir = sandbox.check_write_path(Path::new(req_str(args, "out_dir")?))?;
+                    let dpi = opt_usize(args, "dpi").unwrap_or(150) as u32;
+                    let rep = apply_export_pages(&input, &out_dir, dpi)?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                other => Err(format!(
+                    "unknown wordx_export action '{other}' (expected pdf|pages)"
+                )),
+            }
+        }
         other => Err(format!("unknown wordx MCP tool '{other}'")),
     }
 }
@@ -1615,16 +2114,21 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_table_edit",
-            "Modify table cells, append rows, or toggle checkboxes cleanly.",
+            "Modify table cells, insert/append/delete rows, apply three-line style, sync/reorder/link table xrefs, or toggle checkboxes.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["set_cell", "append_row", "checkbox"] },
+                "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "style", "sync", "reorder", "link", "checkbox"] },
                 "table": { "type": "integer" },
                 "row": { "type": "integer" },
+                "before_row": { "type": "integer" },
                 "col": { "type": "integer" },
                 "text": { "type": "string" },
                 "cells": { "type": "array", "items": { "type": "string" } },
+                "preset": { "type": "string" },
+                "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
+                "order": { "type": "string" },
+                "delete": { "type": "string" },
                 "label": { "type": "string" },
                 "checked": { "type": "boolean" },
                 "markup": { "type": "boolean" },
@@ -1788,6 +2292,131 @@ pub fn tool_definitions() -> Vec<Value> {
             }),
             &["file", "ops"],
         ),
+        tool_def(
+            "wordx_eq_xref",
+            "Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions, or link into native bookmarks + SEQ/REF fields.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["sync", "link"] },
+                "track": { "type": "boolean" },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
+        tool_def(
+            "wordx_review_list",
+            "List every Track Changes <w:ins>/<w:del> revision with id, kind, author, date, paragraph index, and text.",
+            json!({ "file": { "type": "string" } }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_review_accept",
+            "Selectively accept Track Changes revisions matching ids and/or author.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "ids": { "type": "array", "items": { "type": "string" } },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_review_reject",
+            "Selectively reject Track Changes revisions matching ids and/or author (or all=true).",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "ids": { "type": "array", "items": { "type": "string" } },
+                "author": { "type": "string" },
+                "all": { "type": "boolean" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_diff",
+            "Compare two .docx files and emit word-level Track Changes redlines onto old_file base.",
+            json!({
+                "old_file": { "type": "string" },
+                "new_file": { "type": "string" },
+                "output": { "type": "string" },
+                "author": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["old_file", "new_file", "output"],
+        ),
+        tool_def(
+            "wordx_footnote",
+            "List, add, or delete footnotes (or endnotes when endnote=true).",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "add", "delete"] },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "after": { "type": "string" },
+                "text": { "type": "string" },
+                "id": { "type": "integer" },
+                "endnote": { "type": "boolean" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
+        tool_def(
+            "wordx_comments_resolve",
+            "Mark a comment resolved (or reopen=true) in word/commentsExtended.xml.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "id": { "type": "string" },
+                "reopen": { "type": "boolean" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "id"],
+        ),
+        tool_def(
+            "wordx_sanitize",
+            "Inspect or strip identifying core.xml/app.xml metadata, anonymize authors, and strip rsid attributes.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "inspect_only": { "type": "boolean" },
+                "anonymize_authors": { "type": "string" },
+                "strip_rsids": { "type": "boolean" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file"],
+        ),
+        tool_def(
+            "wordx_link",
+            "List, add, or validate external hyperlinks against word/_rels/document.xml.rels.",
+            json!({
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "add", "check"] },
+                "para": { "type": "string" },
+                "anchor": { "type": "string" },
+                "target_text": { "type": "string" },
+                "url": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
+        tool_def(
+            "wordx_export",
+            "Export .docx to PDF or render .docx/.pdf pages to PNG images.",
+            json!({
+                "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["pdf", "pages"] },
+                "output": { "type": "string" },
+                "out_dir": { "type": "string" },
+                "dpi": { "type": "integer", "minimum": 1 }
+            }),
+            &["file", "action"],
+        ),
     ]
 }
 
@@ -1841,7 +2470,7 @@ mod tests {
         assert_eq!(init["result"]["serverInfo"]["name"], "wordx");
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 35);
 
         let math: Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(math["result"]["isError"], false);

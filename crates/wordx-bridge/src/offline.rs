@@ -21,4 +21,8 @@ impl WordBridge for OfflineWordBridge {
     fn locate_phrase(&self, _doc_path: &Path, _phrase: &str) -> Result<Option<PageLine>, BridgeError> {
         Err(BridgeError::UnsupportedPlatform)
     }
+
+    fn export_pdf(&self, doc_path: &Path, out_pdf: &Path) -> Result<(), BridgeError> {
+        crate::export_pdf_libreoffice(doc_path, out_pdf)
+    }
 }
