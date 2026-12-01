@@ -8,16 +8,17 @@ use wordx_cite::{
     BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationInsertMode, CitationItemSpec,
     CiteAuditReport, CiteRepairReport, CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT,
     DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport, MutateCitationResult,
-    PreviewCiteStyle, ResolvedCitationItem, SyncPreviewReport, UnformatEndNoteReport,
-    UpgradeTempReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
-    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
+    PreviewCiteStyle, ResolvedCitationItem, StyleInstallReport, StyleListReport, StyleSearchReport,
+    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroLiveBuilder,
+    ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter,
+    ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
     ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
     export_embedded_citations_in_parts, format_author_year_items, generate_citation_id,
-    inspect_custom_xml_zotero_metadata, mark_zotero_has_bibliography,
-    mutate_zotero_citation_items_with_specs, parse_bib_export_format, read_zotero_prefs,
-    repair_citations_in_parts, resolved_item_to_citation_item, scan_word_sources_in_parts,
-    sync_zotero_citation_previews_in_parts_with_opts, unformat_endnote_citations_in_parts,
-    upgrade_temp_citations_in_parts, write_zotero_prefs,
+    get_csl_style_info, inspect_custom_xml_zotero_metadata, install_csl_style, list_csl_styles,
+    mark_zotero_has_bibliography, mutate_zotero_citation_items_with_specs, parse_bib_export_format,
+    read_zotero_prefs, repair_citations_in_parts, resolved_item_to_citation_item,
+    scan_word_sources_in_parts, search_csl_styles, sync_zotero_citation_previews_in_parts_with_opts,
+    unformat_endnote_citations_in_parts, upgrade_temp_citations_in_parts, write_zotero_prefs,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
@@ -2437,6 +2438,159 @@ pub fn cmd_cite_unformat_endnote(
         for w in &rep.warnings {
             println!("  [WARNING] {w}");
         }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CSL Styles Discovery, Alias Catalog & Atomic Installation
+// ---------------------------------------------------------------------------
+
+pub fn apply_cite_styles_list(
+    styles_dir: Option<&Path>,
+    format_filter: Option<&str>,
+    builtin_only: bool,
+) -> Result<StyleListReport, String> {
+    list_csl_styles(styles_dir, format_filter, builtin_only).map_err(|e| e.to_string())
+}
+
+pub fn cmd_cite_styles_list(
+    styles_dir: Option<&Path>,
+    format_filter: Option<&str>,
+    builtin_only: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_cite_styles_list(styles_dir, format_filter, builtin_only)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "CSL styles (dir={}, exists={}, installed={}, builtin={}):",
+            rep.styles_dir.as_deref().unwrap_or("none"),
+            rep.styles_dir_exists,
+            rep.installed_count,
+            rep.builtin_count
+        );
+        if rep.styles.is_empty() {
+            println!("  (no matching styles; try `--builtin-only` or `--styles-dir <DIR>`)");
+        } else {
+            for s in &rep.styles {
+                let fmt = s.citation_format.as_deref().unwrap_or("unknown");
+                let status = if s.installed { "installed" } else { "catalog" };
+                let aliases = if s.builtin_aliases.is_empty() {
+                    String::new()
+                } else {
+                    format!(" aliases=[{}]", s.builtin_aliases.join(", "))
+                };
+                println!("  [{status}] {} ({fmt}) — {}{aliases}", s.slug, s.title);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_cite_styles_search(
+    query: &str,
+    styles_dir: Option<&Path>,
+) -> Result<StyleSearchReport, String> {
+    search_csl_styles(query, styles_dir).map_err(|e| e.to_string())
+}
+
+pub fn cmd_cite_styles_search(
+    query: &str,
+    styles_dir: Option<&Path>,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_cite_styles_search(query, styles_dir)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Matches for '{}' ({} found):", rep.query, rep.total_matches);
+        for s in &rep.matches {
+            let fmt = s.citation_format.as_deref().unwrap_or("unknown");
+            let status = if s.installed { "installed" } else { "catalog" };
+            println!("  [{status}] {} ({fmt}) — {} ({})", s.slug, s.title, s.id);
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_cite_styles_info(
+    style_or_file: &str,
+    styles_dir: Option<&Path>,
+) -> Result<wordx_cite::CslStyleInfo, String> {
+    get_csl_style_info(style_or_file, styles_dir).map_err(|e| e.to_string())
+}
+
+pub fn cmd_cite_styles_info(
+    style_or_file: &str,
+    styles_dir: Option<&Path>,
+    json_out: bool,
+) -> Result<(), String> {
+    let info = apply_cite_styles_info(style_or_file, styles_dir)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Title: {}", info.title);
+        println!("ID: {}", info.id);
+        println!("Slug: {}", info.slug);
+        println!(
+            "Format: {} | Locale: {} | Installed: {}",
+            info.citation_format.as_deref().unwrap_or("unknown"),
+            info.default_locale.as_deref().unwrap_or("en-US"),
+            info.installed
+        );
+        if let Some(ref p) = info.path {
+            println!("Path: {p}");
+        }
+        if !info.builtin_aliases.is_empty() {
+            println!("Aliases: {}", info.builtin_aliases.join(", "));
+        }
+        if let Some(ref issn) = info.issn {
+            println!("ISSN: {issn}");
+        }
+        if let Some(ref parent) = info.independent_parent {
+            println!("Independent Parent: {parent}");
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_cite_styles_install(
+    csl_file: &Path,
+    styles_dir: Option<&Path>,
+    dry_run: bool,
+) -> Result<StyleInstallReport, String> {
+    install_csl_style(csl_file, styles_dir, dry_run).map_err(|e| e.to_string())
+}
+
+pub fn cmd_cite_styles_install(
+    csl_file: &Path,
+    styles_dir: Option<&Path>,
+    dry_run: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_cite_styles_install(csl_file, styles_dir, dry_run)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Installed '{}' ({}) -> {}",
+            rep.style.title, rep.style.slug, rep.destination_path
+        );
     }
     Ok(())
 }

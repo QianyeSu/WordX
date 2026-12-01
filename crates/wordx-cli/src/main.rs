@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cite_cmds::{
     cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_export_bib,
     cmd_cite_inject_with_bbt, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair,
-    cmd_cite_search, cmd_cite_search_with_bbt, cmd_cite_sync_preview, cmd_cite_unformat_endnote,
-    cmd_cite_upgrade_temp, parse_citation_mode,
+    cmd_cite_search, cmd_cite_search_with_bbt, cmd_cite_styles_info, cmd_cite_styles_install,
+    cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_sync_preview,
+    cmd_cite_unformat_endnote, cmd_cite_upgrade_temp, parse_citation_mode,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -1470,6 +1471,52 @@ enum CiteCmd {
     Prefs {
         #[command(subcommand)]
         action: CitePrefsCmd,
+    },
+    /// Discover, search, inspect, and install local Zotero .csl styles and built-in journal aliases
+    Styles {
+        #[command(subcommand)]
+        action: CiteStylesCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CiteStylesCmd {
+    /// List installed local Zotero .csl styles (or built-in journal alias catalog with --builtin-only)
+    List {
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        styles_dir: Option<PathBuf>,
+        #[arg(long)]
+        builtin_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search installed .csl styles and built-in journal aliases by keyword
+    Search {
+        query: String,
+        #[arg(long)]
+        styles_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show metadata for a .csl file, installed style slug, Zotero URI, or journal alias
+    Info {
+        style: String,
+        #[arg(long)]
+        styles_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a local .csl file header and atomically install it into Zotero styles directory
+    Install {
+        csl_file: PathBuf,
+        #[arg(long)]
+        styles_dir: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -4249,6 +4296,35 @@ fn main() -> ExitCode {
                     make_commit(dry_run, word_sync, &cfg, if_match),
                     json,
                 ),
+            },
+            CiteCmd::Styles { action } => match action {
+                CiteStylesCmd::List {
+                    format,
+                    styles_dir,
+                    builtin_only,
+                    json,
+                } => cmd_cite_styles_list(
+                    styles_dir.as_deref(),
+                    format.as_deref(),
+                    builtin_only,
+                    json,
+                ),
+                CiteStylesCmd::Search {
+                    query,
+                    styles_dir,
+                    json,
+                } => cmd_cite_styles_search(&query, styles_dir.as_deref(), json),
+                CiteStylesCmd::Info {
+                    style,
+                    styles_dir,
+                    json,
+                } => cmd_cite_styles_info(&style, styles_dir.as_deref(), json),
+                CiteStylesCmd::Install {
+                    csl_file,
+                    styles_dir,
+                    dry_run,
+                    json,
+                } => cmd_cite_styles_install(&csl_file, styles_dir.as_deref(), dry_run, json),
             },
         },
         Commands::Math { action } => match action {
