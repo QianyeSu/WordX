@@ -39,7 +39,7 @@
       'cell.c4Title': 'Bilingual Thesis Cross-Refs',
       'cell.c4Desc': 'Auto-numbers Figures, Tables, and Equations across Nature Extended Data and Chinese chapter-numbered theses via SEQ/REF fields.',
       'cell.c5Title': 'Sandboxed MCP Server',
-      'cell.c5Desc': 'Exposes 39 stdio JSON-RPC tools confined to --allow-dir roots with --toolset scoping and --untrusted-fence isolation.',
+      'cell.c5Desc': 'Exposes 50 stdio JSON-RPC tools confined to --allow-dir roots with --toolset scoping and --untrusted-fence isolation.',
       'cell.c6Title': 'Zero-SSD Validation',
       'cell.c6Desc': 'Passthrough ZIP media copy, SHA-256 --if-match locks, single rolling session backup, and pre-write XML/JSON gates.',
       'arch.kicker': '02 / Architecture',
@@ -78,7 +78,7 @@
       'qs.gh': 'Included <code>.github/workflows/pages.yml</code> deploys <code>docs/</code> automatically on push to <code>main</code>.',
       'qs.cf': 'Connect repo, set Framework preset to <code>None</code>, output directory <code>docs</code>.',
       'qs.vc': 'Import repository, set Root Directory to <code>docs</code>, and deploy with zero build command.',
-      'footer.copy': 'wordx v0.1.0 · MIT OR Apache-2.0 · Pure-Rust OOXML',
+      'footer.copy': 'WordX v0.1.0 · MIT OR Apache-2.0 · Pure-Rust OOXML',
       'footer.top': 'Top ↑',
       'btn.copy': 'Copy',
       'btn.copied': 'Copied'
@@ -115,7 +115,7 @@
       'cell.c4Title': '中英双语论文交叉引用',
       'cell.c4Desc': '基于原生 SEQ / REF 书签域，统一同步 Nature 扩展数据与中文论文分章编号（图 1-2、表 2-1、式(1-2)）。',
       'cell.c5Title': '沙箱化 MCP 服务',
-      'cell.c5Desc': '通过 stdio JSON-RPC 提供 39 个工具，支持 --allow-dir 目录白名单、--toolset 裁剪与 --untrusted-fence 围栏。',
+      'cell.c5Desc': '通过 stdio JSON-RPC 提供 50 个工具，支持 --allow-dir 目录白名单、--toolset 裁剪与 --untrusted-fence 围栏。',
       'cell.c6Title': '零闪存损耗验证',
       'cell.c6Desc': 'ZIP 媒体零重压缩透传、SHA-256 --if-match 并发锁、单份滚动会话备份与写前 XML/JSON 门控。',
       'arch.kicker': '02 / 架构流水线',
@@ -154,7 +154,7 @@
       'qs.gh': '仓库已内置 <code>.github/workflows/pages.yml</code>，推送至 <code>main</code> 即自动发布 <code>docs/</code>。',
       'qs.cf': '关联 Git 仓库，Framework preset 选 <code>None</code>，输出目录填 <code>docs</code>。',
       'qs.vc': '导入仓库后将 Root Directory 设为 <code>docs</code>，无需构建命令即可部署。',
-      'footer.copy': 'wordx v0.1.0 · MIT OR Apache-2.0 · 纯 Rust 外科手术级 OOXML',
+      'footer.copy': 'WordX v0.1.0 · MIT OR Apache-2.0 · 纯 Rust 外科手术级 OOXML',
       'footer.top': '顶部 ↑',
       'btn.copy': '复制',
       'btn.copied': '已复制'
@@ -170,7 +170,7 @@
       'Chinese Thesis Cross-Refs',
       'SVG + PNG Blip Figures',
       'Three-Line & Merged Tables',
-      '39 Sandboxed MCP Tools',
+      '50 Sandboxed MCP Tools',
       'SHA-256 --if-match Lock',
       'Zero Runtime Dependencies'
     ],
@@ -182,7 +182,7 @@
       '中文论文分章交叉引用',
       'SVG + PNG 双态插图',
       '三线表与矩形单元格合并',
-      '39 个沙箱化 MCP 工具',
+      '50 个沙箱化 MCP 工具',
       'SHA-256 --if-match 并发锁',
       '纯 Rust 零运行时依赖'
     ]
@@ -241,14 +241,14 @@
     mcp: {
       en: {
         cmd: '$ wordx mcp --allow-dir ./manuscripts \\\n  --toolset core,cite --untrusted-fence',
-        out: '→ 22/39 tools exposed · --if-match SHA-256 enforced\n→ wordx_read wrapped in <untrusted_docx_content>',
+        out: '→ 22/50 tools exposed · --if-match SHA-256 enforced\n→ wordx_read wrapped in <untrusted_docx_content>',
         previewTitle: 'MCP JSON-RPC 2.0 · Sandboxed Tool Call',
         previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>Methods: Daily ERA5 reanalysis data (1979–2023) were interpolated...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
         previewNote: 'sha256: 9f4c...e18a · path confined to ./manuscripts'
       },
       zh: {
         cmd: '$ wordx mcp --allow-dir ./manuscripts \\\n  --toolset core,cite --untrusted-fence',
-        out: '→ 已按需开放 22/39 个工具 · 强制 --if-match SHA-256 校验\n→ wordx_read 返回正文已自动添加 <untrusted_docx_content> 围栏',
+        out: '→ 已按需开放 22/50 个工具 · 强制 --if-match SHA-256 校验\n→ wordx_read 返回正文已自动添加 <untrusted_docx_content> 围栏',
         previewTitle: 'MCP JSON-RPC 2.0 · 沙箱安全返回',
         previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>Methods: Daily ERA5 reanalysis data (1979–2023) were interpolated...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
         previewNote: 'sha256: 9f4c...e18a · 文件访问严格限制在 ./manuscripts'
@@ -295,11 +295,11 @@
     },
     mcp: {
       en: {
-        title: 'Sandboxed Stdio MCP Server (39 Tools)',
+        title: 'Sandboxed Stdio MCP Server (50 Tools)',
         desc: 'Run wordx as a zero-dependency JSON-RPC 2.0 server with directory sandboxing, toolset scoping, and prompt-injection fences.',
         bullets: [
           'Confine all file I/O to explicit roots with <code>--allow-dir</code>; enforce read-only audits with <code>--read-only</code>.',
-          'Filter exposed tools via <code>--toolset core|cite|xref|review|layout|all</code> (max 39 tools).',
+          'Filter exposed tools via <code>--toolset core|cite|xref|review|layout|all</code> (50 tools total).',
           'Wrap document-extracted reads in <code>&lt;untrusted_docx_content&gt;</code> via <code>--untrusted-fence</code>.'
         ],
         label: 'mcpServers.json',
@@ -318,7 +318,7 @@
               '}'
       },
       zh: {
-        title: '沙箱化 Stdio MCP 服务（39 个工具）',
+        title: '沙箱化 Stdio MCP 服务（50 个工具）',
         desc: '零外部依赖的 JSON-RPC 2.0 服务，内置目录白名单、按需工具裁剪与防文档提示词注入围栏。',
         bullets: [
           '通过 <code>--allow-dir</code> 锁定可访问目录，或启用 <code>--read-only</code> 禁用全部写入操作。',

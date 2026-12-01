@@ -70,5 +70,5 @@
 
   <!-- Bottom Metric Strip -->
   <rect x="28" y="394" width="1144" height="44" rx="6" fill="#18191d" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1"/>
-  <text x="600" y="421" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="13" font-weight="600" fill="#f2f1ee">5.4 MB binary  ·  8.48 MiB RSS on 40 MiB .docx  ·  40 MCP tools  ·  0 runtime deps</text>
+  <text x="600" y="421" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="13" font-weight="600" fill="#f2f1ee">5.4 MB binary  ·  9.9 MiB RSS on 50 MiB .docx  ·  50 MCP tools  ·  0 runtime deps</text>
 </svg>
