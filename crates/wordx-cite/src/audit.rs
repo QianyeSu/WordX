@@ -136,6 +136,17 @@ pub struct SuperscriptFinding {
     pub reason: String,
 }
 
+/// Distinct Zotero item keys/IDs cited across the document that resolve to the
+/// same scholarly work (same normalized DOI or same normalized `(title, year)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuplicateBibliographyWork {
+    pub canonical_reason: String,
+    pub normalized_match: String,
+    pub item_keys: Vec<String>,
+    pub field_ids: Vec<String>,
+    pub titles: Vec<String>,
+}
+
 /// Complete cross-part citation integrity audit report.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CiteAuditReport {
@@ -152,6 +163,8 @@ pub struct CiteAuditReport {
     pub orphan_fld_chars: Vec<AuditOrphanFldChar>,
     pub field_errors: Vec<AuditFieldError>,
     pub duplicate_citation_ids: Vec<DuplicateCitationId>,
+    #[serde(default)]
+    pub duplicate_bibliography_works: Vec<DuplicateBibliographyWork>,
     pub track_changes_hazards: Vec<AuditTrackHazard>,
     pub preference_issues: Vec<AuditPrefIssue>,
     pub missing_items: Vec<MissingCitedItem>,
@@ -169,6 +182,7 @@ impl CiteAuditReport {
         self.orphan_fld_chars.len()
             + self.field_errors.len()
             + self.duplicate_citation_ids.len()
+            + self.duplicate_bibliography_works.len()
             + self.track_changes_hazards.len()
             + self.preference_issues.len()
             + self.missing_items.len()
@@ -288,6 +302,7 @@ pub fn audit_citations_in_parts(
     let mut missing_map: BTreeMap<String, MissingCitedItem> = BTreeMap::new();
     let mut stale_map: BTreeMap<String, StaleCitedItem> = BTreeMap::new();
     let mut naked_superscripts: Vec<NakedSuperscriptItem> = Vec::new();
+    let mut dup_work_tracker = DuplicateWorkTracker::default();
 
     for &(part_name, xml) in parts {
         parts_scanned.push(part_name.to_string());
@@ -386,6 +401,7 @@ pub fn audit_citations_in_parts(
                     &mut cited_uris,
                     &mut missing_map,
                     &mut stale_map,
+                    &mut dup_work_tracker,
                 );
             }
 
@@ -481,10 +497,12 @@ pub fn audit_citations_in_parts(
 
     let missing_items: Vec<MissingCitedItem> = missing_map.into_values().collect();
     let stale_items: Vec<StaleCitedItem> = stale_map.into_values().collect();
+    let duplicate_bibliography_works = dup_work_tracker.into_reports();
 
     let issue_count = orphan_fld_chars.len()
         + field_errors.len()
         + duplicate_citation_ids.len()
+        + duplicate_bibliography_works.len()
         + track_changes_hazards.len()
         + preference_issues.len()
         + missing_items.len()
@@ -506,6 +524,7 @@ pub fn audit_citations_in_parts(
         orphan_fld_chars,
         field_errors,
         duplicate_citation_ids,
+        duplicate_bibliography_works,
         track_changes_hazards,
         preference_issues,
         missing_items,
@@ -1126,6 +1145,125 @@ fn audit_zotero_preferences(
     }
 }
 
+#[derive(Default)]
+struct DuplicateWorkBucket {
+    item_keys: BTreeSet<String>,
+    field_ids: BTreeSet<String>,
+    titles: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct DuplicateWorkTracker {
+    by_doi: BTreeMap<String, DuplicateWorkBucket>,
+    by_title_year: BTreeMap<String, DuplicateWorkBucket>,
+}
+
+impl DuplicateWorkTracker {
+    fn record(
+        &mut self,
+        item_key: &str,
+        location: &CitationLocation,
+        doi: Option<&str>,
+        title: Option<&str>,
+        year: Option<&str>,
+    ) {
+        if item_key.is_empty() {
+            return;
+        }
+        let field_label = location
+            .citation_id
+            .clone()
+            .unwrap_or_else(|| {
+                format!(
+                    "{}#{}",
+                    location.part,
+                    location
+                        .field_index
+                        .map_or_else(|| "?".to_string(), |i| i.to_string())
+                )
+            });
+        if let Some(raw_doi) = doi {
+            let norm = normalize_doi_value(raw_doi);
+            if !norm.is_empty() {
+                let bucket = self.by_doi.entry(norm).or_default();
+                bucket.item_keys.insert(item_key.to_string());
+                bucket.field_ids.insert(field_label.clone());
+                if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+                    bucket.titles.insert(t.to_string());
+                }
+            }
+        }
+        if let (Some(raw_title), Some(raw_year)) = (title, year) {
+            let norm_title = normalize_title_for_dedup(raw_title);
+            let norm_year = raw_year.trim();
+            if !norm_title.is_empty() && !norm_year.is_empty() {
+                let key = format!("{norm_title}::{norm_year}");
+                let bucket = self.by_title_year.entry(key).or_default();
+                bucket.item_keys.insert(item_key.to_string());
+                bucket.field_ids.insert(field_label);
+                let trimmed_t = raw_title.trim();
+                if !trimmed_t.is_empty() {
+                    bucket.titles.insert(trimmed_t.to_string());
+                }
+            }
+        }
+    }
+
+    fn into_reports(self) -> Vec<DuplicateBibliographyWork> {
+        let mut out = Vec::new();
+        let mut reported_key_sets: HashSet<Vec<String>> = HashSet::new();
+
+        for (doi, bucket) in self.by_doi {
+            if bucket.item_keys.len() >= 2 {
+                let item_keys: Vec<String> = bucket.item_keys.into_iter().collect();
+                reported_key_sets.insert(item_keys.clone());
+                out.push(DuplicateBibliographyWork {
+                    canonical_reason: "same_normalized_doi".to_string(),
+                    normalized_match: doi,
+                    item_keys,
+                    field_ids: bucket.field_ids.into_iter().collect(),
+                    titles: bucket.titles.into_iter().collect(),
+                });
+            }
+        }
+
+        for (title_year, bucket) in self.by_title_year {
+            if bucket.item_keys.len() >= 2 {
+                let item_keys: Vec<String> = bucket.item_keys.into_iter().collect();
+                if reported_key_sets.contains(&item_keys) {
+                    continue;
+                }
+                out.push(DuplicateBibliographyWork {
+                    canonical_reason: "same_title_and_year".to_string(),
+                    normalized_match: title_year,
+                    item_keys,
+                    field_ids: bucket.field_ids.into_iter().collect(),
+                    titles: bucket.titles.into_iter().collect(),
+                });
+            }
+        }
+
+        out
+    }
+}
+
+fn normalize_title_for_dedup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_zotero_citation_items(
     val: &Value,
@@ -1138,6 +1276,7 @@ fn inspect_zotero_citation_items(
     cited_uris: &mut HashSet<String>,
     missing_map: &mut BTreeMap<String, MissingCitedItem>,
     stale_map: &mut BTreeMap<String, StaleCitedItem>,
+    dup_work_tracker: &mut DuplicateWorkTracker,
 ) {
     let Some(items) = val.get("citationItems").and_then(|v| v.as_array()) else {
         return;
@@ -1187,10 +1326,6 @@ fn inspect_zotero_citation_items(
         };
         unique_cited_identities.insert(identity.clone());
 
-        if !library_checked {
-            continue;
-        }
-
         let matched = uris
             .iter()
             .find_map(|u| lib_by_uri.get(u).copied())
@@ -1215,6 +1350,42 @@ fn inspect_zotero_citation_items(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let embedded_year = item_data.and_then(extract_csl_year);
+        let embedded_doi = item_data
+            .and_then(|d| d.get("DOI"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let eff_doi = embedded_doi.or_else(|| {
+            matched
+                .and_then(|e| e.csl_json.get("DOI"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let eff_title = embedded_title.clone().or_else(|| {
+            matched
+                .map(|e| e.title.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let eff_year = embedded_year.clone().or_else(|| {
+            matched
+                .map(|e| e.year.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        dup_work_tracker.record(
+            &identity,
+            location,
+            eff_doi.as_deref(),
+            eff_title.as_deref(),
+            eff_year.as_deref(),
+        );
+
+        if !library_checked {
+            continue;
+        }
 
         match matched {
             None => {
@@ -1650,5 +1821,53 @@ mod tests {
 
         assert_eq!(naked, vec!["1–2", "1,2,4–6"]);
         assert_eq!(leaks, vec!["这是意外泄露到正文中的上标长句子"]);
+    }
+
+    #[test]
+    fn audit_detects_duplicate_bibliography_works_by_doi_and_title_year() {
+        let mut doi_a = make_entry("DOIKEY11", "Hadley Cell Weakening", "2024", 10);
+        doi_a.csl_json["DOI"] = json!("10.1038/s41558-024-0001-x");
+        let mut doi_b = make_entry("DOIKEY22", "Hadley Cell Weakening (Preprint)", "2024", 11);
+        doi_b.csl_json["DOI"] = json!("https://doi.org/10.1038/S41558-024-0001-X");
+
+        let ty_a = make_entry("TTLKEY11", "Arctic Amplification Dynamics.", "2023", 12);
+        let ty_b = make_entry("TTLKEY22", "arctic  amplification dynamics", "2023", 13);
+
+        let f1 = ZoteroLiveBuilder::build_field_xml("cidD1", &[doi_a], "1", true).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("cidD2", &[doi_b], "2", true).unwrap();
+        let f3 = ZoteroLiveBuilder::build_field_xml("cidT1", &[ty_a], "3", true).unwrap();
+        let f4 = ZoteroLiveBuilder::build_field_xml("cidT2", &[ty_b], "4", true).unwrap();
+        let bib = crate::backend::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
+        let doc = wrap_doc(&format!(
+            "<w:body><w:p>{f1}{f2}{f3}{f4}</w:p><w:p>{bib}</w:p></w:body>"
+        ));
+
+        let (custom, _) = ensure_zotero_prefs(None, None, "sess_dup").unwrap();
+        let custom_bib = custom
+            .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
+            .replace("hasBibliography=&quot;0&quot;", "hasBibliography=&quot;1&quot;");
+
+        let rep = audit_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom_bib), None, None)
+            .unwrap();
+        assert!(!rep.is_clean);
+        assert_eq!(rep.duplicate_bibliography_works.len(), 2);
+        assert_eq!(rep.issue_count, 2);
+        let by_doi = rep
+            .duplicate_bibliography_works
+            .iter()
+            .find(|d| d.canonical_reason == "same_normalized_doi")
+            .unwrap();
+        assert_eq!(by_doi.normalized_match, "10.1038/s41558-024-0001-x");
+        assert_eq!(by_doi.item_keys, vec!["DOIKEY11", "DOIKEY22"]);
+        assert_eq!(by_doi.field_ids, vec!["cidD1", "cidD2"]);
+
+        let by_ty = rep
+            .duplicate_bibliography_works
+            .iter()
+            .find(|d| d.canonical_reason == "same_title_and_year")
+            .unwrap();
+        assert_eq!(by_ty.normalized_match, "arctic amplification dynamics::2023");
+        assert_eq!(by_ty.item_keys, vec!["TTLKEY11", "TTLKEY22"]);
+        assert_eq!(by_ty.field_ids, vec!["cidT1", "cidT2"]);
     }
 }

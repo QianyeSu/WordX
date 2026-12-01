@@ -20,9 +20,10 @@ use thiserror::Error;
 
 pub use audit::{
     AuditFieldError, AuditOrphanFldChar, AuditPrefIssue, AuditTrackHazard, CitationLocation,
-    CiteAuditReport, DuplicateCitationId, MissingCitedItem, NakedSuperscriptItem,
-    StaleCitedItem, SuperscriptFinding, SuperscriptIssueKind, UncitedLibraryItem,
-    audit_citations_in_parts, collect_cited_keys_and_dois, scan_superscript_findings_in_part,
+    CiteAuditReport, DuplicateBibliographyWork, DuplicateCitationId, MissingCitedItem,
+    NakedSuperscriptItem, StaleCitedItem, SuperscriptFinding, SuperscriptIssueKind,
+    UncitedLibraryItem, audit_citations_in_parts, collect_cited_keys_and_dois,
+    scan_superscript_findings_in_part,
 };
 pub use backend::{
     BibEntry, CitationBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,
@@ -32,11 +33,13 @@ pub use backend::{
 pub use bbt::{BbtClient, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS};
 pub use bib_file::{BibFileBackend, parse_bibtex, parse_csl_json, parse_ris};
 pub use bib_sync::{
-    MutateCitationResult, PreviewCiteStyle, SyncPreviewItem, SyncPreviewReport,
-    ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards, format_author_year_items,
-    mutate_zotero_citation_items, mutate_zotero_citation_items_with_specs,
-    sync_zotero_citation_previews, sync_zotero_citation_previews_in_parts,
-    sync_zotero_citation_previews_in_parts_with_opts, sync_zotero_citation_previews_with_opts,
+    CiteMergeOptions, CiteMergeReport, CiteMergedGroup, MutateCitationResult, PreviewCiteStyle,
+    SyncPreviewItem, SyncPreviewReport, ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards,
+    format_author_year_items, merge_zotero_citation_fields,
+    merge_zotero_citation_fields_in_parts, mutate_zotero_citation_items,
+    mutate_zotero_citation_items_with_specs, sync_zotero_citation_previews,
+    sync_zotero_citation_previews_in_parts, sync_zotero_citation_previews_in_parts_with_opts,
+    sync_zotero_citation_previews_with_opts,
 };
 pub use custom_props::{
     CustomXmlCiteMetadata, ZoteroPrefs, ZoteroPrefsPatch, chunk_zotero_pref,
