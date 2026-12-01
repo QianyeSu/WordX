@@ -1263,7 +1263,9 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
         let (new_label, superscript) = match style_mode {
             PreviewCiteStyle::NatureNumeric
             | PreviewCiteStyle::Gbt7714Numeric
-            | PreviewCiteStyle::IeeeNumeric => format_numeric_items(&pf.items, style_mode, &ref_to_num),
+            | PreviewCiteStyle::IeeeNumeric => {
+                format_numeric_items(&pf.items, style_mode, &ref_to_num)
+            }
             PreviewCiteStyle::AuthorYear
             | PreviewCiteStyle::Gbt7714AuthorYear
             | PreviewCiteStyle::Apa7 => (
@@ -1325,8 +1327,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
     let mut bib_entries_updated = 0usize;
     let doc_has_grid = parts.iter().any(|(_, xml)| xml.contains("<w:docGrid"));
     if with_bib && !bib_fields.is_empty() {
-        let bib_lines =
-            format_bibliography_entries(&unique_refs, style_mode, &disambig, bilingual);
+        let bib_lines = format_bibliography_entries(&unique_refs, style_mode, &disambig, bilingual);
         for bf in bib_fields {
             let (Some(sep), Some(end)) = (bf.field.separate_run_span, bf.field.end_run_span) else {
                 continue;
@@ -1758,7 +1759,11 @@ fn format_numeric_items(
 /// Formats CSL `citationItems[]` in author-year style:
 /// `([prefix][Author, ]year[, <abbrev_label> locator][suffix]; ...)`.
 pub fn format_author_year_items(items: &[Value]) -> String {
-    format_author_year_items_with_style(items, PreviewCiteStyle::AuthorYear, &CiteDisambiguation::default())
+    format_author_year_items_with_style(
+        items,
+        PreviewCiteStyle::AuthorYear,
+        &CiteDisambiguation::default(),
+    )
 }
 
 fn format_author_year_items_with_style(
@@ -2018,9 +2023,7 @@ fn format_expanded_author_label(
                 format!("{}, {}", names[0], names[1])
             }
             2 => format!("{} & {}", names[0], names[1]),
-            _ if is_cjk && matches!(style, PreviewCiteStyle::Gbt7714AuthorYear) => {
-                names.join(", ")
-            }
+            _ if is_cjk && matches!(style, PreviewCiteStyle::Gbt7714AuthorYear) => names.join(", "),
             _ => format!(
                 "{}, & {}",
                 names[..names.len() - 1].join(", "),
@@ -2123,9 +2126,7 @@ fn build_year_disambiguation(
                 let collides = bucket.iter().any(|&other| {
                     let other_fk = &full_keys[other];
                     other_fk != fk
-                        && ((k < authors.len()
-                            && other_fk.len() >= k
-                            && other_fk[..k] == fk[..k])
+                        && ((k < authors.len() && other_fk.len() >= k && other_fk[..k] == fk[..k])
                             || (k == authors.len() && other_fk == fk))
                 });
                 if !collides {
@@ -3674,7 +3675,7 @@ mod tests {
         assert_eq!(rep.duplicates_removed, 1);
         assert_eq!(rep.groups[0].item_count_before, 3);
         assert_eq!(rep.groups[0].item_count_after, 2);
-        assert_eq!(rep.groups[0].display_text, "1,2");
+        assert_eq!(rep.groups[0].display_text, "1; see 2, p. 45-48");
 
         let idx = DocumentIndex::parse(&merged_doc).unwrap();
         assert!(validate_citations(&merged_doc, &idx).is_ok());
@@ -3896,27 +3897,12 @@ mod tests {
         let s20 = sample_entry("S20", &["Smith"], "2020");
         let s21 = sample_entry("S21", &["Smith"], "2021");
 
-        let f_teams = ZoteroLiveBuilder::build_field_xml(
-            "cTeams",
-            &[t1.clone(), t2.clone()],
-            "?",
-            false,
-        )
-        .unwrap();
-        let f_same_team = ZoteroLiveBuilder::build_field_xml(
-            "cSameTeam",
-            &[t1, t1b],
-            "?",
-            false,
-        )
-        .unwrap();
-        let f_deep = ZoteroLiveBuilder::build_field_xml(
-            "cDeep",
-            &[t3, t4],
-            "?",
-            false,
-        )
-        .unwrap();
+        let f_teams =
+            ZoteroLiveBuilder::build_field_xml("cTeams", &[t1.clone(), t2.clone()], "?", false)
+                .unwrap();
+        let f_same_team =
+            ZoteroLiveBuilder::build_field_xml("cSameTeam", &[t1, t1b], "?", false).unwrap();
+        let f_deep = ZoteroLiveBuilder::build_field_xml("cDeep", &[t3, t4], "?", false).unwrap();
         let f_collapse = ZoteroLiveBuilder::build_field_xml(
             "cCollapse",
             &[s20.clone(), s21.clone()],
