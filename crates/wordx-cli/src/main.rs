@@ -58,9 +58,9 @@ use review_cmds::{
     cmd_review_reject_all,
 };
 use table_cmds::{
-    cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_insert_row, cmd_table_link,
-    cmd_table_merge, cmd_table_props, cmd_table_reorder, cmd_table_set_formula, cmd_table_split,
-    cmd_table_style, cmd_table_sync, cmd_table_widths,
+    cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_export, cmd_table_from_csv,
+    cmd_table_insert_row, cmd_table_link, cmd_table_merge, cmd_table_props, cmd_table_reorder,
+    cmd_table_set_formula, cmd_table_split, cmd_table_style, cmd_table_sync, cmd_table_widths,
 };
 
 use crate::batch::cmd_batch;
@@ -906,6 +906,42 @@ enum TableCmd {
         col: usize,
         #[arg(long)]
         expr: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a table to RFC-4180 CSV, TSV, Markdown, or JSON (normalizing gridSpan/vMerge)
+    Export {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create and insert a styled <w:tbl> from an RFC-4180 CSV or TSV file
+    FromCsv {
+        file: PathBuf,
+        #[arg(long)]
+        csv: PathBuf,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long)]
+        has_header: bool,
+        #[arg(long)]
+        delimiter: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3394,6 +3430,36 @@ fn main() -> ExitCode {
                 row,
                 col,
                 &expr,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            TableCmd::Export {
+                file,
+                table,
+                format,
+                output,
+                json,
+            } => cmd_table_export(&file, output.as_deref(), table, format.as_deref(), json),
+            TableCmd::FromCsv {
+                file,
+                csv,
+                after,
+                preset,
+                has_header,
+                delimiter,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_table_from_csv(
+                &file,
+                output.as_deref(),
+                &csv,
+                after.as_deref(),
+                preset.as_deref(),
+                has_header,
+                delimiter.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

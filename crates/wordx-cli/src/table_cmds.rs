@@ -1,15 +1,17 @@
+use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     CellMarginsSpec, CellVAlign, EditOptions, EditReport, EquationSyncReport,
-    LinkEquationXrefReport, LinkTableXrefReport, RichMode, TableFormulaReport, TableHAlign,
-    TablePreset, TablePropsSpec, TableReorderReport, TableScope, TableSyncReport,
+    LinkEquationXrefReport, LinkTableXrefReport, RichMode, TableExportFormat, TableExportReport,
+    TableFormulaReport, TableFromCsvOptions, TableFromCsvReport, TableHAlign, TablePreset,
+    TablePropsSpec, TableReorderReport, TableScope, TableSyncReport,
     link_equation_xrefs_with_opts, link_table_xrefs_with_opts, reorder_tables_by_label,
     sync_equations_auto_with_opts, sync_tables_auto_with_opts, table_delete_row_with_opts,
-    table_insert_row, table_merge_cells, table_set_col_widths, table_set_formula, table_set_props,
-    table_split_cell, table_style_preset,
+    table_export, table_from_csv, table_insert_row, table_merge_cells, table_set_col_widths,
+    table_set_formula, table_set_props, table_split_cell, table_style_preset,
 };
 use wordx_span::PatchSet;
 
@@ -1097,6 +1099,186 @@ pub fn cmd_table_set_formula(
     Ok(())
 }
 
+pub fn resolve_table_export_format(
+    format_raw: Option<&str>,
+    output: Option<&Path>,
+) -> Result<TableExportFormat, String> {
+    if let Some(raw) = format_raw {
+        return TableExportFormat::parse(raw).map_err(|e| e.to_string());
+    }
+    if let Some(ext) = output.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
+        match ext.to_ascii_lowercase().as_str() {
+            "tsv" => return Ok(TableExportFormat::Tsv),
+            "md" | "markdown" => return Ok(TableExportFormat::Md),
+            "json" => return Ok(TableExportFormat::Json),
+            "csv" => return Ok(TableExportFormat::Csv),
+            _ => {}
+        }
+    }
+    Ok(TableExportFormat::Csv)
+}
+
+pub fn apply_table_export(
+    pkg: &DocxPackage,
+    table_idx: usize,
+    format: TableExportFormat,
+) -> Result<TableExportReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    table_export(&doc_xml, table_idx, format).map_err(|e| e.to_string())
+}
+
+pub fn cmd_table_export(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    format_raw: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let format = resolve_table_export_format(format_raw, output)?;
+    let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_export(&pkg, table_idx, format)?;
+
+    if let Some(out_path) = output {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(out_path, rep.content.as_bytes()).map_err(|e| e.to_string())?;
+    }
+
+    if json_out {
+        #[derive(Serialize)]
+        struct TableExportCliOut {
+            #[serde(flatten)]
+            report: TableExportReport,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            output: Option<String>,
+        }
+        let out = TableExportCliOut {
+            report: rep,
+            output: output.map(|p| p.display().to_string()),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else if let Some(out_path) = output {
+        println!(
+            "[OK] Exported table {table_idx} ({}x{}, {}) -> {}",
+            rep.rows,
+            rep.cols,
+            rep.format.as_str(),
+            out_path.display()
+        );
+    } else if !rep.content.is_empty() {
+        println!("{}", rep.content);
+    }
+    Ok(())
+}
+
+pub fn apply_table_from_csv(
+    pkg: &mut DocxPackage,
+    csv_text: &str,
+    after: Option<&str>,
+    preset_raw: Option<&str>,
+    has_header: bool,
+    delimiter: char,
+) -> Result<TableFromCsvReport, String> {
+    let preset = preset_raw
+        .map(TablePreset::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let opts = TableFromCsvOptions {
+        after: after.map(str::to_string),
+        preset,
+        has_header,
+        delimiter,
+    };
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = table_from_csv(&doc_xml, csv_text, &opts).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
+pub fn resolve_csv_delimiter(delimiter_raw: Option<&str>, csv_path: Option<&Path>) -> Result<char, String> {
+    if let Some(raw) = delimiter_raw {
+        if raw == "\\t" || raw.eq_ignore_ascii_case("tab") {
+            return Ok('\t');
+        }
+        let mut chars = raw.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return Ok(c);
+        }
+        return Err(format!("invalid delimiter '{raw}' (expected single character or \\t)"));
+    }
+    if csv_path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
+    {
+        return Ok('\t');
+    }
+    Ok(',')
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_from_csv(
+    input: &Path,
+    output: Option<&Path>,
+    csv_path: &Path,
+    after: Option<&str>,
+    preset_raw: Option<&str>,
+    has_header: bool,
+    delimiter_raw: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let csv_text = fs::read_to_string(csv_path)
+        .map_err(|e| format!("failed to read CSV file {}: {e}", csv_path.display()))?;
+    let delimiter = resolve_csv_delimiter(delimiter_raw, Some(csv_path))?;
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_from_csv(&mut pkg, &csv_text, after, preset_raw, has_header, delimiter)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct TableFromCsvCliOut {
+        #[serde(flatten)]
+        report: TableFromCsvReport,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = TableFromCsvCliOut {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Inserted table #{} ({}x{}) from CSV{}",
+            out.report.table_idx,
+            out.report.rows,
+            out.report.cols,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,6 +1363,55 @@ mod tests {
             },
         )
         .unwrap();
+
+        let val = build_validate_report(&path).unwrap();
+        assert!(val.ok, "validation failed: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn table_export_and_from_csv_cli_roundtrip_passes_validate() {
+        let dir = std::env::temp_dir().join(format!("wordx_tbl_csv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.docx");
+        let csv_path = dir.join("data.csv");
+        let out_tsv = dir.join("exported.tsv");
+
+        apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        fs::write(
+            &csv_path,
+            "\"Region, Name\",Mean,Note\n\"North \"\"Arctic\"\"\",1.25,\"Line A\nLine B\"\nSouth,0.75,中文测试\n",
+        )
+        .unwrap();
+
+        cmd_table_from_csv(
+            &path,
+            None,
+            &csv_path,
+            Some("p0"),
+            Some("three-line"),
+            true,
+            None,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        cmd_table_export(&path, Some(&out_tsv), 0, None, false).unwrap();
+        let tsv_raw = fs::read_to_string(&out_tsv).unwrap();
+        let parsed = wordx_review::parse_delimited_csv(&tsv_raw, '\t').unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], vec!["Region, Name", "Mean", "Note"]);
+        assert_eq!(parsed[1], vec!["North \"Arctic\"", "1.25", "Line A\nLine B"]);
+        assert_eq!(parsed[2], vec!["South", "0.75", "中文测试"]);
+
+        let pkg_exp = DocxPackage::open(&path).unwrap();
+        let json_rep = apply_table_export(&pkg_exp, 0, TableExportFormat::Json).unwrap();
+        let json_matrix: Vec<Vec<String>> = serde_json::from_str(&json_rep.content).unwrap();
+        assert_eq!(json_matrix, parsed);
+
         let val = build_validate_report(&path).unwrap();
         assert!(val.ok, "validation failed: {:?}", val.part_errors);
 

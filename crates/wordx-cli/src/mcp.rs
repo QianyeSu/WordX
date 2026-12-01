@@ -19,8 +19,8 @@ use wordx_review::{
     inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_textboxes,
     list_xrefs, normalize_color, parse_comments_full, parse_font_size_pt, parse_length_twips,
-    read_textbox, reject_all_revisions, sdt_get, sdt_list, table_append_row, table_set_cell,
-    toggle_checkbox, update_section_layout,
+    read_textbox, reject_all_revisions, sdt_get, sdt_list, table_append_row, table_export,
+    table_set_cell, toggle_checkbox, update_section_layout,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -66,10 +66,11 @@ use crate::review_cmds::{
     apply_comments_resolve, apply_diff, apply_review_accept, apply_review_reject,
 };
 use crate::table_cmds::{
-    apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_insert_row,
-    apply_table_link, apply_table_merge, apply_table_props, apply_table_reorder,
-    apply_table_set_formula, apply_table_split, apply_table_style_with_opts, apply_table_sync,
-    apply_table_widths, build_table_props_spec, parse_u32_list, parse_usize_list,
+    apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_from_csv,
+    apply_table_insert_row, apply_table_link, apply_table_merge, apply_table_props,
+    apply_table_reorder, apply_table_set_formula, apply_table_split, apply_table_style_with_opts,
+    apply_table_sync, apply_table_widths, build_table_props_spec, parse_u32_list,
+    parse_usize_list, resolve_csv_delimiter, resolve_table_export_format,
 };
 
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
@@ -1294,6 +1295,12 @@ fn dispatch_tool(
         "wordx_table_read" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let cached = doc_cache.get_or_load(&file)?;
+            if let Some(fmt_raw) = opt_str(args, "format") {
+                let fmt = resolve_table_export_format(Some(fmt_raw), None)?;
+                let t_idx = opt_usize(args, "table").unwrap_or(0);
+                let rep = table_export(&cached.doc_xml, t_idx, fmt).map_err(|e| e.to_string())?;
+                return serde_json::to_value(rep).map_err(|e| e.to_string());
+            }
             if let Some(t_idx) = opt_usize(args, "table") {
                 let tbl = cached
                     .doc_index
@@ -2169,6 +2176,41 @@ fn dispatch_tool(
                         .ok_or_else(|| "missing 'col' for set_formula".to_string())?;
                     let expr = req_str(args, "expr")?;
                     let rep = apply_table_set_formula(&mut pkg, table, row, col, expr)?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "from_csv" => {
+                    let (csv_text, csv_path_opt) = match (opt_str(args, "csv"), opt_str(args, "csv_file")) {
+                        (Some(_), Some(_)) => {
+                            return Err("specify either inline 'csv' or 'csv_file', not both".to_string());
+                        }
+                        (None, None) => {
+                            return Err("missing 'csv' or 'csv_file' for from_csv".to_string());
+                        }
+                        (Some(inline), None) => (inline.to_string(), None),
+                        (None, Some(path_str)) => {
+                            let p = sandbox.check_read_path(Path::new(path_str))?;
+                            let body = fs::read_to_string(&p)
+                                .map_err(|e| format!("failed to read CSV file {}: {e}", p.display()))?;
+                            (body, Some(p))
+                        }
+                    };
+                    let delimiter = resolve_csv_delimiter(
+                        opt_str(args, "delimiter"),
+                        csv_path_opt.as_deref(),
+                    )?;
+                    let rep = apply_table_from_csv(
+                        &mut pkg,
+                        &csv_text,
+                        opt_str(args, "after"),
+                        opt_str(args, "preset"),
+                        opt_bool(args, "has_header", false),
+                        delimiter,
+                    )?;
                     let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -4172,10 +4214,11 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_table_read",
-            "List tables in a .docx file or read cell matrix of a specific table index.",
+            "List tables in a .docx file, read cell matrix of a table, or export normalized table data as CSV/TSV/Markdown/JSON.",
             json!({
                 "file": { "type": "string" },
-                "table": { "type": "integer", "minimum": 0 }
+                "table": { "type": "integer", "minimum": 0 },
+                "format": { "type": "string", "enum": ["csv", "tsv", "md", "json"] }
             }),
             &["file"],
         ),
@@ -4332,7 +4375,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "merge", "split", "widths", "props", "style", "set_formula", "sync", "reorder", "link", "checkbox"] },
+                    "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "merge", "split", "widths", "props", "style", "set_formula", "from_csv", "sync", "reorder", "link", "checkbox"] },
                     "table": { "type": "integer" },
                     "row": { "type": "integer" },
                     "before_row": { "type": "integer" },
@@ -4364,6 +4407,11 @@ fn build_tool_definitions() -> Vec<Value> {
                     "margin_right": { "type": "integer", "minimum": 0 },
                     "text": { "type": "string" },
                     "cells": { "type": "array", "items": { "type": "string" } },
+                    "csv": { "type": "string" },
+                    "csv_file": { "type": "string" },
+                    "after": { "type": "string" },
+                    "has_header": { "type": "boolean" },
+                    "delimiter": { "type": "string" },
                     "preset": { "type": "string" },
                     "scope": { "type": "string", "enum": ["main", "extended_data", "supplementary"] },
                     "order": { "type": "string" },
@@ -8879,6 +8927,78 @@ mod tests {
         let items = lint_val["items"].as_array().unwrap();
         assert!(items.iter().any(|i| i["code"] == "XREF001"), "{lint_val:?}");
         assert!(items.iter().any(|i| i["code"] == "XREF002"), "{lint_val:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_table_export_and_from_csv_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_csv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("csv.docx");
+        let p = path.display().to_string();
+
+        apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        let sha = sha256_file_hex(&path).unwrap();
+        let bad_sha = "0".repeat(64);
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        let csv_payload = "Group,Score,Notes\n\"A, 1\",95.5,\"中文\n备注\"\nB,88,\"OK \"\"Done\"\"\"\n";
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p, "action": "from_csv", "csv": csv_payload, "after": "p0", "preset": "apa", "has_header": true, "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p, "action": "from_csv", "csv": csv_payload, "after": "p0", "preset": "apa", "has_header": true, "if_match": &sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_table_read", "arguments": { "file": &p, "table": 0, "format": "csv" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 48);
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let create_rep: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(create_rep["report"]["rows"], 3);
+        assert_eq!(create_rep["report"]["cols"], 3);
+
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+        let exp_rep: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(exp_rep["format"], "csv");
+        assert!(exp_rep["content"].as_str().unwrap().contains("\"A, 1\""));
+        assert!(exp_rep["content"].as_str().unwrap().contains("\"OK \"\"Done\"\"\""));
+
+        let val: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }
