@@ -8,20 +8,21 @@ use wordx_bridge::{render_pdf_pages, select_bridge};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
-    DeleteBookmarkResult, ExportMarkdownOptions, ListItemInput, ListKind, MarkdownView,
-    MediaAuditReport, MetadataReport, NoteKind, ParaSelector, RestartListResult, SanitizeReport,
-    SdtSelector, SdtSetReport, SecurityAuditReport, add_bookmark, add_hyperlink,
+    ConvertNotesResult, DeleteBookmarkResult, ExportMarkdownOptions, ListItemInput, ListKind,
+    MarkdownView, MediaAuditReport, MetadataReport, NoteKind, NoteNumberFormat, NotePropsSpec,
+    NoteRestart, ParaSelector, RestartListResult, SanitizeReport, SdtSelector, SdtSetReport,
+    SecurityAuditReport, SetNotePropsResult, add_bookmark, add_hyperlink,
     add_list_items_with_opts, add_note, anonymize_authors_in_xml, audit_media_references,
-    audit_package_security, delete_bookmark, delete_note_with_opts, ensure_notes_in_content_types,
-    ensure_notes_in_rels, export_markdown, fix_duplicate_docpr_ids_in_parts, inspect_metadata,
-    is_macro_or_activex_part, list_bookmarks, list_hyperlinks, list_notes,
-    list_numbered_paragraphs, normalize_macro_enabled_content_types,
+    audit_package_security, convert_note, delete_bookmark, delete_note_with_opts,
+    ensure_notes_in_content_types, ensure_notes_in_rels, export_markdown,
+    fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part, list_bookmarks,
+    list_hyperlinks, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
     prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
-    sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, source_part_for_rels,
-    strip_external_template_in_settings, strip_hidden_text_in_xml, strip_rsids_in_xml,
-    strip_security_refs_in_xml, strip_security_rels_in_xml,
+    sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, set_note_props,
+    source_part_for_rels, strip_external_template_in_settings, strip_hidden_text_in_xml,
+    strip_rsids_in_xml, strip_security_refs_in_xml, strip_security_rels_in_xml,
 };
-use wordx_span::DocumentIndex;
+use wordx_span::{DocumentIndex, PatchSet};
 
 use crate::commands::{CommitOptions, PkgReadStore, commit_package, parse_range};
 
@@ -253,6 +254,306 @@ pub fn cmd_footnote_delete(
         let label = if endnote { "endnote" } else { "footnote" };
         println!(
             "{prefix} Deleted {label} #{id}{}",
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_settings_part_registered(pkg: &mut DocxPackage) -> Result<(), String> {
+    if pkg.has_part("[Content_Types].xml") {
+        let ct_xml = pkg
+            .read_part_string("[Content_Types].xml")
+            .map_err(|e| e.to_string())?;
+        if !ct_xml.contains("/word/settings.xml") {
+            let close_pos = ct_xml
+                .rfind("</Types>")
+                .ok_or_else(|| "invalid [Content_Types].xml: missing </Types>".to_string())?;
+            let mut patches = PatchSet::new();
+            patches.insert_at(
+                close_pos,
+                r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
+            );
+            let updated_ct = patches.apply(&ct_xml).map_err(|e| e.to_string())?;
+            pkg.set_part_string("[Content_Types].xml", &updated_ct);
+        }
+    }
+
+    let rels_path = "word/_rels/document.xml.rels";
+    let settings_rel_type =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
+    if pkg.has_part(rels_path) {
+        let rels_xml = pkg.read_part_string(rels_path).map_err(|e| e.to_string())?;
+        if !rels_xml.contains(settings_rel_type)
+            && !rels_xml.contains(r#"Target="settings.xml""#)
+            && !rels_xml.contains(r#"Target="/word/settings.xml""#)
+        {
+            let mut n = 1usize;
+            while rels_xml.contains(&format!(r#"Id="rId{n}""#)) {
+                n += 1;
+            }
+            let close_pos = rels_xml.rfind("</Relationships>").ok_or_else(|| {
+                "invalid word/_rels/document.xml.rels: missing </Relationships>".to_string()
+            })?;
+            let mut patches = PatchSet::new();
+            patches.insert_at(
+                close_pos,
+                format!(
+                    r#"<Relationship Id="rId{n}" Type="{settings_rel_type}" Target="settings.xml"/>"#
+                ),
+            );
+            let updated_rels = patches.apply(&rels_xml).map_err(|e| e.to_string())?;
+            pkg.set_part_string(rels_path, &updated_rels);
+        }
+    } else {
+        pkg.set_part_string(
+            rels_path,
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rId1" Type="{}" Target="settings.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+                settings_rel_type
+            ),
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_footnote_convert(
+    pkg: &mut DocxPackage,
+    id: Option<u64>,
+    all: bool,
+    to_raw: &str,
+) -> Result<ConvertNotesResult, String> {
+    let to_kind = NoteKind::parse(to_raw).map_err(|e| e.to_string())?;
+    let from_kind = to_kind.opposite();
+    if !pkg.has_part(from_kind.part_path()) {
+        return Err(format!("document has no {}", from_kind.part_path()));
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let source_notes_xml = pkg
+        .read_part_string(from_kind.part_path())
+        .map_err(|e| e.to_string())?;
+    let dest_notes_xml = if pkg.has_part(to_kind.part_path()) {
+        Some(
+            pkg.read_part_string(to_kind.part_path())
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let res = convert_note(
+        &doc_xml,
+        &source_notes_xml,
+        dest_notes_xml.as_deref(),
+        to_kind,
+        id,
+        all,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string(from_kind.part_path(), &res.updated_source_notes_xml);
+    pkg.set_part_string(to_kind.part_path(), &res.updated_dest_notes_xml);
+
+    if pkg.has_part("[Content_Types].xml") {
+        let ct = pkg
+            .read_part_string("[Content_Types].xml")
+            .map_err(|e| e.to_string())?;
+        let (ct2, changed) =
+            ensure_notes_in_content_types(&ct, to_kind).map_err(|e| e.to_string())?;
+        if changed {
+            pkg.set_part_string("[Content_Types].xml", &ct2);
+        }
+    }
+    if pkg.has_part("word/_rels/document.xml.rels") {
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?;
+        let (rels2, changed) =
+            ensure_notes_in_rels(&rels, to_kind).map_err(|e| e.to_string())?;
+        if changed {
+            pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
+        }
+    }
+
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct NoteConvertCliReport {
+    pub from_kind: NoteKind,
+    pub to_kind: NoteKind,
+    pub converted: Vec<wordx_review::ConvertedNoteMapping>,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_footnote_convert(
+    input: &Path,
+    output: Option<&Path>,
+    id: Option<u64>,
+    all: bool,
+    to_raw: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_footnote_convert(&mut pkg, id, all, to_raw)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out_rep = NoteConvertCliReport {
+        from_kind: res.from_kind,
+        to_kind: res.to_kind,
+        converted: res.converted,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Converted {} {:?}(s) -> {:?}{}",
+            out_rep.converted.len(),
+            out_rep.from_kind,
+            out_rep.to_kind,
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_footnote_props(
+    pkg: &mut DocxPackage,
+    kind_raw: &str,
+    section_idx: Option<usize>,
+    restart_raw: Option<&str>,
+    num_fmt_raw: Option<&str>,
+    num_start: Option<u32>,
+) -> Result<SetNotePropsResult, String> {
+    let kind = NoteKind::parse(kind_raw).map_err(|e| e.to_string())?;
+    let restart = restart_raw
+        .map(NoteRestart::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let num_fmt = num_fmt_raw
+        .map(NoteNumberFormat::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let settings_xml = if pkg.has_part("word/settings.xml") {
+        Some(
+            pkg.read_part_string("word/settings.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let spec = NotePropsSpec {
+        kind,
+        section_idx,
+        restart,
+        num_fmt,
+        num_start,
+    };
+    let res = set_note_props(&doc_xml, settings_xml.as_deref(), &spec).map_err(|e| e.to_string())?;
+
+    if let Some(ref updated_doc) = res.updated_doc_xml {
+        pkg.set_part_string("word/document.xml", updated_doc);
+    }
+    if let Some(ref updated_settings) = res.updated_settings_xml {
+        let missing = !pkg.has_part("word/settings.xml");
+        pkg.set_part_string("word/settings.xml", updated_settings);
+        if missing {
+            ensure_settings_part_registered(pkg)?;
+        }
+    }
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct NotePropsCliReport {
+    pub kind: NoteKind,
+    pub section_idx: Option<usize>,
+    pub target: String,
+    pub restart: Option<NoteRestart>,
+    pub num_fmt: Option<NoteNumberFormat>,
+    pub num_start: Option<u32>,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_footnote_props(
+    input: &Path,
+    output: Option<&Path>,
+    kind_raw: &str,
+    section_idx: Option<usize>,
+    restart_raw: Option<&str>,
+    num_fmt_raw: Option<&str>,
+    num_start: Option<u32>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_footnote_props(
+        &mut pkg,
+        kind_raw,
+        section_idx,
+        restart_raw,
+        num_fmt_raw,
+        num_start,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out_rep = NotePropsCliReport {
+        kind: res.kind,
+        section_idx: res.section_idx,
+        target: res.target,
+        restart: res.restart,
+        num_fmt: res.num_fmt,
+        num_start: res.num_start,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated {:?} props on {}{}",
+            out_rep.kind,
+            out_rep.target,
             out_rep
                 .destination
                 .as_deref()
@@ -2092,6 +2393,53 @@ mod tests {
             val_after.part_errors, val_after.security_audit
         );
         assert!(val_after.security_audit.is_clean);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn footnote_convert_and_props_roundtrip_passes_validate() {
+        let dir = std::env::temp_dir().join(format!("wordx_fn_conv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.docx");
+
+        crate::commands::apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        apply_footnote_add(&mut pkg, Some("p0"), None, None, "Body footnote 1", false).unwrap();
+        apply_footnote_add(&mut pkg, Some("p0"), None, None, "Body footnote 2", false).unwrap();
+
+        let conv = apply_footnote_convert(&mut pkg, Some(1), false, "endnote").unwrap();
+        assert_eq!(conv.converted.len(), 1);
+        assert_eq!(conv.converted[0].new_id, 1);
+
+        // Strip settings.xml to also verify clean settings registration from scratch.
+        pkg.remove_part("word/settings.xml");
+        let props_res = apply_footnote_props(
+            &mut pkg,
+            "footnote",
+            None,
+            Some("each-sect"),
+            Some("lowerRoman"),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(props_res.target, "word/settings.xml");
+
+        let sec_props = apply_footnote_props(
+            &mut pkg,
+            "endnote",
+            Some(0),
+            Some("each-sect"),
+            Some("decimal"),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(sec_props.target, "section:0");
+
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        let val = crate::commands::build_validate_report(&path).unwrap();
+        assert!(val.ok, "validation errors: {:?}", val.part_errors);
 
         let _ = fs::remove_dir_all(&dir);
     }

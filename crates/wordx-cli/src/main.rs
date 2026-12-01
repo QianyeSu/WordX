@@ -29,9 +29,10 @@ use commands::{
 use config::WordxConfig;
 use doc_cmds::{
     cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_export_md, cmd_export_pages,
-    cmd_export_pdf, cmd_footnote_add, cmd_footnote_delete, cmd_footnote_list, cmd_link_add,
-    cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_sanitize,
-    cmd_sdt_get, cmd_sdt_list, cmd_sdt_set,
+    cmd_export_pdf, cmd_footnote_add, cmd_footnote_convert, cmd_footnote_delete,
+    cmd_footnote_list, cmd_footnote_props, cmd_link_add, cmd_link_check, cmd_link_list,
+    cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_sanitize, cmd_sdt_get, cmd_sdt_list,
+    cmd_sdt_set,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md,
@@ -1660,6 +1661,50 @@ enum FootnoteCmd {
         endnote: bool,
         #[arg(long)]
         allow_citation_delete: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Migrate footnotes <-> endnotes with collision-free IDs (preserving citations & formatting)
+    Convert {
+        file: PathBuf,
+        #[arg(long)]
+        id: Option<u64>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        to: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure <w:footnotePr> / <w:endnotePr> numbering restart, format, and start on a section or settings.xml
+    Props {
+        file: PathBuf,
+        #[arg(long, default_value = "footnote")]
+        kind: String,
+        #[arg(long)]
+        section: Option<usize>,
+        #[arg(long)]
+        restart: Option<String>,
+        #[arg(long)]
+        num_fmt: Option<String>,
+        #[arg(long)]
+        num_start: Option<u32>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -4105,6 +4150,48 @@ fn main() -> ExitCode {
                 id,
                 endnote,
                 allow_citation_delete,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FootnoteCmd::Convert {
+                file,
+                id,
+                all,
+                to,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_footnote_convert(
+                &file,
+                output.as_deref(),
+                id,
+                all,
+                &to,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FootnoteCmd::Props {
+                file,
+                kind,
+                section,
+                restart,
+                num_fmt,
+                num_start,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_footnote_props(
+                &file,
+                output.as_deref(),
+                &kind,
+                section,
+                restart.as_deref(),
+                num_fmt.as_deref(),
+                num_start,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

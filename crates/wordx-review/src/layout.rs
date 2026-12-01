@@ -10,6 +10,7 @@ use wordx_span::{
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
+use crate::footnotes::NoteKind;
 use crate::format::{AlignKind, FormatReport, PageLayoutSpec, format_page, patch_sect_pr_xml};
 
 /// Page margins (in twips) extracted from a `<w:sectPr>` element.
@@ -1884,6 +1885,470 @@ pub fn unlink_header_footer(
     })
 }
 
+/// Numbering restart mode for `<w:footnotePr>` / `<w:endnotePr>` (`<w:numRestart w:val="..."/>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoteRestart {
+    Continuous,
+    EachSect,
+    EachPage,
+}
+
+impl NoteRestart {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "continuous" => Ok(Self::Continuous),
+            "each-sect" | "each_sect" | "eachsect" | "section" => Ok(Self::EachSect),
+            "each-page" | "each_page" | "eachpage" | "page" => Ok(Self::EachPage),
+            other => Err(ReviewError::Edit(format!(
+                "unsupported note restart mode '{other}' (expected each-sect, each-page, or continuous)"
+            ))),
+        }
+    }
+
+    pub fn as_w_val(self) -> &'static str {
+        match self {
+            Self::Continuous => "continuous",
+            Self::EachSect => "eachSect",
+            Self::EachPage => "eachPage",
+        }
+    }
+}
+
+/// Numbering format for `<w:footnotePr>` / `<w:endnotePr>` (`<w:numFmt w:val="..."/>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoteNumberFormat {
+    Decimal,
+    LowerRoman,
+    UpperRoman,
+    LowerLetter,
+    UpperLetter,
+    Chicago,
+}
+
+impl NoteNumberFormat {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "decimal" | "arabic" | "1" => Ok(Self::Decimal),
+            "lowerroman" | "lower-roman" | "lower_roman" | "i" => Ok(Self::LowerRoman),
+            "upperroman" | "upper-roman" | "upper_roman" => Ok(Self::UpperRoman),
+            "lowerletter" | "lower-letter" | "lower_letter" | "a" => Ok(Self::LowerLetter),
+            "upperletter" | "upper-letter" | "upper_letter" => Ok(Self::UpperLetter),
+            "chicago" | "symbol" => Ok(Self::Chicago),
+            other => Err(ReviewError::Edit(format!(
+                "unsupported note numbering format '{other}' (expected decimal, lowerRoman, upperRoman, lowerLetter, upperLetter, or chicago)"
+            ))),
+        }
+    }
+
+    pub fn as_w_val(self) -> &'static str {
+        match self {
+            Self::Decimal => "decimal",
+            Self::LowerRoman => "lowerRoman",
+            Self::UpperRoman => "upperRoman",
+            Self::LowerLetter => "lowerLetter",
+            Self::UpperLetter => "upperLetter",
+            Self::Chicago => "chicago",
+        }
+    }
+}
+
+/// Properties to configure on `<w:footnotePr>` or `<w:endnotePr>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotePropsSpec {
+    pub kind: NoteKind,
+    pub section_idx: Option<usize>,
+    pub restart: Option<NoteRestart>,
+    pub num_fmt: Option<NoteNumberFormat>,
+    pub num_start: Option<u32>,
+}
+
+impl Default for NotePropsSpec {
+    fn default() -> Self {
+        Self {
+            kind: NoteKind::Footnote,
+            section_idx: None,
+            restart: None,
+            num_fmt: None,
+            num_start: None,
+        }
+    }
+}
+
+/// Outcome returned by `set_note_props`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetNotePropsResult {
+    pub kind: NoteKind,
+    pub section_idx: Option<usize>,
+    pub target: String,
+    pub restart: Option<NoteRestart>,
+    pub num_fmt: Option<NoteNumberFormat>,
+    pub num_start: Option<u32>,
+    pub updated_doc_xml: Option<String>,
+    pub updated_settings_xml: Option<String>,
+}
+
+fn note_pr_child_rank(name: &str) -> u8 {
+    match name {
+        "w:pos" => 1,
+        "w:numFmt" => 2,
+        "w:numStart" => 3,
+        "w:numRestart" => 4,
+        "w:footnote" | "w:endnote" => 5,
+        _ => 10,
+    }
+}
+
+fn parse_direct_xml_children(container_xml: &str) -> Result<Vec<(String, String)>, ReviewError> {
+    let mut reader = Reader::from_str(container_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut child_start = 0usize;
+    let mut child_name = String::new();
+    let mut children = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if depth == 1 {
+                    child_start = ev_start;
+                    child_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 1 {
+                    let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    children.push((name, container_xml[ev_start..ev_end].to_string()));
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    children.push((
+                        std::mem::take(&mut child_name),
+                        container_xml[child_start..ev_end].to_string(),
+                    ));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(children)
+}
+
+fn build_note_pr_xml(
+    existing_pr_xml: Option<&str>,
+    tag_name: &str,
+    spec: &NotePropsSpec,
+) -> Result<String, ReviewError> {
+    let mut children: Vec<(String, String)> = match existing_pr_xml {
+        Some(raw) => parse_direct_xml_children(raw)?,
+        None => Vec::new(),
+    };
+
+    let mut upsert = |name: &str, raw_xml: String| {
+        if let Some((_, existing)) = children.iter_mut().find(|(n, _)| n == name) {
+            *existing = raw_xml;
+        } else {
+            let rank = note_pr_child_rank(name);
+            let pos = children
+                .iter()
+                .position(|(n, _)| note_pr_child_rank(n) > rank)
+                .unwrap_or(children.len());
+            children.insert(pos, (name.to_string(), raw_xml));
+        }
+    };
+
+    if let Some(fmt) = spec.num_fmt {
+        upsert("w:numFmt", format!(r#"<w:numFmt w:val="{}"/>"#, fmt.as_w_val()));
+    }
+    if let Some(start) = spec.num_start {
+        upsert("w:numStart", format!(r#"<w:numStart w:val="{start}"/>"#));
+    }
+    if let Some(restart) = spec.restart {
+        upsert(
+            "w:numRestart",
+            format!(r#"<w:numRestart w:val="{}"/>"#, restart.as_w_val()),
+        );
+    }
+
+    let inner: String = children.into_iter().map(|(_, raw)| raw).collect();
+    Ok(format!("<{tag_name}>{inner}</{tag_name}>"))
+}
+
+fn upsert_sect_raw_child(children: &mut Vec<SectChild>, name: &str, raw_xml: String) {
+    if let Some(existing) = children.iter_mut().find(|c| c.name == name) {
+        existing.attrs.clear();
+        existing.raw_xml = raw_xml;
+    } else {
+        let rank = sect_child_rank(name);
+        let pos = children
+            .iter()
+            .position(|c| sect_child_rank(&c.name) > rank)
+            .unwrap_or(children.len());
+        children.insert(
+            pos,
+            SectChild {
+                name: name.to_string(),
+                attrs: Vec::new(),
+                raw_xml,
+            },
+        );
+    }
+}
+
+const POST_FOOTNOTE_PR_SETTINGS: &[&[u8]] = &[
+    b"endnotePr",
+    b"compat",
+    b"docVars",
+    b"rsids",
+    b"mathPr",
+    b"uiCompat97To2003",
+    b"attachedSchema",
+    b"themeFontLang",
+    b"clrSchemeMapping",
+    b"doNotIncludeSubdocsInStats",
+    b"doNotAutoCompressPictures",
+    b"compatSetting",
+    b"decimalSymbol",
+    b"listSeparator",
+    b"docId",
+    b"chartTrackingRefBased",
+];
+
+const POST_ENDNOTE_PR_SETTINGS: &[&[u8]] = &[
+    b"compat",
+    b"docVars",
+    b"rsids",
+    b"mathPr",
+    b"uiCompat97To2003",
+    b"attachedSchema",
+    b"themeFontLang",
+    b"clrSchemeMapping",
+    b"doNotIncludeSubdocsInStats",
+    b"doNotAutoCompressPictures",
+    b"compatSetting",
+    b"decimalSymbol",
+    b"listSeparator",
+    b"docId",
+    b"chartTrackingRefBased",
+];
+
+fn patch_settings_note_pr(
+    settings_xml: Option<&str>,
+    kind: NoteKind,
+    spec: &NotePropsSpec,
+) -> Result<String, ReviewError> {
+    let tag_name = match kind {
+        NoteKind::Footnote => "w:footnotePr",
+        NoteKind::Endnote => "w:endnotePr",
+    };
+
+    let Some(xml) = settings_xml else {
+        let pr_xml = build_note_pr_xml(None, tag_name, spec)?;
+        let created = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{pr_xml}</w:settings>"#
+        );
+        verify_well_formed_xml(&created)?;
+        return Ok(created);
+    };
+
+    let target_local = match kind {
+        NoteKind::Footnote => b"footnotePr".as_slice(),
+        NoteKind::Endnote => b"endnotePr".as_slice(),
+    };
+    let post_elements = match kind {
+        NoteKind::Footnote => POST_FOOTNOTE_PR_SETTINGS,
+        NoteKind::Endnote => POST_ENDNOTE_PR_SETTINGS,
+    };
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut in_settings = false;
+    let mut existing_start: Option<usize> = None;
+    let mut existing_span: Option<ByteSpan> = None;
+    let mut insert_at: Option<usize> = None;
+    let mut empty_settings_span: Option<(ByteSpan, String)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if depth == 0 && e.local_name().as_ref() == b"settings" {
+                    in_settings = true;
+                } else if in_settings && depth == 1 {
+                    let lname = e.local_name();
+                    if lname.as_ref() == target_local {
+                        existing_start = Some(ev_start);
+                    } else if insert_at.is_none()
+                        && post_elements.iter().any(|p| *p == lname.as_ref())
+                    {
+                        insert_at = Some(ev_start);
+                    }
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 0 && e.local_name().as_ref() == b"settings" {
+                    let prefix = xml[ev_start..ev_end]
+                        .strip_suffix("/>")
+                        .map(str::trim_end)
+                        .unwrap_or("<w:settings")
+                        .to_string();
+                    empty_settings_span = Some((
+                        ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        prefix,
+                    ));
+                    break;
+                } else if in_settings && depth == 1 {
+                    let lname = e.local_name();
+                    if lname.as_ref() == target_local {
+                        existing_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                        break;
+                    } else if insert_at.is_none()
+                        && post_elements.iter().any(|p| *p == lname.as_ref())
+                    {
+                        insert_at = Some(ev_start);
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if in_settings && depth == 1 && e.local_name().as_ref() == target_local {
+                    if let Some(s) = existing_start.take() {
+                        existing_span = Some(ByteSpan {
+                            start: s,
+                            end: ev_end,
+                        });
+                        break;
+                    }
+                } else if in_settings && depth == 0 && e.local_name().as_ref() == b"settings" {
+                    if insert_at.is_none() {
+                        insert_at = Some(ev_start);
+                    }
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    if let Some(sp) = existing_span {
+        let rebuilt = build_note_pr_xml(Some(sp.slice(xml)), tag_name, spec)?;
+        patches.replace(sp, rebuilt);
+    } else if let Some((sp, prefix)) = empty_settings_span {
+        let rebuilt = build_note_pr_xml(None, tag_name, spec)?;
+        patches.replace(sp, format!("{prefix}>{rebuilt}</w:settings>"));
+    } else if let Some(offset) = insert_at {
+        let rebuilt = build_note_pr_xml(None, tag_name, spec)?;
+        patches.insert_at(offset, rebuilt);
+    } else {
+        return Err(ReviewError::Xml(
+            "missing <w:settings> root element in word/settings.xml".to_string(),
+        ));
+    }
+
+    let out = patches.apply(xml)?;
+    verify_well_formed_xml(&out)?;
+    Ok(out)
+}
+
+/// Configures `<w:footnotePr>` or `<w:endnotePr>` (`numRestart`, `numFmt`, `numStart`)
+/// either on a specific section's `<w:sectPr>` (when `spec.section_idx` is `Some(idx)`,
+/// preserving strict ECMA-376 `CT_SectPr` child order) or on `word/settings.xml` (when
+/// `spec.section_idx` is `None`, preserving strict `CT_Settings` order and creating
+/// `word/settings.xml` cleanly if `settings_xml` is `None`).
+pub fn set_note_props(
+    doc_xml: &str,
+    settings_xml: Option<&str>,
+    spec: &NotePropsSpec,
+) -> Result<SetNotePropsResult, ReviewError> {
+    if spec.restart.is_none() && spec.num_fmt.is_none() && spec.num_start.is_none() {
+        return Err(ReviewError::Edit(
+            "specify at least one note property (restart, num_fmt, or num_start)".to_string(),
+        ));
+    }
+    if spec.num_start == Some(0) {
+        return Err(ReviewError::Edit(
+            "num_start must be a positive integer (>= 1)".to_string(),
+        ));
+    }
+
+    if let Some(sec_idx) = spec.section_idx {
+        let slots = find_body_section_slots(doc_xml)?;
+        let sect_slot = slots.get(sec_idx).ok_or_else(|| {
+            ReviewError::Edit(format!(
+                "section index {sec_idx} out of range (0..{})",
+                slots.len()
+            ))
+        })?;
+        let tag_name = match spec.kind {
+            NoteKind::Footnote => "w:footnotePr",
+            NoteKind::Endnote => "w:endnotePr",
+        };
+        let (open_tag, mut children) = parse_sect_children(sect_slot.span.slice(doc_xml))?;
+        let existing_raw = children
+            .iter()
+            .find(|c| c.name == tag_name)
+            .map(|c| c.raw_xml.as_str());
+        let rebuilt_pr = build_note_pr_xml(existing_raw, tag_name, spec)?;
+        upsert_sect_raw_child(&mut children, tag_name, rebuilt_pr);
+        let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+        let rebuilt_sect = format!("{open_tag}{inner}</w:sectPr>");
+
+        let mut doc_patches = PatchSet::new();
+        doc_patches.replace(sect_slot.span, rebuilt_sect);
+        let updated_doc = doc_patches.apply(doc_xml)?;
+        verify_well_formed_xml(&updated_doc)?;
+
+        Ok(SetNotePropsResult {
+            kind: spec.kind,
+            section_idx: Some(sec_idx),
+            target: format!("section:{sec_idx}"),
+            restart: spec.restart,
+            num_fmt: spec.num_fmt,
+            num_start: spec.num_start,
+            updated_doc_xml: Some(updated_doc),
+            updated_settings_xml: None,
+        })
+    } else {
+        let updated_settings = patch_settings_note_pr(settings_xml, spec.kind, spec)?;
+        Ok(SetNotePropsResult {
+            kind: spec.kind,
+            section_idx: None,
+            target: "word/settings.xml".to_string(),
+            restart: spec.restart,
+            num_fmt: spec.num_fmt,
+            num_start: spec.num_start,
+            updated_doc_xml: None,
+            updated_settings_xml: Some(updated_settings),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2234,5 +2699,86 @@ mod tests {
         assert!(d_page.contains(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#));
 
         assert!(update_section_layout(&d1, Some(9), &PageLayoutSpec::default()).is_err());
+    }
+
+    #[test]
+    fn sets_note_props_on_section_and_settings_in_strict_ecma376_order() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:r><w:t>Sec 1</w:t></w:r><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="rId4"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:r><w:t>Sec 2</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:headerReference w:type="default" r:id="rId5"/><w:type w:val="nextPage"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        let sec_res = set_note_props(
+            doc,
+            None,
+            &NotePropsSpec {
+                kind: NoteKind::Footnote,
+                section_idx: Some(1),
+                restart: Some(NoteRestart::EachSect),
+                num_fmt: Some(NoteNumberFormat::LowerRoman),
+                num_start: Some(1),
+            },
+        )
+        .unwrap();
+        let d1 = sec_res.updated_doc_xml.as_deref().unwrap();
+        let body_sect = &d1[d1.rfind("<w:sectPr>").unwrap()..];
+        assert!(body_sect.contains(r#"<w:footnotePr><w:numFmt w:val="lowerRoman"/><w:numStart w:val="1"/><w:numRestart w:val="eachSect"/></w:footnotePr>"#));
+        assert!(body_sect.find("<w:headerReference").unwrap() < body_sect.find("<w:footnotePr>").unwrap());
+        assert!(body_sect.find("<w:footnotePr>").unwrap() < body_sect.find("<w:type").unwrap());
+
+        // Settings update preserves existing <w:pos> and separator refs while honoring CT_Settings order.
+        let settings = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true"/><w:endnotePr><w:pos w:val="sectEnd"/><w:endnote w:id="-1"/></w:endnotePr><w:compat/></w:settings>"#;
+        let st_res = set_note_props(
+            doc,
+            Some(settings),
+            &NotePropsSpec {
+                kind: NoteKind::Endnote,
+                section_idx: None,
+                restart: Some(NoteRestart::EachSect),
+                num_fmt: Some(NoteNumberFormat::UpperRoman),
+                num_start: Some(5),
+            },
+        )
+        .unwrap();
+        let s1 = st_res.updated_settings_xml.as_deref().unwrap();
+        assert!(s1.contains(r#"<w:endnotePr><w:pos w:val="sectEnd"/><w:numFmt w:val="upperRoman"/><w:numStart w:val="5"/><w:numRestart w:val="eachSect"/><w:endnote w:id="-1"/></w:endnotePr>"#));
+        assert!(s1.find("<w:updateFields").unwrap() < s1.find("<w:endnotePr>").unwrap());
+        assert!(s1.find("<w:endnotePr>").unwrap() < s1.find("<w:compat/>").unwrap());
+
+        // Insert footnotePr into settings before existing endnotePr and create settings from None.
+        let st_fn = set_note_props(
+            doc,
+            Some(s1),
+            &NotePropsSpec {
+                kind: NoteKind::Footnote,
+                section_idx: None,
+                restart: Some(NoteRestart::EachPage),
+                num_fmt: None,
+                num_start: None,
+            },
+        )
+        .unwrap();
+        let s2 = st_fn.updated_settings_xml.as_deref().unwrap();
+        assert!(s2.find("<w:footnotePr>").unwrap() < s2.find("<w:endnotePr>").unwrap());
+
+        let created = set_note_props(
+            doc,
+            None,
+            &NotePropsSpec {
+                kind: NoteKind::Footnote,
+                section_idx: None,
+                restart: Some(NoteRestart::Continuous),
+                num_fmt: Some(NoteNumberFormat::Chicago),
+                num_start: None,
+            },
+        )
+        .unwrap();
+        let s3 = created.updated_settings_xml.as_deref().unwrap();
+        assert!(s3.contains(r#"<w:numFmt w:val="chicago"/>"#));
+        assert!(s3.contains(r#"<w:numRestart w:val="continuous"/>"#));
     }
 }

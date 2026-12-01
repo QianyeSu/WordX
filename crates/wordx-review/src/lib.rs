@@ -55,8 +55,9 @@ pub use figure::{
     read_image_info, renumber_figures, replace_figure_media_in_drawing, section_textwidth_emu,
 };
 pub use footnotes::{
-    AddNoteResult, NoteItem, NoteKind, add_note, delete_note, delete_note_with_opts,
-    ensure_notes_in_content_types, ensure_notes_in_rels, list_notes,
+    AddNoteResult, ConvertNotesResult, ConvertedNoteMapping, NoteItem, NoteKind, add_note,
+    convert_note, delete_note, delete_note_with_opts, ensure_notes_in_content_types,
+    ensure_notes_in_rels, list_notes,
 };
 pub use hyperlinks::{
     AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, add_hyperlink, list_hyperlinks,
@@ -64,9 +65,10 @@ pub use hyperlinks::{
 };
 pub use layout::{
     HeaderFooterKind, HeaderFooterListReport, HeaderFooterRefInfo, HeaderFooterSlot,
-    PageNumberFormat, SectionBreakKind, SectionHeaderFooterInfo, SectionInfo, SectionMargins,
-    SetHeaderFooterResult, SetHeaderFooterSpec, UnlinkHeaderFooterResult, insert_page_break,
-    insert_section_break, list_headers_footers, list_sections, set_header_footer,
+    NoteNumberFormat, NotePropsSpec, NoteRestart, PageNumberFormat, SectionBreakKind,
+    SectionHeaderFooterInfo, SectionInfo, SectionMargins, SetHeaderFooterResult,
+    SetHeaderFooterSpec, SetNotePropsResult, UnlinkHeaderFooterResult, insert_page_break,
+    insert_section_break, list_headers_footers, list_sections, set_header_footer, set_note_props,
     set_section_page_numbers, unlink_header_footer, update_section_layout,
     wrap_range_as_landscape_section,
 };
