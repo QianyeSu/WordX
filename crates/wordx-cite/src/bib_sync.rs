@@ -2495,7 +2495,7 @@ fn extract_bib_para_ppr_template(
     {
         let tmpl = extract_para_style_template(span.slice(part_xml));
         if !tmpl.p_pr_xml.is_empty() {
-            return tmpl.p_pr_xml;
+            return strip_ppr_change(&tmpl.p_pr_xml);
         }
     }
     if sep_end < end_start && end_start <= part_xml.len() {
@@ -2506,11 +2506,58 @@ fn extract_bib_para_ppr_template(
             let para_slice = &inner[p_start..p_start + p_rel_end + "</w:p>".len()];
             let tmpl = extract_para_style_template(para_slice);
             if !tmpl.p_pr_xml.is_empty() {
-                return tmpl.p_pr_xml;
+                return strip_ppr_change(&tmpl.p_pr_xml);
             }
         }
     }
     String::new()
+}
+
+fn strip_ppr_change(ppr_xml: &str) -> String {
+    if !ppr_xml.contains("<w:pPrChange") {
+        return ppr_xml.to_string();
+    }
+    let mut reader = Reader::from_str(ppr_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) if e.name().as_ref() == b"w:pPrChange" => {
+                if depth == 0 {
+                    start = ev_start;
+                }
+                depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == b"w:pPrChange" => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        patches.delete(ByteSpan { start, end: ev_end });
+                    }
+                }
+            }
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == b"w:pPrChange" => {
+                patches.delete(ByteSpan {
+                    start: ev_start,
+                    end: ev_end,
+                });
+            }
+            _ => {}
+        }
+    }
+    if patches.is_empty() {
+        ppr_xml.to_string()
+    } else {
+        patches.apply(ppr_xml).unwrap_or_else(|_| ppr_xml.to_string())
+    }
 }
 
 fn ensure_ppr_snap_to_grid_zero(ppr_xml: &str) -> String {
@@ -3457,7 +3504,7 @@ mod tests {
         assert_eq!(updated.matches(r#"<w:pStyle w:val="Bibliography"/>"#).count(), 2);
         assert_eq!(updated.matches(r#"<w:ind w:hanging="420"/>"#).count(), 2);
         assert_eq!(updated.matches(r#"<w:snapToGrid w:val="0"/>"#).count(), 2);
-        assert_eq!(updated.matches("w:pPrChange").count(), 1);
+        assert_eq!(updated.matches("<w:pPrChange").count(), 1);
         // Visible display run uses 21 half-pt (10.5pt) from display run, NOT 15 half-pt superscript begin run!
         assert!(updated.contains(r#"<w:sz w:val="21"/>"#));
         assert!(!updated.contains(r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="SimSun" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="15"/>"#));
