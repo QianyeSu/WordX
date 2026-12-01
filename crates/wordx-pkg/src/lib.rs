@@ -1412,6 +1412,7 @@ mod tests {
 
         let pkg = DocxPackage::from_bytes(raw_bytes).unwrap();
         assert!(!pkg.duplicate_zip_entries().is_empty());
+        assert_eq!(pkg.read_part_bytes("word/media/dup.png").unwrap(), b"second");
 
         let (saved_bytes, _, _) = pkg.save_to_bytes().unwrap();
         let reopened = DocxPackage::from_bytes(saved_bytes).unwrap();
@@ -1420,9 +1421,18 @@ mod tests {
             "expected zero duplicate zip entries after save, got: {:?}",
             reopened.duplicate_zip_entries()
         );
-        assert_eq!(reopened.read_part_bytes("word/media/unique.png").unwrap(), b"1234567");
-        assert_eq!(reopened.read_part_bytes("word/media/dup.png").unwrap(), b"first");
-        assert_eq!(reopened.read_part_bytes("word/media/slash.png").unwrap(), b"12345");
+        assert_eq!(
+            reopened.read_part_bytes("word/media/unique.png").unwrap(),
+            b"1234567"
+        );
+        assert_eq!(
+            reopened.read_part_bytes("word/media/dup.png").unwrap(),
+            b"second"
+        );
+        assert_eq!(
+            reopened.read_part_bytes("word/media/slash.png").unwrap(),
+            b"12345"
+        );
     }
 
     #[test]
