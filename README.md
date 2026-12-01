@@ -131,7 +131,7 @@ Run `wordx` as a zero-dependency stdio MCP server for Antigravity, Claude Code, 
 }
 ```
 
-A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/wordx/SKILL.md), and the interactive documentation site is hosted on Read the Docs at [wordx.readthedocs.io](https://wordx.readthedocs.io/en/latest/) (with [GitHub Pages](https://qianyesu.github.io/WordX/) as a mirror from [`docs/index.html`](docs/index.html)).
+A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/wordx/SKILL.md), and the interactive documentation site is hosted on Read the Docs at [wordx.readthedocs.io](https://wordx.readthedocs.io/en/latest/) from [`docs/index.html`](docs/index.html).
 
 ---
 
