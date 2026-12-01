@@ -63,8 +63,9 @@ use format_cmds::{
 use wordx_cite::ZoteroSearchFilter;
 use wordx_review::HeaderFooterSlot;
 use review_cmds::{
-    cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_list,
-    cmd_review_merge_feedback, cmd_review_reject, cmd_review_reject_all, cmd_review_summary,
+    cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_export_clean,
+    cmd_review_list, cmd_review_merge_feedback, cmd_review_reject, cmd_review_reject_all,
+    cmd_review_summary,
 };
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_export, cmd_table_from_csv,
@@ -1183,6 +1184,24 @@ enum ReviewCmd {
         output: PathBuf,
         #[arg(long)]
         comments_only: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a clean submission-ready .docx from a tracked manuscript without modifying the source
+    ExportClean {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        strip_hidden: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        strip_comments: bool,
+        #[arg(long)]
+        normalize_review_colors: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -2336,6 +2355,12 @@ enum FormatCmd {
         #[arg(long)]
         line_numbers: Option<String>,
         #[arg(long)]
+        line_number_font: Option<String>,
+        #[arg(long)]
+        line_number_size: Option<String>,
+        #[arg(long)]
+        line_number_color: Option<String>,
+        #[arg(long)]
         doc_grid: Option<String>,
         #[arg(long)]
         lines_per_page: Option<u32>,
@@ -3457,6 +3482,9 @@ fn main() -> ExitCode {
                 margin_left,
                 margin_right,
                 line_numbers,
+                line_number_font,
+                line_number_size,
+                line_number_color,
                 doc_grid,
                 lines_per_page,
                 chars_per_line,
@@ -3480,6 +3508,9 @@ fn main() -> ExitCode {
                 margin_left.as_deref(),
                 margin_right.as_deref(),
                 line_numbers.as_deref(),
+                line_number_font.as_deref(),
+                line_number_size.as_deref(),
+                line_number_color.as_deref(),
                 doc_grid.as_deref(),
                 lines_per_page,
                 chars_per_line,
@@ -4195,6 +4226,24 @@ fn main() -> ExitCode {
                 &from,
                 &output,
                 comments_only,
+                make_commit(dry_run, false, &cfg, if_match),
+                json,
+            ),
+            ReviewCmd::ExportClean {
+                file,
+                output,
+                strip_hidden,
+                strip_comments,
+                normalize_review_colors,
+                dry_run,
+                if_match,
+                json,
+            } => cmd_review_export_clean(
+                &file,
+                &output,
+                strip_hidden,
+                strip_comments,
+                normalize_review_colors,
                 make_commit(dry_run, false, &cfg, if_match),
                 json,
             ),

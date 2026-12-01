@@ -400,6 +400,24 @@ pub struct ParaFormatSpec {
     pub suppress_line_numbers: Option<bool>,
 }
 
+/// Character formatting overrides for the `LineNumber` style in `word/styles.xml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LineNumberStyleSpec {
+    pub font: Option<String>,
+    pub east_asia: Option<String>,
+    pub size_pt: Option<f32>,
+    pub color: Option<String>,
+}
+
+impl LineNumberStyleSpec {
+    pub fn is_empty(&self) -> bool {
+        self.font.is_none()
+            && self.east_asia.is_none()
+            && self.size_pt.is_none()
+            && self.color.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PageLayoutSpec {
     pub paper: Option<PaperKind>,
@@ -409,6 +427,7 @@ pub struct PageLayoutSpec {
     pub margin_left: Option<u32>,
     pub margin_right: Option<u32>,
     pub line_numbers: Option<LineNumberMode>,
+    pub line_number_style: Option<LineNumberStyleSpec>,
     pub doc_grid: Option<DocGridKind>,
     pub lines_per_page: Option<u32>,
     pub chars_per_line: Option<u32>,

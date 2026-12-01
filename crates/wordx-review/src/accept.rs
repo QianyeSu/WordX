@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use wordx_span::{ByteSpan, DocumentIndex, PatchSet};
+use wordx_span::{ByteSpan, DocumentIndex, PatchSet, verify_well_formed_xml};
 
 use crate::stats::is_cjk_ideograph;
 use crate::ReviewError;
@@ -1765,6 +1765,231 @@ where
     Ok(patches.apply(xml)?)
 }
 
+/// Hex RGB colors commonly introduced by reviewers or Track Changes exports outside hyperlinks.
+pub const REVIEW_MARKUP_HEX_COLORS: [&str; 6] =
+    ["FF0000", "C00000", "0000FF", "0070C0", "B5082E", "9E0B0F"];
+
+/// Options controlling clean manuscript export from a tracked/reviewed `.docx`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportCleanOptions {
+    pub strip_hidden: bool,
+    pub strip_comments: bool,
+    pub normalize_review_colors: bool,
+    pub dry_run: bool,
+    pub expected_sha256: Option<String>,
+}
+
+impl Default for ExportCleanOptions {
+    fn default() -> Self {
+        Self {
+            strip_hidden: true,
+            strip_comments: true,
+            normalize_review_colors: false,
+            dry_run: false,
+            expected_sha256: None,
+        }
+    }
+}
+
+/// Summary produced by `wordx review export-clean`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExportCleanReport {
+    pub source: String,
+    pub output: String,
+    pub dry_run: bool,
+    pub revisions_accepted: usize,
+    pub comments_stripped: usize,
+    pub hidden_runs_stripped: usize,
+    pub review_color_runs_cleaned: usize,
+    pub remaining_review_color_runs: usize,
+    pub parts_cleaned: Vec<String>,
+    pub hazards: Vec<AcceptHazard>,
+    pub warnings: Vec<String>,
+}
+
+fn is_review_markup_hex(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('#');
+    trimmed.len() == 6
+        && REVIEW_MARKUP_HEX_COLORS
+            .iter()
+            .any(|hex| trimmed.eq_ignore_ascii_case(hex))
+}
+
+fn is_hyperlink_rstyle(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.local_name().as_ref() == b"val" {
+            if let Ok(val) = std::str::from_utf8(&attr.value) {
+                if val.trim().eq_ignore_ascii_case("Hyperlink") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn color_val_is_review_markup(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.local_name().as_ref() == b"val" {
+            if let Ok(val) = std::str::from_utf8(&attr.value) {
+                return is_review_markup_hex(val);
+            }
+        }
+    }
+    false
+}
+
+/// Scans an OOXML part for stray reviewer color overrides (`REVIEW_MARKUP_HEX_COLORS`)
+/// outside `<w:hyperlink>`, `<w:rStyle w:val="Hyperlink"/>`, `<mc:Fallback>`, and `<m:oMath>`.
+///
+/// Returns `(updated_xml, cleaned_runs, remaining_runs)`. When `normalize` is `false`,
+/// `updated_xml` equals the input, `cleaned_runs` is `0`, and `remaining_runs` reports
+/// the number of runs holding review-colored overrides. When `normalize` is `true`, each
+/// matching `<w:color .../>` override is removed via `PatchSet` so runs inherit normal styling.
+pub fn scan_and_clean_review_colors(
+    xml: &str,
+    normalize: bool,
+) -> Result<(String, usize, usize), ReviewError> {
+    struct RunColorState {
+        rpr_depth: usize,
+        is_hyperlink: bool,
+        review_color_spans: Vec<ByteSpan>,
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut hyperlink_depth = 0usize;
+    let mut pr_change_depth = 0usize;
+    let mut run_stack: Vec<RunColorState> = Vec::new();
+    let mut pending_color_start: Option<(usize, usize)> = None;
+    let mut matched_runs = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                depth += 1;
+                let qname = e.name();
+                let local = e.local_name();
+                let local_bytes = local.as_ref();
+
+                if qname.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                } else if qname.as_ref() == b"m:oMath" || qname.as_ref() == b"m:oMathPara" {
+                    math_depth += 1;
+                } else if local_bytes == b"hyperlink" {
+                    hyperlink_depth += 1;
+                } else if local_bytes.ends_with(b"PrChange") {
+                    pr_change_depth += 1;
+                } else if fallback_depth == 0
+                    && math_depth == 0
+                    && hyperlink_depth == 0
+                    && pr_change_depth == 0
+                {
+                    if local_bytes == b"r" {
+                        run_stack.push(RunColorState {
+                            rpr_depth: 0,
+                            is_hyperlink: false,
+                            review_color_spans: Vec::new(),
+                        });
+                    } else if let Some(top) = run_stack.last_mut() {
+                        if local_bytes == b"rPr" && top.rpr_depth == 0 {
+                            top.rpr_depth = depth;
+                        } else if top.rpr_depth > 0 && depth == top.rpr_depth + 1 {
+                            if local_bytes == b"rStyle" && is_hyperlink_rstyle(e) {
+                                top.is_hyperlink = true;
+                            } else if local_bytes == b"color" && color_val_is_review_markup(e) {
+                                pending_color_start = Some((ev_start, depth));
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Empty(ref e) => {
+                let qname = e.name();
+                let local = e.local_name();
+                let local_bytes = local.as_ref();
+                let child_depth = depth + 1;
+                if fallback_depth == 0
+                    && math_depth == 0
+                    && hyperlink_depth == 0
+                    && pr_change_depth == 0
+                    && qname.as_ref() != b"mc:Fallback"
+                {
+                    if let Some(top) = run_stack.last_mut() {
+                        if top.rpr_depth > 0 && child_depth == top.rpr_depth + 1 {
+                            if local_bytes == b"rStyle" && is_hyperlink_rstyle(e) {
+                                top.is_hyperlink = true;
+                            } else if local_bytes == b"color" && color_val_is_review_markup(e) {
+                                top.review_color_spans.push(ByteSpan::new(ev_start, ev_end));
+                            }
+                        }
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qname = e.name();
+                let local = e.local_name();
+                let local_bytes = local.as_ref();
+
+                if let Some((c_start, c_depth)) = pending_color_start {
+                    if depth == c_depth && local_bytes == b"color" {
+                        if let Some(top) = run_stack.last_mut() {
+                            top.review_color_spans.push(ByteSpan::new(c_start, ev_end));
+                        }
+                        pending_color_start = None;
+                    }
+                }
+
+                if qname.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                } else if qname.as_ref() == b"m:oMath" || qname.as_ref() == b"m:oMathPara" {
+                    math_depth = math_depth.saturating_sub(1);
+                } else if local_bytes == b"hyperlink" {
+                    hyperlink_depth = hyperlink_depth.saturating_sub(1);
+                } else if local_bytes.ends_with(b"PrChange") {
+                    pr_change_depth = pr_change_depth.saturating_sub(1);
+                } else if let Some(top) = run_stack.last_mut() {
+                    if top.rpr_depth == depth && local_bytes == b"rPr" {
+                        top.rpr_depth = 0;
+                    } else if local_bytes == b"r" && top.rpr_depth == 0 {
+                        if let Some(done) = run_stack.pop() {
+                            if !done.is_hyperlink && !done.review_color_spans.is_empty() {
+                                matched_runs += 1;
+                                if normalize {
+                                    for sp in done.review_color_spans {
+                                        patches.delete(sp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    if !normalize || matched_runs == 0 {
+        return Ok((xml.to_string(), 0, matched_runs));
+    }
+    let out = patches.apply(xml)?;
+    verify_well_formed_xml(&out)?;
+    Ok((out, matched_runs, 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2152,5 +2377,40 @@ mod tests {
         assert!(md.contains("| Alice | 2 | 1 | 1 | 0 | 0 | 0 | 3 | 2 | +1 |"));
         assert!(md.contains("| Bob | 4 | 0 | 1 | 1 | 1 | 1 | 0 | 3 | -3 |"));
         assert!(md.contains("| p0 | 3 |"));
+    }
+
+    #[test]
+    fn scan_and_clean_review_colors_preserves_hyperlinks_math_and_fallback() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+            r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
+            r#"<w:body><w:p>"#,
+            r#"<w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>Red note</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:color w:val="0070c0"/></w:rPr><w:t>Blue note</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:color w:val="0000FF"/><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>Styled link</w:t></w:r>"#,
+            r#"<w:hyperlink><w:r><w:rPr><w:color w:val="0000FF"/></w:rPr><w:t>Wrapped link</w:t></w:r></w:hyperlink>"#,
+            r#"<mc:Fallback><w:r><w:rPr><w:color w:val="C00000"/></w:rPr><w:t>Fallback</w:t></w:r></mc:Fallback>"#,
+            r#"<m:oMath><m:r><w:rPr><w:color w:val="FF0000"/></w:rPr><m:t>x</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:rPr><w:color w:val="1B365D"/></w:rPr><w:t>Brand navy</w:t></w:r>"#,
+            r#"</w:p></w:body></w:document>"#
+        );
+
+        let (scan_only, cleaned0, rem0) = scan_and_clean_review_colors(doc, false).unwrap();
+        assert_eq!(scan_only, doc);
+        assert_eq!(cleaned0, 0);
+        assert_eq!(rem0, 2);
+
+        let (cleaned_xml, cleaned1, rem1) = scan_and_clean_review_colors(doc, true).unwrap();
+        assert_eq!(cleaned1, 2);
+        assert_eq!(rem1, 0);
+        assert!(!cleaned_xml.contains(r#"w:val="FF0000"/></w:rPr><w:t>Red note"#));
+        assert!(!cleaned_xml.contains(r#"w:val="0070c0""#));
+        assert!(cleaned_xml.contains("<w:b/>"));
+        assert!(cleaned_xml.contains(r#"<w:rStyle w:val="Hyperlink"/>"#));
+        assert!(cleaned_xml.contains(r#"<w:hyperlink><w:r><w:rPr><w:color w:val="0000FF"/></w:rPr>"#));
+        assert!(cleaned_xml.contains(r#"<mc:Fallback><w:r><w:rPr><w:color w:val="C00000"/></w:rPr>"#));
+        assert!(cleaned_xml.contains(r#"<w:color w:val="1B365D"/>"#));
+        verify_well_formed_xml(&cleaned_xml).unwrap();
     }
 }

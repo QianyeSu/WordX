@@ -9,7 +9,9 @@ use wordx_span::{
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
-use crate::format::{AlignKind, LineSpacingSpec, normalize_color, pt_to_half_pt};
+use crate::format::{
+    AlignKind, LineNumberStyleSpec, LineSpacingSpec, normalize_color, pt_to_half_pt,
+};
 use crate::meta::{ensure_override_in_ct, ensure_rel_in_rels};
 
 /// Style definition parsed from `word/styles.xml`.
@@ -1333,6 +1335,287 @@ pub fn ensure_theme_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewErro
     ensure_rel_in_rels(rels_xml, THEME_REL_TYPE, "theme/theme1.xml")
 }
 
+/// Minimal valid `word/styles.xml` skeleton used when syncing `LineNumber` on a package
+/// without an existing `word/styles.xml`.
+pub fn default_minimal_styles_xml() -> &'static str {
+    concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont">"#,
+        r#"<w:name w:val="Default Paragraph Font"/><w:uiPriority w:val="1"/><w:semiHidden/><w:unhideWhenUsed/>"#,
+        r#"</w:style></w:styles>"#,
+    )
+}
+
+fn ln_rpr_child_rank(name: &str) -> u8 {
+    match name {
+        "w:rStyle" => 1,
+        "w:rFonts" => 2,
+        "w:b" => 3,
+        "w:bCs" => 4,
+        "w:i" => 5,
+        "w:iCs" => 6,
+        "w:caps" => 7,
+        "w:smallCaps" => 8,
+        "w:strike" => 9,
+        "w:dstrike" => 10,
+        "w:outline" => 11,
+        "w:shadow" => 12,
+        "w:emboss" => 13,
+        "w:imprint" => 14,
+        "w:noProof" => 15,
+        "w:snapToGrid" => 16,
+        "w:vanish" => 17,
+        "w:webHidden" => 18,
+        "w:color" => 19,
+        "w:spacing" => 20,
+        "w:w" => 21,
+        "w:kern" => 22,
+        "w:position" => 23,
+        "w:sz" => 24,
+        "w:szCs" => 25,
+        "w:highlight" => 26,
+        "w:u" => 27,
+        "w:effect" => 28,
+        "w:bdr" => 29,
+        "w:shd" => 30,
+        "w:vertAlign" => 31,
+        _ => 25,
+    }
+}
+
+fn parse_direct_children(container_xml: &str) -> Result<(String, Vec<(String, String)>), ReviewError> {
+    let mut reader = Reader::from_str(container_xml);
+    reader.config_mut().trim_text(false);
+    let mut open_tag = String::new();
+    let mut children: Vec<(String, String)> = Vec::new();
+    let mut depth = 0usize;
+    let mut child_start = 0usize;
+    let mut child_name = String::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let name = std::str::from_utf8(qn.as_ref())
+                    .map_err(|err| ReviewError::Xml(err.to_string()))?
+                    .to_string();
+                if depth == 0 {
+                    open_tag = container_xml[ev_start..ev_end].to_string();
+                } else if depth == 1 {
+                    child_start = ev_start;
+                    child_name = name;
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                let name = std::str::from_utf8(qn.as_ref())
+                    .map_err(|err| ReviewError::Xml(err.to_string()))?
+                    .to_string();
+                if depth == 0 {
+                    open_tag = format!(
+                        "{}>",
+                        container_xml[ev_start..ev_end]
+                            .trim_end_matches("/>")
+                            .trim_end()
+                    );
+                    break;
+                } else if depth == 1 {
+                    children.push((name, container_xml[ev_start..ev_end].to_string()));
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    children.push((
+                        std::mem::take(&mut child_name),
+                        container_xml[child_start..ev_end].to_string(),
+                    ));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok((open_tag, children))
+}
+
+fn merge_rfonts_tag(existing: Option<&str>, font: Option<&str>, east_asia: Option<&str>) -> String {
+    let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(raw) = existing {
+        let mut reader = Reader::from_str(raw);
+        if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+            for attr in e.attributes().flatten() {
+                if let (Ok(k), Ok(v)) = (
+                    std::str::from_utf8(attr.key.as_ref()),
+                    std::str::from_utf8(&attr.value),
+                ) {
+                    attrs.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+    if let Some(f) = font {
+        let trimmed = f.trim();
+        attrs.insert("w:ascii".to_string(), trimmed.to_string());
+        attrs.insert("w:hAnsi".to_string(), trimmed.to_string());
+        attrs.insert("w:cs".to_string(), trimmed.to_string());
+    }
+    if let Some(ea) = east_asia {
+        attrs.insert("w:eastAsia".to_string(), ea.trim().to_string());
+    }
+    let rendered: Vec<String> = attrs
+        .into_iter()
+        .map(|(k, v)| format!(r#"{k}="{}""#, escape_xml_attr(&v)))
+        .collect();
+    format!("<w:rFonts {}/>", rendered.join(" "))
+}
+
+fn build_line_number_rpr(existing_rpr: Option<&str>, spec: &LineNumberStyleSpec) -> Result<String, ReviewError> {
+    let mut children = if let Some(raw) = existing_rpr {
+        parse_direct_children(raw)?.1
+    } else {
+        Vec::new()
+    };
+
+    let upsert_rpr = |children: &mut Vec<(String, String)>, name: &str, raw: String| {
+        if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
+            *existing_raw = raw;
+        } else {
+            let rank = ln_rpr_child_rank(name);
+            let pos = children
+                .iter()
+                .position(|(n, _)| ln_rpr_child_rank(n) > rank)
+                .unwrap_or(children.len());
+            children.insert(pos, (name.to_string(), raw));
+        }
+    };
+
+    if spec.font.is_some() || spec.east_asia.is_some() {
+        let existing_rfonts = children
+            .iter()
+            .find(|(n, _)| n == "w:rFonts")
+            .map(|(_, r)| r.as_str());
+        let new_rfonts = merge_rfonts_tag(
+            existing_rfonts,
+            spec.font.as_deref(),
+            spec.east_asia.as_deref(),
+        );
+        upsert_rpr(&mut children, "w:rFonts", new_rfonts);
+    }
+    if let Some(ref c) = spec.color {
+        let hex = normalize_color(c)?;
+        upsert_rpr(
+            &mut children,
+            "w:color",
+            format!(r#"<w:color w:val="{}"/>"#, escape_xml_attr(&hex)),
+        );
+    }
+    if let Some(pt) = spec.size_pt {
+        if !pt.is_finite() || pt <= 0.0 || pt > 1638.0 {
+            return Err(ReviewError::Edit(format!(
+                "invalid line-number font size {pt} pt"
+            )));
+        }
+        let hp = pt_to_half_pt(pt);
+        upsert_rpr(&mut children, "w:sz", format!(r#"<w:sz w:val="{hp}"/>"#));
+        upsert_rpr(&mut children, "w:szCs", format!(r#"<w:szCs w:val="{hp}"/>"#));
+    }
+
+    let inner: String = children.into_iter().map(|(_, r)| r).collect();
+    if inner.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("<w:rPr>{inner}</w:rPr>"))
+    }
+}
+
+/// Creates or updates the `<w:style w:type="character" w:styleId="LineNumber">`
+/// character style in `word/styles.xml` using strict ECMA-376 `CT_Style` and `CT_RPr` ordering.
+pub fn sync_line_number_character_style(
+    styles_xml: &str,
+    spec: &LineNumberStyleSpec,
+) -> Result<String, ReviewError> {
+    let mut patches = PatchSet::new();
+    if let Some(existing_span) = find_style_span(styles_xml, "LineNumber")? {
+        let existing = existing_span.slice(styles_xml);
+        let (open_tag, mut children) = parse_direct_children(existing)?;
+
+        fn ln_style_rank(name: &str) -> u8 {
+            match name {
+                "w:name" => 1,
+                "w:aliases" => 2,
+                "w:basedOn" => 3,
+                "w:next" => 4,
+                "w:link" => 5,
+                "w:autoRedefine" => 6,
+                "w:hidden" => 7,
+                "w:uiPriority" => 8,
+                "w:semiHidden" => 9,
+                "w:unhideWhenUsed" => 10,
+                "w:qFormat" => 11,
+                "w:rsid" => 12,
+                "w:pPr" => 20,
+                "w:rPr" => 21,
+                "w:tblPr" => 22,
+                _ => 15,
+            }
+        }
+        let upsert_child = |children: &mut Vec<(String, String)>, name: &str, raw: String| {
+            if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
+                *existing_raw = raw;
+            } else {
+                let rank = ln_style_rank(name);
+                let pos = children
+                    .iter()
+                    .position(|(n, _)| ln_style_rank(n) > rank)
+                    .unwrap_or(children.len());
+                children.insert(pos, (name.to_string(), raw));
+            }
+        };
+
+        if !children.iter().any(|(n, _)| n == "w:name") {
+            upsert_child(&mut children, "w:name", r#"<w:name w:val="line number"/>"#.to_string());
+        }
+        if !children.iter().any(|(n, _)| n == "w:basedOn") {
+            upsert_child(
+                &mut children,
+                "w:basedOn",
+                r#"<w:basedOn w:val="DefaultParagraphFont"/>"#.to_string(),
+            );
+        }
+        let existing_rpr = children
+            .iter()
+            .find(|(n, _)| n == "w:rPr")
+            .map(|(_, r)| r.as_str());
+        let new_rpr = build_line_number_rpr(existing_rpr, spec)?;
+        if !new_rpr.is_empty() {
+            upsert_child(&mut children, "w:rPr", new_rpr);
+        }
+        let inner: String = children.into_iter().map(|(_, r)| r).collect();
+        patches.replace(existing_span, format!("{open_tag}{inner}</w:style>"));
+    } else {
+        let close_pos = find_styles_close_offset(styles_xml).ok_or_else(|| {
+            ReviewError::Edit("missing </w:styles> closing tag in styles.xml".to_string())
+        })?;
+        let rpr_xml = build_line_number_rpr(None, spec)?;
+        let new_style = format!(
+            r#"<w:style w:type="character" w:styleId="LineNumber"><w:name w:val="line number"/><w:basedOn w:val="DefaultParagraphFont"/>{rpr_xml}</w:style>"#
+        );
+        patches.insert_at(close_pos, new_style);
+    }
+
+    let out = patches.apply(styles_xml)?;
+    verify_well_formed_xml(&out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1473,5 +1756,49 @@ mod tests {
         assert_eq!(rep2.imported_styles, vec!["Heading1", "Heading1Char"]);
         assert_eq!(rep2.overwritten_styles, vec!["NatureBody", "Normal"]);
         assert!(merged2.contains(r#"<w:sz w:val="22"/>"#));
+    }
+
+    #[test]
+    fn sync_line_number_character_style_creates_and_merges_in_strict_ct_style_and_rpr_order() {
+        let base = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph Font"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let created = sync_line_number_character_style(
+            base,
+            &LineNumberStyleSpec {
+                font: Some("Times New Roman".to_string()),
+                east_asia: None,
+                size_pt: Some(9.0),
+                color: Some("666666".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert!(created.contains(r#"<w:style w:type="character" w:styleId="LineNumber">"#));
+        let st_slice = &created[created.find(r#"w:styleId="LineNumber""#).unwrap()..];
+        let pos = |t: &str| st_slice.find(t).unwrap();
+        assert!(pos("<w:name ") < pos("<w:basedOn "));
+        assert!(pos("<w:basedOn ") < pos("<w:rPr>"));
+        assert!(pos("<w:rFonts ") < pos("<w:color "));
+        assert!(pos("<w:color ") < pos("<w:sz "));
+        assert!(pos("<w:sz ") < pos("<w:szCs "));
+        assert!(st_slice.contains(r#"<w:sz w:val="18"/>"#));
+        assert!(st_slice.contains(r#"<w:color w:val="666666"/>"#));
+
+        // Second sync updating ONLY color preserves existing rFonts and sz/szCs.
+        let updated = sync_line_number_character_style(
+            &created,
+            &LineNumberStyleSpec {
+                color: Some("#888888".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(updated.contains(r#"w:ascii="Times New Roman""#));
+        assert!(updated.contains(r#"<w:sz w:val="18"/>"#));
+        assert!(updated.contains(r#"<w:color w:val="888888"/>"#));
     }
 }

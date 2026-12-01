@@ -1,18 +1,21 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use wordx_pkg::DocxPackage;
+use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
     AcceptReport, CommentExportFormat, CommentExportOptions, CommentExportReport, DiffReport,
-    MergeFeedbackOptions, MergeFeedbackReport, RejectReport, RevisionFilter,
-    RevisionSummaryReport, accept_revisions, diff_documents, export_comments_threads,
-    format_revision_summary_markdown, list_revisions, merge_coauthor_feedback,
-    parse_comment_export_format, reject_all_revisions, reject_revisions, resolve_comment,
-    summarize_revisions,
+    ExportCleanOptions, ExportCleanReport, MergeFeedbackOptions, MergeFeedbackReport, RejectReport,
+    RevisionFilter, RevisionSummaryReport, accept_all_revisions, accept_revisions, diff_documents,
+    export_comments_threads, format_revision_summary_markdown, list_revisions,
+    merge_coauthor_feedback, parse_comment_export_format, reject_all_revisions, reject_revisions,
+    resolve_comment, scan_and_clean_review_colors, strip_comments_from_document_xml,
+    strip_hidden_text_in_xml, summarize_revisions,
 };
 use wordx_span::DocumentIndex;
 
-use crate::commands::{CommitOptions, PkgReadStore, PkgWriteStore, commit_package};
+use crate::commands::{
+    CommitOptions, PkgReadStore, PkgWriteStore, commit_package, strip_comments_from_package,
+};
 
 pub fn cmd_review_list(path: &Path, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
@@ -550,4 +553,390 @@ pub fn cmd_review_merge_feedback(
         }
     }
     Ok(())
+}
+
+fn canonicalize_maybe_new(path: &Path) -> Result<PathBuf, String> {
+    if path.exists() {
+        return std::fs::canonicalize(path)
+            .map_err(|e| format!("cannot access '{}': {e}", path.display()));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+        format!(
+            "cannot resolve output directory '{}': {e}",
+            parent.display()
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("invalid path '{}'", path.display()))?;
+    Ok(canon_parent.join(file_name))
+}
+
+/// Produces a clean submission-ready `.docx` at `out_path` from a tracked/reviewed
+/// source `src_path`, never mutating `src_path` in place.
+pub fn apply_review_export_clean(
+    src_path: &Path,
+    out_path: &Path,
+    opts: &ExportCleanOptions,
+) -> Result<ExportCleanReport, String> {
+    let canon_src = std::fs::canonicalize(src_path)
+        .map_err(|e| format!("cannot access '{}': {e}", src_path.display()))?;
+    let canon_out = canonicalize_maybe_new(out_path)?;
+    if canon_src == canon_out {
+        return Err(
+            "export-clean requires a separate output path: output must differ from source tracked file"
+                .to_string(),
+        );
+    }
+
+    if let Some(ref expected) = opts.expected_sha256 {
+        let actual = sha256_file_hex(&canon_src).map_err(|e| e.to_string())?;
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err(format!(
+                "concurrent modification detected (CONFLICT_SHA256): expected SHA-256 '{expected}', got '{actual}'"
+            ));
+        }
+    }
+
+    let mut pkg = DocxPackage::open(&canon_src).map_err(|e| e.to_string())?;
+
+    let mut parts = Vec::new();
+    if pkg.has_part("word/document.xml") {
+        parts.push("word/document.xml".to_string());
+    }
+    for fixed in ["word/footnotes.xml", "word/endnotes.xml"] {
+        if pkg.has_part(fixed) {
+            parts.push(fixed.to_string());
+        }
+    }
+    let mut hf_parts: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|p| {
+            (p.starts_with("word/header") || p.starts_with("word/footer")) && p.ends_with(".xml")
+        })
+        .collect();
+    hf_parts.sort();
+    parts.extend(hf_parts);
+
+    let mut report = ExportCleanReport {
+        source: src_path.display().to_string(),
+        output: out_path.display().to_string(),
+        dry_run: opts.dry_run,
+        ..Default::default()
+    };
+
+    let doc_comments_stripped = if opts.strip_comments {
+        let n = strip_comments_from_package(&mut pkg)?;
+        report.comments_stripped += n;
+        n
+    } else {
+        0
+    };
+
+    for part in &parts {
+        let original = pkg.read_part_string(part).map_err(|e| e.to_string())?;
+        let mut current = original;
+        let mut part_modified = part == "word/document.xml" && doc_comments_stripped > 0;
+
+        let idx = DocumentIndex::parse(&current).map_err(|e| format!("{part}: {e}"))?;
+        let (accepted, acc_rep) =
+            accept_all_revisions(&current, &idx).map_err(|e| format!("{part}: {e}"))?;
+        let acc_count =
+            acc_rep.ins_unwrapped + acc_rep.del_removed + acc_rep.prop_changes_removed;
+        if acc_count > 0 || accepted != current {
+            current = accepted;
+            part_modified = true;
+        }
+        report.revisions_accepted += acc_count;
+        report.hazards.extend(acc_rep.hazards);
+
+        if opts.strip_comments && part != "word/document.xml" {
+            let (no_comments, c_cnt) = strip_comments_from_document_xml(&current)
+                .map_err(|e| format!("{part}: {e}"))?;
+            if c_cnt > 0 || no_comments != current {
+                current = no_comments;
+                report.comments_stripped += c_cnt;
+                part_modified = true;
+            }
+        }
+
+        if opts.strip_hidden {
+            let (no_hidden, h_cnt) =
+                strip_hidden_text_in_xml(&current).map_err(|e| format!("{part}: {e}"))?;
+            if h_cnt > 0 || no_hidden != current {
+                current = no_hidden;
+                report.hidden_runs_stripped += h_cnt;
+                part_modified = true;
+            }
+        }
+
+        let (color_xml, cleaned_cols, rem_cols) =
+            scan_and_clean_review_colors(&current, opts.normalize_review_colors)
+                .map_err(|e| format!("{part}: {e}"))?;
+        if cleaned_cols > 0 || color_xml != current {
+            current = color_xml;
+            part_modified = true;
+        }
+        report.review_color_runs_cleaned += cleaned_cols;
+        report.remaining_review_color_runs += rem_cols;
+
+        if part_modified {
+            pkg.set_part_string(part, &current);
+            report.parts_cleaned.push(part.clone());
+        }
+    }
+
+    if report.remaining_review_color_runs > 0 {
+        report.warnings.push(format!(
+            "{} run(s) still carry reviewer-like color overrides outside hyperlinks; pass --normalize-review-colors to strip them",
+            report.remaining_review_color_runs
+        ));
+    }
+
+    let save_rep = commit_package(
+        &mut pkg,
+        &canon_src,
+        out_path,
+        false,
+        CommitOptions {
+            dry_run: opts.dry_run,
+            word_sync: false,
+            session_backup: false,
+            expected_sha256: None,
+            diff: false,
+        },
+    )?;
+    if let Some(sr) = save_rep {
+        report.output = sr.destination.display().to_string();
+    }
+
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_review_export_clean(
+    src_path: &Path,
+    out_path: &Path,
+    strip_hidden: bool,
+    strip_comments: bool,
+    normalize_review_colors: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let opts = ExportCleanOptions {
+        strip_hidden,
+        strip_comments,
+        normalize_review_colors,
+        dry_run: commit.dry_run,
+        expected_sha256: commit.expected_sha256,
+    };
+    let rep = apply_review_export_clean(src_path, out_path, &opts)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Exported clean manuscript: {} revision(s) accepted, {} comment(s) stripped, {} hidden run(s) stripped, {} review color(s) cleaned ({} remaining) -> {}",
+            rep.revisions_accepted,
+            rep.comments_stripped,
+            rep.hidden_runs_stripped,
+            rep.review_color_runs_cleaned,
+            rep.remaining_review_color_runs,
+            rep.output
+        );
+        for w in &rep.warnings {
+            eprintln!("[wordx WARNING] {w}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use wordx_cite::ZoteroLiveBuilder;
+    use wordx_review::LineNumberStyleSpec;
+
+    use crate::commands::{apply_new, build_validate_report};
+    use crate::format_cmds::apply_format_page_pkg;
+
+    #[test]
+    fn export_clean_preserves_source_cleans_all_parts_and_validates() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_export_clean_cli_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tracked = dir.join("tracked.docx");
+        let clean = dir.join("clean.docx");
+        apply_new(&tracked, "nature", "a4", Some("Manuscript"), Some("Author"), false).unwrap();
+
+        let entry = wordx_cite::BibEntry {
+            key: "CHEMKE2024".to_string(),
+            uri: "http://zotero.org/users/1/items/CHEMKE2024".to_string(),
+            title: "Tropical circulation".to_string(),
+            first_author: "Chemke".to_string(),
+            year: "2024".to_string(),
+            csl_json: serde_json::json!({
+                "id": "CHEMKE2024",
+                "type": "article-journal",
+                "title": "Tropical circulation",
+                "author": [{ "family": "Chemke", "given": "R" }],
+                "issued": { "date-parts": [[2024]] }
+            }),
+        };
+        let zfield = ZoteroLiveBuilder::build_field_xml("c1", &[entry], "1", true).unwrap();
+
+        let mut pkg = DocxPackage::open(&tracked).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                    r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" "#,
+                    r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                    r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" "#,
+                    r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                    r#"mc:Ignorable="w14"><w:body>"#,
+                    r#"<w:p w14:paraId="00000001">"#,
+                    r#"<w:commentRangeStart w:id="0"/>"#,
+                    r#"<w:ins w:id="1" w:author="Rev" w:date="2026-01-01T00:00:00Z"><w:r><w:t>Accepted</w:t></w:r></w:ins>"#,
+                    r#"<w:del w:id="2" w:author="Rev" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>Removed</w:delText></w:r></w:del>"#,
+                    r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>SecretNote</w:t></w:r>"#,
+                    r#"<w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>RedText</w:t></w:r>"#,
+                    r#"<w:r><w:rPr><w:color w:val="0000FF"/><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>https://example.org</w:t></w:r>"#,
+                    r#"{zfield}"#,
+                    r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#,
+                    r#"<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>"#,
+                    r#"</w:p><w:sectPr/></w:body></w:document>"#,
+                ),
+                zfield = zfield
+            ),
+        );
+        pkg.set_part_string(
+            "word/comments.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:comment w:id="0" w:author="Rev" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>Fix</w:t></w:r></w:p></w:comment>"#,
+                r#"</w:comments>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:p><w:ins w:id="9" w:author="Rev" w:date="2026-01-01T00:00:00Z"><w:r><w:t>Hdr</w:t></w:r></w:ins>"#,
+                r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>HiddenHdr</w:t></w:r></w:p>"#,
+                r#"</w:hdr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/settings.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:docVars><w:docVar w:name="ZOTERO_PREF_1" w:val="nature"/></w:docVars>"#,
+                r#"</w:settings>"#,
+            ),
+        );
+        commit_package(&mut pkg, &tracked, &tracked, false, CommitOptions::default()).unwrap();
+        let src_sha_before = sha256_file_hex(&tracked).unwrap();
+
+        // Guard: output == source must fail cleanly.
+        let same_err =
+            apply_review_export_clean(&tracked, &tracked, &ExportCleanOptions::default())
+                .unwrap_err();
+        assert!(same_err.contains("output must differ from source"));
+
+        // Dry run writes nothing.
+        let dry_rep = apply_review_export_clean(
+            &tracked,
+            &clean,
+            &ExportCleanOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dry_rep.dry_run);
+        assert!(!clean.exists());
+
+        // Real clean export with normalize_review_colors = true and expected_sha256.
+        let rep = apply_review_export_clean(
+            &tracked,
+            &clean,
+            &ExportCleanOptions {
+                strip_hidden: true,
+                strip_comments: true,
+                normalize_review_colors: true,
+                dry_run: false,
+                expected_sha256: Some(src_sha_before.clone()),
+            },
+        )
+        .unwrap();
+        assert!(rep.revisions_accepted >= 3);
+        assert!(rep.comments_stripped >= 1);
+        assert_eq!(rep.hidden_runs_stripped, 2);
+        assert_eq!(rep.review_color_runs_cleaned, 1);
+        assert_eq!(rep.remaining_review_color_runs, 0);
+
+        // Source file must be byte-for-byte untouched!
+        assert_eq!(sha256_file_hex(&tracked).unwrap(), src_sha_before);
+        assert!(!dir.join("tracked.backup_session.docx").exists());
+
+        // Clean output verification.
+        let clean_pkg = DocxPackage::open(&clean).unwrap();
+        assert!(!clean_pkg.has_part("word/comments.xml"));
+        let doc_out = clean_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(!doc_out.contains("<w:ins"));
+        assert!(!doc_out.contains("<w:del"));
+        assert!(!doc_out.contains("SecretNote"));
+        assert!(!doc_out.contains("FF0000"));
+        assert!(doc_out.contains(r#"<w:rStyle w:val="Hyperlink"/>"#));
+        assert!(doc_out.contains("ZOTERO_ITEM CSL_CITATION"));
+        assert!(doc_out.contains("<m:oMath>"));
+        assert!(doc_out.contains(r#"mc:Ignorable="w14""#));
+        let hdr_out = clean_pkg.read_part_string("word/header1.xml").unwrap();
+        assert!(!hdr_out.contains("HiddenHdr"));
+        assert!(!hdr_out.contains("<w:ins"));
+        let settings_out = clean_pkg.read_part_string("word/settings.xml").unwrap();
+        assert!(settings_out.contains("ZOTERO_PREF_1"));
+
+        let val = build_validate_report(&clean).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.errors);
+
+        // Also smoke-test LineNumber character style sync via apply_format_page_pkg.
+        let mut fmt_pkg = DocxPackage::open(&clean).unwrap();
+        let ln_spec = LineNumberStyleSpec {
+            font: Some("Times New Roman".to_string()),
+            east_asia: None,
+            size_pt: Some(9.0),
+            color: Some("666666".to_string()),
+        };
+        let mut page_spec = wordx_review::PageLayoutSpec::default();
+        page_spec.line_numbers = Some(wordx_review::LineNumberMode::Continuous);
+        page_spec.line_number_style = Some(ln_spec);
+        apply_format_page_pkg(&mut fmt_pkg, None, &page_spec).unwrap();
+        let styles_out = fmt_pkg.read_part_string("word/styles.xml").unwrap();
+        assert!(styles_out.contains(r#"w:styleId="LineNumber""#));
+        assert!(styles_out.contains(r#"w:sz w:val="18""#));
+        assert!(styles_out.contains(r#"w:color w:val="666666""#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

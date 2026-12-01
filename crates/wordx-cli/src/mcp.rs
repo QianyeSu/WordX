@@ -12,18 +12,18 @@ use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
-    CrossDocRenumberOptions, DocGridKind, EditOptions, FigureScope, FormatPreset,
-    HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, MetaSetSpec,
-    NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode,
-    SdtSelector, TableScope, TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector,
-    accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text_with_opts, format_para, format_preset, format_revision_summary_markdown,
-    format_text, inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
-    list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_textboxes,
-    list_xrefs, normalize_color, parse_comment_export_format, parse_comments_full,
-    parse_csv_f64_values, parse_csv_strings, parse_font_size_pt, parse_length_twips, read_textbox,
-    reject_all_revisions, sdt_get, sdt_list, summarize_revisions, table_append_row, table_export,
-    table_set_cell, toggle_checkbox, update_section_layout,
+    CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions, FigureScope, FormatPreset,
+    HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, LintProfile,
+    MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
+    ParaSelector, RichMode, SdtSelector, TableScope, TemplateFillOptions, TemplateValue,
+    TextFormatSpec, TextboxSelector, accept_all_revisions, edit_delete_paragraph,
+    edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset,
+    format_revision_summary_markdown, format_text, inspect_formatting, list_bookmarks,
+    list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs, list_revisions,
+    list_sections, list_styles, list_textboxes, list_xrefs, normalize_color,
+    parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
+    parse_font_size_pt, parse_length_twips, read_textbox, reject_all_revisions, sdt_get, sdt_list,
+    summarize_revisions, table_append_row, table_export, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -70,12 +70,14 @@ use crate::figure_cmds::{
 use crate::format_cmds::{
     apply_format_break, apply_format_clear, apply_format_fonts, apply_format_landscape,
     apply_format_math, apply_format_page_border, apply_format_page_break, apply_format_page_num,
-    apply_format_style_set, apply_format_toc, apply_format_watermark, apply_header_footer_list,
-    apply_header_footer_set, apply_header_footer_unlink, build_para_scope, parse_twips_or_length,
+    apply_format_page_pkg, apply_format_style_set, apply_format_toc, apply_format_watermark,
+    apply_header_footer_list, apply_header_footer_set, apply_header_footer_unlink,
+    build_para_scope, parse_twips_or_length,
 };
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept,
-    apply_review_merge_feedback, apply_review_reject,
+    apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept,
+    apply_review_export_clean, apply_review_merge_feedback, apply_review_reject,
 };
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_from_csv,
@@ -2884,6 +2886,40 @@ fn dispatch_tool(
                         .map(parse_length_twips)
                         .transpose()
                         .map_err(|e| e.to_string())?;
+                    let ln_size_pt = match args.get("line_number_size") {
+                        Some(Value::String(s)) => {
+                            Some(parse_font_size_pt(s).map_err(|e| e.to_string())?)
+                        }
+                        Some(Value::Number(n)) => {
+                            let f = n
+                                .as_f64()
+                                .ok_or_else(|| "invalid 'line_number_size'".to_string())?;
+                            if !f.is_finite() || f <= 0.0 {
+                                return Err("invalid 'line_number_size' (must be > 0)".to_string());
+                            }
+                            Some(f as f32)
+                        }
+                        Some(Value::Null) | None => None,
+                        Some(_) => {
+                            return Err(
+                                "invalid 'line_number_size' (expected number or pt string)"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let ln_spec = LineNumberStyleSpec {
+                        font: opt_str(args, "line_number_font")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                        east_asia: None,
+                        size_pt: ln_size_pt,
+                        color: opt_str(args, "line_number_color")
+                            .map(normalize_color)
+                            .transpose()
+                            .map_err(|e| e.to_string())?,
+                    };
+                    let line_number_style = (!ln_spec.is_empty()).then_some(ln_spec);
                     let spec = PageLayoutSpec {
                         paper: opt_str(args, "paper")
                             .map(PaperKind::parse)
@@ -2917,6 +2953,7 @@ fn dispatch_tool(
                             .map(LineNumberMode::parse)
                             .transpose()
                             .map_err(|e| e.to_string())?,
+                        line_number_style,
                         doc_grid: opt_str(args, "doc_grid")
                             .map(DocGridKind::parse)
                             .transpose()
@@ -2947,7 +2984,19 @@ fn dispatch_tool(
                         .get("section")
                         .and_then(|v| v.as_u64())
                         .map(|n| n as usize);
-                    update_section_layout(&doc_xml, section, &spec).map_err(|e| e.to_string())?
+                    let rep = apply_format_page_pkg(&mut pkg, section, &spec)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
                 }
                 "preset" => {
                     let preset = FormatPreset::parse(req_str(args, "preset")?)
@@ -3545,35 +3594,68 @@ fn dispatch_tool(
         }
         "wordx_review_accept" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let dest_raw = opt_str(args, "output")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
+            let action = opt_str(args, "action").unwrap_or("accept");
             let dry_run = opt_bool(args, "dry_run", false);
-            let ids: Vec<String> = args
-                .get("ids")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let author = opt_str(args, "author").map(str::to_string);
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_review_accept(&mut pkg, ids, author)?;
-            let sr = commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-            )?;
-            Ok(json!({
-                "report": rep,
-                "dry_run": dry_run,
-                "destination": sr.map(|r| r.destination.display().to_string())
-            }))
+            match action {
+                "accept" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let ids: Vec<String> = args
+                        .get("ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let author = opt_str(args, "author").map(str::to_string);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_review_accept(&mut pkg, ids, author)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "export_clean" => {
+                    let out_raw = opt_str(args, "output").ok_or_else(|| {
+                        "missing 'output' for wordx_review_accept action='export_clean' (source file cannot be overwritten)".to_string()
+                    })?;
+                    let dest = sandbox.check_write_path(Path::new(out_raw))?;
+                    let opts = ExportCleanOptions {
+                        strip_hidden: opt_bool(args, "strip_hidden", true),
+                        strip_comments: opt_bool(args, "strip_comments", true),
+                        normalize_review_colors: opt_bool(
+                            args,
+                            "normalize_review_colors",
+                            false,
+                        ),
+                        dry_run,
+                        expected_sha256: opt_str(args, "if_match").map(str::to_string),
+                    };
+                    let rep = apply_review_export_clean(&input, &dest, &opts)?;
+                    let destination = (!dry_run).then(|| rep.output.clone());
+                    Ok(json!({
+                        "action": "export_clean",
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": destination
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_review_accept action '{other}' (expected accept|export_clean)"
+                )),
+            }
         }
         "wordx_review_reject" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -5646,6 +5728,9 @@ fn build_tool_definitions() -> Vec<Value> {
                 }
                 if let Value::Object(extra) = json!({
                     "line_numbers": { "type": "string" },
+                    "line_number_font": { "type": "string" },
+                    "line_number_size": { "type": ["number", "string"] },
+                    "line_number_color": { "type": "string" },
                     "doc_grid": { "type": "string" },
                     "lines_per_page": { "type": "integer", "minimum": 1 },
                     "chars_per_line": { "type": "integer", "minimum": 1 },
@@ -5751,12 +5836,16 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_review_accept",
-            "Selectively accept Track Changes revisions matching ids and/or author.",
+            "Selectively accept Track Changes revisions matching ids and/or author, or export a clean submission-ready copy (action=\"export_clean\").",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["accept", "export_clean"] },
                 "ids": { "type": "array", "items": { "type": "string" } },
                 "author": { "type": "string" },
+                "strip_hidden": { "type": "boolean" },
+                "strip_comments": { "type": "boolean" },
+                "normalize_review_colors": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -12454,6 +12543,167 @@ mod tests {
         assert!(ed_xml_after.contains("Main Fig. 1"));
         assert!(ed_xml_after.contains("Figs. 2–3") || ed_xml_after.contains("Figs. 2\u{2013}3"));
         assert!(ed_xml_after.contains("Extended Data Fig. 1"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_format_line_number_style_and_review_export_clean() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_issue152_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tracked = dir.join("tracked.docx");
+        let clean = dir.join("clean.docx");
+        apply_new(&tracked, "nature", "a4", Some("Paper"), Some("Author"), false).unwrap();
+
+        let mut pkg = DocxPackage::open(&tracked).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+                r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                r#"mc:Ignorable="w14"><w:body>"#,
+                r#"<w:p w14:paraId="00000001">"#,
+                r#"<w:commentRangeStart w:id="0"/>"#,
+                r#"<w:ins w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>Hello</w:t></w:r></w:ins>"#,
+                r#"<w:del w:id="2" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>Old</w:delText></w:r></w:del>"#,
+                r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden</w:t></w:r>"#,
+                r#"<w:r><w:rPr><w:color w:val="C00000"/></w:rPr><w:t>Markup</w:t></w:r>"#,
+                r#"<w:r><w:rPr><w:color w:val="0000FF"/><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>https://doi.org/10.1038/x</w:t></w:r>"#,
+                r#"<m:oMath><m:r><m:t>y</m:t></m:r></m:oMath>"#,
+                r#"<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>"#,
+                r#"</w:p><w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/comments.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:comment w:id="0" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>Note</w:t></w:r></w:p></w:comment>"#,
+                r#"</w:comments>"#,
+            ),
+        );
+        commit_package(&mut pkg, &tracked, &tracked, false, CommitOptions::default()).unwrap();
+        let sha0 = sha256_file_hex(&tracked).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+        let tracked_s = tracked.display().to_string();
+        let clean_s = clean.display().to_string();
+        let bad_sha = "0".repeat(64);
+
+        let req_fmt = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "wordx_format_apply",
+                "arguments": {
+                    "file": &tracked_s,
+                    "target": "page",
+                    "line_numbers": "continuous",
+                    "line_number_font": "Arial",
+                    "line_number_size": "9pt",
+                    "line_number_color": "555555",
+                    "if_match": &sha0
+                }
+            }
+        });
+        let mut out1 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(format!("{req_fmt}\n").as_bytes()),
+            &mut out1,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resp1: Value = serde_json::from_str(String::from_utf8(out1).unwrap().trim()).unwrap();
+        assert_eq!(resp1["result"]["isError"], false, "{resp1}");
+        let pkg_after_fmt = DocxPackage::open(&tracked).unwrap();
+        let styles_xml = pkg_after_fmt.read_part_string("word/styles.xml").unwrap();
+        assert!(styles_xml.contains(r#"w:styleId="LineNumber""#));
+        assert!(styles_xml.contains(r#"w:ascii="Arial""#));
+        assert!(styles_xml.contains(r#"w:sz w:val="18""#));
+        assert!(styles_xml.contains(r#"w:color w:val="555555""#));
+
+        let sha1 = sha256_file_hex(&tracked).unwrap();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "wordx_review_accept",
+                    "arguments": { "file": &tracked_s, "output": &tracked_s, "action": "export_clean" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {
+                    "name": "wordx_review_accept",
+                    "arguments": {
+                        "file": &tracked_s, "output": &clean_s,
+                        "action": "export_clean", "if_match": bad_sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": {
+                    "name": "wordx_review_accept",
+                    "arguments": {
+                        "file": &tracked_s, "output": &clean_s,
+                        "action": "export_clean", "normalize_review_colors": true,
+                        "if_match": &sha1
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &clean_s } }
+            }),
+        );
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out2,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out2)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(resps[2]["result"]["isError"], true);
+        assert_eq!(resps[2]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+        assert_eq!(sha256_file_hex(&tracked).unwrap(), sha1);
+
+        let clean_rep: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(clean_rep["action"], "export_clean");
+        assert_eq!(clean_rep["report"]["hidden_runs_stripped"], 1);
+        assert_eq!(clean_rep["report"]["review_color_runs_cleaned"], 1);
+        assert_eq!(clean_rep["report"]["remaining_review_color_runs"], 0);
+
+        let val: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true, "{val}");
 
         let _ = fs::remove_dir_all(&dir);
     }
