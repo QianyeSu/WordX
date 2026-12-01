@@ -309,7 +309,9 @@ pub fn cmd_review_reject(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    cmd_review_reject_with_part(input, output, ids, author, reject_all, None, commit, json_out)
+    cmd_review_reject_with_part(
+        input, output, ids, author, reject_all, None, commit, json_out,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -910,7 +912,8 @@ pub fn apply_review_export_clean(
             .iter()
             .map(|(n, x)| (n.as_str(), x.as_str()))
             .collect();
-        let (changed_parts, stripped) = strip_comments_in_parts(&refs).map_err(|e| e.to_string())?;
+        let (changed_parts, stripped) =
+            strip_comments_in_parts(&refs).map_err(|e| e.to_string())?;
         let mut modified_set = std::collections::BTreeSet::new();
         for (p, updated_xml) in changed_parts {
             pkg.set_part_string(&p, &updated_xml);
@@ -1250,7 +1253,8 @@ mod tests {
     }
 
     #[test]
-    fn multipart_review_cmds_list_summary_accept_reject_and_strip_comments_across_notes_headers_footers() {
+    fn multipart_review_cmds_list_summary_accept_reject_and_strip_comments_across_notes_headers_footers()
+     {
         let dir =
             std::env::temp_dir().join(format!("wordx_multipart_review_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1322,9 +1326,13 @@ mod tests {
         assert_eq!(summary.parts_scanned.len(), 5);
 
         let mut pkg_acc = pkg.clone();
-        let acc_alice =
-            apply_review_accept_with_part(&mut pkg_acc, Vec::new(), Some("Alice".to_string()), None)
-                .unwrap();
+        let acc_alice = apply_review_accept_with_part(
+            &mut pkg_acc,
+            Vec::new(),
+            Some("Alice".to_string()),
+            None,
+        )
+        .unwrap();
         assert_eq!(acc_alice.para_breaks_merged, 1);
         assert_eq!(acc_alice.ins_unwrapped, 1);
         assert_eq!(
@@ -1332,24 +1340,40 @@ mod tests {
             vec!["word/document.xml", "word/header1.xml"]
         );
         let doc_after = pkg_acc.read_part_string("word/document.xml").unwrap();
-        assert_eq!(DocumentIndex::parse(&doc_after).unwrap().paragraphs.len(), 1);
+        assert_eq!(
+            DocumentIndex::parse(&doc_after).unwrap().paragraphs.len(),
+            1
+        );
         assert!(doc_after.contains("<w:sectPr/>"));
 
         let mut pkg_rej = pkg.clone();
-        let rej_bob =
-            apply_review_reject_with_part(&mut pkg_rej, Vec::new(), Some("Bob".to_string()), false, None)
-                .unwrap();
+        let rej_bob = apply_review_reject_with_part(
+            &mut pkg_rej,
+            Vec::new(),
+            Some("Bob".to_string()),
+            false,
+            None,
+        )
+        .unwrap();
         assert_eq!(rej_bob.ins_removed, 1);
         assert_eq!(rej_bob.del_restored, 2);
         assert_eq!(
             rej_bob.parts_updated,
-            vec!["word/footnotes.xml", "word/endnotes.xml", "word/footer1.xml"]
+            vec![
+                "word/footnotes.xml",
+                "word/endnotes.xml",
+                "word/footer1.xml"
+            ]
         );
 
         let mut pkg_strip = pkg;
         let stripped = strip_comments_in_package_parts(&mut pkg_strip, None).unwrap();
         assert_eq!(stripped, 12); // doc: 6, footnotes: 3, footer1: 3
-        for p in ["word/document.xml", "word/footnotes.xml", "word/footer1.xml"] {
+        for p in [
+            "word/document.xml",
+            "word/footnotes.xml",
+            "word/footer1.xml",
+        ] {
             let xml = pkg_strip.read_part_string(p).unwrap();
             assert!(!xml.contains("commentReference"), "{p} still has ref");
             assert!(!xml.contains("commentRange"), "{p} still has range");

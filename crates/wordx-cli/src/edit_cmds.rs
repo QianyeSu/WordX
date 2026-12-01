@@ -5,10 +5,9 @@ use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     AppendMarkdownOptions, AppendMarkdownReport, EditOptions, ParaSelector, RichMode,
-    accept_all_revisions, add_comment_with_range, append_markdown_to_pkg, delete_comment,
-    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts,
-    ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments, table_append_row,
-    table_set_cell, toggle_checkbox,
+    add_comment_with_range, append_markdown_to_pkg, delete_comment, edit_delete_paragraph,
+    edit_insert_paragraph, edit_replace_text_with_opts, ensure_comments_in_content_types,
+    ensure_comments_in_rels, parse_comments, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -675,20 +674,21 @@ pub fn cmd_review_accept_all(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_review_accept_all_with_part(input, output, strip_comments, None, commit, json_out)
+}
+
+pub fn cmd_review_accept_all_with_part(
+    input: &Path,
+    output: Option<&Path>,
+    strip_comments: bool,
+    part: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-
-    let (accepted_xml, mut rep) =
-        accept_all_revisions(&doc_xml, &idx).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &accepted_xml);
-
-    if strip_comments {
-        rep.comments_stripped = strip_comments_from_package(&mut pkg)?;
-    }
+    let rep =
+        crate::review_cmds::apply_review_accept_all_with_part(&mut pkg, strip_comments, part)?;
 
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
     if json_out {
@@ -702,8 +702,13 @@ pub fn cmd_review_accept_all(
         } else {
             "[DRY-RUN]"
         };
+        let parts_note = if rep.parts_updated.is_empty() {
+            String::new()
+        } else {
+            format!(" across [{}]", rep.parts_updated.join(", "))
+        };
         println!(
-            "{prefix} Accepted {} <w:ins>, removed {} <w:del>, {} prop changes, {} comment markers; hazards={}",
+            "{prefix} Accepted {} <w:ins>, removed {} <w:del>, {} prop changes, {} comment markers{parts_note}; hazards={}",
             rep.ins_unwrapped,
             rep.del_removed,
             rep.prop_changes_removed,

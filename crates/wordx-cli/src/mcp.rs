@@ -16,14 +16,14 @@ use wordx_review::{
     FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec,
     LineSpacingSpec, LintProfile, MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec,
     PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TableScope,
-    TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector, accept_all_revisions,
-    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts, format_para,
-    format_preset, format_revision_summary_markdown, format_text, inspect_formatting,
-    list_bookmarks, list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs,
-    list_revisions, list_sections, list_styles, list_textboxes, list_xrefs, normalize_color,
-    parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
-    parse_font_size_pt, parse_length_twips, read_textbox, reject_all_revisions, sdt_get, sdt_list,
-    summarize_revisions, table_append_row, table_export, table_set_cell, toggle_checkbox,
+    TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector, edit_delete_paragraph,
+    edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset,
+    format_revision_summary_markdown, format_text, inspect_formatting, list_bookmarks,
+    list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs, list_sections,
+    list_styles, list_textboxes, list_xrefs, normalize_color, parse_comment_export_format,
+    parse_comments_full, parse_csv_f64_values, parse_csv_strings, parse_font_size_pt,
+    parse_length_twips, read_textbox, sdt_get, sdt_list, table_append_row, table_export,
+    table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -45,7 +45,6 @@ use crate::commands::{
     build_lint_issues, build_outline_report, build_stats_report, build_validate_report,
     commit_package, detect_package_citations, paginate_items, parse_range, parse_unlink_scope,
     render_paragraph_compact, resolve_part_path, search_paragraphs, search_paragraphs_streaming,
-    strip_comments_from_package,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
@@ -76,8 +75,10 @@ use crate::format_cmds::{
     parse_twips_or_length,
 };
 use crate::review_cmds::{
-    apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept,
-    apply_review_export_clean, apply_review_merge_feedback, apply_review_reject,
+    apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
+    apply_review_accept_with_part, apply_review_export_clean, apply_review_list_with_part,
+    apply_review_merge_feedback, apply_review_reject_with_part, apply_review_summary,
+    apply_review_summary_with_part,
 };
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_convert_to_text, apply_table_delete_row_tracked,
@@ -3371,21 +3372,13 @@ fn dispatch_tool(
             let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
             let strip_comments = opt_bool(args, "strip_comments", false);
+            let part = opt_str(args, "part");
             let action = opt_str(args, "action").unwrap_or("accept");
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let doc_xml = pkg
-                .read_part_string("word/document.xml")
-                .map_err(|e| e.to_string())?;
-            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
             match action {
                 "accept" => {
-                    let (accepted_xml, mut rep) =
-                        accept_all_revisions(&doc_xml, &idx).map_err(|e| e.to_string())?;
-                    pkg.set_part_string("word/document.xml", &accepted_xml);
-                    if strip_comments {
-                        rep.comments_stripped = strip_comments_from_package(&mut pkg)?;
-                    }
+                    let rep = apply_review_accept_all_with_part(&mut pkg, strip_comments, part)?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -3401,9 +3394,8 @@ fn dispatch_tool(
                     }))
                 }
                 "reject" => {
-                    let (rejected_xml, rep) =
-                        reject_all_revisions(&doc_xml, &idx).map_err(|e| e.to_string())?;
-                    pkg.set_part_string("word/document.xml", &rejected_xml);
+                    let rep =
+                        apply_review_reject_with_part(&mut pkg, Vec::new(), None, true, part)?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -3651,8 +3643,9 @@ fn dispatch_tool(
         }
         "wordx_review_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let cached = doc_cache.get_or_load(&file)?;
+            let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
             let author = opt_str(args, "author");
+            let part = opt_str(args, "part");
             if opt_bool(args, "summary", false) {
                 let fmt = opt_str(args, "format")
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -3662,7 +3655,10 @@ fn dispatch_tool(
                         "unknown review summary format '{fmt}' (expected md|json)"
                     ));
                 }
-                let rep = summarize_revisions(&cached.doc_xml, &cached.doc_index, author);
+                let rep = match part {
+                    Some(p) => apply_review_summary_with_part(&pkg, author, Some(p))?,
+                    None => apply_review_summary(&pkg, author)?,
+                };
                 let mut val = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
                 if fmt == "md" || fmt == "markdown" {
                     if let Some(obj) = val.as_object_mut() {
@@ -3676,7 +3672,7 @@ fn dispatch_tool(
                 Ok(val)
             } else {
                 let (offset, limit, max_bytes) = parse_pagination_args(args);
-                let mut items = list_revisions(&cached.doc_xml, &cached.doc_index);
+                let mut items = apply_review_list_with_part(&pkg, part)?;
                 if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
                     items.retain(|i| i.author.trim().eq_ignore_ascii_case(a));
                 }
@@ -3688,6 +3684,7 @@ fn dispatch_tool(
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let action = opt_str(args, "action").unwrap_or("accept");
             let dry_run = opt_bool(args, "dry_run", false);
+            let part = opt_str(args, "part");
             match action {
                 "accept" => {
                     let dest_raw = opt_str(args, "output")
@@ -3705,7 +3702,7 @@ fn dispatch_tool(
                         .unwrap_or_default();
                     let author = opt_str(args, "author").map(str::to_string);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_review_accept(&mut pkg, ids, author)?;
+                    let rep = apply_review_accept_with_part(&mut pkg, ids, author, part)?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -3763,8 +3760,9 @@ fn dispatch_tool(
                 })
                 .unwrap_or_default();
             let author = opt_str(args, "author").map(str::to_string);
+            let part = opt_str(args, "part");
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_review_reject(&mut pkg, ids, author, all)?;
+            let rep = apply_review_reject_with_part(&mut pkg, ids, author, all, part)?;
             let sr = commit_package(
                 &mut pkg,
                 &input,
@@ -5877,12 +5875,13 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_review_accept_all",
-            "Accept or reject all Track Changes revisions (including moves and tblGridChange) with hazard detection.",
+            "Accept or reject all Track Changes revisions across reviewable parts (or a specific --part) with hazard detection.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "action": { "type": "string", "enum": ["accept", "reject"] },
                 "strip_comments": { "type": "boolean" },
+                "part": { "type": "string" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
@@ -5938,12 +5937,13 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_review_list",
-            "List Track Changes revisions with pagination, or aggregate per-author word deltas and paragraph hotspots (summary=true, format=md|json).",
+            "List Track Changes revisions across reviewable parts with pagination, or aggregate per-author word deltas and paragraph hotspots (summary=true, format=md|json).",
             json!({
                 "file": { "type": "string" },
                 "summary": { "type": "boolean" },
                 "format": { "type": "string", "enum": ["md", "json"] },
                 "author": { "type": "string" },
+                "part": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
@@ -5953,13 +5953,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_review_accept",
-            "Selectively accept Track Changes revisions matching ids and/or author, or export a clean submission-ready copy (action=\"export_clean\").",
+            "Selectively accept Track Changes revisions matching ids, author, and/or part, or export a clean submission-ready copy (action=\"export_clean\").",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "action": { "type": "string", "enum": ["accept", "export_clean"] },
                 "ids": { "type": "array", "items": { "type": "string" } },
                 "author": { "type": "string" },
+                "part": { "type": "string" },
                 "strip_hidden": { "type": "boolean" },
                 "strip_comments": { "type": "boolean" },
                 "normalize_review_colors": { "type": "boolean" },
@@ -5971,13 +5972,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_review_reject",
-            "Selectively reject Track Changes revisions matching ids and/or author (or all=true).",
+            "Selectively reject Track Changes revisions matching ids, author, and/or part (or all=true).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "ids": { "type": "array", "items": { "type": "string" } },
                 "author": { "type": "string" },
                 "all": { "type": "boolean" },
+                "part": { "type": "string" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
