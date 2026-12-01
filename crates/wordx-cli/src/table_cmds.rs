@@ -9,11 +9,11 @@ use wordx_review::{
     TableExportReport, TableFormulaReport, TableFromCsvOptions, TableFromCsvReport, TableHAlign,
     TablePreset, TablePropsSpec, TableReorderReport, TableScope, TableSyncReport,
     link_equation_xrefs_with_opts, link_table_xrefs_with_opts, reorder_tables_by_label,
-    sync_equations_auto_with_opts, sync_tables_auto_with_opts, table_delete_row_with_opts,
-    table_export, table_from_csv, table_insert_row, table_merge_cells, table_set_col_widths,
-    table_set_formula, table_set_props, table_split_cell, table_style_preset,
+    sync_equations_auto_with_opts, sync_tables_auto_with_opts, table_convert_to_text,
+    table_delete_row_tracked, table_export, table_from_csv, table_insert_row, table_merge_cells,
+    table_set_col_widths, table_set_formula, table_set_props, table_split_cell, table_style_preset,
 };
-use wordx_span::PatchSet;
+use wordx_span::{DocumentIndex, PatchSet};
 
 use crate::commands::{CommitOptions, commit_package};
 use crate::figure_cmds::{
@@ -488,20 +488,84 @@ pub fn cmd_table_insert_row(
     Ok(())
 }
 
+pub fn apply_table_delete_row_tracked(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+    row_idx: usize,
+    allow_citation_delete: bool,
+    track: bool,
+    author: &str,
+) -> Result<EditReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: RichMode::Markup,
+        allow_citation_delete,
+        word_diff: true,
+    };
+    let (updated, rep) =
+        table_delete_row_tracked(&doc_xml, table_idx, row_idx, &opts).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
 pub fn apply_table_delete_row_with_opts(
     pkg: &mut DocxPackage,
     table_idx: usize,
     row_idx: usize,
     allow_citation_delete: bool,
 ) -> Result<EditReport, String> {
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let (updated, rep) =
-        table_delete_row_with_opts(&doc_xml, table_idx, row_idx, allow_citation_delete)
-            .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    Ok(rep)
+    apply_table_delete_row_tracked(pkg, table_idx, row_idx, allow_citation_delete, false, "WordX")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_table_delete_row_tracked(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    row_idx: usize,
+    allow_citation_delete: bool,
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_table_delete_row_tracked(
+        &mut pkg,
+        table_idx,
+        row_idx,
+        allow_citation_delete,
+        track,
+        author,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if let Some(sr) = save_rep {
+        let verb = if track { "Marked deleted" } else { "Deleted" };
+        println!(
+            "[OK] {verb} row {row_idx} from table {table_idx} -> {}",
+            sr.destination.display()
+        );
+    } else {
+        let verb = if track {
+            "Would mark deleted"
+        } else {
+            "Would delete"
+        };
+        println!("[DRY-RUN] {verb} row {row_idx} from table {table_idx}.");
+    }
+    Ok(())
 }
 
 pub fn cmd_table_delete_row(
@@ -513,9 +577,54 @@ pub fn cmd_table_delete_row(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_table_delete_row_tracked(
+        input,
+        output,
+        table_idx,
+        row_idx,
+        allow_citation_delete,
+        false,
+        "WordX",
+        commit,
+        json_out,
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TableConvertToTextReport {
+    pub action: String,
+    pub table_idx: usize,
+    pub paragraphs_extracted: usize,
+}
+
+pub fn apply_table_convert_to_text(
+    pkg: &mut DocxPackage,
+    table_idx: usize,
+) -> Result<TableConvertToTextReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let (updated, paragraphs_extracted) =
+        table_convert_to_text(&doc_xml, &idx, table_idx).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(TableConvertToTextReport {
+        action: "table_convert_to_text".to_string(),
+        table_idx,
+        paragraphs_extracted,
+    })
+}
+
+pub fn cmd_table_convert_to_text(
+    input: &Path,
+    output: Option<&Path>,
+    table_idx: usize,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_delete_row_with_opts(&mut pkg, table_idx, row_idx, allow_citation_delete)?;
+    let rep = apply_table_convert_to_text(&mut pkg, table_idx)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
@@ -525,11 +634,15 @@ pub fn cmd_table_delete_row(
         );
     } else if let Some(sr) = save_rep {
         println!(
-            "[OK] Deleted row {row_idx} from table {table_idx} -> {}",
+            "[OK] Converted table {table_idx} to {} paragraph(s) -> {}",
+            rep.paragraphs_extracted,
             sr.destination.display()
         );
     } else {
-        println!("[DRY-RUN] Would delete row {row_idx} from table {table_idx}.");
+        println!(
+            "[DRY-RUN] Would convert table {table_idx} to {} paragraph(s).",
+            rep.paragraphs_extracted
+        );
     }
     Ok(())
 }
@@ -1508,6 +1621,66 @@ mod tests {
 
         let val = build_validate_report(&path).unwrap();
         assert!(val.ok, "validation failed: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_tracked_delete_row_and_convert_to_text_validate_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_table_track_unwrap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tbl.docx");
+        let csv_path = dir.join("tbl.csv");
+        let converted_path = dir.join("converted.docx");
+
+        apply_new(&path, "blank", "a4", Some("Doc"), Some("Author"), false).unwrap();
+        fs::write(&csv_path, "Metric,Value\nAlpha,1.0\nBeta,2.0\n").unwrap();
+        cmd_table_from_csv(
+            &path,
+            None,
+            &csv_path,
+            Some("p0"),
+            Some("three-line"),
+            true,
+            None,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        cmd_table_delete_row_tracked(
+            &path,
+            None,
+            0,
+            1,
+            false,
+            true,
+            "Reviewer",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_del = DocxPackage::open(&path).unwrap();
+        let doc_del = pkg_del.read_part_string("word/document.xml").unwrap();
+        assert!(doc_del.contains("<w:trPr>"));
+        assert!(doc_del.contains("<w:delText>Alpha</w:delText>"));
+        let val_del = build_validate_report(&path).unwrap();
+        assert!(val_del.ok, "tracked delete validate failed: {:?}", val_del.part_errors);
+
+        // Convert-to-text into separate output preserves Track Changes and validates cleanly.
+        cmd_table_convert_to_text(&path, Some(&converted_path), 0, CommitOptions::default(), false)
+            .unwrap();
+        let pkg_conv = DocxPackage::open(&converted_path).unwrap();
+        let doc_conv = pkg_conv.read_part_string("word/document.xml").unwrap();
+        assert!(!doc_conv.contains("<w:tbl>"));
+        assert!(doc_conv.contains("<w:delText>Alpha</w:delText>"));
+        let val_conv = build_validate_report(&converted_path).unwrap();
+        assert!(val_conv.ok, "convert-to-text validate failed: {:?}", val_conv.part_errors);
 
         let _ = fs::remove_dir_all(&dir);
     }
