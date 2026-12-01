@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cite_cmds::{
     cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_export_bib,
-    cmd_cite_inject_with_bbt, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair,
-    cmd_cite_search, cmd_cite_search_with_bbt, cmd_cite_styles_info, cmd_cite_styles_install,
-    cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_sync_preview,
+    cmd_cite_import, cmd_cite_inject_with_bbt, cmd_cite_prefs_get, cmd_cite_prefs_set,
+    cmd_cite_repair, cmd_cite_search, cmd_cite_search_with_bbt, cmd_cite_styles_info,
+    cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_sync_preview,
     cmd_cite_unformat_endnote, cmd_cite_upgrade_temp, parse_citation_mode,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -1476,6 +1476,25 @@ enum CiteCmd {
     Styles {
         #[command(subcommand)]
         action: CiteStylesCmd,
+    },
+    /// Import .bib/.ris/CSL-JSON references into local Zotero Desktop via Connector API
+    Import {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long)]
+        collection: Option<String>,
+        #[arg(long = "tag", value_delimiter = ',')]
+        tags: Vec<String>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        skip_duplicates: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -4326,6 +4345,26 @@ fn main() -> ExitCode {
                     json,
                 } => cmd_cite_styles_install(&csl_file, styles_dir.as_deref(), dry_run, json),
             },
+            CiteCmd::Import {
+                files,
+                collection,
+                tags,
+                db,
+                port,
+                skip_duplicates,
+                dry_run,
+                json,
+            } => cmd_cite_import(
+                &files,
+                collection.as_deref(),
+                &tags,
+                db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                port,
+                skip_duplicates,
+                dry_run,
+                json,
+            ),
         },
         Commands::Math { action } => match action {
             MathCmd::Render { latex, display } => cmd_math_render(&latex, display),

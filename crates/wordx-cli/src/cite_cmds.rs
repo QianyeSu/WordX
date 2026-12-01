@@ -9,15 +9,16 @@ use wordx_cite::{
     CiteAuditReport, CiteRepairReport, CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT,
     DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport, MutateCitationResult,
     PreviewCiteStyle, ResolvedCitationItem, StyleInstallReport, StyleListReport, StyleSearchReport,
-    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroLiveBuilder,
-    ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter,
-    ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
+    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions,
+    ZoteroImportReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
+    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
     ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
     export_embedded_citations_in_parts, format_author_year_items, generate_citation_id,
-    get_csl_style_info, inspect_custom_xml_zotero_metadata, install_csl_style, list_csl_styles,
-    mark_zotero_has_bibliography, mutate_zotero_citation_items_with_specs, parse_bib_export_format,
-    read_zotero_prefs, repair_citations_in_parts, resolved_item_to_citation_item,
-    scan_word_sources_in_parts, search_csl_styles, sync_zotero_citation_previews_in_parts_with_opts,
+    get_csl_style_info, import_bib_files_to_zotero, inspect_custom_xml_zotero_metadata,
+    install_csl_style, list_csl_styles, mark_zotero_has_bibliography,
+    mutate_zotero_citation_items_with_specs, parse_bib_export_format, read_zotero_prefs,
+    repair_citations_in_parts, resolved_item_to_citation_item, scan_word_sources_in_parts,
+    search_csl_styles, sync_zotero_citation_previews_in_parts_with_opts,
     unformat_endnote_citations_in_parts, upgrade_temp_citations_in_parts, write_zotero_prefs,
 };
 use wordx_pkg::DocxPackage;
@@ -2591,6 +2592,90 @@ pub fn cmd_cite_styles_install(
             "{prefix} Installed '{}' ({}) -> {}",
             rep.style.title, rep.style.slug, rep.destination_path
         );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cite_import(
+    files: &[std::path::PathBuf],
+    collection: Option<&str>,
+    tags: &[String],
+    explicit_db: Option<&Path>,
+    config_db: Option<&Path>,
+    port: Option<u16>,
+    skip_duplicates: bool,
+    dry_run: bool,
+) -> Result<ZoteroImportReport, String> {
+    let opts = ZoteroImportOptions {
+        collection: collection.map(ToString::to_string),
+        tags: tags.to_vec(),
+        db: explicit_db.map(Path::to_path_buf),
+        config_db: config_db.map(Path::to_path_buf),
+        port,
+        skip_duplicates,
+        dry_run,
+    };
+    import_bib_files_to_zotero(files, &opts).map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_import(
+    files: &[std::path::PathBuf],
+    collection: Option<&str>,
+    tags: &[String],
+    explicit_db: Option<&Path>,
+    config_db: Option<&Path>,
+    port: Option<u16>,
+    skip_duplicates: bool,
+    dry_run: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_cite_import(
+        files,
+        collection,
+        tags,
+        explicit_db,
+        config_db,
+        port,
+        skip_duplicates,
+        dry_run,
+    )?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let col_note = rep
+            .collection
+            .as_deref()
+            .map(|c| format!(" into collection '{c}'"))
+            .unwrap_or_default();
+        println!(
+            "{prefix} Processed {} item(s): {} imported, {} skipped (port {}){col_note}",
+            rep.total_parsed, rep.imported_count, rep.skipped_count, rep.port
+        );
+        if let Some(ref db_label) = rep.sqlite_db {
+            println!("  SQLite dedup source: {db_label}");
+        }
+        for s in &rep.skipped_items {
+            println!(
+                "  [SKIP] {} ({}) — {}{}",
+                s.key,
+                s.reason,
+                s.title,
+                s.matched_existing_key
+                    .as_deref()
+                    .map(|k| format!(" (matched {k})"))
+                    .unwrap_or_default()
+            );
+        }
+        for w in &rep.warnings {
+            println!("  [WARNING] {w}");
+        }
     }
     Ok(())
 }
