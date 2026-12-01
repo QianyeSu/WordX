@@ -6,27 +6,30 @@ use quick_xml::events::Event;
 use serde::Serialize;
 use wordx_cite::{
     BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationInsertMode, CitationItemSpec,
-    CiteAuditReport, CiteRepairReport, CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT,
+    CitationKind, CiteAuditReport, CiteRepairReport, CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT,
     DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport, MutateCitationResult,
     PreviewCiteStyle, ResolvedCitationItem, StyleInstallReport, StyleListReport, StyleSearchReport,
-    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions,
-    ZoteroImportReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
-    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
-    collect_cited_keys_and_dois, ensure_custom_props_in_content_types,
+    SyncPreviewItem, SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport,
+    ZoteroImportOptions, ZoteroImportReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
+    ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend,
+    audit_citations_in_parts, build_zotero_bib_field_xml, collect_cited_keys_and_dois,
+    detect_citations_in_part, discover_zotero_styles_dir, ensure_custom_props_in_content_types,
     ensure_custom_props_in_root_rels, ensure_zotero_prefs, export_embedded_citations_in_parts,
     format_author_year_items, generate_citation_id, get_csl_style_info,
     import_bib_files_to_zotero, inspect_custom_xml_zotero_metadata, install_csl_style,
-    list_csl_styles, mark_zotero_has_bibliography,
-    mutate_zotero_citation_items_with_specs, parse_bib_export_format, read_zotero_prefs,
-    repair_citations_in_parts, resolved_item_to_citation_item, scan_word_sources_in_parts,
+    list_csl_styles, mark_zotero_has_bibliography, mutate_zotero_citation_items_with_specs,
+    parse_bib_export_format, read_zotero_prefs, redact_home_path, repair_citations_in_parts,
+    resolve_journal_style, resolved_item_to_citation_item, scan_word_sources_in_parts,
     search_csl_styles, sync_zotero_citation_previews_in_parts_with_opts,
-    unformat_endnote_citations_in_parts, upgrade_temp_citations_in_parts, write_zotero_prefs,
+    unformat_endnote_citations_in_parts, upgrade_temp_citations_in_parts, validate_citations,
+    write_zotero_prefs,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunStyle, escape_xml_text, extract_editable_clusters,
     extract_para_style_template, parse_table_structure, space_preserve_attr,
+    verify_well_formed_xml,
 };
 
 use crate::commands::{CommitOptions, commit_package};
@@ -2682,4 +2685,611 @@ pub fn cmd_cite_import(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct CiteSwitchStyleOptions {
+    pub style: String,
+    pub locale: Option<String>,
+    pub sync_preview: bool,
+    pub with_bib: bool,
+    pub init_bib_after: Option<String>,
+    pub styles_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CiteSwitchStyleReport {
+    pub style_input: String,
+    pub style_id: String,
+    pub slug: String,
+    pub title: String,
+    pub citation_format: String,
+    pub preview_style: PreviewCiteStyle,
+    pub locale: String,
+    pub installed_in_zotero: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub styles_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_alias: Option<String>,
+    pub prefs_changed: bool,
+    pub custom_props_created: bool,
+    pub prefs: ZoteroPrefs,
+    pub sync_preview: bool,
+    pub with_bib: bool,
+    pub bib_initialized: bool,
+    pub fields_scanned: usize,
+    pub fields_updated: usize,
+    pub unique_references: usize,
+    pub bib_entries_updated: usize,
+    pub preview_changes: Vec<SyncPreviewItem>,
+    pub warnings: Vec<String>,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+}
+
+fn validate_package_parts_for_cite(pkg: &DocxPackage) -> Result<(), String> {
+    for part in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "docProps/custom.xml",
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
+        if pkg.has_part(part) {
+            let xml = pkg.read_part_string(part).map_err(|e| e.to_string())?;
+            verify_well_formed_xml(&xml).map_err(|e| format!("{part}: {e}"))?;
+        }
+    }
+    for cite_part in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if pkg.has_part(cite_part) {
+            let xml = pkg.read_part_string(cite_part).map_err(|e| e.to_string())?;
+            let idx = DocumentIndex::parse(&xml).map_err(|e| format!("{cite_part}: {e}"))?;
+            if !idx.ignorable_ok {
+                return Err(format!(
+                    "{cite_part}: missing mc:Ignorable namespaces {:?}",
+                    idx.missing_ignorable_prefixes
+                ));
+            }
+            let cite_rep = validate_citations(&xml, &idx);
+            if !cite_rep.is_ok() {
+                return Err(format!(
+                    "{cite_part}: {} corrupted citation field(s) (first: {})",
+                    cite_rep.errors.len(),
+                    cite_rep.errors[0].message
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_cite_switch_style(
+    pkg: &mut DocxPackage,
+    opts: &CiteSwitchStyleOptions,
+) -> Result<CiteSwitchStyleReport, String> {
+    let resolved =
+        resolve_journal_style(&opts.style, opts.styles_dir.as_deref()).map_err(|e| e.to_string())?;
+    let styles_dir_display = discover_zotero_styles_dir(opts.styles_dir.as_deref(), None)
+        .map(|d| redact_home_path(&d.display().to_string()));
+    let effective_locale = opts
+        .locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| resolved.default_locale.clone());
+
+    let doc_xml_initial = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx_initial = DocumentIndex::parse(&doc_xml_initial).map_err(|e| e.to_string())?;
+    let has_existing_bib =
+        detect_citations_in_part("word/document.xml", &doc_xml_initial, &idx_initial)
+            .iter()
+            .any(|c| c.kind == CitationKind::ZoteroBibl);
+
+    let had_custom_props_before = pkg.has_part("docProps/custom.xml");
+    let mut warnings = Vec::new();
+    let mut bib_initialized = false;
+
+    if let Some(after_sel) = opts
+        .init_bib_after
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if has_existing_bib {
+            warnings.push(
+                "ADDIN ZOTERO_BIBL already exists in word/document.xml; skipped --init-bib-after"
+                    .to_string(),
+            );
+        } else {
+            apply_cite_bib_init(pkg, Some(after_sel), Some(&resolved.style_uri))?;
+            bib_initialized = true;
+        }
+    }
+
+    let patch = ZoteroPrefsPatch {
+        style_id: Some(resolved.style_uri.clone()),
+        locale: Some(effective_locale.clone()),
+        has_bibliography: if has_existing_bib || bib_initialized {
+            Some(true)
+        } else {
+            None
+        },
+        ..Default::default()
+    };
+    let (mut prefs, prefs_changed, prefs_created) = apply_cite_prefs_set(pkg, &patch)?;
+    let custom_props_created =
+        prefs_created || (!had_custom_props_before && pkg.has_part("docProps/custom.xml"));
+
+    let (fields_scanned, fields_updated, unique_references, bib_entries_updated, preview_changes) =
+        if opts.sync_preview {
+            let preview_rep =
+                apply_cite_sync_preview_with_opts(pkg, resolved.preview_style, opts.with_bib)?;
+            if preview_rep.bib_entries_updated > 0 && prefs.has_bibliography != Some(true) {
+                let bib_patch = ZoteroPrefsPatch {
+                    has_bibliography: Some(true),
+                    ..Default::default()
+                };
+                let (updated, _, _) = apply_cite_prefs_set(pkg, &bib_patch)?;
+                prefs = updated;
+            }
+            (
+                preview_rep.fields_scanned,
+                preview_rep.fields_updated,
+                preview_rep.unique_references,
+                preview_rep.bib_entries_updated,
+                preview_rep.changes,
+            )
+        } else {
+            (0, 0, 0, 0, Vec::new())
+        };
+
+    if !resolved.installed {
+        let dir_hint = styles_dir_display
+            .as_deref()
+            .unwrap_or("default Zotero styles directory");
+        warnings.push(format!(
+            "style '{}' ({}) is not installed in local Zotero styles directory ({dir_hint}); install the .csl file before refreshing in desktop Zotero",
+            resolved.slug, resolved.style_uri
+        ));
+    }
+    if opts.with_bib && !has_existing_bib && !bib_initialized {
+        warnings.push(
+            "--with-bib was requested, but no ADDIN ZOTERO_BIBL field exists in word/document.xml (use --init-bib-after <PARA> to insert one)"
+                .to_string(),
+        );
+    }
+
+    validate_package_parts_for_cite(pkg)?;
+
+    Ok(CiteSwitchStyleReport {
+        style_input: opts.style.clone(),
+        style_id: resolved.style_uri,
+        slug: resolved.slug,
+        title: resolved.title,
+        citation_format: resolved.citation_format,
+        preview_style: resolved.preview_style,
+        locale: effective_locale,
+        installed_in_zotero: resolved.installed,
+        installed_path: resolved.installed_path.map(|p| redact_home_path(&p)),
+        styles_dir: styles_dir_display,
+        matched_alias: resolved.matched_alias,
+        prefs_changed,
+        custom_props_created,
+        prefs,
+        sync_preview: opts.sync_preview,
+        with_bib: opts.with_bib,
+        bib_initialized,
+        fields_scanned,
+        fields_updated,
+        unique_references,
+        bib_entries_updated,
+        preview_changes,
+        warnings,
+        dry_run: false,
+        destination: None,
+    })
+}
+
+pub fn cmd_cite_switch_style(
+    input: &Path,
+    output: Option<&Path>,
+    opts: &CiteSwitchStyleOptions,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut rep = apply_cite_switch_style(&mut pkg, opts)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    rep.dry_run = dry_run;
+    rep.destination = save_rep.map(|r| redact_home_path(&r.destination.display().to_string()));
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Switched citation style -> {} ({}, locale={}, preview={:?}, installed_in_zotero={}, prefs_chunks={})",
+            rep.slug,
+            rep.style_id,
+            rep.locale,
+            rep.preview_style,
+            rep.installed_in_zotero,
+            rep.prefs.chunk_count,
+        );
+        if rep.sync_preview {
+            println!(
+                "  preview sync: updated {}/{} field(s), {} unique ref(s), bib_entries_updated={}",
+                rep.fields_updated,
+                rep.fields_scanned,
+                rep.unique_references,
+                rep.bib_entries_updated,
+            );
+        }
+        if rep.bib_initialized {
+            println!("  initialized ADDIN ZOTERO_BIBL field in word/document.xml");
+        }
+        if let Some(ref dest_str) = rep.destination {
+            println!("  saved -> {dest_str}");
+        }
+        for w in &rep.warnings {
+            println!("  [WARNING] {w}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cite_switch_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_bib_entry(key: &str, family: &str, given: &str, year: &str) -> BibEntry {
+        BibEntry {
+            key: key.to_string(),
+            uri: format!("http://zotero.org/users/1/items/{key}"),
+            title: format!("Atmospheric Circulation Study {key}"),
+            first_author: family.to_string(),
+            year: year.to_string(),
+            csl_json: serde_json::json!({
+                "id": key,
+                "type": "article-journal",
+                "title": format!("Atmospheric Circulation Study {key}"),
+                "author": [{ "family": family, "given": given }],
+                "container-title": "Journal of Climate",
+                "volume": "37",
+                "issue": "4",
+                "page": "100-115",
+                "issued": { "date-parts": [[year.parse::<i64>().unwrap_or(2024)]] }
+            }),
+        }
+    }
+
+    fn build_switch_style_fixture(include_bib: bool) -> DocxPackage {
+        let e1 = sample_bib_entry("CHEM2022", "Chemke", "Rei", "2022");
+        let f1 = ZoteroLiveBuilder::build_field_xml("cid_doc_1", &[e1.clone()], "1", true).unwrap();
+        let f_fn = ZoteroLiveBuilder::build_field_xml("cid_fn_1", &[e1], "1", true).unwrap();
+        let bib_para = if include_bib {
+            format!(
+                r#"<w:p w14:paraId="11111114">{}</w:p>"#,
+                build_zotero_bib_field_xml(&RunStyle::default())
+            )
+        } else {
+            String::new()
+        };
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                    r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                    r#"xmlns:wp14="http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing" "#,
+                    r#"mc:Ignorable="w14 wp14" "#,
+                    r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                    r#"<w:body>"#,
+                    r#"<w:p w14:paraId="11111111"><w:r><w:t>Climate change affects circulation</w:t></w:r>{f1}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                    r#"<w:p w14:paraId="11111112"><w:r><w:t>References</w:t></w:r></w:p>"#,
+                    r#"{bib_para}"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+                f1 = f1,
+                bib_para = bib_para,
+            ),
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                    r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                    r#"mc:Ignorable="w14" "#,
+                    r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                    r#"<w:footnote w:id="1"><w:p w14:paraId="22222221"><w:r><w:t>Note </w:t></w:r>{f_fn}</w:p></w:footnote>"#,
+                    r#"</w:footnotes>"#,
+                ),
+                f_fn = f_fn,
+            ),
+        );
+        let nat_patch = ZoteroPrefsPatch {
+            style_id: Some("http://www.zotero.org/styles/nature".to_string()),
+            locale: Some("en-US".to_string()),
+            ..Default::default()
+        };
+        let _ = apply_cite_prefs_set(&mut pkg, &nat_patch).unwrap();
+        pkg
+    }
+
+    fn write_minimal_csl(dir: &Path, filename: &str, id: &str, title: &str, fmt: &str, locale: &str) {
+        let xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="{locale}">"#,
+                r#"<info><title>{title}</title><id>{id}</id><category citation-format="{fmt}"/></info>"#,
+                r#"<citation><layout/></citation></style>"#,
+            ),
+            locale = locale,
+            title = title,
+            id = id,
+            fmt = fmt,
+        );
+        fs::write(dir.join(filename), xml).unwrap();
+    }
+
+    #[test]
+    fn switch_style_nature_to_gbt7714_numeric_with_bib_and_apa7_chunking() {
+        let dir = temp_dir("e2e");
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+        write_minimal_csl(
+            &styles_dir,
+            "chinese-gb7714-2015-numeric.csl",
+            "http://www.zotero.org/styles/chinese-gb7714-2015-numeric",
+            "China National Standard GB/T 7714-2015 (numeric, 中文)",
+            "numeric",
+            "zh-CN",
+        );
+
+        let mut pkg = build_switch_style_fixture(false);
+
+        // 1. Switch nature -> gbt7714-numeric + init bib after References + sync preview
+        let rep = apply_cite_switch_style(
+            &mut pkg,
+            &CiteSwitchStyleOptions {
+                style: "gbt7714-numeric".to_string(),
+                locale: None,
+                sync_preview: true,
+                with_bib: true,
+                init_bib_after: Some("p1".to_string()),
+                styles_dir: Some(styles_dir.clone()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            rep.style_id,
+            "http://www.zotero.org/styles/chinese-gb7714-2015-numeric"
+        );
+        assert_eq!(rep.locale, "zh-CN");
+        assert!(rep.installed_in_zotero);
+        assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+        assert!(rep.bib_initialized);
+        assert_eq!(rep.fields_scanned, 2);
+        assert_eq!(rep.fields_updated, 2);
+        assert_eq!(rep.bib_entries_updated, 1);
+        assert_eq!(rep.prefs.has_bibliography, Some(true));
+        assert!(rep.prefs.chunk_count >= 1);
+
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let doc_idx = DocumentIndex::parse(&doc_xml).unwrap();
+        let doc_cites = detect_citations_in_part("word/document.xml", &doc_xml, &doc_idx);
+        assert!(doc_idx.ignorable_ok);
+        assert!(doc_xml.contains(r#"mc:Ignorable="w14 wp14""#));
+        assert_eq!(doc_idx.fields[0].display_text, "[1]");
+        assert_eq!(doc_cites[1].kind, CitationKind::ZoteroBibl);
+        assert!(doc_xml.contains("Journal of Climate"));
+
+        let fn_xml = pkg.read_part_string("word/footnotes.xml").unwrap();
+        let fn_idx = DocumentIndex::parse(&fn_xml).unwrap();
+        assert_eq!(fn_idx.fields[0].display_text, "[1]");
+
+        // 2. Idempotent --init-bib-after skips duplicate bibliography
+        let rep_apa = apply_cite_switch_style(
+            &mut pkg,
+            &CiteSwitchStyleOptions {
+                style: "apa7".to_string(),
+                locale: None,
+                sync_preview: true,
+                with_bib: true,
+                init_bib_after: Some("p1".to_string()),
+                styles_dir: Some(styles_dir),
+            },
+        )
+        .unwrap();
+        assert!(!rep_apa.bib_initialized);
+        assert!(!rep_apa.installed_in_zotero);
+        assert!(rep_apa
+            .warnings
+            .iter()
+            .any(|w| w.contains("already exists")));
+        assert!(rep_apa
+            .warnings
+            .iter()
+            .any(|w| w.contains("not installed")));
+        assert_eq!(rep_apa.locale, "en-US");
+        assert_eq!(rep_apa.preview_style, PreviewCiteStyle::Apa7);
+
+        let doc_xml2 = pkg.read_part_string("word/document.xml").unwrap();
+        let doc_idx2 = DocumentIndex::parse(&doc_xml2).unwrap();
+        let doc_cites2 = detect_citations_in_part("word/document.xml", &doc_xml2, &doc_idx2);
+        assert!(doc_idx2.ignorable_ok);
+        assert_eq!(
+            doc_cites2
+                .iter()
+                .filter(|c| c.kind == CitationKind::ZoteroBibl)
+                .count(),
+            1
+        );
+        assert!(doc_idx2.fields[0].display_text.contains("Chemke"));
+
+        // Verify strict <= 255 char chunking (after XML unescaping) in docProps/custom.xml
+        let custom_xml = pkg.read_part_string("docProps/custom.xml").unwrap();
+        verify_well_formed_xml(&custom_xml).unwrap();
+        assert!(custom_xml.contains("ZOTERO_PREF_1"));
+        let mut reader = Reader::from_str(&custom_xml);
+        reader.config_mut().trim_text(false);
+        let mut in_lpwstr = false;
+        let mut chunk_buf = String::new();
+        let mut lpwstr_count = 0usize;
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Eof => break,
+                Event::Start(ref e) if e.local_name().as_ref() == b"lpwstr" => {
+                    in_lpwstr = true;
+                    chunk_buf.clear();
+                }
+                Event::Text(ref e) if in_lpwstr => {
+                    chunk_buf.push_str(&e.unescape().unwrap());
+                }
+                Event::End(ref e) if e.local_name().as_ref() == b"lpwstr" => {
+                    assert!(
+                        chunk_buf.chars().count() <= 255,
+                        "chunk len {} > 255: {}",
+                        chunk_buf.chars().count(),
+                        chunk_buf
+                    );
+                    lpwstr_count += 1;
+                    in_lpwstr = false;
+                }
+                _ => {}
+            }
+        }
+        assert!(lpwstr_count >= 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_style_dry_run_custom_uri_and_missing_csl_warning() {
+        let dir = temp_dir("dry_run");
+        let empty_styles = dir.join("empty_styles");
+        fs::create_dir_all(&empty_styles).unwrap();
+        let in_path = dir.join("input.docx");
+        let out_path = dir.join("output.docx");
+
+        let pkg = build_switch_style_fixture(false);
+        pkg.save_atomic(
+            &in_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let opts = CiteSwitchStyleOptions {
+            style: "https://www.zotero.org/styles/custom-numeric-journal".to_string(),
+            locale: Some("en-GB".to_string()),
+            sync_preview: true,
+            with_bib: false,
+            init_bib_after: None,
+            styles_dir: Some(empty_styles),
+        };
+        cmd_cite_switch_style(
+            &in_path,
+            Some(&out_path),
+            &opts,
+            CommitOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!out_path.exists());
+
+        cmd_cite_switch_style(
+            &in_path,
+            Some(&out_path),
+            &opts,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+        assert!(out_path.is_file());
+
+        let saved = DocxPackage::open(&out_path).unwrap();
+        let custom_xml = saved.read_part_string("docProps/custom.xml").unwrap();
+        let prefs = read_zotero_prefs(Some(&custom_xml)).unwrap().unwrap();
+        assert_eq!(
+            prefs.style_id.as_deref(),
+            Some("https://www.zotero.org/styles/custom-numeric-journal")
+        );
+        assert_eq!(prefs.locale.as_deref(), Some("en-GB"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

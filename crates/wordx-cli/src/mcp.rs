@@ -28,12 +28,13 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
-    apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_export_bib,
-    apply_cite_import, apply_cite_inject_with_bbt, apply_cite_prefs_get, apply_cite_prefs_set,
-    apply_cite_repair, apply_cite_styles_info, apply_cite_styles_install, apply_cite_styles_list,
-    apply_cite_styles_search, apply_cite_sync_preview_with_opts, apply_cite_unformat_endnote,
-    apply_cite_upgrade_temp, build_inject_item_specs, parse_citation_mode,
-    parse_preview_cite_style, resolve_bib_export_format, resolve_inject_display_and_locator_label,
+    CiteSwitchStyleOptions, apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs,
+    apply_cite_export_bib, apply_cite_import, apply_cite_inject_with_bbt, apply_cite_prefs_get,
+    apply_cite_prefs_set, apply_cite_repair, apply_cite_styles_info, apply_cite_styles_install,
+    apply_cite_styles_list, apply_cite_styles_search, apply_cite_switch_style,
+    apply_cite_sync_preview_with_opts, apply_cite_unformat_endnote, apply_cite_upgrade_temp,
+    build_inject_item_specs, parse_citation_mode, parse_preview_cite_style,
+    resolve_bib_export_format, resolve_inject_display_and_locator_label,
     search_citations_data_filtered, search_citations_data_with_bbt,
 };
 use crate::commands::{
@@ -4112,8 +4113,45 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
                 }
+                "switch_style" => {
+                    let style_raw = req_str(args, "style")?;
+                    let style_checked = if Path::new(style_raw).exists() {
+                        sandbox
+                            .check_read_path(Path::new(style_raw))?
+                            .display()
+                            .to_string()
+                    } else {
+                        style_raw.to_string()
+                    };
+                    let styles_dir = match opt_str(args, "styles_dir") {
+                        Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
+                        None => None,
+                    };
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    commit_opts.word_sync = opt_bool(args, "word_sync", false);
+                    let switch_opts = CiteSwitchStyleOptions {
+                        style: style_checked,
+                        locale: opt_str(args, "locale").map(str::to_string),
+                        sync_preview: opt_bool(args, "sync_preview", true),
+                        with_bib: opt_bool(args, "with_bib", false),
+                        init_bib_after: opt_str(args, "init_bib_after").map(str::to_string),
+                        styles_dir,
+                    };
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let mut rep = apply_cite_switch_style(&mut pkg, &switch_opts)?;
+                    let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    rep.dry_run = dry_run;
+                    rep.destination =
+                        sr.map(|r| wordx_cite::redact_home_path(&r.destination.display().to_string()));
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
                 other => Err(format!(
-                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair|upgrade_temp|unformat_endnote|styles_list|styles_search|styles_info|styles_install|import)"
+                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair|upgrade_temp|unformat_endnote|styles_list|styles_search|styles_info|styles_install|import|switch_style)"
                 )),
             }
         }
@@ -5379,14 +5417,17 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_sync_preview",
-            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), repair broken Zotero fields (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), list/search/inspect/install CSL journal styles (action=styles_list|styles_search|styles_info|styles_install), or import .bib/.ris/CSL-JSON files into Zotero Desktop (action=import).",
+            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), switch journal citation style one-shot (action=switch_style), repair broken Zotero fields (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), list/search/inspect/install CSL journal styles (action=styles_list|styles_search|styles_info|styles_install), or import .bib/.ris/CSL-JSON files into Zotero Desktop (action=import).",
             json!({
                 "file": { "type": "string" },
                 "files": { "type": "array", "items": { "type": "string" } },
-                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set", "repair", "upgrade_temp", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install", "import"] },
+                "action": { "type": "string", "enum": ["sync", "switch_style", "prefs_get", "prefs_set", "repair", "upgrade_temp", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install", "import"] },
                 "output": { "type": "string" },
                 "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
+                "sync_preview": { "type": "boolean" },
                 "with_bib": { "type": "boolean" },
+                "init_bib_after": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
                 "collection": { "type": "string" },
@@ -10381,6 +10422,147 @@ mod tests {
         assert_eq!(rev_sum["net_words"], 1);
         assert_eq!(rev_sum["by_author"][0]["author"], "Alice");
         assert!(rev_sum["markdown"].as_str().unwrap().contains("# Revision Summary"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_switch_style_roundtrip_and_if_match() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_switch_style_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&styles_dir).unwrap();
+        fs::write(
+            styles_dir.join("chinese-gb7714-2015-numeric.csl"),
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="zh-CN">"#,
+                r#"<info><title>China National Standard GB/T 7714-2015 (numeric, 中文)</title>"#,
+                r#"<id>http://www.zotero.org/styles/chinese-gb7714-2015-numeric</id>"#,
+                r#"<category citation-format="numeric"/></info><citation><layout/></citation></style>"#,
+            ),
+        )
+        .unwrap();
+
+        let doc_path = dir.join("paper.docx");
+        apply_new(&doc_path, "nature", "a4", Some("Paper"), Some("Author"), false).unwrap();
+        let entry = wordx_cite::BibEntry {
+            key: "SMITH2021".to_string(),
+            uri: "http://zotero.org/users/1/items/SMITH2021".to_string(),
+            title: "Hadley Cell Dynamics".to_string(),
+            first_author: "Smith".to_string(),
+            year: "2021".to_string(),
+            csl_json: json!({
+                "id": "SMITH2021",
+                "type": "article-journal",
+                "title": "Hadley Cell Dynamics",
+                "author": [{ "family": "Smith", "given": "Jane" }],
+                "container-title": "Nature Climate Change",
+                "volume": "11",
+                "page": "12-19",
+                "issued": { "date-parts": [[2021]] }
+            }),
+        };
+        let cite_field =
+            wordx_cite::ZoteroLiveBuilder::build_field_xml("c1", &[entry], "1", true).unwrap();
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                    r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                    r#"mc:Ignorable="w14" "#,
+                    r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                    r#"<w:body>"#,
+                    r#"<w:p w14:paraId="00000001"><w:r><w:t>Intro</w:t></w:r>{cite_field}</w:p>"#,
+                    r#"<w:p w14:paraId="00000002"><w:r><w:t>References</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+                cite_field = cite_field,
+            ),
+        );
+        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+        let sha0 = sha256_file_hex(&doc_path).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+        let doc_s = doc_path.display().to_string();
+        let sd_s = styles_dir.display().to_string();
+        let bad_sha = "0".repeat(64);
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "action": "switch_style",
+                        "file": &doc_s,
+                        "style": "gbt7714-numeric",
+                        "styles_dir": &sd_s,
+                        "if_match": bad_sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "action": "switch_style",
+                        "file": &doc_s,
+                        "style": "gbt7714-numeric",
+                        "with_bib": true,
+                        "init_bib_after": "p1",
+                        "styles_dir": &sd_s,
+                        "if_match": &sha0
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &doc_s } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let sw: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            sw["style_id"],
+            "http://www.zotero.org/styles/chinese-gb7714-2015-numeric"
+        );
+        assert_eq!(sw["locale"], "zh-CN");
+        assert_eq!(sw["installed_in_zotero"], true);
+        assert_eq!(sw["bib_initialized"], true);
+        assert_eq!(sw["fields_updated"], 1);
+        assert_eq!(sw["bib_entries_updated"], 1);
+
+        let val: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true, "{}", val);
 
         let _ = fs::remove_dir_all(&dir);
     }
