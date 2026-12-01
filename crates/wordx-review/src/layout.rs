@@ -2573,7 +2573,6 @@ fn upsert_watermark_in_header_xml(
         return Ok(None);
     }
 
-    let mut patches = PatchSet::new();
     if let Some(sp) = root_empty {
         let Some(wm) = watermark_para_xml else {
             return Ok(None);
@@ -2585,8 +2584,11 @@ fn upsert_watermark_in_header_xml(
         if !open.contains("xmlns:o=") {
             open.push_str(r#" xmlns:o="urn:schemas-microsoft-com:office:office""#);
         }
-        patches.replace(sp, format!("{open}>{wm}</w:hdr>"));
-        let out = patches.apply(hdr_xml)?;
+        let out = format!(
+            "{}{open}>{wm}</w:hdr>{}",
+            &hdr_xml[..sp.start],
+            &hdr_xml[sp.end..]
+        );
         verify_well_formed_xml(&out)?;
         return Ok(Some(out));
     }
@@ -2595,33 +2597,40 @@ fn upsert_watermark_in_header_xml(
         return Err(ReviewError::Xml("missing <w:hdr> root element".to_string()));
     };
 
+    let mut patches = PatchSet::new();
     for sp in &wm_spans {
         patches.delete(*sp);
     }
 
     if let Some(wm) = watermark_para_xml {
-        let open_raw = open_sp.slice(hdr_xml);
-        let mut new_open = open_raw.trim_end_matches('>').to_string();
-        let mut added_ns = false;
-        if !open_raw.contains("xmlns:v=") {
-            new_open.push_str(r#" xmlns:v="urn:schemas-microsoft-com:vml""#);
-            added_ns = true;
-        }
-        if !open_raw.contains("xmlns:o=") {
-            new_open.push_str(r#" xmlns:o="urn:schemas-microsoft-com:office:office""#);
-            added_ns = true;
-        }
-        if added_ns {
-            new_open.push('>');
-            patches.replace(open_sp, format!("{new_open}{wm}"));
-        } else {
-            patches.insert(open_sp.end, wm);
-        }
+        patches.insert_at(open_sp.end, wm);
     } else if !has_other_blocks {
-        patches.insert(open_sp.end, "<w:p/>");
+        patches.insert_at(open_sp.end, "<w:p/>");
     }
 
-    let out = patches.apply(hdr_xml)?;
+    let mut out = if patches.is_empty() {
+        hdr_xml.to_string()
+    } else {
+        patches.apply(hdr_xml)?
+    };
+
+    if watermark_para_xml.is_some() {
+        let open_raw = &out[open_sp.start..open_sp.end];
+        let mut ns_extra = String::new();
+        if !open_raw.contains("xmlns:v=") {
+            ns_extra.push_str(r#" xmlns:v="urn:schemas-microsoft-com:vml""#);
+        }
+        if !open_raw.contains("xmlns:o=") {
+            ns_extra.push_str(r#" xmlns:o="urn:schemas-microsoft-com:office:office""#);
+        }
+        if !ns_extra.is_empty() {
+            if let Some(rel_gt) = open_raw.rfind('>') {
+                let pos = open_sp.start + rel_gt;
+                out = format!("{}{ns_extra}{}", &out[..pos], &out[pos..]);
+            }
+        }
+    }
+
     verify_well_formed_xml(&out)?;
     Ok(Some(out))
 }
