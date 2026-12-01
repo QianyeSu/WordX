@@ -4,18 +4,18 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AlignKind, DocGridKind, FormatPreset, HeaderFooterKind, HeaderFooterListReport,
-    HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, MathFormatOptions,
-    MathFormatReport, OrientationKind, PageBorderResult, PageBorderSpec, PageBorderStyle,
-    PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector,
-    SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec,
-    TextFormatSpec, TocKind, UnlinkHeaderFooterResult, WatermarkResult, WatermarkSpec,
-    apply_paragraph_style, apply_watermark, clear_direct_formatting, create_or_update_style,
-    format_math, format_para, format_preset, format_text, insert_section_break, insert_toc_field,
-    inspect_formatting, list_headers_footers, list_sections, list_styles, normalize_color,
-    parse_font_size_pt, parse_length_twips, resolve_style_id, set_header_footer, set_page_border,
-    set_section_page_numbers, unlink_header_footer, update_section_layout,
-    wrap_range_as_landscape_section,
+    AlignKind, DocGridKind, FontTableAuditReport, FormatPreset, HeaderFooterKind,
+    HeaderFooterListReport, HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec,
+    MathFormatOptions, MathFormatReport, OrientationKind, PageBorderResult, PageBorderSpec,
+    PageBorderStyle, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope,
+    ParaSelector, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef,
+    StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult, WatermarkResult, WatermarkSpec,
+    apply_paragraph_style, apply_watermark, audit_font_table, clear_direct_formatting,
+    create_or_update_style, format_math, format_para, format_preset, format_text,
+    insert_section_break, insert_toc_field, inspect_formatting, list_headers_footers,
+    list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
+    resolve_style_id, set_header_footer, set_page_border, set_section_page_numbers,
+    unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 
@@ -656,6 +656,86 @@ pub fn cmd_format_styles(path: &Path, json_out: bool) -> Result<(), String> {
                 "  [{}] type={} name={:?} basedOn={:?} default={}",
                 s.style_id, s.style_type, s.name, s.based_on, s.is_default
             );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_format_fonts(pkg: &DocxPackage) -> Result<FontTableAuditReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let ft_xml = if pkg.has_part("word/fontTable.xml") {
+        Some(
+            pkg.read_part_string("word/fontTable.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let ft_rels_xml = if pkg.has_part("word/_rels/fontTable.xml.rels") {
+        Some(
+            pkg.read_part_string("word/_rels/fontTable.xml.rels")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let parts = pkg.part_names();
+    audit_font_table(
+        ft_xml.as_deref(),
+        ft_rels_xml.as_deref(),
+        &doc_xml,
+        styles_xml.as_deref(),
+        &parts,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn cmd_format_fonts(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_format_fonts(&pkg)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "fontTable.xml: {} | declared={} | used={} | embedded={} | unembedded_non_standard={} | broken_embeds={}",
+            if rep.has_font_table { "present" } else { "absent" },
+            rep.declared_fonts.len(),
+            rep.used_fonts.len(),
+            rep.embedded_fonts.len(),
+            rep.unembedded_non_standard_fonts.len(),
+            rep.broken_embeds.len()
+        );
+        for f in &rep.declared_fonts {
+            println!(
+                "  - {} (embedded={}, doc={}, styles={}, embeds={})",
+                f.name,
+                f.is_embedded,
+                f.used_in_document,
+                f.used_in_styles,
+                f.embeds.len()
+            );
+        }
+        if !rep.unembedded_non_standard_fonts.is_empty() {
+            println!(
+                "Unembedded non-standard fonts: {}",
+                rep.unembedded_non_standard_fonts.join(", ")
+            );
+        }
+        if !rep.broken_embeds.is_empty() {
+            println!("Broken embeds: {}", rep.broken_embeds.join("; "));
         }
     }
     Ok(())

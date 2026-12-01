@@ -15,7 +15,8 @@ pub use atomic::{
     write_bytes_atomic,
 };
 pub use scaffold::{
-    NewDocOptions, NewDocPreset, NewDocReport, PaperPreset, build_scaffold_bytes, create_new_docx,
+    DotxInstantiateOpts, NewDocOptions, NewDocPreset, NewDocReport, PaperPreset,
+    build_scaffold_bytes, create_new_docx, instantiate_from_dotx,
 };
 
 /// Errors produced while reading, modifying, or atomically writing `.docx` packages.
