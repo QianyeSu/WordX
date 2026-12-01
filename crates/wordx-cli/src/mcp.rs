@@ -49,7 +49,7 @@ use crate::doc_cmds::{
     apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_convert,
     apply_footnote_delete_with_opts, apply_footnote_props, apply_link_add, apply_list_add_with_opts,
     apply_list_restart, apply_meta_get, apply_meta_set_pkg, apply_sanitize_with_security,
-    apply_sdt_set, apply_style_import_pkg, build_link_check_report,
+    apply_sdt_set, apply_split_and_write, apply_style_import_pkg, build_link_check_report,
     inspect_package_security_and_metadata, parse_custom_kv_args, parse_list_items_input,
 };
 use crate::edit_cmds::{
@@ -3124,6 +3124,9 @@ fn dispatch_tool(
                     | BatchOp::FigureInsert { image, .. } => {
                         *image = sandbox.check_read_path(image)?;
                     }
+                    BatchOp::Split { out_dir, .. } => {
+                        *out_dir = sandbox.check_write_path(out_dir)?;
+                    }
                     _ => {}
                 }
             }
@@ -3279,6 +3282,38 @@ fn dispatch_tool(
             }))
         }
         "wordx_merge" => {
+            let is_split = opt_str(args, "action") == Some("split")
+                || (args.get("parts").is_none()
+                    && (args.get("out_dir").is_some()
+                        || args.get("split_by").is_some()
+                        || args.get("ranges").is_some()));
+            if is_split {
+                let src_raw = opt_str(args, "file")
+                    .or_else(|| opt_str(args, "base"))
+                    .ok_or_else(|| "missing required string argument 'file' (for split mode)".to_string())?;
+                let input = sandbox.check_read_path(Path::new(src_raw))?;
+                let out_dir = sandbox.check_write_path(Path::new(req_str(args, "out_dir")?))?;
+                let split_by = opt_str(args, "split_by").or_else(|| opt_str(args, "by"));
+                let ranges = opt_str(args, "ranges");
+                let prefix = opt_str(args, "prefix");
+                let force = opt_bool(args, "force", false);
+                let dry_run = opt_bool(args, "dry_run", false);
+                let if_match = opt_str(args, "if_match");
+                let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let rep = apply_split_and_write(
+                    &input,
+                    &pkg,
+                    &out_dir,
+                    split_by,
+                    ranges,
+                    prefix,
+                    force,
+                    dry_run,
+                    if_match,
+                )?;
+                return serde_json::to_value(rep).map_err(|e| e.to_string());
+            }
+
             let base = sandbox.check_read_path(Path::new(req_str(args, "base")?))?;
             let parts_arr = args
                 .get("parts")
@@ -5122,18 +5157,24 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_merge",
-            "Concatenate one or more .docx documents onto a base .docx while remapping relationships, media, numbering, bookmarks, docPr IDs, footnotes/endnotes, and styles.",
+            "Concatenate one or more .docx documents onto a base .docx while remapping relationships, media, numbering, bookmarks, docPr IDs, footnotes/endnotes, and styles, or split a .docx into standalone .docx chapters/sections/ranges (action='split').",
             json!({
+                "action": { "type": "string", "enum": ["merge", "split"] },
                 "base": { "type": "string" },
+                "file": { "type": "string" },
                 "parts": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                 "output": { "type": "string" },
+                "out_dir": { "type": "string" },
+                "split_by": { "type": "string", "enum": ["heading1", "heading2", "section"] },
+                "ranges": { "type": "string" },
+                "prefix": { "type": "string" },
                 "break": { "type": "string", "enum": ["page", "section", "none"] },
                 "preserve_styles": { "type": "boolean" },
                 "force": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
-            &["base", "parts", "output"],
+            &[],
         ),
         tool_def(
             "wordx_footnote",
@@ -10034,6 +10075,100 @@ mod tests {
         assert_eq!(live_rep["skipped_count"], 1);
         assert_eq!(live_rep["session_ids"].as_array().unwrap().len(), 1);
         assert_eq!(rw_resps[1]["result"]["isError"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_merge_split_mode_validates_enforces_if_match_and_sandbox() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_split_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("book.docx");
+        apply_new(&src_path, "nature", "a4", Some("Book"), Some("Author"), false).unwrap();
+        let mut pkg = DocxPackage::open(&src_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Part A</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Alpha body</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Part B</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Beta body</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+        let sha0 = sha256_file_hex(&src_path).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+
+        let src_s = src_path.display().to_string();
+        let out_dir = dir.join("chapters");
+        let out_s = out_dir.display().to_string();
+        let bad_sha = "0".repeat(64);
+
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": {
+                        "action": "split",
+                        "file": &src_s,
+                        "out_dir": &out_s,
+                        "split_by": "heading1",
+                        "if_match": bad_sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": {
+                        "action": "split",
+                        "file": &src_s,
+                        "out_dir": &out_s,
+                        "split_by": "heading1",
+                        "prefix": "ch",
+                        "if_match": &sha0
+                    }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let sp: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(sp["chunks_created"], 2);
+        let files = sp["output_files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        for f in files {
+            let val = build_validate_report(Path::new(f.as_str().unwrap())).unwrap();
+            assert!(val.ok, "split slice validation failed: {:?}", val.part_errors);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

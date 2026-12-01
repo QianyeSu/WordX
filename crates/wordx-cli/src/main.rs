@@ -36,7 +36,7 @@ use doc_cmds::{
     cmd_export_pdf, cmd_footnote_add, cmd_footnote_convert, cmd_footnote_delete,
     cmd_footnote_list, cmd_footnote_props, cmd_link_add, cmd_link_check, cmd_link_list,
     cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_meta_get, cmd_meta_set, cmd_sanitize,
-    cmd_sdt_get, cmd_sdt_list, cmd_sdt_set, cmd_style_import, parse_custom_kv_args,
+    cmd_sdt_get, cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import, parse_custom_kv_args,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md,
@@ -345,6 +345,26 @@ enum Commands {
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Split a .docx manuscript by heading level, section break, or paragraph range into valid standalone .docx files
+    Split {
+        file: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        ranges: Option<String>,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         if_match: Option<String>,
         #[arg(long)]
@@ -4614,6 +4634,26 @@ fn main() -> ExitCode {
             preserve_styles,
             force,
             make_commit(dry_run, word_sync, &cfg, if_match),
+            json,
+        ),
+        Commands::Split {
+            file,
+            out_dir,
+            by,
+            ranges,
+            prefix,
+            force,
+            dry_run,
+            if_match,
+            json,
+        } => cmd_split(
+            &file,
+            &out_dir,
+            by.as_deref(),
+            ranges.as_deref(),
+            prefix.as_deref(),
+            force,
+            make_commit(dry_run, false, &cfg, if_match),
             json,
         ),
         Commands::Footnote { action } => match action {
