@@ -3625,7 +3625,7 @@ mod tests {
 
         let before = crate::commands::build_lint_issues(&pkg, wordx_review::LintProfile::Nature).unwrap();
         assert!(
-            before.iter().any(|i| i.rule_id == "CJK_LAYOUT_DRIFT"),
+            before.iter().any(|i| i.code == "CJK_LAYOUT_DRIFT"),
             "expected pre-sync CJK_LAYOUT_DRIFT: {before:?}"
         );
 
@@ -3649,7 +3649,7 @@ mod tests {
 
         let after = crate::commands::build_lint_issues(&pkg, wordx_review::LintProfile::Nature).unwrap();
         assert!(
-            !after.iter().any(|i| i.rule_id == "CJK_LAYOUT_DRIFT"),
+            !after.iter().any(|i| i.code == "CJK_LAYOUT_DRIFT"),
             "expected CJK_LAYOUT_DRIFT cleared: {after:?}"
         );
     }
