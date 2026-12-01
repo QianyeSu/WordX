@@ -14,8 +14,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use cite_cmds::{
-    cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_inject,
-    cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair, cmd_cite_search,
+    cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_export_bib,
+    cmd_cite_inject, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair, cmd_cite_search,
     cmd_cite_sync_preview, parse_citation_mode,
 };
 use clap::{Parser, Subcommand};
@@ -1298,6 +1298,16 @@ enum CiteCmd {
         word_sync: bool,
         #[arg(long)]
         if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export embedded Zotero (itemData) and EndNote (<record>) references to .bib, .ris, or CSL-JSON
+    ExportBib {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        format: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -3665,6 +3675,12 @@ fn main() -> ExitCode {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
+            CiteCmd::ExportBib {
+                file,
+                output,
+                format,
+                json,
+            } => cmd_cite_export_bib(&file, output.as_deref(), format.as_deref(), json),
             CiteCmd::Prefs { action } => match action {
                 CitePrefsCmd::Get { file, json } => cmd_cite_prefs_get(&file, json),
                 CitePrefsCmd::Set {

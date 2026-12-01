@@ -4,6 +4,7 @@ pub mod bib_file;
 pub mod bib_sync;
 pub mod custom_props;
 pub mod detect;
+pub mod export;
 pub mod repair;
 pub mod unlink;
 pub mod validate;
@@ -38,6 +39,10 @@ pub use custom_props::{
 pub use detect::{
     CitationKind, DetectedCitation, classify_instr, detect_citations, detect_citations_in_part,
     extract_zotero_metadata,
+};
+pub use export::{
+    BibExportFormat, ExportedBibReport, export_embedded_citations,
+    export_embedded_citations_in_parts, parse_bib_export_format,
 };
 pub use repair::{
     CiteRepairReport, CiteRepairResult, NormalizedDisplayRun, ReassignedCitationId,
