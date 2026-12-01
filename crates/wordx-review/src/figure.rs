@@ -596,7 +596,7 @@ where
                 .and_then(|t| t.rsplit('.').next());
             match inspect_image_dimensions(bytes, ext_hint) {
                 Ok(meta) => {
-                    format = Some(meta.format.extension().to_string());
+                    format = Some(meta.format.ext().to_string());
                     is_vector = meta.is_vector;
                     width_px = Some(meta.width_px);
                     height_px = Some(meta.height_px);
