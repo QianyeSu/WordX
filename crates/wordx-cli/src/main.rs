@@ -15,8 +15,8 @@ use std::process::ExitCode;
 
 use cite_cmds::{
     cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_export_bib,
-    cmd_cite_inject, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair, cmd_cite_search,
-    cmd_cite_sync_preview, parse_citation_mode,
+    cmd_cite_inject_with_bbt, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair,
+    cmd_cite_search, cmd_cite_search_with_bbt, cmd_cite_sync_preview, parse_citation_mode,
 };
 use clap::{Parser, Subcommand};
 use commands::{
@@ -1171,7 +1171,7 @@ enum CiteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Search local Zotero SQLite or external .bib/.ris file (read-only)
+    /// Search local Zotero SQLite, Better BibTeX JSON-RPC (--bbt), or external .bib/.ris/.json file (read-only)
     Search {
         #[arg(default_value = "")]
         query: String,
@@ -1181,6 +1181,10 @@ enum CiteCmd {
         db: Option<PathBuf>,
         #[arg(long)]
         bib: Option<PathBuf>,
+        #[arg(long)]
+        bbt: bool,
+        #[arg(long)]
+        bbt_url: Option<String>,
         #[arg(long)]
         collection: Option<String>,
         #[arg(long)]
@@ -1240,6 +1244,10 @@ enum CiteCmd {
         db: Option<PathBuf>,
         #[arg(long)]
         bib: Option<PathBuf>,
+        #[arg(long)]
+        bbt: bool,
+        #[arg(long)]
+        bbt_url: Option<String>,
         #[arg(long)]
         style: Option<String>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -3652,12 +3660,14 @@ fn main() -> ExitCode {
                 limit,
                 db,
                 bib,
+                bbt,
+                bbt_url,
                 collection,
                 recursive,
                 tags,
                 item_types,
                 json,
-            } => cmd_cite_search(
+            } => cmd_cite_search_with_bbt(
                 &query,
                 limit,
                 db.as_deref(),
@@ -3669,6 +3679,8 @@ fn main() -> ExitCode {
                     tags,
                     item_types,
                 },
+                bbt,
+                bbt_url.as_deref(),
                 json,
             ),
             CiteCmd::Inject {
@@ -3693,6 +3705,8 @@ fn main() -> ExitCode {
                 mode,
                 db,
                 bib,
+                bbt,
+                bbt_url,
                 style,
                 superscript,
                 output,
@@ -3708,7 +3722,7 @@ fn main() -> ExitCode {
                     None => Ok(cfg.citation_mode),
                 };
                 match parsed_mode {
-                    Ok(m) => cmd_cite_inject(
+                    Ok(m) => cmd_cite_inject_with_bbt(
                         &file,
                         output.as_deref(),
                         part.as_deref(),
@@ -3732,6 +3746,8 @@ fn main() -> ExitCode {
                         db.as_deref(),
                         cfg.zotero_db_path.as_deref(),
                         bib.as_deref(),
+                        bbt,
+                        bbt_url.as_deref(),
                         style.as_deref(),
                         superscript,
                         track,

@@ -11,8 +11,8 @@ use crate::backend::{
     ZoteroPlaceholderBackend, generate_citation_id,
 };
 
-/// File-based citation backend supporting BibTeX (`.bib`) and RIS (`.ris`) files
-/// exported from EndNote, NoteExpress, Mendeley, Zotero, or CNKI.
+/// File-based citation backend supporting BibTeX (`.bib`), RIS (`.ris`), and CSL-JSON (`.json`)
+/// files exported from Zotero, Better BibTeX, EndNote, NoteExpress, Mendeley, or CNKI.
 #[derive(Debug, Clone)]
 pub struct BibFileBackend {
     path: PathBuf,
@@ -20,16 +20,20 @@ pub struct BibFileBackend {
 }
 
 impl BibFileBackend {
-    /// Opens and parses a `.bib` or `.ris` bibliography file (read-only).
+    /// Opens and parses a `.bib`, `.ris`, or CSL-JSON (`.json`) bibliography file (read-only).
     pub fn open(path: &Path) -> Result<Self, CiteError> {
         let raw = fs::read_to_string(path)?;
-        let is_ris = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ris"))
-            || raw.trim_start_matches('\u{FEFF}').trim_start().starts_with("TY  -");
+        let trimmed = raw.trim_start_matches('\u{FEFF}').trim_start();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let is_json = ext.eq_ignore_ascii_case("json")
+            || trimmed.starts_with('[')
+            || trimmed.starts_with('{');
+        let is_ris = !is_json
+            && (ext.eq_ignore_ascii_case("ris") || trimmed.starts_with("TY  -"));
 
-        let entries = if is_ris {
+        let entries = if is_json {
+            parse_csl_json(&raw)?
+        } else if is_ris {
             parse_ris(&raw)?
         } else {
             parse_bibtex(&raw)?
@@ -68,18 +72,26 @@ impl BibFileBackend {
         out
     }
 
-    /// Resolves exact citation keys (preserving caller order).
+    /// Resolves exact citation keys or `@citekey` aliases (preserving caller order).
     pub fn get_by_keys(&self, keys: &[&str]) -> Result<Vec<BibEntry>, CiteError> {
         let mut out = Vec::with_capacity(keys.len());
         for &raw in keys {
-            let k = raw.trim();
+            let trimmed = raw.trim();
+            let k = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
             if k.is_empty() {
                 continue;
             }
             let found = self
                 .entries
                 .iter()
-                .find(|e| e.key == k)
+                .find(|e| {
+                    e.key == k
+                        || e.uri == trimmed
+                        || e.csl_json
+                            .get("citation-key")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|ck| ck == k)
+                })
                 .cloned()
                 .ok_or_else(|| CiteError::ItemKeyNotFound(k.to_string()))?;
             out.push(found);
@@ -160,6 +172,12 @@ fn entry_matches_single_token(entry: &BibEntry, tok_lower: &str) -> bool {
 
     if let Some(doi) = entry.csl_json.get("DOI").and_then(|v| v.as_str()) {
         if contains_ci(doi, tok_lower) {
+            return true;
+        }
+    }
+
+    if let Some(ck) = entry.csl_json.get("citation-key").and_then(|v| v.as_str()) {
+        if contains_ci(ck, tok_lower) {
             return true;
         }
     }
@@ -749,6 +767,233 @@ fn ris_type_to_csl(ty: &str) -> &'static str {
     }
 }
 
+/// Parses a CSL-JSON document (`[...]` or `{ "items": [...] }`) into normalized [`BibEntry`] records.
+pub fn parse_csl_json(input: &str) -> Result<Vec<BibEntry>, CiteError> {
+    let text = input.trim_start_matches('\u{FEFF}').trim();
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root: Value = serde_json::from_str(text)?;
+    parse_csl_value(&root)
+}
+
+pub(crate) fn parse_csl_value(root: &Value) -> Result<Vec<BibEntry>, CiteError> {
+    let items: Vec<Value> = match root {
+        Value::Array(arr) => arr.clone(),
+        Value::Object(map) => {
+            if let Some(arr) = map.get("items").and_then(|v| v.as_array()) {
+                arr.clone()
+            } else if map.contains_key("title")
+                || map.contains_key("author")
+                || map.contains_key("id")
+                || map.contains_key("citation-key")
+                || map.contains_key("citekey")
+            {
+                vec![Value::Object(map.clone())]
+            } else {
+                return Err(CiteError::BibParse(
+                    "CSL-JSON must be an array of items or an object with 'items'".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(CiteError::BibParse(
+                "CSL-JSON root must be an array or object".into(),
+            ));
+        }
+    };
+
+    let mut entries = Vec::with_capacity(items.len());
+    let mut used_keys: HashSet<String> = HashSet::new();
+    for item in items {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| CiteError::BibParse("each CSL-JSON entry must be a JSON object".into()))?;
+        entries.push(csl_object_to_bib_entry(obj, &mut used_keys));
+    }
+    Ok(entries)
+}
+
+pub(crate) fn csl_object_to_bib_entry(
+    obj: &Map<String, Value>,
+    used_keys: &mut HashSet<String>,
+) -> BibEntry {
+    let mut csl = obj.clone();
+
+    if let Some(note_str) = obj.get("note").and_then(|v| v.as_str()) {
+        let meta = crate::zotero_db::parse_zotero_extra(note_str);
+        if let Some(ck) = meta.citation_key {
+            csl.entry("citation-key".to_string())
+                .or_insert_with(|| json!(ck));
+        }
+        if let Some(doi) = meta.doi {
+            csl.entry("DOI".to_string()).or_insert_with(|| json!(doi));
+        }
+        if let Some(url) = meta.csl_vars.get("URL") {
+            csl.entry("URL".to_string()).or_insert_with(|| json!(url));
+        }
+    }
+
+    // Normalize Better BibTeX `citekey` alias if `citation-key` is absent.
+    if !csl.contains_key("citation-key") {
+        if let Some(ck) = obj
+            .get("citekey")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            csl.insert("citation-key".to_string(), json!(ck));
+        }
+    }
+
+    let title = csl
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    let first_author = extract_csl_first_author(&csl);
+    let year = extract_csl_item_year(&csl);
+
+    let explicit_citekey = csl
+        .get("citation-key")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('@').trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let id_str = csl.get("id").and_then(|v| match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    let key_from_id = id_str.as_deref().and_then(|raw| {
+        if let Some(k) = raw
+            .strip_prefix("urn:wordx:bibtex:")
+            .or_else(|| raw.strip_prefix("urn:wordx:ris:"))
+            .or_else(|| raw.strip_prefix("urn:wordx:csljson:"))
+        {
+            let k = k.trim();
+            if k.is_empty() { None } else { Some(k.to_string()) }
+        } else if !raw.contains('/') && !raw.contains(' ') {
+            Some(raw.to_string())
+        } else {
+            None
+        }
+    });
+
+    let base_key = explicit_citekey.or(key_from_id).unwrap_or_else(|| {
+        let alpha: String = first_author
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let prefix = if alpha.is_empty() { "Ref" } else { &alpha };
+        format!("{prefix}{year}")
+    });
+    let base_key = if base_key.is_empty() {
+        "Ref".to_string()
+    } else {
+        base_key
+    };
+
+    let mut key = base_key.clone();
+    let mut suffix = 2usize;
+    while used_keys.contains(&key) {
+        key = format!("{base_key}_{suffix}");
+        suffix += 1;
+    }
+    used_keys.insert(key.clone());
+
+    let uri = id_str
+        .as_deref()
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://") || s.starts_with("urn:"))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("urn:wordx:csljson:{key}"));
+
+    if !csl.contains_key("id") {
+        csl.insert("id".to_string(), json!(uri));
+    }
+    if csl
+        .get("type")
+        .and_then(|v| v.as_str())
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        csl.insert("type".to_string(), json!("article-journal"));
+    }
+
+    BibEntry {
+        key,
+        uri,
+        title,
+        first_author,
+        year,
+        csl_json: Value::Object(csl),
+    }
+}
+
+fn extract_csl_first_author(csl: &Map<String, Value>) -> String {
+    if let Some(arr) = csl
+        .get("author")
+        .or_else(|| csl.get("editor"))
+        .and_then(|v| v.as_array())
+    {
+        if let Some(first) = arr.first() {
+            if let Some(name) = first
+                .get("family")
+                .or_else(|| first.get("literal"))
+                .or_else(|| first.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return name.to_string();
+            }
+        }
+    }
+    "Unknown".to_string()
+}
+
+fn extract_csl_item_year(csl: &Map<String, Value>) -> String {
+    if let Some(issued) = csl.get("issued") {
+        if let Some(dp) = issued
+            .get("date-parts")
+            .and_then(|v| v.as_array())
+            .and_then(|outer| outer.first())
+            .and_then(|inner| inner.as_array())
+            .and_then(|parts| parts.first())
+        {
+            match dp {
+                Value::Number(n) => return n.to_string(),
+                Value::String(s) if !s.trim().is_empty() => {
+                    return extract_year(s).unwrap_or_else(|| s.trim().to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(lit) = issued
+            .get("literal")
+            .or_else(|| issued.get("raw"))
+            .and_then(|v| v.as_str())
+        {
+            if let Some(y) = extract_year(lit) {
+                return y;
+            }
+        }
+    }
+    if let Some(y) = csl.get("year") {
+        match y {
+            Value::Number(n) => return n.to_string(),
+            Value::String(s) => {
+                if let Some(yr) = extract_year(s) {
+                    return yr;
+                }
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,5 +1124,56 @@ ER  -
 
         let _ = fs::remove_file(&bib_path);
         let _ = fs::remove_file(&ris_path);
+    }
+
+    #[test]
+    fn parses_csl_json_array_and_items_wrapper_and_resolves_citekeys() {
+        let arr_json = r#"[
+          {
+            "id": "http://zotero.org/users/99/items/ABCD1234",
+            "citation-key": "Chemke2024",
+            "type": "article-journal",
+            "title": "Hadley Cell Contraction",
+            "author": [{ "family": "Chemke", "given": "Rei" }],
+            "container-title": "Nature Climate Change",
+            "volume": "14",
+            "issue": "2",
+            "page": "123-130",
+            "DOI": "10.1038/s41558-024-0001",
+            "issued": { "date-parts": [[2024]] }
+          },
+          {
+            "id": "item2",
+            "type": "book",
+            "title": "Monsoon Variability",
+            "author": [{ "literal": "张三" }],
+            "note": "Citation Key: Zhang2023\nDOI: 10.1000/test.2023",
+            "issued": { "literal": "2023-05" }
+          }
+        ]"#;
+        let parsed = parse_csl_json(arr_json).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].key, "Chemke2024");
+        assert_eq!(
+            parsed[0].uri,
+            "http://zotero.org/users/99/items/ABCD1234"
+        );
+        assert_eq!(parsed[0].first_author, "Chemke");
+        assert_eq!(parsed[0].year, "2024");
+        assert_eq!(parsed[1].key, "Zhang2023");
+        assert_eq!(parsed[1].year, "2023");
+        assert_eq!(parsed[1].csl_json["DOI"], "10.1000/test.2023");
+
+        let dir = std::env::temp_dir();
+        let json_path = dir.join("wordx_test_csl_issue77.json");
+        fs::write(&json_path, format!(r#"{{ "items": {arr_json} }}"#)).unwrap();
+        let backend = BibFileBackend::open(&json_path).unwrap();
+        assert_eq!(backend.entries().len(), 2);
+        let hits = backend.search_entries("Chemke 10.1038", 5);
+        assert_eq!(hits.len(), 1);
+        let resolved = backend.get_by_keys(&["@Chemke2024", "Zhang2023"]).unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].title, "Hadley Cell Contraction");
+        let _ = fs::remove_file(&json_path);
     }
 }

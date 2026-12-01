@@ -27,10 +27,10 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_export_bib,
-    apply_cite_inject_targeted, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
+    apply_cite_inject_with_bbt, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
     apply_cite_sync_preview_with_opts, build_inject_item_specs, parse_citation_mode,
     parse_preview_cite_style, resolve_bib_export_format, resolve_inject_display_and_locator_label,
-    search_citations_data_filtered,
+    search_citations_data_filtered, search_citations_data_with_bbt,
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_cite_unlink,
@@ -1437,19 +1437,23 @@ fn dispatch_tool(
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                 None => None,
             };
+            let use_bbt = opt_bool(args, "bbt", false);
+            let bbt_url = opt_str(args, "bbt_url");
             let filter = ZoteroSearchFilter {
                 collection: opt_str(args, "collection").map(str::to_string),
                 recursive: opt_bool(args, "recursive", false),
                 tags: parse_str_list_arg(args, "tag"),
                 item_types: parse_str_list_arg(args, "type"),
             };
-            let (source, hits) = search_citations_data_filtered(
+            let (source, hits) = search_citations_data_with_bbt(
                 query,
                 limit,
                 explicit_db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib_file.as_deref(),
                 &filter,
+                use_bbt,
+                bbt_url,
             )?;
             Ok(json!({ "source": source, "hits": hits }))
         }
@@ -2229,7 +2233,7 @@ fn dispatch_tool(
             };
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let mut rep = apply_cite_inject_targeted(
+            let mut rep = apply_cite_inject_with_bbt(
                 &mut pkg,
                 opt_str(args, "part"),
                 args.get("note_id").and_then(|v| v.as_u64()),
@@ -2246,6 +2250,8 @@ fn dispatch_tool(
                 explicit_db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib_file.as_deref(),
+                opt_bool(args, "bbt", false),
+                opt_str(args, "bbt_url"),
                 opt_str(args, "style"),
                 opt_bool(args, "superscript", true),
                 track,
@@ -4201,12 +4207,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_search",
-            "Search local Zotero SQLite (including extra field DOI/PMID/PMCID/arXiv/Citation Key, recursive collection, tag, and item type filters) or an external .bib/.ris file (read-only).",
+            "Search local Zotero SQLite (including extra field DOI/PMID/PMCID/arXiv/Citation Key, recursive collection, tag, and item type filters), Better BibTeX JSON-RPC (bbt=true), or an external .bib/.ris/.json file (read-only).",
             json!({
                 "query": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
+                "bbt": { "type": "boolean" },
+                "bbt_url": { "type": "string" },
                 "collection": { "type": "string" },
                 "recursive": { "type": "boolean" },
                 "tag": { "description": "Filter by Zotero tag name or array of tag names" },
@@ -4404,6 +4412,8 @@ fn build_tool_definitions() -> Vec<Value> {
                 "mode": { "type": "string", "enum": ["live", "placeholder", "endnote"] },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
+                "bbt": { "type": "boolean" },
+                "bbt_url": { "type": "string" },
                 "style": { "type": "string" },
                 "superscript": { "type": "boolean" },
                 "track": { "type": "boolean" },
@@ -8607,6 +8617,199 @@ mod tests {
         let final_doc = final_pkg.read_part_string("word/document.xml").unwrap();
         assert!(final_doc.contains(r#"<w:endnoteReference w:id="1"/>"#));
         assert!(final_doc.contains(r#"<w:numRestart w:val="eachSect"/>"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_csl_json_and_bbt_rpc_fallback_roundtrip() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::thread;
+
+        assert_eq!(tool_definitions().len(), 48);
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_csl_bbt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let docx_path = dir.join("manuscript.docx");
+        let csl_path = dir.join("refs.json");
+        let missing_db = dir.join("bad_zotero.sqlite");
+        fs::write(&missing_db, b"not-a-sqlite-db").unwrap();
+
+        fs::write(
+            &csl_path,
+            r#"[
+              {
+                "id": "http://zotero.org/users/99/items/ITEMCSL1",
+                "citation-key": "Chemke2024",
+                "type": "article-journal",
+                "title": "Hadley Cell Contraction",
+                "author": [{ "family": "Chemke", "given": "Rei" }],
+                "container-title": "Nature Climate Change",
+                "DOI": "10.1038/s41558-024-0001",
+                "issued": { "date-parts": [[2024]] }
+              },
+              {
+                "id": "item-zhang",
+                "type": "article-journal",
+                "title": "东亚季风演变",
+                "author": [{ "literal": "张三" }],
+                "note": "Citation Key: Zhang2023",
+                "issued": { "date-parts": [[2023]] }
+              }
+            ]"#,
+        )
+        .unwrap();
+
+        apply_new(&docx_path, "blank", "a4", Some("CSL"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body><w:p><w:r><w:t>Claim one</w:t></w:r></w:p><w:p><w:r><w:t>Claim two</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        // Ephemeral mock BBT server serving item.search & item.export
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bbt_addr = listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                let req: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
+                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let resp = match method {
+                    "item.search" => json!({
+                        "jsonrpc": "2.0", "id": 1,
+                        "result": [{
+                            "citekey": "BbtMock2025",
+                            "itemKey": "BBTMOCK1",
+                            "type": "article-journal",
+                            "title": "Mock BBT Discovery",
+                            "creators": [{ "creatorType": "author", "firstName": "Jane", "lastName": "Doe" }],
+                            "date": "2025"
+                        }]
+                    }),
+                    _ => json!({
+                        "jsonrpc": "2.0", "id": 1,
+                        "result": [{
+                            "id": "http://zotero.org/users/99/items/BBTMOCK1",
+                            "citation-key": "BbtMock2025",
+                            "type": "article-journal",
+                            "title": "Mock BBT Discovery",
+                            "author": [{ "family": "Doe", "given": "Jane" }],
+                            "issued": { "date-parts": [[2025]] }
+                        }]
+                    }),
+                };
+                let b = resp.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                    b.len()
+                );
+                let _ = s.write_all(http.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        // Closed port for offline BBT fallback check
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap().to_string();
+        drop(closed);
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+        let p = docx_path.display().to_string();
+        let csl_s = csl_path.display().to_string();
+        let missing_s = missing_db.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_cite_search", "arguments": { "query": "Chemke", "bib": &csl_s } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &p, "anchor": "Claim one",
+                        "keys": ["@Chemke2024", "Zhang2023"], "bib": &csl_s
+                    }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_search",
+                    "arguments": { "query": "Mock BBT", "bbt": true, "bbt_url": &bbt_addr }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &p, "anchor": "Claim two",
+                        "keys": ["@BbtMock2025"], "bbt": true, "bbt_url": &bbt_addr
+                    }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_inject",
+                    "arguments": {
+                        "file": &p, "anchor": "Claim one",
+                        "keys": ["@MissingKey"], "bbt": true, "bbt_url": &closed_addr, "db": &missing_s
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+        for (idx, r) in resps.iter().take(4).enumerate() {
+            assert_eq!(r["result"]["isError"], false, "call {idx} failed: {r}");
+        }
+        assert_eq!(resps[4]["result"]["isError"], true);
+        let err_msg = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(err_msg.contains("Better BibTeX RPC failed"));
+        assert!(err_msg.contains("SQLite fallback failed"));
+
+        let final_pkg = DocxPackage::open(&docx_path).unwrap();
+        let doc_xml = final_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains("Hadley Cell Contraction"));
+        assert!(doc_xml.contains("Mock BBT Discovery"));
 
         let _ = fs::remove_dir_all(&dir);
     }

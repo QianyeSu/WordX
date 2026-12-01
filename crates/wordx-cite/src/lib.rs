@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod backend;
+pub mod bbt;
 pub mod bib_file;
 pub mod bib_sync;
 pub mod custom_props;
@@ -22,7 +23,8 @@ pub use backend::{
     ResolvedCitationItem, ZoteroLiveBuilder, ZoteroPlaceholderBackend, build_zotero_bib_field_xml,
     generate_citation_id, resolved_item_to_citation_item,
 };
-pub use bib_file::{BibFileBackend, parse_bibtex, parse_ris};
+pub use bbt::{BbtClient, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS};
+pub use bib_file::{BibFileBackend, parse_bibtex, parse_csl_json, parse_ris};
 pub use bib_sync::{
     MutateCitationResult, PreviewCiteStyle, SyncPreviewItem, SyncPreviewReport,
     ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards, format_author_year_items,

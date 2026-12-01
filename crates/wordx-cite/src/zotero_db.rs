@@ -490,32 +490,72 @@ impl ZoteroSqliteBackend {
         })
     }
 
-    /// Resolves exact Zotero item keys (e.g., `ABCD1234`) preserving caller order.
+    /// Resolves exact Zotero item keys (e.g., `ABCD1234`) or Better BibTeX
+    /// `@citekey` / `extra` `Citation Key:` values, preserving caller order.
     pub fn get_by_keys(&self, keys: &[&str]) -> Result<Vec<BibEntry>, CiteError> {
         let mut entries = Vec::with_capacity(keys.len());
         for &key in keys {
             let trimmed = key.trim();
-            if trimmed.is_empty() {
+            let clean_citekey = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+            if clean_citekey.is_empty() {
                 continue;
             }
-            let item_id: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT i.itemID FROM items i
-                     LEFT JOIN deletedItems di ON i.itemID = di.itemID
-                     WHERE i.key = ?1 AND di.itemID IS NULL
-                     LIMIT 1",
-                    params![trimmed],
-                    |r| r.get(0),
-                )
-                .ok();
-            let id = item_id.ok_or_else(|| CiteError::ItemKeyNotFound(trimmed.to_string()))?;
+            let item_id = if !trimmed.starts_with('@') {
+                self.conn
+                    .query_row(
+                        "SELECT i.itemID FROM items i
+                         LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                         WHERE i.key = ?1 AND di.itemID IS NULL
+                         LIMIT 1",
+                        params![trimmed],
+                        |r| r.get(0),
+                    )
+                    .ok()
+            } else {
+                None
+            }
+            .or_else(|| self.find_item_id_by_extra_citekey(clean_citekey));
+
+            let id =
+                item_id.ok_or_else(|| CiteError::ItemKeyNotFound(clean_citekey.to_string()))?;
             entries.push(self.load_bib_entry(id)?);
         }
         if entries.is_empty() {
             return Err(CiteError::EmptyEntries);
         }
         Ok(entries)
+    }
+
+    fn find_item_id_by_extra_citekey(&self, citekey: &str) -> Option<i64> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT i.itemID, CAST(v.value AS TEXT)
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                 JOIN itemData idata ON idata.itemID = i.itemID
+                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+                 JOIN itemDataValues v ON idata.valueID = v.valueID
+                 WHERE di.itemID IS NULL
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                   AND fc.fieldName = 'extra'
+                   AND INSTR(LOWER(CAST(v.value AS TEXT)), LOWER(?1)) > 0",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![citekey], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .ok()?;
+        for row in rows.flatten() {
+            let (item_id, extra_text) = row;
+            let meta = parse_zotero_extra(&extra_text);
+            if meta.citation_key.as_deref() == Some(citekey) {
+                return Some(item_id);
+            }
+        }
+        None
     }
 
     /// Returns all non-deleted citable items (excluding attachments, notes, and annotations).
@@ -2018,6 +2058,15 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].key, "PREPR014");
+
+        // get_by_keys resolves @citekey and plain citekey via extra `Citation Key:` fallback
+        let by_ck = backend
+            .get_by_keys(&["@Tropical2024", "Tropical2024", "JOUR0015"])
+            .unwrap();
+        assert_eq!(
+            by_ck.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            vec!["PREPR014", "PREPR014", "JOUR0015"]
+        );
 
         // Immutable fallback mode (?mode=ro&immutable=1) works cleanly on read-only DB
         let imm_uri = format!(
