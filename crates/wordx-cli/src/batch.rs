@@ -23,7 +23,7 @@ use crate::commands::{
 };
 use crate::doc_cmds::{
     apply_footnote_add, apply_footnote_delete_with_opts, apply_link_add, apply_list_add,
-    apply_sanitize, parse_list_items_input,
+    apply_sanitize, apply_split_and_write, parse_list_items_input,
 };
 use crate::edit_cmds::apply_comments_add;
 use crate::figure_cmds::{
@@ -541,6 +541,17 @@ pub enum BatchOp {
         #[serde(default)]
         after: Option<String>,
         items: Vec<String>,
+    },
+    Split {
+        out_dir: PathBuf,
+        #[serde(default)]
+        by: Option<String>,
+        #[serde(default)]
+        ranges: Option<String>,
+        #[serde(default)]
+        prefix: Option<String>,
+        #[serde(default)]
+        force: bool,
     },
 }
 
@@ -1639,6 +1650,32 @@ pub fn execute_batch_script(
                 details.push(format!(
                     "list_add numId={} ({} items)",
                     rep.num_id, rep.items_inserted
+                ));
+            }
+            BatchOp::Split {
+                out_dir,
+                by,
+                ranges,
+                prefix,
+                force,
+            } => {
+                let rep = apply_split_and_write(
+                    input,
+                    &pkg,
+                    &out_dir,
+                    by.as_deref(),
+                    ranges.as_deref(),
+                    prefix.as_deref(),
+                    force,
+                    commit.dry_run,
+                    None,
+                )
+                .map_err(|e| format!("op[{step_idx}] split: {e}"))?;
+                details.push(format!(
+                    "split {} chunks ({}) -> {}",
+                    rep.report.chunks_created,
+                    rep.report.mode,
+                    rep.out_dir
                 ));
             }
         }

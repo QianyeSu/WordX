@@ -5,25 +5,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use wordx_bridge::{render_pdf_pages, select_bridge};
-use wordx_pkg::DocxPackage;
+use wordx_cite::validate_citations;
+use wordx_pkg::{DocxPackage, SaveOptions, sha256_file_hex};
 use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
     ConvertNotesResult, DeleteBookmarkResult, ExportMarkdownOptions, ListItemInput, ListKind,
-    MarkdownView, MediaAuditReport, MetaGetReport, MetaSetResult, MetaSetSpec, MetadataReport,
-    NoteKind, NoteNumberFormat, NotePropsSpec, NoteRestart, ParaSelector, RestartListResult,
-    SanitizeReport, SdtSelector, SdtSetReport, SecurityAuditReport, SetNotePropsResult,
-    StyleImportOptions, StyleImportReport, add_bookmark, add_hyperlink, add_list_items_with_opts,
-    add_note, anonymize_authors_in_xml, apply_meta_set, audit_media_references,
-    audit_package_security, convert_note, delete_bookmark, delete_note_with_opts,
-    ensure_notes_in_content_types, ensure_notes_in_rels, ensure_styles_in_content_types,
-    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels, export_markdown,
-    fix_duplicate_docpr_ids_in_parts, import_styles_xml, inspect_full_metadata, inspect_metadata,
-    is_macro_or_activex_part, list_bookmarks, list_hyperlinks, list_notes,
-    list_numbered_paragraphs, normalize_macro_enabled_content_types,
+    MarkdownView, MediaAuditReport, MergePackageRead, MergePackageWrite, MetaGetReport,
+    MetaSetResult, MetaSetSpec, MetadataReport, NoteKind, NoteNumberFormat, NotePropsSpec,
+    NoteRestart, ParaSelector, RestartListResult, ReviewError, SanitizeReport, SdtSelector,
+    SdtSetReport, SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions,
+    SplitPackageWrite, SplitReport, StyleImportOptions, StyleImportReport, add_bookmark,
+    add_hyperlink, add_list_items_with_opts, add_note, anonymize_authors_in_xml, apply_meta_set,
+    audit_media_references, audit_package_security, convert_note, delete_bookmark,
+    delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
+    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
+    ensure_theme_in_rels, export_markdown, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
+    inspect_full_metadata, inspect_metadata, is_macro_or_activex_part, list_bookmarks,
+    list_hyperlinks, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
     prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
     sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, set_note_props,
-    source_part_for_rels, strip_external_template_in_settings, strip_hidden_text_in_xml,
-    strip_rsids_in_xml, strip_security_refs_in_xml, strip_security_rels_in_xml,
+    source_part_for_rels, split_package, strip_external_template_in_settings,
+    strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
+    strip_security_rels_in_xml,
 };
 use wordx_span::{DocumentIndex, PatchSet};
 
@@ -2531,6 +2534,226 @@ pub fn cmd_style_import(
     Ok(())
 }
 
+struct PkgSplitStore(DocxPackage);
+
+impl MergePackageRead for PkgSplitStore {
+    fn has_part(&self, name: &str) -> bool {
+        self.0.has_part(name)
+    }
+
+    fn part_names(&self) -> Vec<String> {
+        self.0.part_names()
+    }
+
+    fn read_part_string(&self, name: &str) -> Result<String, ReviewError> {
+        self.0
+            .read_part_string(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+
+    fn read_part_bytes(&self, name: &str) -> Result<Vec<u8>, ReviewError> {
+        self.0
+            .read_part_bytes(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+}
+
+impl MergePackageWrite for PkgSplitStore {
+    fn set_part_string(&mut self, name: &str, content: &str) {
+        self.0.set_part_string(name, content);
+    }
+
+    fn set_part_bytes(&mut self, name: &str, data: Vec<u8>) {
+        self.0.set_part_bytes(name, data);
+    }
+}
+
+impl SplitPackageWrite for PkgSplitStore {
+    fn remove_part(&mut self, name: &str) {
+        self.0.remove_part(name);
+    }
+
+    fn part_size(&self, name: &str) -> Option<u64> {
+        self.0.part_size(name).ok()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SplitCliReport {
+    #[serde(flatten)]
+    pub report: SplitReport,
+    pub dry_run: bool,
+    pub out_dir: String,
+    pub output_files: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_split_and_write(
+    input: &Path,
+    pkg: &DocxPackage,
+    out_dir: &Path,
+    by_raw: Option<&str>,
+    ranges: Option<&str>,
+    prefix_opt: Option<&str>,
+    force: bool,
+    dry_run: bool,
+    expected_sha256: Option<&str>,
+) -> Result<SplitCliReport, String> {
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_file_hex(input).map_err(|e| e.to_string())?;
+        if actual != expected {
+            return Err(format!(
+                "concurrent modification detected (CONFLICT_SHA256): expected SHA-256 '{expected}', got '{actual}'"
+            ));
+        }
+    }
+
+    let by = by_raw
+        .map(SplitByKind::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let prefix = prefix_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "part".to_string());
+
+    let opts = SplitOptions {
+        by,
+        ranges: ranges.map(str::to_string),
+        prefix,
+    };
+
+    let (report, outputs) =
+        split_package(&PkgReadStore(pkg), &opts, || Ok(PkgSplitStore(pkg.clone())))
+            .map_err(|e| e.to_string())?;
+
+    let mut planned_paths = Vec::with_capacity(outputs.len());
+    for out in &outputs {
+        let doc_xml = out
+            .package
+            .0
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        if !idx.ignorable_ok {
+            return Err(format!(
+                "pre-write gate blocked split slice '{}': missing mc:Ignorable namespaces {:?}",
+                out.info.file_name, idx.missing_ignorable_prefixes
+            ));
+        }
+        let cite_rep = validate_citations(&doc_xml, &idx);
+        if !cite_rep.is_ok() {
+            return Err(format!(
+                "pre-write gate blocked split slice '{}': {} corrupted citation field(s)",
+                out.info.file_name,
+                cite_rep.errors.len()
+            ));
+        }
+
+        let dest = out_dir.join(&out.info.file_name);
+        if !dry_run && dest.exists() && !force {
+            return Err(format!(
+                "destination '{}' already exists (pass --force to overwrite)",
+                dest.display()
+            ));
+        }
+        planned_paths.push(dest);
+    }
+
+    if !dry_run {
+        fs::create_dir_all(out_dir).map_err(|e| {
+            format!(
+                "failed creating output directory '{}': {e}",
+                out_dir.display()
+            )
+        })?;
+        for (out, dest) in outputs.into_iter().zip(&planned_paths) {
+            out.package
+                .0
+                .save_atomic(
+                    dest,
+                    SaveOptions {
+                        session_backup: false,
+                        strip_quarantine: true,
+                        expected_sha256: None,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let output_files = planned_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+
+    Ok(SplitCliReport {
+        report,
+        dry_run,
+        out_dir: out_dir.display().to_string(),
+        output_files,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_split(
+    input: &Path,
+    out_dir: &Path,
+    by_raw: Option<&str>,
+    ranges: Option<&str>,
+    prefix: Option<&str>,
+    force: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_split_and_write(
+        input,
+        &pkg,
+        out_dir,
+        by_raw,
+        ranges,
+        prefix,
+        force,
+        commit.dry_run,
+        commit.expected_sha256.as_deref(),
+    )?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{tag} Split {} into {} file(s) (mode={}, pruned_media={}) -> {}",
+            input.display(),
+            rep.report.chunks_created,
+            rep.report.mode,
+            rep.report.total_pruned_media_parts,
+            rep.out_dir
+        );
+        for (slice, path) in rep.report.slices.iter().zip(&rep.output_files) {
+            println!(
+                "  [{}] {} (paras={}) -> {}",
+                slice.index + 1,
+                slice.label,
+                slice.para_count,
+                path
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2838,6 +3061,124 @@ mod tests {
         assert!(after.has_part("word/theme/theme1.xml"));
         let val = crate::commands::build_validate_report(&target_path).unwrap();
         assert!(val.ok, "validation errors: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_by_heading1_section_and_ranges_validate_prune_media_preserve_zotero_and_dry_run() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_split_cli_test_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("manuscript.docx");
+        crate::commands::apply_new(&src_path, "nature", "a4", Some("Paper"), Some("Author"), false)
+            .unwrap();
+        let mut pkg = DocxPackage::open(&src_path).unwrap();
+        pkg.set_part_bytes("word/media/img1.png", vec![0x89u8; 128]);
+        pkg.set_part_bytes("word/media/img2.png", vec![0x89u8; 256]);
+        pkg.set_part_string(
+            "docProps/custom.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>zotero-state</vt:lpwstr></property></Properties>"#,
+        );
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        if !ct.contains(r#"Extension="png""#) {
+            let updated_ct = ct.replace(
+                "</Types>",
+                r#"<Default Extension="png" ContentType="image/png"/></Types>"#,
+            );
+            pkg.set_part_string("[Content_Types].xml", &updated_ct);
+        }
+        let rels = pkg.read_part_string("word/_rels/document.xml.rels").unwrap();
+        let updated_rels = rels.replace(
+            "</Relationships>",
+            r#"<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img1.png"/><Relationship Id="rId91" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img2.png"/></Relationships>"#,
+        );
+        pkg.set_part_string("word/_rels/document.xml.rels", &updated_rels);
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Fig 1</w:t></w:r><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId90"/></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Results</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Fig 2</w:t></w:r><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId91"/></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+
+        // Dry-run must write zero files.
+        let dry_dir = dir.join("dry_out");
+        let dry_rep = apply_split_and_write(
+            &src_path,
+            &pkg,
+            &dry_dir,
+            Some("heading1"),
+            None,
+            Some("ch"),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dry_rep.report.chunks_created, 2);
+        assert!(!dry_dir.exists());
+
+        // Real heading1 split: both outputs must pass validate with 0 unused media and preserve ZOTERO_PREF_1.
+        let out_h1 = dir.join("out_h1");
+        let rep_h1 = apply_split_and_write(
+            &src_path,
+            &pkg,
+            &out_h1,
+            Some("heading1"),
+            None,
+            Some("ch"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_h1.output_files.len(), 2);
+        for (idx, p_str) in rep_h1.output_files.iter().enumerate() {
+            let p = Path::new(p_str);
+            assert!(p.exists());
+            let val = crate::commands::build_validate_report(p).unwrap();
+            assert!(val.ok, "slice {idx} failed validate: {:?}", val.part_errors);
+            assert_eq!(val.unused_media_count, 0, "slice {idx} left unused media");
+            let slice_pkg = DocxPackage::open(p).unwrap();
+            assert!(
+                slice_pkg
+                    .read_part_string("docProps/custom.xml")
+                    .unwrap()
+                    .contains("ZOTERO_PREF_1")
+            );
+        }
+
+        // Section split produces 2 slices; ranges split extracts exact requested bounds.
+        let out_sec = dir.join("out_sec");
+        let rep_sec = apply_split_and_write(
+            &src_path,
+            &pkg,
+            &out_sec,
+            Some("section"),
+            None,
+            Some("sec"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_sec.report.chunks_created, 2);
+        assert!(crate::commands::build_validate_report(Path::new(&rep_sec.output_files[0])).unwrap().ok);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -16,6 +16,7 @@ pub mod numbering;
 pub mod rich;
 pub mod sanitize;
 pub mod sdt;
+pub mod split;
 pub mod stats;
 pub mod styles;
 pub mod table_edit;
@@ -92,6 +93,10 @@ pub use sanitize::{
 };
 pub use sdt::{
     SdtDetail, SdtInfo, SdtKind, SdtSelector, SdtSetReport, sdt_get, sdt_list, sdt_set,
+};
+pub use split::{
+    ParaRangeSpec, SplitByKind, SplitOptions, SplitPackageWrite, SplitReport, SplitSliceInfo,
+    SplitSliceOutput, parse_para_ranges, split_package,
 };
 pub use stats::{
     DocStatsReport, SectionStats, StatsOptions, StatsView, compute_document_stats,
