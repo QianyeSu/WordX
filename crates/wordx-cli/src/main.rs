@@ -2732,6 +2732,17 @@ fn make_commit(
 }
 
 pub(crate) fn render_completions(shell: Shell) -> Vec<u8> {
+    let builder = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+    if let Ok(handle) = builder.spawn(move || {
+        let mut cmd = Cli::command();
+        let mut buf = Vec::new();
+        generate(shell, &mut cmd, "wordx", &mut buf);
+        buf
+    }) {
+        if let Ok(buf) = handle.join() {
+            return buf;
+        }
+    }
     let mut cmd = Cli::command();
     let mut buf = Vec::new();
     generate(shell, &mut cmd, "wordx", &mut buf);
