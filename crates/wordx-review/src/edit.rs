@@ -1710,8 +1710,10 @@ mod tests {
         // Rich formatting inside <w:ins>: italic *p* and subscript CO~2~.
         assert!(updated.contains("<w:i/><w:iCs/>"));
         assert!(updated.contains(r#"<w:vertAlign w:val="subscript"/>"#));
-        // En-dash range preserved inside <w:ins>.
-        assert!(updated.contains("1970\u{2013}2020"));
+        // En-dash token is reused outside revisions between minimal numeric replacements.
+        assert!(updated.contains("<w:t>1970</w:t>"));
+        assert!(updated.contains("<w:t>\u{2013}</w:t>"));
+        assert!(updated.contains("<w:t>2020</w:t>"));
 
         // <m:oMath> must sit directly under <w:p> outside <w:ins>.
         let parsed = DocumentIndex::parse(&updated).unwrap();
