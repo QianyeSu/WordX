@@ -4,14 +4,15 @@ use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
     AcceptReport, CommentExportFormat, CommentExportOptions, CommentExportReport, DiffReport,
-    RejectReport, RevisionFilter, RevisionSummaryReport, accept_revisions, diff_documents,
-    export_comments_threads, format_revision_summary_markdown, list_revisions,
+    MergeFeedbackOptions, MergeFeedbackReport, RejectReport, RevisionFilter,
+    RevisionSummaryReport, accept_revisions, diff_documents, export_comments_threads,
+    format_revision_summary_markdown, list_revisions, merge_coauthor_feedback,
     parse_comment_export_format, reject_all_revisions, reject_revisions, resolve_comment,
     summarize_revisions,
 };
 use wordx_span::DocumentIndex;
 
-use crate::commands::{CommitOptions, commit_package};
+use crate::commands::{CommitOptions, PkgReadStore, PkgWriteStore, commit_package};
 
 pub fn cmd_review_list(path: &Path, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
@@ -433,6 +434,120 @@ pub fn cmd_review_summary(
         );
     } else {
         print!("{}", format_revision_summary_markdown(&rep));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MergeFeedbackCliReport {
+    #[serde(flatten)]
+    pub report: MergeFeedbackReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_review_merge_feedback(
+    base: &Path,
+    into: &Path,
+    from: &Path,
+    output: &Path,
+    comments_only: bool,
+    commit: CommitOptions,
+) -> Result<MergeFeedbackCliReport, String> {
+    let mut commit_for_save = commit.clone();
+    if let Some(ref expected) = commit.expected_sha256 {
+        let expected_norm = expected.trim().to_ascii_lowercase();
+        if !output.exists() && into != output {
+            let actual = wordx_pkg::sha256_file_hex(into).map_err(|e| e.to_string())?;
+            if actual != expected_norm {
+                return Err(format!(
+                    "concurrent modification detected (CONFLICT_SHA256) on '{}': expected sha256 '{expected_norm}', actual '{actual}'",
+                    into.display()
+                ));
+            }
+            commit_for_save.expected_sha256 = None;
+        } else if commit.dry_run {
+            let target = if output.exists() { output } else { into };
+            let actual = wordx_pkg::sha256_file_hex(target).map_err(|e| e.to_string())?;
+            if actual != expected_norm {
+                return Err(format!(
+                    "concurrent modification detected (CONFLICT_SHA256) on '{}': expected sha256 '{expected_norm}', actual '{actual}'",
+                    target.display()
+                ));
+            }
+        }
+    }
+
+    let dry_run = commit.dry_run;
+    let base_pkg = DocxPackage::open(base).map_err(|e| e.to_string())?;
+    let mut into_pkg = DocxPackage::open(into).map_err(|e| e.to_string())?;
+    let from_pkg = DocxPackage::open(from).map_err(|e| e.to_string())?;
+
+    let rep = {
+        let base_store = PkgReadStore(&base_pkg);
+        let from_store = PkgReadStore(&from_pkg);
+        let mut into_store = PkgWriteStore(&mut into_pkg);
+        merge_coauthor_feedback(
+            &base_store,
+            &mut into_store,
+            &from_store,
+            &MergeFeedbackOptions { comments_only },
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    let save_rep = commit_package(&mut into_pkg, into, output, false, commit_for_save)?;
+    Ok(MergeFeedbackCliReport {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_review_merge_feedback(
+    base: &Path,
+    into: &Path,
+    from: &Path,
+    output: &Path,
+    comments_only: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let cli_rep = apply_review_merge_feedback(base, into, from, output, comments_only, commit)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let dest = cli_rep
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!(
+            "{prefix} Merged feedback: {} paragraph(s) merged, {} conflict(s), {} comment(s) imported ({} duplicate skipped){dest}",
+            cli_rep.report.merged_paragraphs,
+            cli_rep.report.conflicts.len(),
+            cli_rep.report.comments_imported,
+            cli_rep.report.comments_skipped_duplicate
+        );
+        for c in &cli_rep.report.conflicts {
+            println!(
+                "  [CONFLICT p{}] (authors: {}): into={:?} vs from={:?}",
+                c.para_idx,
+                if c.from_authors.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    c.from_authors.join(", ")
+                },
+                c.into_text,
+                c.from_text
+            );
+        }
     }
     Ok(())
 }

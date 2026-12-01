@@ -12,6 +12,7 @@ pub mod lint;
 pub mod bookmarks;
 pub mod markdown;
 pub mod merge;
+pub mod merge_feedback;
 pub mod meta;
 pub mod numbering;
 pub mod rich;
@@ -161,6 +162,9 @@ pub use markdown::{
 pub use merge::{
     MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite, MergeReport,
     MergedPartSummary, merge_packages,
+};
+pub use merge_feedback::{
+    MergeConflictItem, MergeFeedbackOptions, MergeFeedbackReport, merge_coauthor_feedback,
 };
 pub use rich::{RichMode, compile_inline_xml};
 pub use table_edit::{

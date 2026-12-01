@@ -74,7 +74,7 @@ use crate::format_cmds::{
 };
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept,
-    apply_review_reject,
+    apply_review_merge_feedback, apply_review_reject,
 };
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_from_csv,
@@ -3420,7 +3420,28 @@ fn dispatch_tool(
             }))
         }
         "wordx_merge" => {
-            let is_split = opt_str(args, "action") == Some("split")
+            let action = opt_str(args, "action");
+            if action == Some("merge_feedback")
+                || (action.is_none() && (args.get("into").is_some() || args.get("from").is_some()))
+            {
+                let base = sandbox.check_read_path(Path::new(req_str(args, "base")?))?;
+                let into = sandbox.check_read_path(Path::new(req_str(args, "into")?))?;
+                let from = sandbox.check_read_path(Path::new(req_str(args, "from")?))?;
+                let dest = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
+                let comments_only = opt_bool(args, "comments_only", false);
+                let dry_run = opt_bool(args, "dry_run", false);
+                let rep = apply_review_merge_feedback(
+                    &base,
+                    &into,
+                    &from,
+                    &dest,
+                    comments_only,
+                    mcp_commit_opts(args, cfg, dry_run),
+                )?;
+                return serde_json::to_value(rep).map_err(|e| e.to_string());
+            }
+
+            let is_split = action == Some("split")
                 || (args.get("parts").is_none()
                     && (args.get("out_dir").is_some()
                         || args.get("split_by").is_some()
@@ -5548,10 +5569,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_merge",
-            "Concatenate one or more .docx documents onto a base .docx while remapping relationships, media, numbering, bookmarks, docPr IDs, footnotes/endnotes, and styles, or split a .docx into standalone .docx chapters/sections/ranges (action='split').",
+            "Concatenate one or more .docx documents onto a base .docx while remapping relationships, media, numbering, bookmarks, docPr IDs, footnotes/endnotes, and styles, split a .docx into standalone .docx chapters/sections/ranges (action='split'), or 3-way merge co-author Track Changes and comments (action='merge_feedback').",
             json!({
-                "action": { "type": "string", "enum": ["merge", "split"] },
+                "action": { "type": "string", "enum": ["merge", "split", "merge_feedback"] },
                 "base": { "type": "string" },
+                "into": { "type": "string" },
+                "from": { "type": "string" },
                 "file": { "type": "string" },
                 "parts": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                 "output": { "type": "string" },
@@ -5561,6 +5584,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "prefix": { "type": "string" },
                 "break": { "type": "string", "enum": ["page", "section", "none"] },
                 "preserve_styles": { "type": "boolean" },
+                "comments_only": { "type": "boolean" },
                 "force": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
@@ -11876,6 +11900,181 @@ mod tests {
         assert!(items.iter().any(|i| i["code"] == "ACR001"), "{items:?}");
         assert!(items.iter().any(|i| i["code"] == "ACR002"), "{items:?}");
         assert!(items.iter().any(|i| i["code"] == "SYM001"), "{items:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_merge_feedback_three_way_comments_only_and_if_match() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_merge_feedback_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base_p = dir.join("base.docx");
+        let into_p = dir.join("into.docx");
+        let from_p = dir.join("from.docx");
+        let out_p = dir.join("merged.docx");
+        let out_comments_p = dir.join("merged_comments_only.docx");
+
+        apply_new(&base_p, "nature", "a4", Some("Paper"), Some("Author"), false).unwrap();
+        let mut pkg_b = DocxPackage::open(&base_p).unwrap();
+        pkg_b.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14">"#,
+                r#"<w:body>"#,
+                r#"<w:p w14:paraId="00000001"><w:r><w:t>Baseline paragraph zero.</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="00000002"><w:r><w:t>Baseline paragraph one.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg_b, &base_p, &base_p, false, CommitOptions::default()).unwrap();
+
+        // Co-author A edits p0 only.
+        fs::copy(&base_p, &into_p).unwrap();
+        let mut pkg_a = DocxPackage::open(&into_p).unwrap();
+        pkg_a.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14">"#,
+                r#"<w:body>"#,
+                r#"<w:p w14:paraId="00000001"><w:r><w:t xml:space="preserve">AuthorA </w:t></w:r><w:r><w:t>paragraph zero.</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="00000002"><w:r><w:t>Baseline paragraph one.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg_a, &into_p, &into_p, false, CommitOptions::default()).unwrap();
+        let into_sha = sha256_file_hex(&into_p).unwrap();
+
+        // Co-author B edits p0 (conflicting) AND p1 (tracked + comment).
+        fs::copy(&base_p, &from_p).unwrap();
+        let mut pkg_from = DocxPackage::open(&from_p).unwrap();
+        pkg_from.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14">"#,
+                r#"<w:body>"#,
+                r#"<w:p w14:paraId="00000001"><w:ins w:id="1" w:author="AuthorB" w:date="2026-12-01T00:00:00Z"><w:r><w:t>AuthorB </w:t></w:r></w:ins><w:r><w:t>paragraph zero.</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="00000002"><w:commentRangeStart w:id="1"/><w:ins w:id="2" w:author="AuthorB" w:date="2026-12-01T00:00:00Z"><w:r><w:t>Revised </w:t></w:r></w:ins><w:r><w:t>paragraph one.</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        pkg_from.set_part_string(
+            "word/comments.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14">"#,
+                r#"<w:comment w:id="1" w:author="AuthorB" w:date="2026-12-01T01:00:00Z" w:initials="AB"><w:p w14:paraId="44444444"><w:r><w:t>Check units.</w:t></w:r></w:p></w:comment>"#,
+                r#"</w:comments>"#
+            ),
+        );
+        commit_package(&mut pkg_from, &from_p, &from_p, false, CommitOptions::default()).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+        let base_s = base_p.display().to_string();
+        let into_s = into_p.display().to_string();
+        let from_s = from_p.display().to_string();
+        let out_s = out_p.display().to_string();
+        let out_c_s = out_comments_p.display().to_string();
+        let bad_sha = "0".repeat(64);
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": {
+                        "action": "merge_feedback",
+                        "base": &base_s,
+                        "into": &into_s,
+                        "from": &from_s,
+                        "output": &out_s,
+                        "if_match": &bad_sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": {
+                        "action": "merge_feedback",
+                        "base": &base_s,
+                        "into": &into_s,
+                        "from": &from_s,
+                        "output": &out_s,
+                        "if_match": &into_sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &out_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_merge",
+                    "arguments": {
+                        "action": "merge_feedback",
+                        "base": &base_s,
+                        "into": &into_s,
+                        "from": &from_s,
+                        "output": &out_c_s,
+                        "comments_only": true
+                    }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let r3: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r3["merged_paragraphs"], 1);
+        assert_eq!(r3["conflicts"].as_array().unwrap().len(), 1);
+        assert_eq!(r3["conflicts"][0]["para_idx"], 0);
+        assert_eq!(r3["comments_imported"], 1);
+
+        let val: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true, "{}", val);
+
+        let r5: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r5["merged_paragraphs"], 0);
+        assert_eq!(r5["comments_imported"], 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
