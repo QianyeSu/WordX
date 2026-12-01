@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Comments parser, Track Changes builders, surgical editors, accept-all, and academic linter for wordx"
 
 [dependencies]

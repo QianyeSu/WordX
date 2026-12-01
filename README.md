@@ -18,15 +18,16 @@
 
 <p align="center">
   <a href="https://github.com/QianyeSu/WordX/actions/workflows/ci.yml"><img src="https://github.com/QianyeSu/WordX/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <img src="https://img.shields.io/badge/status-v0.1.0_pre--release-1E4E8C?style=flat-square" alt="status: v0.1.0 pre-release" />
-  <img src="https://img.shields.io/badge/pure-Rust-2B579A?style=flat-square" alt="pure-Rust" />
+  <a href="https://github.com/QianyeSu/WordX/releases/latest"><img src="https://img.shields.io/github/v/release/QianyeSu/WordX?style=flat-square&color=1E4E8C" alt="GitHub Release" /></a>
+  <a href="https://wordx.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/docs-Read_the_Docs-1E4E8C?style=flat-square" alt="docs: Read the Docs" /></a>
+  <a href="https://www.npmjs.com/package/wordx"><img src="https://img.shields.io/npm/v/wordx?style=flat-square&color=2B579A" alt="npm: wordx" /></a>
   <img src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-111113?style=flat-square" alt="macOS · Linux · Windows" />
   <img src="https://img.shields.io/badge/MCP_server-50_tools-3B82F6?style=flat-square" alt="MCP server: 50 tools" />
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT_OR_Apache--2.0-55555a?style=flat-square" alt="MIT OR Apache-2.0" /></a>
 </p>
 
 <p align="center">
-  <a href="https://qianyesu.github.io/WordX/">Documentation</a> ·
+  <a href="https://wordx.readthedocs.io/en/latest/">Documentation</a> ·
   <a href="#a-look-around">A look around</a> ·
   <a href="#why-wordx">Why WordX</a> ·
   <a href="#built-for-agents">Built for agents</a> ·
@@ -90,6 +91,12 @@ Controlled 4-task bilingual `.docx` benchmark (`d87f81f`, `gemini-4-hydrogen-hig
 ## Quick Start
 
 ```bash
+# Install via npm (macOS arm64/x64, Linux x64/arm64, Windows x64) or Homebrew
+npm install -g wordx
+brew install QianyeSu/tap/wordx
+# Or build from source:
+cargo install --git https://github.com/QianyeSu/WordX wordx-cli
+
 # Inspect structure, outline, and paginated paragraphs
 wordx outline paper.docx --json
 wordx read paper.docx --limit 40 --offset 0
@@ -112,7 +119,7 @@ Run `wordx` as a zero-dependency stdio MCP server for Antigravity, Claude Code, 
 {
   "mcpServers": {
     "wordx": {
-      "command": "/path/to/wordx",
+      "command": "wordx",
       "args": [
         "mcp",
         "--allow-dir", "/path/to/manuscripts",
@@ -124,7 +131,7 @@ Run `wordx` as a zero-dependency stdio MCP server for Antigravity, Claude Code, 
 }
 ```
 
-A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/wordx/SKILL.md), and the interactive static documentation site is hosted at [qianyesu.github.io/WordX](https://qianyesu.github.io/WordX/) ([`docs/index.html`](docs/index.html)).
+A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/wordx/SKILL.md), and the interactive documentation site is hosted on Read the Docs at [wordx.readthedocs.io](https://wordx.readthedocs.io/en/latest/) (with [GitHub Pages](https://qianyesu.github.io/WordX/) as a mirror from [`docs/index.html`](docs/index.html)).
 
 ---
 

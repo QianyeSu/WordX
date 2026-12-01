@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Unified pure-Rust CLI for surgical OOXML editing, Zotero/EndNote protection, OMML math, and academic linting"
 
 [[bin]]
