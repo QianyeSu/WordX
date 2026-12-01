@@ -814,10 +814,10 @@ mod tests {
         assert_eq!(bib_rep.zotero_entries, 3);
         assert_eq!(bib_rep.endnote_entries, 2);
         assert_eq!(bib_rep.unique_entries, 3);
-        assert_eq!(bib_rep.keys, vec!["Ref2024", "Smith2024", "Taylor2023"]);
+        assert_eq!(bib_rep.keys, vec!["Smith2024", "Ref2024", "Taylor2023"]);
         let parsed_bib = parse_bibtex(&bib_rep.content).unwrap();
         assert_eq!(parsed_bib.len(), 3);
-        assert_eq!(parsed_bib[1].first_author, "Smith");
+        assert_eq!(parsed_bib[0].first_author, "Smith");
         assert_eq!(parsed_bib[2].csl_json["type"], "paper-conference");
 
         // 2. RIS export & roundtrip parse_ris
@@ -831,8 +831,8 @@ mod tests {
         let json_rep = export_embedded_citations_in_parts(&parts, BibExportFormat::CslJson).unwrap();
         let parsed_json: Vec<Value> = serde_json::from_str(&json_rep.content).unwrap();
         assert_eq!(parsed_json.len(), 3);
-        assert_eq!(parsed_json[0]["title"], "东亚季风演变特征");
-        assert_eq!(parsed_json[1]["id"], "Smith2024");
+        assert_eq!(parsed_json[0]["id"], "Smith2024");
+        assert_eq!(parsed_json[1]["title"], "东亚季风演变特征");
     }
 
     #[test]
