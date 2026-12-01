@@ -12,10 +12,11 @@ use wordx_cite::{
     SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions,
     ZoteroImportReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
     ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
-    ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
-    export_embedded_citations_in_parts, format_author_year_items, generate_citation_id,
-    get_csl_style_info, import_bib_files_to_zotero, inspect_custom_xml_zotero_metadata,
-    install_csl_style, list_csl_styles, mark_zotero_has_bibliography,
+    collect_cited_keys_and_dois, ensure_custom_props_in_content_types,
+    ensure_custom_props_in_root_rels, ensure_zotero_prefs, export_embedded_citations_in_parts,
+    format_author_year_items, generate_citation_id, get_csl_style_info,
+    import_bib_files_to_zotero, inspect_custom_xml_zotero_metadata, install_csl_style,
+    list_csl_styles, mark_zotero_has_bibliography,
     mutate_zotero_citation_items_with_specs, parse_bib_export_format, read_zotero_prefs,
     repair_citations_in_parts, resolved_item_to_citation_item, scan_word_sources_in_parts,
     search_csl_styles, sync_zotero_citation_previews_in_parts_with_opts,
@@ -1876,12 +1877,15 @@ pub fn apply_cite_audit(
     } else if explicit_db.is_some() || collection.is_some() {
         let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
             .map_err(|e| e.to_string())?;
-        let all = backend.all_citable_entries().map_err(|e| e.to_string())?;
+        let (keys, dois) = collect_cited_keys_and_dois(&parts_ref).map_err(|e| e.to_string())?;
+        let matched_entries = backend
+            .lookup_entries_by_keys_and_dois(&keys, &dois)
+            .map_err(|e| e.to_string())?;
         let col_entries = match collection {
             Some(col) => Some(backend.collection_entries(col).map_err(|e| e.to_string())?),
             None => None,
         };
-        (Some(all), col_entries)
+        (Some(matched_entries), col_entries)
     } else {
         (None, None)
     };

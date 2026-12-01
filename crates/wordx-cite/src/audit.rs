@@ -12,6 +12,7 @@ use crate::bib_sync::contains_revision_tag;
 use crate::custom_props::read_zotero_prefs;
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
 use crate::validate::validate_citations;
+use crate::zotero_db::normalize_doi_value;
 
 /// Location of a citation or field inside an OOXML package part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +140,78 @@ impl CiteAuditReport {
             + self.missing_items.len()
             + self.stale_items.len()
     }
+}
+
+/// Scans `parts` for live Zotero citation fields and returns deduplicated cited item keys
+/// (from `uris`, `id`, and `itemData.citation-key`) alongside normalized DOIs before
+/// opening/querying SQLite.
+pub fn collect_cited_keys_and_dois(
+    parts: &[(&str, &str)],
+) -> Result<(Vec<String>, Vec<String>), CiteError> {
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen_dois: HashSet<String> = HashSet::new();
+    let mut dois: Vec<String> = Vec::new();
+
+    for &(_, xml) in parts {
+        let index = DocumentIndex::parse(xml)?;
+        for field in &index.fields {
+            if classify_instr(&field.instr_text) != CitationKind::ZoteroItem {
+                continue;
+            }
+            let Some(json_slice) = extract_zotero_json_slice(&field.instr_text) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(json_slice) else {
+                continue;
+            };
+            let Some(items) = val.get("citationItems").and_then(|v| v.as_array()) else {
+                continue;
+            };
+
+            for item in items {
+                if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
+                    for u in uris.iter().filter_map(|v| v.as_str()) {
+                        if let Some(k) = extract_item_key_from_uri(u) {
+                            if seen_keys.insert(k.to_string()) {
+                                keys.push(k.to_string());
+                            }
+                        }
+                    }
+                }
+                if let Some(id_str) = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if seen_keys.insert(id_str.to_string()) {
+                        keys.push(id_str.to_string());
+                    }
+                }
+                if let Some(item_data) = item.get("itemData") {
+                    if let Some(ck) = item_data
+                        .get("citation-key")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if seen_keys.insert(ck.to_string()) {
+                            keys.push(ck.to_string());
+                        }
+                    }
+                    if let Some(raw_doi) = item_data.get("DOI").and_then(|v| v.as_str()) {
+                        let norm = normalize_doi_value(raw_doi);
+                        if !norm.is_empty() && seen_dois.insert(norm.clone()) {
+                            dois.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((keys, dois))
 }
 
 /// Audits citations across all document/note/header/footer XML parts, optional
@@ -918,5 +991,15 @@ mod tests {
 
         assert_eq!(rep.uncited_items.len(), 1);
         assert_eq!(rep.uncited_items[0].key, "UNCIT003");
+
+        let (c_keys, c_dois) = collect_cited_keys_and_dois(&[
+            ("word/document.xml", &doc),
+            ("word/footnotes.xml", &footnotes),
+        ])
+        .unwrap();
+        assert!(c_keys.contains(&"KEY00001".to_string()));
+        assert!(c_keys.contains(&"MISS0002".to_string()));
+        assert!(!c_keys.contains(&"UNCIT003".to_string()));
+        assert!(c_dois.is_empty());
     }
 }

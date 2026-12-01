@@ -21,7 +21,7 @@ use thiserror::Error;
 pub use audit::{
     AuditFieldError, AuditOrphanFldChar, AuditPrefIssue, AuditTrackHazard, CitationLocation,
     CiteAuditReport, DuplicateCitationId, MissingCitedItem, StaleCitedItem, UncitedLibraryItem,
-    audit_citations_in_parts,
+    audit_citations_in_parts, collect_cited_keys_and_dois,
 };
 pub use backend::{
     BibEntry, CitationBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,

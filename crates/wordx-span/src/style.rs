@@ -31,7 +31,9 @@ pub struct ParaStyleTemplate {
 }
 
 fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    String::from_utf8_lossy(&attr.value).into_owned()
+    std::str::from_utf8(&attr.value)
+        .map(str::to_owned)
+        .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned())
 }
 
 /// Strips any `<w:ins .../>`, `<w:ins>...</w:ins>`, `<w:del .../>`, `<w:del>...</w:del>`

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt::Write;
 use std::fs;
@@ -617,7 +617,7 @@ impl ZoteroSqliteBackend {
     /// Returns all non-deleted citable items (excluding attachments, notes, and annotations).
     pub fn all_citable_entries(&self) -> Result<Vec<BibEntry>, CiteError> {
         let mut stmt = self.conn.prepare(
-            "SELECT i.itemID
+            "SELECT i.itemID, i.key, it.typeName
              FROM items i
              JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
              LEFT JOIN deletedItems di ON i.itemID = di.itemID
@@ -625,14 +625,10 @@ impl ZoteroSqliteBackend {
                AND it.typeName NOT IN ('attachment', 'note', 'annotation')
              ORDER BY i.dateModified DESC, i.itemID ASC",
         )?;
-        let ids: Vec<i64> = stmt
-            .query_map([], |r| r.get(0))?
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(self.load_bib_entry(id)?);
-        }
-        Ok(out)
+        self.hydrate_entries_batch(&self.conn, &rows)
     }
 
     /// Returns all non-deleted citable items belonging to a Zotero collection
@@ -700,7 +696,7 @@ impl ZoteroSqliteBackend {
                  FROM collections child
                  JOIN target_cols parent ON child.parentCollectionID = parent.collectionID{deleted_child_clause}
              )
-             SELECT i.itemID
+             SELECT i.itemID, i.key, it.typeName
              FROM items i
              JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
              LEFT JOIN deletedItems di ON i.itemID = di.itemID
@@ -714,14 +710,207 @@ impl ZoteroSqliteBackend {
              ORDER BY i.dateModified DESC, i.itemID ASC"
         );
         let mut stmt = self.conn.prepare(&items_sql)?;
-        let ids: Vec<i64> = stmt
-            .query_map(params![needle], |r| r.get(0))?
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map(params![needle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            out.push(self.load_bib_entry(id)?);
+        self.hydrate_entries_batch(&self.conn, &rows)
+    }
+
+    /// Looks up and hydrates ONLY non-deleted citable entries matching `keys` (item keys
+    /// or `extra` `Citation Key:`) OR `dois` (case/prefix-normalized against `DOI` and
+    /// `extra` `DOI:` fields), avoiding full-library N+1 hydration.
+    pub fn lookup_entries_by_keys_and_dois(
+        &self,
+        keys: &[String],
+        dois: &[String],
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        let mut clean_keys: Vec<String> = Vec::new();
+        let mut seen_key_strings: HashSet<String> = HashSet::new();
+        for k in keys {
+            let trimmed = k.trim();
+            let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+            if !trimmed.is_empty() && seen_key_strings.insert(trimmed.to_string()) {
+                clean_keys.push(trimmed.to_string());
+            }
+            if !stripped.is_empty() && seen_key_strings.insert(stripped.to_string()) {
+                clean_keys.push(stripped.to_string());
+            }
         }
-        Ok(out)
+
+        let mut norm_dois: Vec<String> = Vec::new();
+        let mut seen_doi_strings: HashSet<String> = HashSet::new();
+        for d in dois {
+            let norm = normalize_doi_value(d);
+            if !norm.is_empty() && seen_doi_strings.insert(norm.clone()) {
+                norm_dois.push(norm);
+            }
+        }
+
+        if clean_keys.is_empty() && norm_dois.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut seen_item_ids: HashSet<i64> = HashSet::new();
+        let mut matched_rows: Vec<(i64, String, String)> = Vec::new();
+        let mut matched_keys: HashSet<String> = HashSet::new();
+        let mut matched_dois: HashSet<String> = HashSet::new();
+
+        // 1. Batched item key lookup (chunked <= 400 variables for SQLITE_MAX_VARIABLE_NUMBER = 999).
+        for chunk in clean_keys.chunks(400) {
+            let placeholders: String = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT i.itemID, i.key, it.typeName
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                 WHERE di.itemID IS NULL
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                   AND i.key IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|s| rusqlite::types::Value::Text(s.clone()))
+                .collect();
+            let rows = stmt.query_map(params_from_iter(params_vec.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (item_id, key, type_name) = r?;
+                matched_keys.insert(key.clone());
+                if seen_item_ids.insert(item_id) {
+                    matched_rows.push((item_id, key, type_name));
+                }
+            }
+        }
+
+        // Fallback to `extra` `Citation Key:` only if any requested key did not match `items.key`.
+        let unmatched_keys: HashSet<&str> = clean_keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| !matched_keys.contains(*k))
+            .collect();
+        if !unmatched_keys.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.itemID, i.key, it.typeName, CAST(v.value AS TEXT)
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                 JOIN itemData idata ON idata.itemID = i.itemID
+                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+                 JOIN itemDataValues v ON idata.valueID = v.valueID
+                 WHERE di.itemID IS NULL
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                   AND fc.fieldName = 'extra'
+                   AND INSTR(LOWER(CAST(v.value AS TEXT)), 'citation key:') > 0",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (item_id, key, type_name, extra_text) = r?;
+                let meta = parse_zotero_extra(&extra_text);
+                if let Some(ref ck) = meta.citation_key {
+                    if unmatched_keys.contains(ck.as_str()) && seen_item_ids.insert(item_id) {
+                        matched_rows.push((item_id, key, type_name));
+                    }
+                }
+            }
+        }
+
+        // 2. Batched normalized DOI lookup against `DOI` field values (chunked <= 400 params).
+        for chunk in norm_dois.chunks(400) {
+            let placeholders: String = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT i.itemID, i.key, it.typeName, CAST(v.value AS TEXT)
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                 JOIN itemData idata ON idata.itemID = i.itemID
+                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+                 JOIN itemDataValues v ON idata.valueID = v.valueID
+                 WHERE di.itemID IS NULL
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                   AND fc.fieldName = 'DOI'
+                   AND TRIM(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(LOWER(TRIM(CAST(v.value AS TEXT))), 'https://doi.org/', ''), 'http://doi.org/', ''), 'https://dx.doi.org/', ''), 'http://dx.doi.org/', ''), 'doi:', '')) IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|s| rusqlite::types::Value::Text(s.clone()))
+                .collect();
+            let rows = stmt.query_map(params_from_iter(params_vec.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (item_id, key, type_name, raw_doi) = r?;
+                matched_dois.insert(normalize_doi_value(&raw_doi));
+                if seen_item_ids.insert(item_id) {
+                    matched_rows.push((item_id, key, type_name));
+                }
+            }
+        }
+
+        let unmatched_dois: HashSet<&str> = norm_dois
+            .iter()
+            .map(String::as_str)
+            .filter(|d| !matched_dois.contains(*d))
+            .collect();
+        if !unmatched_dois.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.itemID, i.key, it.typeName, CAST(v.value AS TEXT)
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                 JOIN itemData idata ON idata.itemID = i.itemID
+                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+                 JOIN itemDataValues v ON idata.valueID = v.valueID
+                 WHERE di.itemID IS NULL
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                   AND fc.fieldName = 'extra'
+                   AND INSTR(LOWER(CAST(v.value AS TEXT)), 'doi:') > 0",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (item_id, key, type_name, extra_text) = r?;
+                let meta = parse_zotero_extra(&extra_text);
+                if let Some(ref extra_doi) = meta.doi {
+                    let norm = normalize_doi_value(extra_doi);
+                    if unmatched_dois.contains(norm.as_str()) && seen_item_ids.insert(item_id) {
+                        matched_rows.push((item_id, key, type_name));
+                    }
+                }
+            }
+        }
+
+        self.hydrate_entries_batch(&self.conn, &matched_rows)
     }
 
     /// Searches Zotero items across key, title, creators, date, journal, DOI, and extra.
@@ -824,7 +1013,7 @@ impl ZoteroSqliteBackend {
         }
 
         sql.push_str(
-            "SELECT i.itemID, i.key
+            "SELECT i.itemID, i.key, it.typeName
              FROM items i
              JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
              LEFT JOIN deletedItems di ON i.itemID = di.itemID
@@ -955,14 +1144,18 @@ impl ZoteroSqliteBackend {
 
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(sql_params.iter()), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?;
 
-        let mut matched_ids = Vec::with_capacity(effective_limit.min(64));
+        let mut matched_rows: Vec<(i64, String, String)> =
+            Vec::with_capacity(effective_limit.min(64));
         if unicode_tokens.is_empty() && unicode_tags.is_empty() {
             for row_res in rows {
-                let (id, _) = row_res?;
-                matched_ids.push(id);
+                matched_rows.push(row_res?);
             }
         } else {
             let mut stmt_fields = self.conn.prepare(
@@ -991,7 +1184,7 @@ impl ZoteroSqliteBackend {
             };
 
             for row_res in rows {
-                let (id, key) = row_res?;
+                let (id, key, type_name) = row_res?;
                 let tok_ok = if unicode_tokens.is_empty() {
                     true
                 } else {
@@ -1008,18 +1201,116 @@ impl ZoteroSqliteBackend {
                     _ => tok_ok,
                 };
                 if tok_ok && tag_ok {
-                    matched_ids.push(id);
-                    if matched_ids.len() >= effective_limit {
+                    matched_rows.push((id, key, type_name));
+                    if matched_rows.len() >= effective_limit {
                         break;
                     }
                 }
             }
         }
 
-        let mut out = Vec::with_capacity(matched_ids.len());
-        for id in matched_ids {
-            out.push(self.load_bib_entry(id)?);
+        self.hydrate_entries_batch(&self.conn, &matched_rows)
+    }
+
+    /// Hydrates `(item_id, key, type_name)` rows in chunked SQLite queries (`<= 500` IDs per
+    /// batch to stay well below `SQLITE_MAX_VARIABLE_NUMBER = 999`), avoiding `3 * N` N+1
+    /// queries while preserving exact caller row order and full CSL/creator/`extra` semantics.
+    pub fn hydrate_entries_batch(
+        &self,
+        conn: &Connection,
+        rows: &[(i64, String, String)],
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
         }
+
+        let mut out = Vec::with_capacity(rows.len());
+        for chunk in rows.chunks(500) {
+            let placeholders: String = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let id_params: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|(id, _, _)| rusqlite::types::Value::Integer(*id))
+                .collect();
+
+            let mut fields_by_id: HashMap<i64, HashMap<String, String>> =
+                HashMap::with_capacity(chunk.len());
+            {
+                let sql = format!(
+                    "SELECT idata.itemID, fc.fieldName, v.value
+                     FROM itemData idata
+                     JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+                     JOIN itemDataValues v ON idata.valueID = v.valueID
+                     WHERE idata.itemID IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let field_rows = stmt.query_map(params_from_iter(id_params.iter()), |r| {
+                    let item_id: i64 = r.get(0)?;
+                    let name: String = r.get(1)?;
+                    let val: rusqlite::types::Value = r.get(2)?;
+                    let val_str = match val {
+                        rusqlite::types::Value::Text(s) => s,
+                        rusqlite::types::Value::Integer(n) => n.to_string(),
+                        rusqlite::types::Value::Real(f) => f.to_string(),
+                        _ => String::new(),
+                    };
+                    Ok((item_id, name, val_str))
+                })?;
+                for row in field_rows {
+                    let (item_id, name, val_str) = row?;
+                    if !val_str.is_empty() {
+                        fields_by_id.entry(item_id).or_default().insert(name, val_str);
+                    }
+                }
+            }
+
+            let mut creators_by_id: HashMap<i64, Vec<(String, String, String, i64)>> =
+                HashMap::with_capacity(chunk.len());
+            {
+                let sql = format!(
+                    "SELECT ic.itemID, ct.creatorType, COALESCE(c.firstName, ''), COALESCE(c.lastName, ''), COALESCE(c.fieldMode, 0)
+                     FROM itemCreators ic
+                     JOIN creators c ON ic.creatorID = c.creatorID
+                     JOIN creatorTypes ct ON ic.creatorTypeID = ct.creatorTypeID
+                     WHERE ic.itemID IN ({placeholders})
+                     ORDER BY ic.itemID ASC, ic.orderIndex ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let creator_rows = stmt.query_map(params_from_iter(id_params.iter()), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })?;
+                for row in creator_rows {
+                    let (item_id, ctype, given, family, field_mode) = row?;
+                    creators_by_id
+                        .entry(item_id)
+                        .or_default()
+                        .push((ctype, given, family, field_mode));
+                }
+            }
+
+            let empty_fields = HashMap::new();
+            let empty_creators: Vec<(String, String, String, i64)> = Vec::new();
+            for (item_id, key, type_name) in chunk {
+                let fields = fields_by_id.get(item_id).unwrap_or(&empty_fields);
+                let creators = creators_by_id.get(item_id).unwrap_or(&empty_creators);
+                out.push(self.assemble_bib_entry(
+                    *item_id,
+                    key.clone(),
+                    type_name,
+                    fields,
+                    creators,
+                ));
+            }
+        }
+
         Ok(out)
     }
 
@@ -1032,61 +1323,27 @@ impl ZoteroSqliteBackend {
             params![item_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+        let mut hydrated = self.hydrate_entries_batch(&self.conn, &[(item_id, key, type_name)])?;
+        Ok(hydrated.remove(0))
+    }
 
-        let mut fields: HashMap<String, String> = HashMap::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT fc.fieldName, v.value
-                 FROM itemData idata
-                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
-                 JOIN itemDataValues v ON idata.valueID = v.valueID
-                 WHERE idata.itemID = ?1",
-            )?;
-            let rows = stmt.query_map(params![item_id], |r| {
-                let name: String = r.get(0)?;
-                let val: rusqlite::types::Value = r.get(1)?;
-                let val_str = match val {
-                    rusqlite::types::Value::Text(s) => s,
-                    rusqlite::types::Value::Integer(n) => n.to_string(),
-                    rusqlite::types::Value::Real(f) => f.to_string(),
-                    _ => String::new(),
-                };
-                Ok((name, val_str))
-            })?;
-            for row in rows {
-                let (name, val) = row?;
-                if !val.is_empty() {
-                    fields.insert(name, val);
-                }
-            }
-        }
-
+    fn assemble_bib_entry(
+        &self,
+        item_id: i64,
+        key: String,
+        type_name: &str,
+        fields: &HashMap<String, String>,
+        creators: &[(String, String, String, i64)],
+    ) -> BibEntry {
         let mut authors: Vec<Value> = Vec::new();
         let mut editors: Vec<Value> = Vec::new();
         let mut translators: Vec<Value> = Vec::new();
         let mut first_author = String::new();
 
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT ct.creatorType, COALESCE(c.firstName, ''), COALESCE(c.lastName, ''), COALESCE(c.fieldMode, 0)
-                 FROM itemCreators ic
-                 JOIN creators c ON ic.creatorID = c.creatorID
-                 JOIN creatorTypes ct ON ic.creatorTypeID = ct.creatorTypeID
-                 WHERE ic.itemID = ?1
-                 ORDER BY ic.orderIndex ASC",
-            )?;
-            let rows = stmt.query_map(params![item_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (ctype, given, family, field_mode) = row?;
-                let csl_person = if field_mode == 1 || (given.trim().is_empty() && !family.trim().is_empty()) {
-                    if given.trim().is_empty() && field_mode == 0 {
+        for (ctype, given, family, field_mode) in creators {
+            let csl_person =
+                if *field_mode == 1 || (given.trim().is_empty() && !family.trim().is_empty()) {
+                    if given.trim().is_empty() && *field_mode == 0 {
                         json!({ "family": family.trim() })
                     } else {
                         json!({ "literal": family.trim() })
@@ -1095,21 +1352,20 @@ impl ZoteroSqliteBackend {
                     json!({ "family": family.trim(), "given": given.trim() })
                 };
 
-                match ctype.as_str() {
-                    "author" => {
-                        if first_author.is_empty() {
-                            first_author = family.trim().to_string();
-                        }
-                        authors.push(csl_person);
+            match ctype.as_str() {
+                "author" => {
+                    if first_author.is_empty() {
+                        first_author = family.trim().to_string();
                     }
-                    "editor" => editors.push(csl_person),
-                    "translator" => translators.push(csl_person),
-                    _ => {
-                        if first_author.is_empty() {
-                            first_author = family.trim().to_string();
-                        }
-                        authors.push(csl_person);
+                    authors.push(csl_person);
+                }
+                "editor" => editors.push(csl_person),
+                "translator" => translators.push(csl_person),
+                _ => {
+                    if first_author.is_empty() {
+                        first_author = family.trim().to_string();
                     }
+                    authors.push(csl_person);
                 }
             }
         }
@@ -1132,17 +1388,31 @@ impl ZoteroSqliteBackend {
 
         let mut csl = Map::new();
         csl.insert("id".to_string(), json!(item_id));
-        csl.insert("type".to_string(), json!(zotero_type_to_csl(&type_name)));
+        csl.insert("type".to_string(), json!(zotero_type_to_csl(type_name)));
         if !title.is_empty() {
             csl.insert("title".to_string(), json!(title));
         }
-        insert_opt_str(&mut csl, "container-title", fields.get("publicationTitle").or_else(|| fields.get("bookTitle")));
-        insert_opt_str(&mut csl, "container-title-short", fields.get("journalAbbreviation"));
+        insert_opt_str(
+            &mut csl,
+            "container-title",
+            fields
+                .get("publicationTitle")
+                .or_else(|| fields.get("bookTitle")),
+        );
+        insert_opt_str(
+            &mut csl,
+            "container-title-short",
+            fields.get("journalAbbreviation"),
+        );
         insert_opt_str(&mut csl, "volume", fields.get("volume"));
         insert_opt_str(&mut csl, "issue", fields.get("issue"));
         insert_opt_str(&mut csl, "page", fields.get("pages"));
         insert_opt_str(&mut csl, "DOI", fields.get("DOI"));
-        insert_opt_str(&mut csl, "URL", fields.get("url").or_else(|| fields.get("URL")));
+        insert_opt_str(
+            &mut csl,
+            "URL",
+            fields.get("url").or_else(|| fields.get("URL")),
+        );
         insert_opt_str(&mut csl, "publisher", fields.get("publisher"));
         insert_opt_str(&mut csl, "publisher-place", fields.get("place"));
         insert_opt_str(&mut csl, "ISBN", fields.get("ISBN"));
@@ -1170,14 +1440,14 @@ impl ZoteroSqliteBackend {
             self.uri_account_segment()
         );
 
-        Ok(BibEntry {
+        BibEntry {
             key,
             uri,
             title,
             first_author,
             year,
             csl_json: Value::Object(csl),
-        })
+        }
     }
 
     fn uri_account_segment(&self) -> String {
@@ -1232,6 +1502,24 @@ impl CitationBackend for ZoteroSqliteBackend {
             ),
         }
     }
+}
+
+/// Normalizes a DOI string by trimming, lowercasing, and stripping common URL/`doi:` prefixes.
+pub fn normalize_doi_value(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim().to_string();
+            break;
+        }
+    }
+    s
 }
 
 /// Parses Zotero 7's `extra` field ("cheater syntax") key-value lines such as
@@ -2149,6 +2437,183 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             perms.set_mode(0o644);
             let _ = fs::set_permissions(&db_file, perms);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_hydration_and_audit_lookup_over_650_items_matches_full_library() {
+        let dir = std::env::temp_dir().join(format!("wordx_zdb_batch650_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("zotero.sqlite");
+
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE settings (setting TEXT, key TEXT, value ANY);
+                CREATE TABLE itemTypes (itemTypeID INT PRIMARY KEY, typeName TEXT);
+                CREATE TABLE fieldsCombined (fieldID INT PRIMARY KEY, fieldName TEXT, label TEXT, isCustom INT);
+                CREATE TABLE creatorTypes (creatorTypeID INT PRIMARY KEY, creatorType TEXT);
+                CREATE TABLE creators (creatorID INT PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);
+                CREATE TABLE items (itemID INT PRIMARY KEY, itemTypeID INT, dateAdded TEXT, dateModified TEXT, key TEXT);
+                CREATE TABLE deletedItems (itemID INT PRIMARY KEY);
+                CREATE TABLE itemDataValues (valueID INT PRIMARY KEY, value ANY);
+                CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);
+                CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);
+                CREATE TABLE collections (collectionID INT PRIMARY KEY, collectionName TEXT, parentCollectionID INT, key TEXT);
+                CREATE TABLE collectionItems (collectionID INT, itemID INT);
+
+                INSERT INTO settings VALUES ('account', 'userID', '99999');
+                INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment');
+                INSERT INTO fieldsCombined VALUES
+                    (1, 'title', 'Title', 0),
+                    (2, 'date', 'Date', 0),
+                    (3, 'publicationTitle', 'Publication', 0),
+                    (4, 'DOI', 'DOI', 0),
+                    (5, 'extra', 'Extra', 0);
+                INSERT INTO creatorTypes VALUES (1, 'author'), (2, 'editor');
+                INSERT INTO collections VALUES (1, 'BatchTest', NULL, 'COLB0001');
+                ",
+            )
+            .unwrap();
+
+            conn.execute_batch("BEGIN TRANSACTION;").unwrap();
+            for i in 1..=650i64 {
+                let key = format!("ITEM{i:04}");
+                let title = if i == 42 {
+                    "Hadley Cell Shift Study 中文".to_string()
+                } else {
+                    format!("Paper Number {i}")
+                };
+                let date = format!("{}", 2000 + (i % 25));
+                let doi = if i == 42 {
+                    "https://DOI.ORG/10.1038/BATCH-0042".to_string()
+                } else {
+                    format!("10.1000/batch.{i:04}")
+                };
+                let family = if i == 42 {
+                    "张".to_string()
+                } else {
+                    format!("Author{i}")
+                };
+                let given = if i == 42 { "三" } else { "A." };
+
+                conn.execute(
+                    "INSERT INTO items VALUES (?1, 1, '2026-01-01', ?2, ?3)",
+                    params![i, format!("2026-01-01T{:02}:{:02}:00Z", (i / 60) % 24, i % 60), key],
+                )
+                .unwrap();
+
+                let v_title = i * 10 + 1;
+                let v_date = i * 10 + 2;
+                let v_doi = i * 10 + 3;
+                conn.execute("INSERT INTO itemDataValues VALUES (?1, ?2)", params![v_title, title])
+                    .unwrap();
+                conn.execute("INSERT INTO itemDataValues VALUES (?1, ?2)", params![v_date, date])
+                    .unwrap();
+                conn.execute("INSERT INTO itemDataValues VALUES (?1, ?2)", params![v_doi, doi])
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO itemData VALUES (?1, 1, ?2), (?1, 2, ?3), (?1, 4, ?4)",
+                    params![i, v_title, v_date, v_doi],
+                )
+                .unwrap();
+
+                if i == 77 {
+                    let v_extra = i * 10 + 4;
+                    conn.execute(
+                        "INSERT INTO itemDataValues VALUES (?1, 'Citation Key: CustomCk77\nDOI: 10.9999/extra-77')",
+                        params![v_extra],
+                    )
+                    .unwrap();
+                    conn.execute(
+                        "INSERT INTO itemData VALUES (?1, 5, ?2)",
+                        params![i, v_extra],
+                    )
+                    .unwrap();
+                }
+
+                conn.execute(
+                    "INSERT INTO creators VALUES (?1, ?2, ?3, 0)",
+                    params![i, given, family],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO itemCreators VALUES (?1, ?1, 1, 0)",
+                    params![i],
+                )
+                .unwrap();
+                if i <= 10 {
+                    conn.execute("INSERT INTO collectionItems VALUES (1, ?1)", params![i])
+                        .unwrap();
+                }
+            }
+            conn.execute_batch("COMMIT;").unwrap();
+        }
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "batch650").unwrap();
+        let all = backend.all_citable_entries().unwrap();
+        assert_eq!(all.len(), 650);
+
+        // Spot-check batch hydration equivalence vs single-item load_bib_entry across chunk boundary (500).
+        for sample_id in [1i64, 42, 77, 500, 501, 650] {
+            let single = backend.load_bib_entry(sample_id).unwrap();
+            let found = all.iter().find(|e| e.key == single.key).unwrap();
+            assert_eq!(found.uri, single.uri);
+            assert_eq!(found.title, single.title);
+            assert_eq!(found.first_author, single.first_author);
+            assert_eq!(found.year, single.year);
+            assert_eq!(found.csl_json, single.csl_json);
+        }
+
+        let col = backend.collection_entries("BatchTest").unwrap();
+        assert_eq!(col.len(), 10);
+
+        // Lookup > 420 keys across chunk boundary + extra Citation Key + normalized DOI lookup.
+        let mut many_keys: Vec<String> = (1..=425).map(|i| format!("ITEM{i:04}")).collect();
+        many_keys.push("@CustomCk77".to_string());
+        let dois = vec![
+            "https://doi.org/10.1038/batch-0042".to_string(),
+            "doi:10.1000/BATCH.0649".to_string(),
+            "10.9999/EXTRA-77".to_string(),
+        ];
+        let matched = backend.lookup_entries_by_keys_and_dois(&many_keys, &dois).unwrap();
+        let matched_keys: HashSet<&str> = matched.iter().map(|e| e.key.as_str()).collect();
+        assert!(matched_keys.contains("ITEM0042"));
+        assert!(matched_keys.contains("ITEM0077"));
+        assert!(matched_keys.contains("ITEM0425"));
+        assert!(matched_keys.contains("ITEM0649"));
+        assert!(!matched_keys.contains("ITEM0650"));
+
+        // Verify cite audit equivalence: targeted lookup vs full 650-item library.
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[{"id":"ITEM0042","uris":["http://zotero.org/users/99999/items/ITEM0042"],"itemData":{"title":"Stale Title","issued":{"date-parts":[[2017]]},"DOI":"10.1038/BATCH-0042"}},{"id":"MISSING1","uris":["http://zotero.org/users/99999/items/MISSING1"],"itemData":{"title":"Ghost Paper"}}]} </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(张, 2017)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let custom_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>&lt;data data-version="3" zotero-version="7.0"&gt;&lt;style id="http://www.zotero.org/styles/nature" hasBibliography="0"/&gt;&lt;/data&gt;</vt:lpwstr></property></Properties>"#;
+        let parts = [("word/document.xml", doc_xml)];
+        let (cited_keys, cited_dois) = crate::audit::collect_cited_keys_and_dois(&parts).unwrap();
+        let targeted = backend
+            .lookup_entries_by_keys_and_dois(&cited_keys, &cited_dois)
+            .unwrap();
+        assert_eq!(targeted.len(), 1);
+        assert_eq!(targeted[0].key, "ITEM0042");
+
+        let rep_full = crate::audit::audit_citations_in_parts(&parts, Some(custom_xml), Some(&all), None).unwrap();
+        let rep_fast = crate::audit::audit_citations_in_parts(&parts, Some(custom_xml), Some(&targeted), None).unwrap();
+        assert_eq!(rep_fast.missing_items, rep_full.missing_items);
+        assert_eq!(rep_fast.stale_items, rep_full.stale_items);
+        assert_eq!(rep_fast.duplicate_citation_ids, rep_full.duplicate_citation_ids);
+        assert_eq!(rep_fast.is_clean, rep_full.is_clean);
+        assert_eq!(rep_fast.missing_items.len(), 1);
+        assert_eq!(rep_fast.stale_items.len(), 1);
+
+        drop(backend);
         let _ = fs::remove_dir_all(&dir);
     }
 }
