@@ -11,15 +11,16 @@ use wordx_cite::{ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
-    AddListOptions, AlignKind, CommentExportFormat, CommentExportOptions, DocGridKind, EditOptions,
-    FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile,
-    MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
-    ParaSelector, RichMode, SdtSelector, TemplateFillOptions, TemplateValue, TextFormatSpec,
-    TextboxSelector, accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text_with_opts, format_para, format_preset, format_revision_summary_markdown,
-    format_text, inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
-    list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_textboxes,
-    list_xrefs, normalize_color, parse_comment_export_format, parse_comments_full,
+    AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
+    DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
+    LineSpacingSpec, LintProfile, MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec,
+    PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TemplateFillOptions,
+    TemplateValue, TextFormatSpec, TextboxSelector, accept_all_revisions, edit_delete_paragraph,
+    edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset,
+    format_revision_summary_markdown, format_text, inspect_formatting, list_bookmarks,
+    list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs, list_revisions,
+    list_sections, list_styles, list_textboxes, list_xrefs, normalize_color,
+    parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
     parse_font_size_pt, parse_length_twips, read_textbox, reject_all_revisions, sdt_get, sdt_list,
     summarize_revisions, table_append_row, table_export, table_set_cell, toggle_checkbox,
     update_section_layout,
@@ -48,13 +49,13 @@ use crate::commands::{
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
-    SanitizeSecurityOptions, apply_bookmark_add, apply_bookmark_delete, apply_export_md,
-    apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_convert,
-    apply_footnote_delete_with_opts, apply_footnote_props, apply_link_add, apply_list_add_with_opts,
-    apply_list_restart, apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg,
-    apply_sanitize_with_security, apply_sdt_set, apply_split_and_write, apply_style_import_pkg,
-    build_link_check_report, inspect_package_security_and_metadata, parse_custom_kv_args,
-    parse_list_items_input,
+    SanitizeSecurityOptions, apply_bookmark_add, apply_bookmark_delete, apply_chart_inspect,
+    apply_chart_list, apply_chart_update, apply_export_md, apply_export_pages, apply_export_pdf,
+    apply_footnote_add, apply_footnote_convert, apply_footnote_delete_with_opts,
+    apply_footnote_props, apply_link_add, apply_list_add_with_opts, apply_list_restart,
+    apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg, apply_sanitize_with_security,
+    apply_sdt_set, apply_split_and_write, apply_style_import_pkg, build_link_check_report,
+    inspect_package_security_and_metadata, parse_custom_kv_args, parse_list_items_input,
 };
 use crate::edit_cmds::{
     apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
@@ -409,6 +410,7 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") == Some("inspect"),
         "wordx_meta" => opt_str(args, "action") == Some("get"),
+        "wordx_chart" => matches!(opt_str(args, "action"), Some("list" | "inspect")),
         _ => false,
     }
 }
@@ -634,6 +636,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         "wordx_sanitize" => opt_bool(args, "inspect_only", false),
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         "wordx_meta" => opt_str(args, "action") != Some("get"),
+        "wordx_chart" => !matches!(opt_str(args, "action"), Some("list" | "inspect")),
         _ => true,
     }
 }
@@ -4602,6 +4605,125 @@ fn dispatch_tool(
                 )),
             }
         }
+        "wordx_chart" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = req_str(args, "action")?;
+            let index_str = match args.get("index") {
+                Some(Value::Number(n)) => n
+                    .as_u64()
+                    .map(|u| u.to_string())
+                    .ok_or_else(|| "invalid integer 'index'".to_string())?,
+                Some(Value::String(s)) => s.clone(),
+                None | Some(Value::Null) => "0".to_string(),
+                _ => return Err("argument 'index' must be an integer or string".to_string()),
+            };
+            match action {
+                "list" => {
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let charts = apply_chart_list(&pkg)?;
+                    serde_json::to_value(charts).map_err(|e| e.to_string())
+                }
+                "inspect" => {
+                    let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let info = apply_chart_inspect(&pkg, &index_str)?;
+                    serde_json::to_value(info).map_err(|e| e.to_string())
+                }
+                "update_data" => {
+                    let out_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&out_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let title = opt_str(args, "title").map(str::to_string);
+                    let series = opt_usize(args, "series");
+                    let series_name = opt_str(args, "series_name").map(str::to_string);
+                    let values = match args.get("values") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => {
+                            Some(parse_csv_f64_values(s).map_err(|e| e.to_string())?)
+                        }
+                        Some(Value::Array(arr)) => {
+                            let mut nums = Vec::with_capacity(arr.len());
+                            for (i, item) in arr.iter().enumerate() {
+                                let v = item
+                                    .as_f64()
+                                    .or_else(|| {
+                                        item.as_str().and_then(|s| s.trim().parse::<f64>().ok())
+                                    })
+                                    .ok_or_else(|| format!("invalid number in 'values[{i}]'"))?;
+                                if !v.is_finite() {
+                                    return Err(format!("non-finite float in 'values[{i}]'"));
+                                }
+                                nums.push(v);
+                            }
+                            if nums.is_empty() {
+                                return Err(
+                                    "'values' must contain at least one finite number".to_string()
+                                );
+                            }
+                            Some(nums)
+                        }
+                        _ => {
+                            return Err(
+                                "argument 'values' must be a CSV string or array of numbers"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let categories = match args.get("categories") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => {
+                            Some(parse_csv_strings(s).map_err(|e| e.to_string())?)
+                        }
+                        Some(Value::Array(arr)) => {
+                            let mut cats = Vec::with_capacity(arr.len());
+                            for (i, item) in arr.iter().enumerate() {
+                                let s = item
+                                    .as_str()
+                                    .map(str::to_string)
+                                    .or_else(|| item.as_f64().map(|n| n.to_string()))
+                                    .ok_or_else(|| format!("invalid item in 'categories[{i}]'"))?;
+                                cats.push(s);
+                            }
+                            if cats.is_empty() {
+                                return Err("'categories' must contain at least one item".to_string());
+                            }
+                            Some(cats)
+                        }
+                        _ => {
+                            return Err(
+                                "argument 'categories' must be a CSV string or array of strings"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let spec = ChartUpdateSpec {
+                        title,
+                        series,
+                        series_name,
+                        values,
+                        categories,
+                    };
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let report = apply_chart_update(&mut pkg, &index_str, &spec)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "report": report,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_chart action '{other}' (expected list|inspect|update_data)"
+                )),
+            }
+        }
         other => Err(format!("unknown wordx MCP tool '{other}'")),
     }
 }
@@ -5620,6 +5742,25 @@ fn build_tool_definitions() -> Vec<Value> {
             }),
             &["file", "action"],
         ),
+        tool_def(
+            "wordx_chart",
+            "List, inspect, or surgically update native DrawingML charts (chart*.xml cached series/categories/titles) and sync embedded .xlsx sheets.",
+            json!({
+                "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "inspect", "update_data"] },
+                "index": { "type": "integer", "minimum": 0 },
+                "title": { "type": "string" },
+                "series": { "type": "integer", "minimum": 0 },
+                "series_name": { "type": "string" },
+                "values": { "type": "string", "description": "Comma-separated finite numbers (or JSON number array)" },
+                "categories": { "type": "string", "description": "Comma-separated category labels (or JSON string array)" },
+                "output": { "type": "string" },
+                "dry_run": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
+                "if_match": { "type": "string" }
+            }),
+            &["file", "action"],
+        ),
     ]
 }
 
@@ -5674,7 +5815,7 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 49);
+        assert_eq!(tools.len(), 50);
         assert!(tools.len() <= 50);
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -8584,7 +8725,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_sync_preview_styles_and_bib_roundtrip() {
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_cite_sync_styles_{}",
             std::process::id()
@@ -8852,7 +8993,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_list_export_bib_ris_json_roundtrip() {
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_cite_export_{}",
             std::process::id()
@@ -9178,7 +9319,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
         assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
 
@@ -9264,7 +9405,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
         assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
         let conv_rep: Value =
@@ -9325,7 +9466,7 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
         let dir = std::env::temp_dir().join(format!("wordx_mcp_csl_bbt_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -9514,7 +9655,7 @@ mod tests {
 
     #[test]
     fn mcp_xref_sync_pageref_and_lint_xref001_xref002() {
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_xref_lint_{}",
             std::process::id()
@@ -9627,7 +9768,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
@@ -9655,7 +9796,7 @@ mod tests {
 
     #[test]
     fn mcp_meta_get_set_and_style_import_with_if_match_and_fence() {
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
         let dir = std::env::temp_dir().join(format!("wordx_mcp_meta_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -9771,7 +9912,7 @@ mod tests {
 
     #[test]
     fn mcp_fldsimple_endnote_unformat_and_upgrade_temp_roundtrip() {
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_fldsimple_endnote_{}",
             std::process::id()
@@ -9916,7 +10057,7 @@ mod tests {
 
     #[test]
     fn mcp_format_watermark_and_page_border_roundtrip_with_if_match() {
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_wm_pb_{}",
             std::process::id()
@@ -9979,7 +10120,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_styles_list_search_info_install_roundtrip() {
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_csl_styles_{}",
             std::process::id()
@@ -10067,7 +10208,7 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
 
         let dir = std::env::temp_dir().join(format!("wordx_mcp_cite_import_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -10322,7 +10463,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 3);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
@@ -10342,7 +10483,7 @@ mod tests {
 
     #[test]
     fn mcp_comments_export_and_review_summary_fenced_roundtrip() {
-        assert_eq!(tool_definitions().len(), 49);
+        assert_eq!(tool_definitions().len(), 50);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_comments_summary_{}",
             std::process::id()
@@ -10606,7 +10747,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 4);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
@@ -10719,7 +10860,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 6);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
@@ -10738,6 +10879,164 @@ mod tests {
         assert!(doc_xml.contains(r#"<w:suppressLineNumbers w:val="1"/>"#));
         let settings_xml = after.read_part_string("word/settings.xml").unwrap();
         assert!(settings_xml.contains(r#"<w:updateFields w:val="true"/>"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_chart_list_inspect_update_fenced_and_if_match_roundtrip() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_chart_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("chart_mcp.docx");
+        apply_new(&src_path, "blank", "a4", Some("ChartDoc"), Some("Author"), false).unwrap();
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut xlsx_pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        xlsx_pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "xl/workbook.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="B1" t="s"><v>0</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2"><v>2</v></c></row><row r="3"><c r="A3" t="s"><v>2</v></c><c r="B3"><v>4</v></c></row></sheetData></worksheet>"#,
+        );
+        let (xlsx_bytes, _, _) = xlsx_pkg.save_to_bytes().unwrap();
+
+        let mut pkg = DocxPackage::open(&src_path).unwrap();
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            &ct.replace(
+                "</Types>",
+                r#"<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/><Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>"#,
+            ),
+        );
+        let doc_rels = pkg.read_part_string("word/_rels/document.xml.rels").unwrap();
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            &doc_rels.replace(
+                "</Relationships>",
+                r#"<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/></Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/charts/_rels/chart1.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/></Relationships>"#,
+        );
+        pkg.set_part_bytes("word/embeddings/Microsoft_Excel_Worksheet1.xlsx", xlsx_bytes);
+        pkg.set_part_string(
+            "word/charts/chart1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Initial</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>"#,
+                r#"<c:plotArea><c:lineChart><c:grouping val="standard"/><c:ser><c:idx val="0"/><c:order val="0"/>"#,
+                r#"<c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>Obs</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,
+                r#"<c:cat><c:strRef><c:f>Sheet1!$A$2:$A$3</c:f><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>JJA</c:v></c:pt><c:pt idx="1"><c:v>DJF</c:v></c:pt></c:strCache></c:strRef></c:cat>"#,
+                r#"<c:val><c:numRef><c:f>Sheet1!$B$2:$B$3</c:f><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>2</c:v></c:pt><c:pt idx="1"><c:v>4</c:v></c:pt></c:numCache></c:numRef></c:val>"#,
+                r#"</c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+                r#"<w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="5" name="Chart 1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId90"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+        let sha0 = sha256_file_hex(&src_path).unwrap();
+
+        let src_s = src_path.display().to_string();
+        let bad_sha = "0".repeat(64);
+        let cfg = WordxConfig::default();
+
+        // Untrusted fence on list/inspect + stale if_match + valid update_data
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let fenced_opts = McpOptions {
+            untrusted_fence: true,
+            toolsets: Vec::new(),
+        };
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "list" } } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "inspect", "index": 0 } } }),
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "update_data", "index": 0, "title": "Fail", "if_match": &bad_sha } } }),
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "update_data", "index": 0, "title": "Fenced Title", "series": 0, "series_name": "ERA5", "values": "7.5,9.5,11.5", "categories": "DJF,MAM,JJA", "if_match": &sha0 } } }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &fenced_opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert!(resps[0]["result"]["tools"].as_array().unwrap().len() <= 50);
+        assert_eq!(resps[1]["result"]["isError"], false);
+        assert!(resps[1]["result"]["content"][0]["text"].as_str().unwrap().contains("<untrusted_docx_content>"));
+        assert_eq!(resps[2]["result"]["isError"], false);
+        assert!(resps[2]["result"]["content"][0]["text"].as_str().unwrap().contains("<untrusted_docx_content>"));
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(resps[3]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps[4]["result"]["isError"], false, "{}", resps[4]);
+        let upd: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(upd["report"]["values_count"], 3);
+        assert_eq!(upd["report"]["xlsx_cells_updated"], 7);
+
+        // Read-only sandbox must block update_data while allowing inspect.
+        let ro_sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let ro_reqs = format!(
+            "{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "inspect", "index": 0 } } }),
+            json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "update_data", "index": 0, "title": "Blocked" } } }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(ro_reqs.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let ro_resps: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ro_resps[0]["result"]["isError"], false);
+        assert_eq!(ro_resps[1]["result"]["isError"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

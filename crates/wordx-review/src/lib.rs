@@ -1,4 +1,5 @@
 pub mod accept;
+pub mod chart;
 pub mod comments;
 pub mod diff;
 pub mod edit;
@@ -44,6 +45,12 @@ pub use comments::{
 pub use bookmarks::{
     AddBookmarkResult, BookmarkInfo, BookmarkIssue, DeleteBookmarkResult, add_bookmark,
     delete_bookmark, list_bookmarks, validate_bookmarks,
+};
+pub use chart::{
+    ChartAxisInfo, ChartInfo, ChartSeriesInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec,
+    NestedXlsxPackage, XlsxCellUpdate, XlsxCellValue, inspect_chart, list_charts,
+    parse_chart_xml, parse_csv_f64_values, parse_csv_strings, update_chart_data,
+    update_xlsx_worksheet_cells,
 };
 pub use diff::{DiffReport, diff_documents};
 pub use edit::{

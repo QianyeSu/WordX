@@ -9,9 +9,10 @@ use wordx_cite::validate_citations;
 use wordx_pkg::{DocxPackage, SaveOptions, sha256_file_hex};
 use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
-    ConvertNotesResult, DeleteBookmarkResult, ExportMarkdownOptions, ListItemInput, ListKind,
-    MarkdownView, MediaAuditReport, MergePackageRead, MergePackageWrite, MetaGetReport,
-    MetaSetResult, MetaSetSpec, MetadataReport, NoteKind, NoteNumberFormat, NotePropsSpec,
+    ChartInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec, ConvertNotesResult,
+    DeleteBookmarkResult, ExportMarkdownOptions, ListItemInput, ListKind, MarkdownView,
+    MediaAuditReport, MergePackageRead, MergePackageWrite, MetaGetReport, MetaSetResult,
+    MetaSetSpec, MetadataReport, NestedXlsxPackage, NoteKind, NoteNumberFormat, NotePropsSpec,
     NoteRestart, NumberedEqLayout, NumberedEqOptions, NumberedEqReport, ParaSelector,
     RestartListResult, ReviewError, SanitizeReport, SdtSelector, SdtSetReport,
     SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions, SplitPackageWrite,
@@ -21,17 +22,20 @@ use wordx_review::{
     delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
     ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
     ensure_theme_in_rels, export_markdown, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
-    insert_numbered_equation, inspect_full_metadata, inspect_metadata, is_macro_or_activex_part,
-    list_bookmarks, list_hyperlinks, list_notes, list_numbered_paragraphs,
-    normalize_macro_enabled_content_types, prune_content_type_overrides_for_parts,
-    prune_unused_media_rels_in_xml, restart_list_range, sanitize_app_xml, sanitize_core_xml,
-    sdt_get, sdt_list, sdt_set, set_note_props, source_part_for_rels, split_package,
-    strip_external_template_in_settings, strip_hidden_text_in_xml, strip_rsids_in_xml,
-    strip_security_refs_in_xml, strip_security_rels_in_xml,
+    insert_numbered_equation, inspect_chart, inspect_full_metadata, inspect_metadata,
+    is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks, list_notes,
+    list_numbered_paragraphs, normalize_macro_enabled_content_types, parse_csv_f64_values,
+    parse_csv_strings, prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml,
+    restart_list_range, sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set,
+    set_note_props, source_part_for_rels, split_package, strip_external_template_in_settings,
+    strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
+    strip_security_rels_in_xml, update_chart_data,
 };
 use wordx_span::{DocumentIndex, PatchSet};
 
-use crate::commands::{CommitOptions, PkgReadStore, commit_package, parse_range};
+use crate::commands::{
+    CommitOptions, PkgReadStore, PkgWriteStore, commit_package, parse_range,
+};
 use crate::figure_cmds::enable_update_fields_in_settings;
 
 pub fn cmd_footnote_list(path: &Path, endnote: bool, json_out: bool) -> Result<(), String> {
@@ -2872,6 +2876,183 @@ pub fn cmd_math_insert_numbered(
     Ok(())
 }
 
+struct PkgNestedXlsx(DocxPackage);
+
+impl NestedXlsxPackage for PkgNestedXlsx {
+    fn has_part(&self, name: &str) -> bool {
+        self.0.has_part(name)
+    }
+
+    fn part_names(&self) -> Vec<String> {
+        self.0.part_names()
+    }
+
+    fn read_part_string(&self, name: &str) -> Result<String, ReviewError> {
+        self.0
+            .read_part_string(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+
+    fn set_part_string(&mut self, name: &str, content: &str) {
+        self.0.set_part_string(name, content);
+    }
+
+    fn into_bytes(self: Box<Self>) -> Result<Vec<u8>, ReviewError> {
+        self.0
+            .save_to_bytes()
+            .map(|(bytes, _, _)| bytes)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChartUpdateCliReport {
+    #[serde(flatten)]
+    pub report: ChartUpdateReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_chart_list(pkg: &DocxPackage) -> Result<Vec<ChartSummary>, String> {
+    list_charts(&PkgReadStore(pkg)).map_err(|e| e.to_string())
+}
+
+pub fn apply_chart_inspect(pkg: &DocxPackage, index_or_part: &str) -> Result<ChartInfo, String> {
+    inspect_chart(&PkgReadStore(pkg), index_or_part).map_err(|e| e.to_string())
+}
+
+pub fn apply_chart_update(
+    pkg: &mut DocxPackage,
+    index_or_part: &str,
+    spec: &ChartUpdateSpec,
+) -> Result<ChartUpdateReport, String> {
+    let mut store = PkgWriteStore(pkg);
+    update_chart_data(&mut store, index_or_part, spec, |bytes| {
+        let nested =
+            DocxPackage::from_bytes(bytes.to_vec()).map_err(|e| ReviewError::Edit(e.to_string()))?;
+        Ok(Box::new(PkgNestedXlsx(nested)))
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn cmd_chart_list(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let charts = apply_chart_list(&pkg)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&charts).map_err(|e| e.to_string())?
+        );
+    } else if charts.is_empty() {
+        println!("No DrawingML charts found in {}.", path.display());
+    } else {
+        for c in charts {
+            let loc = c
+                .para_index
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "detached".to_string());
+            let title = c.title.as_deref().unwrap_or("(untitled)");
+            let xlsx = c
+                .embedded_xlsx
+                .as_deref()
+                .map(|x| format!(" | xlsx={x}"))
+                .unwrap_or_default();
+            println!(
+                "[chart {}] {} | type={} | {} | series={} | title=\"{}\"{xlsx}",
+                c.chart_index, c.part_path, c.chart_type, loc, c.series_count, title
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_chart_inspect(path: &Path, index_or_part: &str, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let info = apply_chart_inspect(&pkg, index_or_part)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Chart {}: {} (type={}, title={:?}, xlsx={:?})",
+            info.chart_index, info.part_path, info.chart_type, info.title, info.embedded_xlsx
+        );
+        for ax in &info.axes {
+            println!(
+                "  Axis {} (pos={:?}, title={:?})",
+                ax.axis_type, ax.position, ax.title
+            );
+        }
+        for ser in &info.series {
+            println!(
+                "  Series {} (name={:?}): cats={:?} vals={:?}",
+                ser.series_index, ser.name, ser.categories, ser.values
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_chart_update_data(
+    input: &Path,
+    output: Option<&Path>,
+    index_or_part: &str,
+    title: Option<String>,
+    series: Option<usize>,
+    series_name: Option<String>,
+    values_csv: Option<&str>,
+    categories_csv: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let values = values_csv
+        .map(parse_csv_f64_values)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let categories = categories_csv
+        .map(parse_csv_strings)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let spec = ChartUpdateSpec {
+        title,
+        series,
+        series_name,
+        values,
+        categories,
+    };
+
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let report = apply_chart_update(&mut pkg, index_or_part, &spec)?;
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let sr = commit_package(&mut pkg, input, dest, false, commit)?;
+    let cli_rep = ChartUpdateCliReport {
+        report,
+        dry_run,
+        destination: sr.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{tag} Updated chart {} ({}, series={}) | xlsx_cells_updated={}",
+            cli_rep.report.chart_index,
+            cli_rep.report.part_path,
+            cli_rep.report.series_index,
+            cli_rep.report.xlsx_cells_updated
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3381,6 +3562,151 @@ mod tests {
         );
         let doc_xml = after.read_part_string("word/document.xml").unwrap();
         assert!(doc_xml.contains(r#"<w:suppressLineNumbers w:val="1"/>"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chart_list_inspect_and_update_data_syncs_real_embedded_xlsx_and_validates() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_chart_cli_test_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let doc_path = dir.join("with_chart.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", Some("Charts"), Some("Author"), false)
+            .unwrap();
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut xlsx_pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        xlsx_pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "xl/workbook.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="B1" t="s"><v>0</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2"><v>10</v></c></row><row r="3"><c r="A3" t="s"><v>2</v></c><c r="B3"><v>20</v></c></row></sheetData></worksheet>"#,
+        );
+        let (xlsx_bytes, _, _) = xlsx_pkg.save_to_bytes().unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        let updated_ct = ct.replace(
+            "</Types>",
+            concat!(
+                r#"<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>"#,
+                r#"<Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string("[Content_Types].xml", &updated_ct);
+
+        let doc_rels = pkg.read_part_string("word/_rels/document.xml.rels").unwrap();
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            &doc_rels.replace(
+                "</Relationships>",
+                r#"<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/></Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/charts/_rels/chart1.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/></Relationships>"#,
+        );
+        pkg.set_part_bytes("word/embeddings/Microsoft_Excel_Worksheet1.xlsx", xlsx_bytes);
+        pkg.set_part_string(
+            "word/charts/chart1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Init</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>"#,
+                r#"<c:plotArea><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/>"#,
+                r#"<c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>S1</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,
+                r#"<c:cat><c:strRef><c:f>Sheet1!$A$2:$A$3</c:f><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat>"#,
+                r#"<c:val><c:numRef><c:f>Sheet1!$B$2:$B$3</c:f><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache></c:numRef></c:val>"#,
+                r#"</c:ser></c:barChart></c:plotArea></c:chart>"#,
+                r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData></c:chartSpace>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+                r#"<w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="10" name="Chart 1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId90"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+
+        let dry_out = dir.join("dry.docx");
+        cmd_chart_update_data(
+            &doc_path,
+            Some(&dry_out),
+            "0",
+            Some("Updated Title".to_string()),
+            Some(0),
+            Some("Updated Series".to_string()),
+            Some("11,22,33"),
+            Some("A,B,C"),
+            CommitOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!dry_out.exists());
+
+        cmd_chart_update_data(
+            &doc_path,
+            None,
+            "0",
+            Some("Updated Title".to_string()),
+            Some(0),
+            Some("Updated Series".to_string()),
+            Some("11,22,33"),
+            Some("A,B,C"),
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let val = crate::commands::build_validate_report(&doc_path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+
+        let reopened = DocxPackage::open(&doc_path).unwrap();
+        let info = apply_chart_inspect(&reopened, "0").unwrap();
+        assert_eq!(info.title.as_deref(), Some("Updated Title"));
+        assert_eq!(info.series[0].name.as_deref(), Some("Updated Series"));
+        assert_eq!(info.series[0].categories, vec!["A", "B", "C"]);
+        assert_eq!(info.series[0].values, vec![11.0, 22.0, 33.0]);
+        assert_eq!(info.series[0].values_formula.as_deref(), Some("Sheet1!$B$2:$B$4"));
+
+        let embedded = reopened
+            .read_part_bytes("word/embeddings/Microsoft_Excel_Worksheet1.xlsx")
+            .unwrap();
+        let reopened_xlsx = DocxPackage::from_bytes(embedded).unwrap();
+        let sheet1 = reopened_xlsx
+            .read_part_string("xl/worksheets/sheet1.xml")
+            .unwrap();
+        assert!(sheet1.contains(r#"<c r="B1" t="inlineStr"><is><t>Updated Series</t></is></c>"#));
+        assert!(sheet1.contains(r#"<c r="A4" t="inlineStr"><is><t>C</t></is></c>"#));
+        assert!(sheet1.contains(r#"<c r="B4"><v>33</v></c>"#));
 
         let _ = fs::remove_dir_all(&dir);
     }
