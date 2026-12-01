@@ -76,7 +76,6 @@ use crate::format_cmds::{
 };
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept,
-    apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept,
     apply_review_export_clean, apply_review_merge_feedback, apply_review_reject,
 };
 use crate::table_cmds::{
