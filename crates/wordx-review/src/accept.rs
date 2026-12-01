@@ -1,10 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{ByteSpan, DocumentIndex, PatchSet};
 
+use crate::stats::is_cjk_ideograph;
 use crate::ReviewError;
 
 /// Warning or structural hazard detected during simulated or actual revision acceptance.
@@ -68,6 +69,308 @@ impl RevisionFilter {
         let author_ok = self.author.as_deref().is_none_or(|a| a == author);
         id_ok && author_ok
     }
+}
+
+/// Per-author Track Changes breakdown and word-count delta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorRevisionSummary {
+    pub author: String,
+    pub total_revisions: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub moves_from: usize,
+    pub moves_to: usize,
+    pub format_changes: usize,
+    pub added_words: usize,
+    pub deleted_words: usize,
+    pub net_words: i64,
+}
+
+/// Paragraph-level Track Changes hotspot entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionHotspot {
+    pub para_idx: usize,
+    pub location: String,
+    pub total_revisions: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub moves_from: usize,
+    pub moves_to: usize,
+    pub format_changes: usize,
+    pub added_words: usize,
+    pub deleted_words: usize,
+    pub net_words: i64,
+    pub authors: Vec<String>,
+}
+
+/// Aggregated Track Changes summary with per-author word deltas and top paragraph hotspots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionSummaryReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_filter: Option<String>,
+    pub total_revisions: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub moves_from: usize,
+    pub moves_to: usize,
+    pub format_changes: usize,
+    pub added_words: usize,
+    pub deleted_words: usize,
+    pub net_words: i64,
+    pub by_author: Vec<AuthorRevisionSummary>,
+    pub hotspots: Vec<RevisionHotspot>,
+}
+
+fn count_revision_words(text: &str) -> usize {
+    let mut words = 0usize;
+    let mut in_en_word = false;
+    for ch in text.chars() {
+        if is_cjk_ideograph(ch) {
+            if in_en_word {
+                words += 1;
+                in_en_word = false;
+            }
+            words += 1;
+        } else if ch.is_alphanumeric() {
+            in_en_word = true;
+        } else if matches!(ch, '\'' | '\u{2019}' | '-') && in_en_word {
+            // Keep internal hyphens and apostrophes joined within a single word token.
+        } else if in_en_word {
+            words += 1;
+            in_en_word = false;
+        }
+    }
+    if in_en_word {
+        words += 1;
+    }
+    words
+}
+
+/// Summarizes Track Changes revisions across `word/document.xml` with per-author
+/// counts, word-count deltas, and paragraph hotspots.
+pub fn summarize_revisions(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    author_filter: Option<&str>,
+) -> RevisionSummaryReport {
+    #[derive(Default)]
+    struct Bucket {
+        insertions: usize,
+        deletions: usize,
+        moves_from: usize,
+        moves_to: usize,
+        format_changes: usize,
+        added_words: usize,
+        deleted_words: usize,
+        authors: HashSet<String>,
+    }
+
+    let entries = list_revisions(doc_xml, index);
+    let clean_filter = author_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let mut author_buckets: BTreeMap<String, Bucket> = BTreeMap::new();
+    let mut para_buckets: BTreeMap<usize, Bucket> = BTreeMap::new();
+
+    let mut total_ins = 0usize;
+    let mut total_del = 0usize;
+    let mut total_mf = 0usize;
+    let mut total_mt = 0usize;
+    let mut total_fmt = 0usize;
+    let mut total_added_words = 0usize;
+    let mut total_deleted_words = 0usize;
+
+    for e in &entries {
+        if let Some(ref af) = clean_filter {
+            if !e.author.trim().eq_ignore_ascii_case(af) {
+                continue;
+            }
+        }
+
+        let (ins, del, mf, mt, fmt, add_w, del_w) = match e.kind.as_str() {
+            "ins" => (1usize, 0usize, 0usize, 0usize, 0usize, count_revision_words(&e.text), 0usize),
+            "del" => (0, 1, 0, 0, 0, 0, count_revision_words(&e.text)),
+            "moveFrom" => (0, 0, 1, 0, 0, 0, 0),
+            "moveTo" => (0, 0, 0, 1, 0, 0, 0),
+            "rPrChange" | "pPrChange" | "sectPrChange" | "tblPrChange" | "tcPrChange"
+            | "trPrChange" | "tblGridChange" => (0, 0, 0, 0, 1, 0, 0),
+            // Range start markers accompany moveFrom/moveTo containers; skip to avoid double-counting.
+            _ => continue,
+        };
+
+        total_ins += ins;
+        total_del += del;
+        total_mf += mf;
+        total_mt += mt;
+        total_fmt += fmt;
+        total_added_words += add_w;
+        total_deleted_words += del_w;
+
+        let author_name = if e.author.trim().is_empty() {
+            "Unknown".to_string()
+        } else {
+            e.author.trim().to_string()
+        };
+        let ab = author_buckets.entry(author_name.clone()).or_default();
+        ab.insertions += ins;
+        ab.deletions += del;
+        ab.moves_from += mf;
+        ab.moves_to += mt;
+        ab.format_changes += fmt;
+        ab.added_words += add_w;
+        ab.deleted_words += del_w;
+
+        if let Some(p_idx) = e.para_idx {
+            let pb = para_buckets.entry(p_idx).or_default();
+            pb.insertions += ins;
+            pb.deletions += del;
+            pb.moves_from += mf;
+            pb.moves_to += mt;
+            pb.format_changes += fmt;
+            pb.added_words += add_w;
+            pb.deleted_words += del_w;
+            pb.authors.insert(author_name);
+        }
+    }
+
+    let mut by_author: Vec<AuthorRevisionSummary> = author_buckets
+        .into_iter()
+        .map(|(author, b)| {
+            let total = b.insertions + b.deletions + b.moves_from + b.moves_to + b.format_changes;
+            AuthorRevisionSummary {
+                author,
+                total_revisions: total,
+                insertions: b.insertions,
+                deletions: b.deletions,
+                moves_from: b.moves_from,
+                moves_to: b.moves_to,
+                format_changes: b.format_changes,
+                added_words: b.added_words,
+                deleted_words: b.deleted_words,
+                net_words: b.added_words as i64 - b.deleted_words as i64,
+            }
+        })
+        .collect();
+    by_author.sort_by(|a, b| {
+        b.total_revisions
+            .cmp(&a.total_revisions)
+            .then_with(|| a.author.cmp(&b.author))
+    });
+
+    let mut hotspots: Vec<RevisionHotspot> = para_buckets
+        .into_iter()
+        .map(|(para_idx, b)| {
+            let total = b.insertions + b.deletions + b.moves_from + b.moves_to + b.format_changes;
+            let mut authors: Vec<String> = b.authors.into_iter().collect();
+            authors.sort();
+            RevisionHotspot {
+                para_idx,
+                location: format!("p{para_idx}"),
+                total_revisions: total,
+                insertions: b.insertions,
+                deletions: b.deletions,
+                moves_from: b.moves_from,
+                moves_to: b.moves_to,
+                format_changes: b.format_changes,
+                added_words: b.added_words,
+                deleted_words: b.deleted_words,
+                net_words: b.added_words as i64 - b.deleted_words as i64,
+                authors,
+            }
+        })
+        .collect();
+    hotspots.sort_by(|a, b| {
+        b.total_revisions
+            .cmp(&a.total_revisions)
+            .then_with(|| a.para_idx.cmp(&b.para_idx))
+    });
+    hotspots.truncate(15);
+
+    let total_revisions = total_ins + total_del + total_mf + total_mt + total_fmt;
+    RevisionSummaryReport {
+        author_filter: clean_filter,
+        total_revisions,
+        insertions: total_ins,
+        deletions: total_del,
+        moves_from: total_mf,
+        moves_to: total_mt,
+        format_changes: total_fmt,
+        added_words: total_added_words,
+        deleted_words: total_deleted_words,
+        net_words: total_added_words as i64 - total_deleted_words as i64,
+        by_author,
+        hotspots,
+    }
+}
+
+/// Renders a `RevisionSummaryReport` into clean Markdown tables for review triage.
+pub fn format_revision_summary_markdown(report: &RevisionSummaryReport) -> String {
+    let mut out = String::from("# Revision Summary\n\n");
+    if let Some(ref af) = report.author_filter {
+        out.push_str(&format!("- Author filter: **{af}**\n"));
+    }
+    let net_prefix = if report.net_words > 0 { "+" } else { "" };
+    out.push_str(&format!(
+        "- Total revisions: **{}** (`+{}` ins, `-{}` del, `{}` moveFrom, `{}` moveTo, `{}` format)\n",
+        report.total_revisions,
+        report.insertions,
+        report.deletions,
+        report.moves_from,
+        report.moves_to,
+        report.format_changes
+    ));
+    out.push_str(&format!(
+        "- Word delta: `+{} / -{} ({}{} net)`\n",
+        report.added_words, report.deleted_words, net_prefix, report.net_words
+    ));
+
+    if !report.by_author.is_empty() {
+        out.push_str("\n## By Author\n\n");
+        out.push_str("| Author | Revisions | Ins | Del | MoveFrom | MoveTo | Format | +Words | -Words | Net |\n");
+        out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for a in &report.by_author {
+            let np = if a.net_words > 0 { "+" } else { "" };
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {}{} |\n",
+                a.author.replace('|', "\\|"),
+                a.total_revisions,
+                a.insertions,
+                a.deletions,
+                a.moves_from,
+                a.moves_to,
+                a.format_changes,
+                a.added_words,
+                a.deleted_words,
+                np,
+                a.net_words,
+            ));
+        }
+    }
+
+    if !report.hotspots.is_empty() {
+        out.push_str("\n## Paragraph Hotspots\n\n");
+        out.push_str("| Location | Revisions | Ins | Del | Moves | Format | Net Words | Authors |\n");
+        out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
+        for h in &report.hotspots {
+            let np = if h.net_words > 0 { "+" } else { "" };
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {}{} | {} |\n",
+                h.location,
+                h.total_revisions,
+                h.insertions,
+                h.deletions,
+                h.moves_from + h.moves_to,
+                h.format_changes,
+                np,
+                h.net_words,
+                h.authors.join(", ").replace('|', "\\|"),
+            ));
+        }
+    }
+
+    out
 }
 
 const PROP_CHANGE_TAGS: &[&[u8]] = &[
@@ -1788,5 +2091,66 @@ mod tests {
         );
         let idx_m = DocumentIndex::parse(math_move).unwrap();
         assert!(reject_all_revisions(math_move, &idx_m).is_err());
+    }
+
+    #[test]
+    fn summarizes_revisions_per_author_word_deltas_and_hotspots() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:ins w:id="1" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t>three added words</w:t></w:r></w:ins>"#,
+            r#"<w:del w:id="2" w:author="Alice" w:date="2026-12-01T00:01:00Z"><w:r><w:delText>old word</w:delText></w:r></w:del>"#,
+            r#"<w:r><w:rPr><w:b/><w:rPrChange w:id="3" w:author="Bob" w:date="2026-12-01T00:02:00Z"><w:rPr/></w:rPrChange></w:rPr><w:t>bold</w:t></w:r></w:p>"#,
+            r#"<w:p><w:moveFromRangeStart w:id="10" w:author="Bob" w:date="2026-12-01T00:03:00Z" w:name="m1"/>"#,
+            r#"<w:moveFrom w:id="11" w:author="Bob" w:date="2026-12-01T00:03:00Z"><w:r><w:t>moved phrase</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id="10"/></w:p>"#,
+            r#"<w:p><w:moveToRangeStart w:id="12" w:author="Bob" w:date="2026-12-01T00:03:00Z" w:name="m1"/>"#,
+            r#"<w:moveTo w:id="13" w:author="Bob" w:date="2026-12-01T00:03:00Z"><w:r><w:t>moved phrase</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id="12"/>"#,
+            r#"<w:del w:id="14" w:author="Bob" w:date="2026-12-01T00:04:00Z"><w:r><w:delText>trim one two</w:delText></w:r></w:del></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let rep = summarize_revisions(doc, &idx, None);
+
+        assert_eq!(rep.total_revisions, 6);
+        assert_eq!(rep.insertions, 1);
+        assert_eq!(rep.deletions, 2);
+        assert_eq!(rep.moves_from, 1);
+        assert_eq!(rep.moves_to, 1);
+        assert_eq!(rep.format_changes, 1);
+        assert_eq!(rep.added_words, 3);
+        assert_eq!(rep.deleted_words, 5);
+        assert_eq!(rep.net_words, -2);
+        assert_eq!(rep.by_author.len(), 2);
+
+        let bob = rep.by_author.iter().find(|a| a.author == "Bob").unwrap();
+        assert_eq!(bob.total_revisions, 4);
+        assert_eq!(bob.moves_from, 1);
+        assert_eq!(bob.moves_to, 1);
+        assert_eq!(bob.format_changes, 1);
+        assert_eq!(bob.deletions, 1);
+        assert_eq!(bob.deleted_words, 3);
+        assert_eq!(bob.net_words, -3);
+
+        let alice = rep.by_author.iter().find(|a| a.author == "Alice").unwrap();
+        assert_eq!(alice.total_revisions, 2);
+        assert_eq!(alice.insertions, 1);
+        assert_eq!(alice.deletions, 1);
+        assert_eq!(alice.added_words, 3);
+        assert_eq!(alice.deleted_words, 2);
+        assert_eq!(alice.net_words, 1);
+
+        assert_eq!(rep.hotspots[0].location, "p0");
+        assert_eq!(rep.hotspots[0].total_revisions, 3);
+        assert_eq!(rep.hotspots[1].location, "p2");
+
+        let alice_only = summarize_revisions(doc, &idx, Some("alice"));
+        assert_eq!(alice_only.total_revisions, 2);
+        assert_eq!(alice_only.by_author.len(), 1);
+        assert_eq!(alice_only.net_words, 1);
+
+        let md = format_revision_summary_markdown(&rep);
+        assert!(md.contains("# Revision Summary"));
+        assert!(md.contains("| Alice | 2 | 1 | 1 | 0 | 0 | 0 | 3 | 2 | +1 |"));
+        assert!(md.contains("| Bob | 4 | 0 | 1 | 1 | 1 | 1 | 0 | 3 | -3 |"));
+        assert!(md.contains("| p0 | 3 |"));
     }
 }
