@@ -3510,7 +3510,7 @@ mod tests {
         assert!(!updated.contains(r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="SimSun" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="15"/>"#));
         assert!(updated.contains("Experimental sample stability analysis[J]. Acta Physica Sinica, 2024, 73(4): 100-108."));
         assert!(updated.contains("Zhang San, Li Si."));
-        assert!(updated.contains("[2] Smith A. Adaptive Solver Convergence[J]. Journal of Computing, 2023, 12(2): 45-58."));
+        assert!(updated.contains("[2] SMITH A. Adaptive Solver Convergence[J]. Journal of Computing, 2023, 12(2): 45-58."));
 
         let idx = DocumentIndex::parse(&updated).unwrap();
         assert!(validate_citations(&updated, &idx).is_ok());
