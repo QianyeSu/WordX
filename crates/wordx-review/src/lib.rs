@@ -139,7 +139,7 @@ pub use table_edit::{
 };
 pub use template::{
     TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TemplateOccurrence,
-    TemplateVarInfo, TemplateVarKind, TemplateWarning, fill_templates_in_parts,
+    TemplateValue, TemplateVarInfo, TemplateVarKind, TemplateWarning, fill_templates_in_parts,
     inspect_templates_in_parts, inspect_templates_in_parts_with_opts,
 };
 pub use textbox::{

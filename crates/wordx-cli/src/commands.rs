@@ -21,8 +21,8 @@ use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
     LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
     MergeReport, ReviewError, RichMode, SecurityAuditReport, StatsOptions, StatsView,
-    TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TextboxReplaceReport,
-    TextboxSelector, audit_media_references, audit_package_security, compute_document_stats,
+    TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TemplateValue,
+    TextboxReplaceReport, TextboxSelector, audit_media_references, audit_package_security, compute_document_stats,
     extract_inline_outline_lvl, fill_templates_in_parts, find_duplicate_docpr_ids,
     infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
     lint_document_with_styles, lint_submission_package_parts, list_textboxes, merge_packages,
@@ -2136,7 +2136,7 @@ pub fn apply_template_inspect(
 
 pub fn apply_template_fill(
     pkg: &mut DocxPackage,
-    data: &serde_json::Value,
+    data: &TemplateValue,
     opts: &TemplateFillOptions,
 ) -> Result<TemplateFillReport, String> {
     let part_names = template_xml_parts(pkg);
@@ -2216,7 +2216,7 @@ pub fn cmd_template_fill(
 ) -> Result<(), String> {
     let raw_data = std::fs::read_to_string(data_path)
         .map_err(|e| format!("failed to read template data '{}': {e}", data_path.display()))?;
-    let data: serde_json::Value = serde_json::from_str(&raw_data)
+    let data: TemplateValue = serde_json::from_str(&raw_data)
         .map_err(|e| format!("invalid template JSON '{}': {e}", data_path.display()))?;
 
     let dest = output.unwrap_or(input);

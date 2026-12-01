@@ -14,7 +14,7 @@ use wordx_review::{
     AddListOptions, AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot,
     IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind,
     PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector,
-    TemplateFillOptions, TextFormatSpec, TextboxSelector, accept_all_revisions,
+    TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector, accept_all_revisions,
     edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset, format_text,
     inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_textboxes,
@@ -1565,8 +1565,9 @@ fn dispatch_tool(
                 let dry_run = opt_bool(args, "dry_run", false);
                 let track = opt_bool(args, "track", false);
                 let author = opt_str(args, "author").unwrap_or(&cfg.author);
-                let data: Value = if let Some(d) = args.get("template_data") {
-                    d.clone()
+                let data: TemplateValue = if let Some(d) = args.get("template_data") {
+                    serde_json::from_value(d.clone())
+                        .map_err(|e| format!("invalid 'template_data': {e}"))?
                 } else if let Some(data_file) = opt_str(args, "template_data_file") {
                     let df_path = sandbox.check_read_path(Path::new(data_file))?;
                     let raw = fs::read_to_string(&df_path).map_err(|e| {

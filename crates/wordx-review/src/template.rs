@@ -4,15 +4,52 @@ use chrono::Utc;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_span::{
-    ByteSpan, DocumentIndex, EditableCluster, PatchSet, RunBuilder, RunStyle, escape_xml_text,
-    extract_editable_clusters_with_opts, extract_para_style_template, parse_table_structure,
-    space_preserve_attr, verify_well_formed_xml,
+    ByteSpan, DocumentIndex, EditableCluster, PatchSet, RunBuilder, RunStyle, TableRowSpan,
+    escape_xml_text, extract_editable_clusters_with_opts, extract_para_style_template,
+    parse_table_structure, space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::{ReviewError, TrackChangeBuilder};
+
+/// JSON-compatible value tree for template substitution via [`fill_templates_in_parts`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TemplateValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    String(String),
+    Array(Vec<TemplateValue>),
+    Object(BTreeMap<String, TemplateValue>),
+}
+
+impl TemplateValue {
+    pub fn as_object(&self) -> Option<&BTreeMap<String, TemplateValue>> {
+        match self {
+            Self::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&Vec<TemplateValue>> {
+        match self {
+            Self::Array(arr) => Some(arr),
+            _ => None,
+        }
+    }
+
+    pub fn is_object(&self) -> bool {
+        matches!(self, Self::Object(_))
+    }
+
+    pub fn is_array(&self) -> bool {
+        matches!(self, Self::Array(_))
+    }
+}
 
 /// Kind of template placeholder discovered by [`inspect_templates_in_parts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -754,7 +791,7 @@ fn first_matching_rpr<'a>(
     })
 }
 
-fn resolve_data_key<'a>(data: &'a Value, key: &str) -> Option<&'a Value> {
+fn resolve_data_key<'a>(data: &'a TemplateValue, key: &str) -> Option<&'a TemplateValue> {
     if let Some(obj) = data.as_object() {
         if let Some(v) = obj.get(key) {
             return Some(v);
@@ -766,10 +803,10 @@ fn resolve_data_key<'a>(data: &'a Value, key: &str) -> Option<&'a Value> {
     let mut cur = data;
     for part in key.split('.') {
         match cur {
-            Value::Object(map) => {
+            TemplateValue::Object(map) => {
                 cur = map.get(part)?;
             }
-            Value::Array(arr) => {
+            TemplateValue::Array(arr) => {
                 let idx: usize = part.parse().ok()?;
                 cur = arr.get(idx)?;
             }
@@ -779,13 +816,15 @@ fn resolve_data_key<'a>(data: &'a Value, key: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn format_scalar_value(v: &Value) -> Option<String> {
+fn format_scalar_value(v: &TemplateValue) -> Option<String> {
     match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Null => Some(String::new()),
-        Value::Array(_) | Value::Object(_) => None,
+        TemplateValue::String(s) => Some(s.clone()),
+        TemplateValue::Int(n) => Some(n.to_string()),
+        TemplateValue::UInt(n) => Some(n.to_string()),
+        TemplateValue::Float(n) => Some(n.to_string()),
+        TemplateValue::Bool(b) => Some(b.to_string()),
+        TemplateValue::Null => Some(String::new()),
+        TemplateValue::Array(_) | TemplateValue::Object(_) => None,
     }
 }
 
@@ -1268,7 +1307,7 @@ enum ArrayRowMatch {
 fn detect_array_row_match(
     xml: &str,
     row: &TableRowSpan,
-    data: &Value,
+    data: &TemplateValue,
     include_sdt: bool,
 ) -> Result<Option<ArrayRowMatch>, ReviewError> {
     let mut opened_sections: BTreeSet<String> = BTreeSet::new();
@@ -1318,15 +1357,19 @@ fn detect_array_row_match(
     Ok(None)
 }
 
-fn build_row_scoped_data(root: &Value, array_key: &str, item: &Value) -> Value {
-    let mut merged = Map::new();
+fn build_row_scoped_data(
+    root: &TemplateValue,
+    array_key: &str,
+    item: &TemplateValue,
+) -> TemplateValue {
+    let mut merged = BTreeMap::new();
     if let Some(root_obj) = root.as_object() {
         for (k, v) in root_obj {
             merged.insert(k.clone(), v.clone());
         }
     }
     match item {
-        Value::Object(item_map) => {
+        TemplateValue::Object(item_map) => {
             for (k, v) in item_map {
                 merged.insert(k.clone(), v.clone());
             }
@@ -1338,14 +1381,14 @@ fn build_row_scoped_data(root: &Value, array_key: &str, item: &Value) -> Value {
             merged.insert("value".to_string(), other.clone());
         }
     }
-    Value::Object(merged)
+    TemplateValue::Object(merged)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn fill_scalar_paragraphs_in_xml(
     part_name: &str,
     xml: &str,
-    data: &Value,
+    data: &TemplateValue,
     opts: &TemplateFillOptions,
     skip_spans: &[ByteSpan],
     mut tb: Option<&mut TrackChangeBuilder>,
@@ -1414,7 +1457,7 @@ fn fill_scalar_paragraphs_in_xml(
 fn fill_single_part(
     part_name: &str,
     xml: &str,
-    data: &Value,
+    data: &TemplateValue,
     opts: &TemplateFillOptions,
     date_iso: &str,
     report: &mut TemplateFillReport,
@@ -1447,7 +1490,9 @@ fn fill_single_part(
                 ArrayRowMatch::DotPrefix(k) => (k, false),
             };
 
-            let Some(arr_val) = resolve_data_key(data, &arr_key).and_then(Value::as_array) else {
+            let Some(arr_val) =
+                resolve_data_key(data, &arr_key).and_then(TemplateValue::as_array)
+            else {
                 missing_keys.insert(arr_key);
                 continue;
             };
@@ -1526,7 +1571,7 @@ fn fill_single_part(
 /// Under `opts.strict`, any missing placeholder key returns `Err(ReviewError::Edit(...))`.
 pub fn fill_templates_in_parts(
     parts: &[(&str, &str)],
-    data: &Value,
+    data: &TemplateValue,
     opts: &TemplateFillOptions,
 ) -> Result<(Vec<(String, String)>, TemplateFillReport), ReviewError> {
     if !data.is_object() {
@@ -1566,7 +1611,18 @@ pub fn fill_templates_in_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    fn tv_str(s: &str) -> TemplateValue {
+        TemplateValue::String(s.to_string())
+    }
+
+    fn tv_obj(pairs: Vec<(&str, TemplateValue)>) -> TemplateValue {
+        let mut map = BTreeMap::new();
+        for (k, v) in pairs {
+            map.insert(k.to_string(), v);
+        }
+        TemplateValue::Object(map)
+    }
 
     #[test]
     fn inspect_discovers_split_runs_prooferr_headers_footnotes_and_warnings() {
@@ -1622,10 +1678,10 @@ mod tests {
             r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman"/></w:rPr><w:t>Formula: {{formula}}</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#
         );
-        let data = json!({
-            "lead_author": "Dr. Lin",
-            "formula": "**bold** and ~sub~ with $x^2 + y$"
-        });
+        let data = tv_obj(vec![
+            ("lead_author", tv_str("Dr. Lin")),
+            ("formula", tv_str("**bold** and ~sub~ with $x^2 + y$")),
+        ]);
         let opts = TemplateFillOptions {
             strict: true,
             rich: true,
@@ -1668,14 +1724,17 @@ mod tests {
             r#"</w:body></w:document>"#
         );
 
-        let partial = json!({
-            "unit": "hPa",
-            "rows": [
-                { "metric": "SLP", "val": "1013" },
-                { "metric": "Z500", "val": "5880" },
-                { "metric": "U200", "val": "24.5" }
-            ]
-        });
+        let partial = tv_obj(vec![
+            ("unit", tv_str("hPa")),
+            (
+                "rows",
+                TemplateValue::Array(vec![
+                    tv_obj(vec![("metric", tv_str("SLP")), ("val", tv_str("1013"))]),
+                    tv_obj(vec![("metric", tv_str("Z500")), ("val", tv_str("5880"))]),
+                    tv_obj(vec![("metric", tv_str("U200")), ("val", tv_str("24.5"))]),
+                ]),
+            ),
+        ]);
 
         let strict_opts = TemplateFillOptions {
             strict: true,
