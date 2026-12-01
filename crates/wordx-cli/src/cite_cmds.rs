@@ -3194,17 +3194,39 @@ mod tests {
         );
         assert!(doc_idx2.fields[0].display_text.contains("Chemke"));
 
-        // Verify strict <= 255 char chunking in docProps/custom.xml
+        // Verify strict <= 255 char chunking (after XML unescaping) in docProps/custom.xml
         let custom_xml = pkg.read_part_string("docProps/custom.xml").unwrap();
         verify_well_formed_xml(&custom_xml).unwrap();
         assert!(custom_xml.contains("ZOTERO_PREF_1"));
-        let mut cursor = custom_xml.as_str();
-        while let Some(start) = cursor.find("<vt:lpwstr>") {
-            let after = &cursor[start + "<vt:lpwstr>".len()..];
-            let end = after.find("</vt:lpwstr>").unwrap();
-            assert!(after[..end].chars().count() <= 255);
-            cursor = &after[end + "</vt:lpwstr>".len()..];
+        let mut reader = Reader::from_str(&custom_xml);
+        reader.config_mut().trim_text(false);
+        let mut in_lpwstr = false;
+        let mut chunk_buf = String::new();
+        let mut lpwstr_count = 0usize;
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Eof => break,
+                Event::Start(ref e) if e.local_name().as_ref() == b"lpwstr" => {
+                    in_lpwstr = true;
+                    chunk_buf.clear();
+                }
+                Event::Text(ref e) if in_lpwstr => {
+                    chunk_buf.push_str(&e.unescape().unwrap());
+                }
+                Event::End(ref e) if e.local_name().as_ref() == b"lpwstr" => {
+                    assert!(
+                        chunk_buf.chars().count() <= 255,
+                        "chunk len {} > 255: {}",
+                        chunk_buf.chars().count(),
+                        chunk_buf
+                    );
+                    lpwstr_count += 1;
+                    in_lpwstr = false;
+                }
+                _ => {}
+            }
         }
+        assert!(lpwstr_count >= 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
