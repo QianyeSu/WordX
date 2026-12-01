@@ -52,7 +52,11 @@ fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
         .args(["--para", "p0", "--old", "beta", "--new", "gamma"])
         .output()
         .unwrap();
-    assert!(out1.status.success(), "p0 replace failed: {}", String::from_utf8_lossy(&out1.stderr));
+    assert!(
+        out1.status.success(),
+        "p0 replace failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
 
     // 2. Replace text inside hyperlink -> outer run remains isolated from hyperlink.
     let out2 = Command::new(bin)
@@ -61,16 +65,26 @@ fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
         .args(["--para", "p1", "--old", "link", "--new", "url"])
         .output()
         .unwrap();
-    assert!(out2.status.success(), "p1 replace failed: {}", String::from_utf8_lossy(&out2.stderr));
+    assert!(
+        out2.status.success(),
+        "p1 replace failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
 
     // 3. Replace text in paragraph containing <w:moveFrom> -> only live text changes.
     let out3 = Command::new(bin)
         .args(["edit", "replace-text"])
         .arg(&doc)
-        .args(["--para", "p2", "--old", "target", "--new", "updated", "--json"])
+        .args([
+            "--para", "p2", "--old", "target", "--new", "updated", "--json",
+        ])
         .output()
         .unwrap();
-    assert!(out3.status.success(), "p2 replace failed: {}", String::from_utf8_lossy(&out3.stderr));
+    assert!(
+        out3.status.success(),
+        "p2 replace failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
     let rep3: serde_json::Value = serde_json::from_slice(&out3.stdout).unwrap();
     assert_eq!(rep3["replacements"], 1);
 
@@ -79,11 +93,20 @@ fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
     assert!(after_xml.contains("<w:noBreakHyphen/>"));
     assert!(after_xml.contains(r#"<w:sym w:font="Symbol" w:char="F061"/>"#));
     assert!(after_xml.contains("gamma"));
-    assert!(after_xml.contains("<w:hyperlink><w:r><w:t>url</w:t></w:r></w:hyperlink>"));
+    assert!(
+        after_xml.contains("<w:hyperlink>")
+            && after_xml.contains("<w:t>url</w:t></w:r></w:hyperlink>")
+            && after_xml
+                .contains(r#"</w:hyperlink><w:r><w:t xml:space="preserve"> target</w:t></w:r>"#)
+    );
     assert!(after_xml.contains(
         r#"<w:moveFrom w:id="9" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>target</w:t></w:r></w:moveFrom>"#
     ));
-    assert!(after_xml.contains("live updated"));
+    assert!(
+        after_xml.contains("> live </w:t></w:r>")
+            && after_xml.contains("<w:t>updated</w:t></w:r></w:p>")
+            && !after_xml.contains("live target")
+    );
 
     // 4. Duplicate ZIP entries are deduplicated cleanly upon CLI save.
     create_new_docx(&dup_doc, &NewDocOptions::default()).unwrap();
@@ -99,15 +122,16 @@ fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
     );
     dup_pkg.set_part_bytes("word/media/dup.png", b"img1".to_vec());
     dup_pkg.set_part_bytes("word/media/duq.png", b"img2".to_vec());
-    dup_pkg.save_atomic(
-        &dup_doc,
-        SaveOptions {
-            session_backup: false,
-            strip_quarantine: false,
-            expected_sha256: None,
-        },
-    )
-    .unwrap();
+    dup_pkg
+        .save_atomic(
+            &dup_doc,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
 
     let mut raw_zip = fs::read(&dup_doc).unwrap();
     let needle = b"word/media/duq.png";
@@ -118,7 +142,12 @@ fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
         }
     }
     fs::write(&dup_doc, &raw_zip).unwrap();
-    assert!(!DocxPackage::open(&dup_doc).unwrap().duplicate_zip_entries().is_empty());
+    assert!(
+        !DocxPackage::open(&dup_doc)
+            .unwrap()
+            .duplicate_zip_entries()
+            .is_empty()
+    );
 
     let out_dedup = Command::new(bin)
         .args(["edit", "replace-text"])
@@ -126,7 +155,11 @@ fn cli_edit_preserves_symbol_hyphen_hyperlink_move_from_and_dedups_zip() {
         .args(["--para", "p0", "--old", "Hello", "--new", "World"])
         .output()
         .unwrap();
-    assert!(out_dedup.status.success(), "dedup save failed: {}", String::from_utf8_lossy(&out_dedup.stderr));
+    assert!(
+        out_dedup.status.success(),
+        "dedup save failed: {}",
+        String::from_utf8_lossy(&out_dedup.stderr)
+    );
     let saved_dup_pkg = DocxPackage::open(&dup_doc).unwrap();
     assert!(saved_dup_pkg.duplicate_zip_entries().is_empty());
 
