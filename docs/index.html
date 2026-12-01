@@ -335,7 +335,10 @@
                 <span>bash + mcp.json</span>
                 <button type="button" class="copy-btn" data-copy-target="code-qs" data-i18n="btn.copy">Copy</button>
               </div>
-              <pre id="code-qs" class="code-body"><code>cargo install --git https://github.com/QianyeSu/WordX wordx-cli
+              <pre id="code-qs" class="code-body"><code># Install prebuilt CLI via npm or Homebrew (or build from source)
+npm install -g wordx
+brew install QianyeSu/tap/wordx
+cargo install --git https://github.com/QianyeSu/WordX wordx-cli
 
 # Sandboxed MCP (50 tools, directory-scoped)
 wordx mcp --allow-dir ./manuscripts --toolset core,cite --untrusted-fence</code></pre>

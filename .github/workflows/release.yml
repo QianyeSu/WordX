@@ -1,0 +1,302 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (defaults to ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          python3 - <<PY
+          import pathlib
+          import tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_ver = cargo["workspace"]["package"]["version"]
+          assert cargo_ver == "${VERSION}", f"Cargo.toml version {cargo_ver} != ${VERSION}"
+          print("PREFLIGHT_VERSION_OK version=${VERSION}")
+          PY
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            cross: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            archive: tar.gz
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            cross: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            cross: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.os }}-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+          fi
+          cargo build --release --bin wordx --target "${{ matrix.target }}"
+
+      - name: Verify built binary (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/wordx"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            INFO=$(file "$BIN")
+            echo "$INFO"
+            echo "$INFO" | grep -q "x86_64"
+          else
+            VER=$("$BIN" --version)
+            echo "VER=$VER"
+            test "$VER" = "wordx ${{ needs.preflight.outputs.version }}"
+          fi
+
+      - name: Verify built binary (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $bin = "target\${{ matrix.target }}\release\wordx.exe"
+          $ver = (& $bin --version).Trim()
+          Write-Host "VER=$ver"
+          if ($ver -ne "wordx ${{ needs.preflight.outputs.version }}") {
+            throw "Unexpected version output: $ver"
+          }
+
+      - name: Package tar.gz archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.preflight.outputs.version }}"
+          STAGE="stage/wordx-v${VERSION}-${{ matrix.target }}"
+          mkdir -p "$STAGE" dist
+          cp "target/${{ matrix.target }}/release/wordx" "$STAGE/wordx"
+          chmod 755 "$STAGE/wordx"
+          cp LICENSE-MIT LICENSE-APACHE README.md "$STAGE/"
+          tar -C "$STAGE" -czf "dist/wordx-v${VERSION}-${{ matrix.target }}.tar.gz" .
+
+      - name: Package zip archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $version = "${{ needs.preflight.outputs.version }}"
+          $stage = "stage\wordx-v$version-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\wordx.exe" "$stage\wordx.exe"
+          Copy-Item "LICENSE-MIT", "LICENSE-APACHE", "README.md" $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\wordx-v$version-${{ matrix.target }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  github-release:
+    needs: [preflight, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum wordx-v* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.preflight.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "WordX ${TAG}" \
+              --generate-notes \
+              --verify-tag
+          fi
+
+  publish-npm:
+    needs: [preflight, github-release]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Stage npm packages & smoke-test wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.preflight.outputs.version }}"
+          python3 -B tools/release/stage_npm.py \
+            --version "$VERSION" \
+            --dist-dir dist \
+            --out-dir npm-stage
+          OUT=$(NODE_PATH="$PWD/npm-stage" node npm-stage/wordx/bin/wordx.js --version)
+          echo "NPM_SMOKE_OUT=$OUT"
+          test "$OUT" = "wordx $VERSION"
+
+      - name: Publish platform packages & root wordx package
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.preflight.outputs.version }}"
+          PKGS=(
+            wordx-darwin-arm64
+            wordx-darwin-x64
+            wordx-linux-x64
+            wordx-linux-arm64
+            wordx-win32-x64
+            wordx
+          )
+          for pkg in "${PKGS[@]}"; do
+            if npm view "${pkg}@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${pkg}@${VERSION} (already published)"
+              continue
+            fi
+            (
+              cd "npm-stage/${pkg}"
+              npm publish --provenance --access public
+            )
+          done
+
+  update-homebrew:
+    needs: [preflight, github-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: checksums
+          path: dist
+
+      - name: Render and push Formula/wordx.rb to QianyeSu/homebrew-tap
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping automated Homebrew tap update."
+            exit 0
+          fi
+          VERSION="${{ needs.preflight.outputs.version }}"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/QianyeSu/homebrew-tap.git" tap
+          python3 -B tools/release/render_formula.py \
+            --version "$VERSION" \
+            --checksums dist/SHA256SUMS.txt \
+            --out tap/Formula/wordx.rb
+          cd tap
+          git config user.name "Qianye Su"
+          git config user.email "112712604+QianyeSu@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add Formula/wordx.rb
+            git commit -m "wordx ${VERSION}"
+            git push
+          else
+            echo "Formula/wordx.rb already up to date"
+          fi

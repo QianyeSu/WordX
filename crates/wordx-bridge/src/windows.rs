@@ -101,6 +101,7 @@ pub(crate) fn looks_like_onedrive_path(doc_path: &Path) -> bool {
     lower.contains("onedrive") || lower.contains("sharepoint") || lower.contains("d.docs.live.net")
 }
 
+#[cfg(test)]
 pub(crate) fn is_timeout_error(err: &BridgeError) -> bool {
     matches!(err, BridgeError::Automation(msg) if msg.contains("timed out"))
 }

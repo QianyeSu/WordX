@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "ZIP raw-copy OOXML container, single rolling session backup, and atomic writer for wordx"
 
 [dependencies]
