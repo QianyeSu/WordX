@@ -149,7 +149,7 @@ pub fn parse_outline_level_opt(raw: &str) -> Result<Option<u8>, String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_text(
     input: &Path,
     output: Option<&Path>,
@@ -294,7 +294,7 @@ pub fn cmd_format_text_with_opts(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_para(
     input: &Path,
     output: Option<&Path>,
@@ -1177,7 +1177,7 @@ pub fn apply_format_style_set_with_opts(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_style_set(
     input: &Path,
     output: Option<&Path>,

@@ -55,10 +55,10 @@ use figure_cmds::{
 use format_cmds::{
     cmd_format_break, cmd_format_clear, cmd_format_fonts, cmd_format_inspect,
     cmd_format_landscape, cmd_format_math, cmd_format_page, cmd_format_page_border,
-    cmd_format_page_break, cmd_format_page_num, cmd_format_para, cmd_format_preset,
-    cmd_format_sections, cmd_format_style_set, cmd_format_styles, cmd_format_text,
-    cmd_format_toc, cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set,
-    cmd_header_footer_unlink,
+    cmd_format_page_break, cmd_format_page_num, cmd_format_para_with_opts, cmd_format_preset,
+    cmd_format_sections, cmd_format_style_set_with_opts, cmd_format_styles,
+    cmd_format_text_with_opts, cmd_format_toc, cmd_format_watermark, cmd_header_footer_list,
+    cmd_header_footer_set, cmd_header_footer_unlink,
 };
 use wordx_cite::ZoteroSearchFilter;
 use wordx_review::HeaderFooterSlot;
@@ -2280,9 +2280,13 @@ enum FormatCmd {
         #[arg(long, action = clap::ArgAction::Set)]
         italic: Option<bool>,
         #[arg(long)]
+        caps: Option<String>,
+        #[arg(long)]
         underline: Option<String>,
         #[arg(long)]
         highlight: Option<String>,
+        #[arg(long)]
+        sync_numbering: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2345,6 +2349,8 @@ enum FormatCmd {
         bidi: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         suppress_line_numbers: Option<bool>,
+        #[arg(long, alias = "outline-level")]
+        outline_lvl: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2526,6 +2532,8 @@ enum FormatCmd {
         color: Option<String>,
         #[arg(long)]
         align: Option<String>,
+        #[arg(long)]
+        sync_numbering: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3405,14 +3413,16 @@ fn main() -> ExitCode {
                 color,
                 bold,
                 italic,
+                caps,
                 underline,
                 highlight,
+                sync_numbering,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_format_text(
+            } => cmd_format_text_with_opts(
                 &file,
                 output.as_deref(),
                 all,
@@ -3427,8 +3437,10 @@ fn main() -> ExitCode {
                 color.as_deref(),
                 bold,
                 italic,
+                caps.as_deref(),
                 underline.as_deref(),
                 highlight.as_deref(),
+                sync_numbering,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -3458,12 +3470,13 @@ fn main() -> ExitCode {
                 overflow_punct,
                 bidi,
                 suppress_line_numbers,
+                outline_lvl,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_format_para(
+            } => cmd_format_para_with_opts(
                 &file,
                 output.as_deref(),
                 all,
@@ -3490,6 +3503,7 @@ fn main() -> ExitCode {
                 overflow_punct,
                 bidi,
                 suppress_line_numbers,
+                outline_lvl.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -3638,12 +3652,13 @@ fn main() -> ExitCode {
                 italic,
                 color,
                 align,
+                sync_numbering,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_format_style_set(
+            } => cmd_format_style_set_with_opts(
                 &file,
                 output.as_deref(),
                 &style_id,
@@ -3655,6 +3670,7 @@ fn main() -> ExitCode {
                 italic,
                 color.as_deref(),
                 align.as_deref(),
+                sync_numbering,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
