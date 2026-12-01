@@ -1751,7 +1751,7 @@ mod tests {
         let s0_doc = sec_outs[0].package.read_part_string("word/document.xml").unwrap();
         // Promoted trailing <w:sectPr> appears once at the end, stripped from inter-paragraph pPr.
         assert_eq!(s0_doc.matches("<w:sectPr").count(), 1);
-        assert!(s0_doc.contains(r#"w:id="rId5""#));
+        assert!(s0_doc.contains(r#"r:id="rId5""#));
 
         let (rng_rep, rng_outs) = split_package(
             &src,

@@ -10105,12 +10105,8 @@ mod tests {
         commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
         let sha0 = sha256_file_hex(&src_path).unwrap();
 
-        let sandbox = McpSandbox {
-            allowed_roots: vec![fs::canonicalize(&dir).unwrap()],
-            read_only: false,
-            allowed_toolsets: None,
-        };
-        let opts = McpServerOptions::default();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
         let cfg = WordxConfig::default();
 
         let src_s = src_path.display().to_string();
