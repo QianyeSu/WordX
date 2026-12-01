@@ -56,6 +56,127 @@ pub struct ZoteroSearchFilter {
     pub item_types: Vec<String>,
 }
 
+const CJK_INSTITUTIONAL_SUFFIXES: &[&str] = &[
+    "大学",
+    "学院",
+    "研究所",
+    "研究院",
+    "实验室",
+    "中心",
+    "委员会",
+    "组委会",
+    "专委会",
+    "编辑部",
+    "出版社",
+    "杂志社",
+    "报社",
+    "通讯社",
+    "银行",
+    "公司",
+    "集团",
+    "协会",
+    "学会",
+    "联合会",
+    "理事会",
+    "基金会",
+    "课题组",
+    "工作组",
+    "图书馆",
+    "博物馆",
+    "气象台",
+    "观测站",
+    "医院",
+    "学校",
+    "中学",
+    "小学",
+    "办公厅",
+    "政府",
+    "局",
+    "部",
+    "署",
+    "院",
+];
+
+const CJK_INSTITUTIONAL_EXACT: &[&str] = &["联合国", "新华社", "党中央", "最高法", "最高检"];
+
+const CJK_COMPOUND_SURNAMES: &[&str] = &[
+    "欧阳", "太史", "端木", "上官", "司马", "东方", "独孤", "南宫", "万俟", "闻人",
+    "夏侯", "诸葛", "尉迟", "公羊", "赫连", "澹台", "皇甫", "宗政", "濮阳", "公冶",
+    "太叔", "申屠", "公孙", "慕容", "仲孙", "钟离", "长孙", "宇文", "司徒", "鲜于",
+    "司空", "闾丘", "子车", "亓官", "司寇", "巫马", "公西", "颛孙", "壤驷", "公良",
+    "漆雕", "乐正", "宰父", "谷梁", "拓跋", "夹谷", "轩辕", "令狐", "段干", "百里",
+    "呼延", "东郭", "南门", "羊舌", "微生", "公户", "公玉", "公仪", "梁丘", "公仲",
+    "公上", "公门", "公山", "公坚", "左丘", "公伯", "西门", "公祖", "第五", "公乘",
+    "贯丘", "公皙", "南荣", "东里", "东宫", "仲长", "子书", "子桑", "即墨", "达奚",
+    "褚师", "淳于", "单于", "孟孙", "叔孙", "季孙",
+    "歐陽", "司馬", "東方", "獨孤", "南宮", "萬俟", "聞人", "諸葛", "尉遲", "赫連",
+    "澹臺", "濮陽", "申屠", "公孫", "鐘離", "鍾離", "長孫", "鮮于", "閭丘", "子車",
+    "司寇", "巫馬", "顓孫", "壤駟", "漆雕", "樂正", "穀梁", "軒轅", "段幹", "東郭",
+    "南門", "梁丘", "左丘", "西門", "公乘", "貫丘", "東里", "東宮", "仲長", "子書",
+    "達奚", "褚師", "淳于", "單于", "孟孫", "叔孫", "季孫",
+];
+
+fn is_cjk_han(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF
+            | 0x3400..=0x4DBF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+            | 0x2A700..=0x2B73F
+            | 0x2B740..=0x2B81F
+            | 0x2B820..=0x2CEAF
+    )
+}
+
+fn is_cjk_only(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(is_cjk_han)
+}
+
+/// Returns `true` when `raw` looks like a CJK organizational/institutional name.
+pub(crate) fn is_cjk_institutional_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    is_cjk_only(trimmed)
+        && (CJK_INSTITUTIONAL_EXACT.contains(&trimmed)
+            || CJK_INSTITUTIONAL_SUFFIXES
+                .iter()
+                .any(|sfx| trimmed.ends_with(sfx)))
+}
+
+/// Returns `true` when `raw` is a 2–4 character CJK personal name stored in a single string
+/// (excluding institutional/organizational names).
+pub(crate) fn is_unsplit_cjk_personal_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    (2..=4).contains(&count) && is_cjk_only(trimmed) && !is_cjk_institutional_name(trimmed)
+}
+
+/// Splits an unsplit 2–4 character CJK personal name into `(lastName, firstName)`,
+/// recognizing standard 2-character Chinese compound surnames.
+pub(crate) fn split_cjk_personal_name(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if !is_unsplit_cjk_personal_name(trimmed) {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let surname_len = if chars.len() >= 3 {
+        let two: String = chars[..2].iter().collect();
+        if CJK_COMPOUND_SURNAMES.contains(&two.as_str()) {
+            2
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+    let family: String = chars[..surname_len].iter().collect();
+    let given: String = chars[surname_len..].iter().collect();
+    if family.is_empty() || given.is_empty() {
+        return None;
+    }
+    Some((family, given))
+}
+
 /// Expands a leading `~/` or `~\` to the current user's home directory.
 pub fn expand_tilde(raw: &Path) -> PathBuf {
     let s = raw.to_string_lossy();
@@ -1341,21 +1462,26 @@ impl ZoteroSqliteBackend {
         let mut first_author = String::new();
 
         for (ctype, given, family, field_mode) in creators {
+            let trimmed_family = family.trim();
+            let trimmed_given = given.trim();
             let csl_person =
-                if *field_mode == 1 || (given.trim().is_empty() && !family.trim().is_empty()) {
-                    if given.trim().is_empty() && *field_mode == 0 {
-                        json!({ "family": family.trim() })
+                if *field_mode == 1 || (trimmed_given.is_empty() && !trimmed_family.is_empty()) {
+                    if trimmed_given.is_empty()
+                        && *field_mode == 0
+                        && !is_unsplit_cjk_personal_name(trimmed_family)
+                    {
+                        json!({ "family": trimmed_family })
                     } else {
-                        json!({ "literal": family.trim() })
+                        json!({ "literal": trimmed_family })
                     }
                 } else {
-                    json!({ "family": family.trim(), "given": given.trim() })
+                    json!({ "family": trimmed_family, "given": trimmed_given })
                 };
 
             match ctype.as_str() {
                 "author" => {
                     if first_author.is_empty() {
-                        first_author = family.trim().to_string();
+                        first_author = trimmed_family.to_string();
                     }
                     authors.push(csl_person);
                 }
@@ -1363,7 +1489,7 @@ impl ZoteroSqliteBackend {
                 "translator" => translators.push(csl_person),
                 _ => {
                     if first_author.is_empty() {
-                        first_author = family.trim().to_string();
+                        first_author = trimmed_family.to_string();
                     }
                     authors.push(csl_person);
                 }
@@ -2612,6 +2738,80 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert_eq!(rep_fast.is_clean, rep_full.is_clean);
         assert_eq!(rep_fast.missing_items.len(), 1);
         assert_eq!(rep_fast.stale_items.len(), 1);
+
+        drop(backend);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_single_field_cjk_personal_creators_with_field_mode_0_to_literal() {
+        let dir = make_temp_dir("cjk_creators");
+        let db_file = dir.join("zotero.sqlite");
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);
+                INSERT INTO settings VALUES ('account', 'userID', '123');
+                CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+                INSERT INTO itemTypes VALUES (1, 'journalArticle');
+                CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, dateAdded TEXT, dateModified TEXT, key TEXT);
+                INSERT INTO items VALUES (1, 1, '2026-01-01', '2026-01-01', 'CJK00001');
+                INSERT INTO items VALUES (2, 1, '2026-01-01', '2026-01-01', 'ORG00002');
+                INSERT INTO items VALUES (3, 1, '2026-01-01', '2026-01-01', 'LAT00003');
+                CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+                INSERT INTO fields VALUES (1, 'title'), (2, 'date');
+                CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);
+                INSERT INTO itemDataValues VALUES (10, '中文文献测试'), (11, '2024'),
+                                                 (20, '机构作者测试'), (21, '2024'),
+                                                 (30, 'Classical Work'), (31, '2020');
+                CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);
+                INSERT INTO itemData VALUES (1, 1, 10), (1, 2, 11),
+                                            (2, 1, 20), (2, 2, 21),
+                                            (3, 1, 30), (3, 2, 31);
+                CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);
+                INSERT INTO creatorTypes VALUES (1, 'author');
+                CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);
+                INSERT INTO creators VALUES
+                    (101, '', '张三', 0),
+                    (102, '', '欧阳明', 0),
+                    (103, '', '清华大学', 1),
+                    (104, '', 'Aristotle', 0),
+                    (105, '四', '李', 0);
+                CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);
+                INSERT INTO itemCreators VALUES
+                    (1, 101, 1, 0),
+                    (1, 102, 1, 1),
+                    (1, 105, 1, 2),
+                    (2, 103, 1, 0),
+                    (3, 104, 1, 0);
+                ",
+            )
+            .unwrap();
+        }
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "test").unwrap();
+        let cjk_entry = &backend.get_by_keys(&["CJK00001"]).unwrap()[0];
+        assert_eq!(cjk_entry.first_author, "张三");
+        assert_eq!(cjk_entry.csl_json["author"][0], json!({ "literal": "张三" }));
+        assert_eq!(cjk_entry.csl_json["author"][1], json!({ "literal": "欧阳明" }));
+        assert_eq!(
+            cjk_entry.csl_json["author"][2],
+            json!({ "family": "李", "given": "四" })
+        );
+
+        let org_entry = &backend.get_by_keys(&["ORG00002"]).unwrap()[0];
+        assert_eq!(
+            org_entry.csl_json["author"][0],
+            json!({ "literal": "清华大学" })
+        );
+
+        let lat_entry = &backend.get_by_keys(&["LAT00003"]).unwrap()[0];
+        assert_eq!(
+            lat_entry.csl_json["author"][0],
+            json!({ "family": "Aristotle" })
+        );
 
         drop(backend);
         let _ = fs::remove_dir_all(&dir);

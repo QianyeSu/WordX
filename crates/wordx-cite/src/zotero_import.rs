@@ -9,6 +9,9 @@ use serde_json::{Map, Value, json};
 
 use crate::backend::generate_citation_id;
 use crate::endnote::{extract_4digit_year, strip_doi_prefix};
+use crate::zotero_db::{
+    is_cjk_institutional_name, is_unsplit_cjk_personal_name, split_cjk_personal_name,
+};
 use crate::{BibEntry, BibFileBackend, CiteError, ZoteroSqliteBackend};
 
 pub const DEFAULT_ZOTERO_PORT: u16 = 23119;
@@ -26,6 +29,9 @@ pub struct ZoteroImportOptions {
     pub port: Option<u16>,
     pub skip_duplicates: bool,
     pub dry_run: bool,
+    /// Split 2–4 character unsplit CJK personal names into `(lastName, firstName)` instead
+    /// of emitting single-field `{"name": full}` creators. Institutional names are excluded.
+    pub split_cjk_names: bool,
 }
 
 impl Default for ZoteroImportOptions {
@@ -38,6 +44,7 @@ impl Default for ZoteroImportOptions {
             port: None,
             skip_duplicates: true,
             dry_run: false,
+            split_cjk_names: false,
         }
     }
 }
@@ -217,9 +224,78 @@ fn format_csl_date(entry: &BibEntry) -> Option<String> {
     }
 }
 
+fn push_csl_creator(
+    family: Option<&str>,
+    given: Option<&str>,
+    literal: Option<&str>,
+    creator_type: &str,
+    split_cjk_names: bool,
+    out: &mut Vec<Value>,
+) {
+    let family = family.map(str::trim).filter(|s| !s.is_empty());
+    let given = given.map(str::trim).filter(|s| !s.is_empty());
+    let literal = literal.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(last) = family {
+        if let Some(first) = given {
+            out.push(json!({
+                "creatorType": creator_type,
+                "firstName": first,
+                "lastName": last,
+            }));
+        } else if split_cjk_names {
+            if let Some((fam, giv)) = split_cjk_personal_name(last) {
+                out.push(json!({
+                    "creatorType": creator_type,
+                    "firstName": giv,
+                    "lastName": fam,
+                }));
+            } else if is_cjk_institutional_name(last) {
+                out.push(json!({
+                    "creatorType": creator_type,
+                    "name": last,
+                }));
+            } else {
+                out.push(json!({
+                    "creatorType": creator_type,
+                    "firstName": "",
+                    "lastName": last,
+                }));
+            }
+        } else if is_unsplit_cjk_personal_name(last) || is_cjk_institutional_name(last) {
+            out.push(json!({
+                "creatorType": creator_type,
+                "name": last,
+            }));
+        } else {
+            out.push(json!({
+                "creatorType": creator_type,
+                "firstName": "",
+                "lastName": last,
+            }));
+        }
+    } else if let Some(name) = literal {
+        if split_cjk_names {
+            if let Some((fam, giv)) = split_cjk_personal_name(name) {
+                out.push(json!({
+                    "creatorType": creator_type,
+                    "firstName": giv,
+                    "lastName": fam,
+                }));
+                return;
+            }
+        }
+        out.push(json!({
+            "creatorType": creator_type,
+            "name": name,
+        }));
+    }
+}
+
 fn append_creators_from_array(
     arr: Option<&Vec<Value>>,
     creator_type: &str,
+    split_cjk_names: bool,
     out: &mut Vec<Value>,
 ) {
     let Some(items) = arr else {
@@ -231,24 +307,34 @@ fn append_creators_from_array(
         };
         let family = obj.get("family").and_then(csl_scalar_string);
         let given = obj.get("given").and_then(csl_scalar_string);
-        let literal = obj.get("literal").and_then(csl_scalar_string);
-        if let Some(last) = family {
-            out.push(json!({
-                "creatorType": creator_type,
-                "firstName": given.unwrap_or_default(),
-                "lastName": last,
-            }));
-        } else if let Some(name) = literal {
-            out.push(json!({
-                "creatorType": creator_type,
-                "name": name,
-            }));
-        }
+        let literal = obj
+            .get("literal")
+            .and_then(csl_scalar_string)
+            .or_else(|| obj.get("name").and_then(csl_scalar_string));
+        push_csl_creator(
+            family.as_deref(),
+            given.as_deref(),
+            literal.as_deref(),
+            creator_type,
+            split_cjk_names,
+            out,
+        );
     }
 }
 
-/// Converts a parsed `BibEntry` into a Zotero Connector `saveItems` JSON object.
+/// Converts a parsed `BibEntry` into a Zotero Connector `saveItems` JSON object
+/// (emitting unsplit CJK personal names as single-field `"name"` creators).
 pub fn bib_entry_to_connector_item(entry: &BibEntry, extra_tags: &[String]) -> Value {
+    bib_entry_to_connector_item_with_options(entry, extra_tags, false)
+}
+
+/// Converts a parsed `BibEntry` into a Zotero Connector `saveItems` JSON object,
+/// optionally splitting 2–4 character CJK personal names into `(lastName, firstName)`.
+pub fn bib_entry_to_connector_item_with_options(
+    entry: &BibEntry,
+    extra_tags: &[String],
+    split_cjk_names: bool,
+) -> Value {
     let csl = &entry.csl_json;
     let csl_type = csl_field_str(csl, &["type"]).unwrap_or_default();
     let item_type = csl_type_to_zotero_item_type(&csl_type);
@@ -269,21 +355,26 @@ pub fn bib_entry_to_connector_item(entry: &BibEntry, extra_tags: &[String]) -> V
     append_creators_from_array(
         csl.get("author").and_then(Value::as_array),
         "author",
+        split_cjk_names,
         &mut creators,
     );
     append_creators_from_array(
         csl.get("editor").and_then(Value::as_array),
         "editor",
+        split_cjk_names,
         &mut creators,
     );
     if creators.is_empty() {
         let fa = entry.first_author.trim();
         if !fa.is_empty() && fa != "Unknown" {
-            creators.push(json!({
-                "creatorType": "author",
-                "firstName": "",
-                "lastName": fa,
-            }));
+            push_csl_creator(
+                Some(fa),
+                None,
+                None,
+                "author",
+                split_cjk_names,
+                &mut creators,
+            );
         }
     }
     if !creators.is_empty() {
@@ -930,7 +1021,7 @@ pub fn import_bib_files_to_zotero(
         deduplicate_entries(&parsed_entries, &existing_entries, opts.skip_duplicates);
     let connector_items: Vec<Value> = to_import
         .iter()
-        .map(|e| bib_entry_to_connector_item(e, &opts.tags))
+        .map(|e| bib_entry_to_connector_item_with_options(e, &opts.tags, opts.split_cjk_names))
         .collect();
     let imported_titles: Vec<String> = to_import.iter().map(|e| e.title.clone()).collect();
     let skipped_count = skipped_items.len();
@@ -1477,6 +1568,158 @@ mod tests {
             ),
             r"~\Zotero\zotero.sqlite"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cjk_unsplit_creators_emit_single_field_or_split_without_splitting_institutions() {
+        let csl = r#"[{
+            "id": "CJK2025",
+            "type": "article-journal",
+            "title": "中文作者规范化测试",
+            "author": [
+                { "family": "张三" },
+                { "family": "李四", "given": "" },
+                { "family": "欧阳明" },
+                { "family": "司马迁" },
+                { "family": "上官婉儿" },
+                { "family": "诸葛亮" },
+                { "family": "东方朔" },
+                { "family": "清华大学" },
+                { "family": "气象局" },
+                { "family": "编辑部" },
+                { "family": "Wang", "given": "Wei" }
+            ],
+            "editor": [
+                { "literal": "欧阳震华" },
+                { "literal": "人民出版社" }
+            ],
+            "issued": { "date-parts": [[2025]] }
+        }]"#;
+        let entries = parse_csl_json(csl).unwrap();
+        assert_eq!(entries.len(), 1);
+
+        // Default (split_cjk_names = false): single-field {"name": ...}, never {"firstName": "", "lastName": ...}
+        let unsplit = bib_entry_to_connector_item(&entries[0], &[]);
+        let creators_unsplit = unsplit["creators"].as_array().unwrap();
+        assert_eq!(creators_unsplit[0], json!({ "creatorType": "author", "name": "张三" }));
+        assert_eq!(creators_unsplit[1], json!({ "creatorType": "author", "name": "李四" }));
+        assert_eq!(creators_unsplit[2], json!({ "creatorType": "author", "name": "欧阳明" }));
+        assert_eq!(creators_unsplit[7], json!({ "creatorType": "author", "name": "清华大学" }));
+        assert_eq!(creators_unsplit[8], json!({ "creatorType": "author", "name": "气象局" }));
+        assert_eq!(creators_unsplit[9], json!({ "creatorType": "author", "name": "编辑部" }));
+        assert_eq!(
+            creators_unsplit[10],
+            json!({ "creatorType": "author", "firstName": "Wei", "lastName": "Wang" })
+        );
+        assert_eq!(creators_unsplit[11], json!({ "creatorType": "editor", "name": "欧阳震华" }));
+        assert_eq!(creators_unsplit[12], json!({ "creatorType": "editor", "name": "人民出版社" }));
+
+        // Opt-in split_cjk_names = true: 1-char & compound Chinese surnames split; institutions untouched.
+        let split = bib_entry_to_connector_item_with_options(&entries[0], &[], true);
+        let creators_split = split["creators"].as_array().unwrap();
+        assert_eq!(creators_split[0], json!({ "creatorType": "author", "firstName": "三", "lastName": "张" }));
+        assert_eq!(creators_split[1], json!({ "creatorType": "author", "firstName": "四", "lastName": "李" }));
+        assert_eq!(creators_split[2], json!({ "creatorType": "author", "firstName": "明", "lastName": "欧阳" }));
+        assert_eq!(creators_split[3], json!({ "creatorType": "author", "firstName": "迁", "lastName": "司马" }));
+        assert_eq!(creators_split[4], json!({ "creatorType": "author", "firstName": "婉儿", "lastName": "上官" }));
+        assert_eq!(creators_split[5], json!({ "creatorType": "author", "firstName": "亮", "lastName": "诸葛" }));
+        assert_eq!(creators_split[6], json!({ "creatorType": "author", "firstName": "朔", "lastName": "东方" }));
+        assert_eq!(creators_split[7], json!({ "creatorType": "author", "name": "清华大学" }));
+        assert_eq!(creators_split[8], json!({ "creatorType": "author", "name": "气象局" }));
+        assert_eq!(creators_split[9], json!({ "creatorType": "author", "name": "编辑部" }));
+        assert_eq!(
+            creators_split[10],
+            json!({ "creatorType": "author", "firstName": "Wei", "lastName": "Wang" })
+        );
+        assert_eq!(creators_split[11], json!({ "creatorType": "editor", "firstName": "震华", "lastName": "欧阳" }));
+        assert_eq!(creators_split[12], json!({ "creatorType": "editor", "name": "人民出版社" }));
+
+        // Fallback first_author entry without CSL author array
+        let fallback_entry = BibEntry {
+            key: "FB1".to_string(),
+            uri: "urn:wordx:test:FB1".to_string(),
+            title: "Fallback CJK Author".to_string(),
+            first_author: "欧阳明".to_string(),
+            year: "2025".to_string(),
+            csl_json: json!({ "type": "article-journal", "title": "Fallback CJK Author" }),
+        };
+        let fb_unsplit = bib_entry_to_connector_item(&fallback_entry, &[]);
+        assert_eq!(
+            fb_unsplit["creators"][0],
+            json!({ "creatorType": "author", "name": "欧阳明" })
+        );
+        let fb_split = bib_entry_to_connector_item_with_options(&fallback_entry, &[], true);
+        assert_eq!(
+            fb_split["creators"][0],
+            json!({ "creatorType": "author", "firstName": "明", "lastName": "欧阳" })
+        );
+    }
+
+    #[test]
+    fn import_with_split_cjk_names_sends_split_creators_and_excludes_institutions() {
+        let dir = make_temp_dir("cjk_http");
+        let ris_path = dir.join("cjk_refs.ris");
+        fs::write(
+            &ris_path,
+            "TY  - JOUR\nTI  - 学术排版测试\nAU  - 张三\nAU  - 欧阳明\nAU  - 信息中心\nAU  - 水利部\nAU  - 环保署\nAU  - 中科院\nAU  - 某协会\nAU  - 某公司\nAU  - 某银行\nAU  - 科学研究院\nPY  - 2025\nER  -\n",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/connector/ping") => (
+                        "HTTP/1.1 200 OK",
+                        r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
+                    ),
+                    ("POST", "/connector/getSelectedCollection") => (
+                        "HTTP/1.1 200 OK",
+                        json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] }).to_string(),
+                    ),
+                    ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
+                    ("POST", "/connector/updateSession") => ("HTTP/1.1 200 OK", "{}".to_string()),
+                    other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
+                };
+                recorded_srv.lock().unwrap().push(req);
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let opts = ZoteroImportOptions {
+            port: Some(port),
+            skip_duplicates: false,
+            dry_run: false,
+            split_cjk_names: true,
+            ..Default::default()
+        };
+        let rep = import_bib_files_to_zotero(&[ris_path], &opts).unwrap();
+        handle.join().unwrap();
+        assert_eq!(rep.imported_count, 1);
+
+        let reqs = recorded.lock().unwrap();
+        let save_req = reqs.iter().find(|r| r.path == "/connector/saveItems").unwrap();
+        let body: Value = serde_json::from_str(&save_req.body).unwrap();
+        let creators = body["items"][0]["creators"].as_array().unwrap();
+        assert_eq!(creators[0], json!({ "creatorType": "author", "firstName": "三", "lastName": "张" }));
+        assert_eq!(creators[1], json!({ "creatorType": "author", "firstName": "明", "lastName": "欧阳" }));
+        for inst in &creators[2..] {
+            assert!(inst.get("name").is_some(), "institutional author should remain single-field: {inst}");
+            assert!(inst.get("firstName").is_none());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -12,7 +12,7 @@ use crate::bib_sync::contains_revision_tag;
 use crate::custom_props::read_zotero_prefs;
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
 use crate::validate::validate_citations;
-use crate::zotero_db::normalize_doi_value;
+use crate::zotero_db::{is_unsplit_cjk_personal_name, normalize_doi_value};
 
 /// Location of a citation or field inside an OOXML package part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +147,37 @@ pub struct DuplicateBibliographyWork {
     pub titles: Vec<String>,
 }
 
+/// Unsplit 2–4 character CJK personal name stored as `{"family": "..."}` without
+/// `"given"` or `"literal"` in embedded `itemData` or library CSL-JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CjkUnsplitCreatorWarning {
+    pub item_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uri: String,
+    pub role: String,
+    pub family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub source: String,
+    #[serde(default)]
+    pub locations: Vec<CitationLocation>,
+    pub reason: String,
+}
+
+/// Bibliographic item whose title appears to be an unresolved `.pdf` filename
+/// placeholder (e.g. `draft_2025.pdf`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceholderPdfTitleWarning {
+    pub item_key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uri: String,
+    pub title: String,
+    pub source: String,
+    #[serde(default)]
+    pub locations: Vec<CitationLocation>,
+    pub reason: String,
+}
+
 /// Complete cross-part citation integrity audit report.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CiteAuditReport {
@@ -172,6 +203,10 @@ pub struct CiteAuditReport {
     pub uncited_items: Vec<UncitedLibraryItem>,
     #[serde(default)]
     pub naked_superscripts: Vec<NakedSuperscriptItem>,
+    #[serde(default)]
+    pub cjk_unsplit_creators: Vec<CjkUnsplitCreatorWarning>,
+    #[serde(default)]
+    pub placeholder_pdf_titles: Vec<PlaceholderPdfTitleWarning>,
     pub issue_count: usize,
     pub is_clean: bool,
 }
@@ -188,6 +223,8 @@ impl CiteAuditReport {
             + self.missing_items.len()
             + self.stale_items.len()
             + self.naked_superscripts.len()
+            + self.cjk_unsplit_creators.len()
+            + self.placeholder_pdf_titles.len()
     }
 }
 
@@ -303,6 +340,7 @@ pub fn audit_citations_in_parts(
     let mut stale_map: BTreeMap<String, StaleCitedItem> = BTreeMap::new();
     let mut naked_superscripts: Vec<NakedSuperscriptItem> = Vec::new();
     let mut dup_work_tracker = DuplicateWorkTracker::default();
+    let mut hygiene_tracker = MetadataHygieneTracker::default();
 
     for &(part_name, xml) in parts {
         parts_scanned.push(part_name.to_string());
@@ -402,6 +440,7 @@ pub fn audit_citations_in_parts(
                     &mut missing_map,
                     &mut stale_map,
                     &mut dup_work_tracker,
+                    &mut hygiene_tracker,
                 );
             }
 
@@ -495,9 +534,51 @@ pub fn audit_citations_in_parts(
         }
     }
 
+    if let Some(entries) = library_entries {
+        for entry in entries {
+            let id = if !entry.key.is_empty() {
+                entry.key.as_str()
+            } else {
+                entry.uri.as_str()
+            };
+            if !id.is_empty() {
+                hygiene_tracker.record_csl_metadata(
+                    id,
+                    &entry.key,
+                    &entry.uri,
+                    &entry.csl_json,
+                    Some(&entry.title),
+                    "library",
+                    None,
+                );
+            }
+        }
+    }
+    if let Some(scope_entries) = uncited_scope_entries {
+        for entry in scope_entries {
+            let id = if !entry.key.is_empty() {
+                entry.key.as_str()
+            } else {
+                entry.uri.as_str()
+            };
+            if !id.is_empty() {
+                hygiene_tracker.record_csl_metadata(
+                    id,
+                    &entry.key,
+                    &entry.uri,
+                    &entry.csl_json,
+                    Some(&entry.title),
+                    "library",
+                    None,
+                );
+            }
+        }
+    }
+
     let missing_items: Vec<MissingCitedItem> = missing_map.into_values().collect();
     let stale_items: Vec<StaleCitedItem> = stale_map.into_values().collect();
     let duplicate_bibliography_works = dup_work_tracker.into_reports();
+    let (cjk_unsplit_creators, placeholder_pdf_titles) = hygiene_tracker.into_reports();
 
     let issue_count = orphan_fld_chars.len()
         + field_errors.len()
@@ -508,7 +589,9 @@ pub fn audit_citations_in_parts(
         + missing_items.len()
         + stale_items.len()
         + uncited_items.len()
-        + naked_superscripts.len();
+        + naked_superscripts.len()
+        + cjk_unsplit_creators.len()
+        + placeholder_pdf_titles.len();
 
     Ok(CiteAuditReport {
         parts_scanned,
@@ -531,6 +614,8 @@ pub fn audit_citations_in_parts(
         stale_items,
         uncited_items,
         naked_superscripts,
+        cjk_unsplit_creators,
+        placeholder_pdf_titles,
         issue_count,
         is_clean: issue_count == 0,
     })
@@ -1264,6 +1349,159 @@ fn normalize_title_for_dedup(raw: &str) -> String {
     out.trim().to_string()
 }
 
+fn is_placeholder_pdf_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    let Some((stem, ext)) = trimmed.rsplit_once('.') else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("pdf") && !stem.trim().is_empty()
+}
+
+#[derive(Default)]
+struct MetadataHygieneTracker {
+    cjk_creators: BTreeMap<(String, String, String), CjkUnsplitCreatorWarning>,
+    pdf_titles: BTreeMap<(String, String), PlaceholderPdfTitleWarning>,
+}
+
+impl MetadataHygieneTracker {
+    #[allow(clippy::too_many_arguments)]
+    fn record_csl_metadata(
+        &mut self,
+        identity: &str,
+        item_key: &str,
+        uri: &str,
+        csl_obj: &Value,
+        fallback_title: Option<&str>,
+        source: &str,
+        location: Option<&CitationLocation>,
+    ) {
+        let resolved_key = if item_key.is_empty() {
+            identity.to_string()
+        } else {
+            item_key.to_string()
+        };
+        let resolved_title = csl_obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| fallback_title.map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string);
+
+        if let Some(ref title) = resolved_title {
+            if is_placeholder_pdf_title(title) {
+                let entry = self
+                    .pdf_titles
+                    .entry((identity.to_string(), title.to_ascii_lowercase()))
+                    .or_insert_with(|| PlaceholderPdfTitleWarning {
+                        item_key: resolved_key.clone(),
+                        uri: uri.to_string(),
+                        title: title.clone(),
+                        source: source.to_string(),
+                        locations: Vec::new(),
+                        reason: "bibliographic title appears to be an unresolved .pdf filename placeholder"
+                            .to_string(),
+                    });
+                if entry.source != source {
+                    entry.source = "cited_and_library".to_string();
+                }
+                if entry.uri.is_empty() && !uri.is_empty() {
+                    entry.uri = uri.to_string();
+                }
+                if let Some(loc) = location {
+                    if !entry.locations.contains(loc) {
+                        entry.locations.push(loc.clone());
+                    }
+                }
+            }
+        }
+
+        for role in ["author", "editor", "translator"] {
+            let Some(arr) = csl_obj.get(role).and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for creator in arr {
+                let Some(obj) = creator.as_object() else {
+                    continue;
+                };
+                let Some(family) = obj
+                    .get("family")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let has_given = obj
+                    .get("given")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let has_literal = obj
+                    .get("literal")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let has_name = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if !has_given
+                    && !has_literal
+                    && !has_name
+                    && is_unsplit_cjk_personal_name(family)
+                {
+                    let entry = self
+                        .cjk_creators
+                        .entry((
+                            identity.to_string(),
+                            role.to_string(),
+                            family.to_string(),
+                        ))
+                        .or_insert_with(|| CjkUnsplitCreatorWarning {
+                            item_key: resolved_key.clone(),
+                            uri: uri.to_string(),
+                            role: role.to_string(),
+                            family: family.to_string(),
+                            title: resolved_title.clone(),
+                            source: source.to_string(),
+                            locations: Vec::new(),
+                            reason: "unsplit 2-4 char CJK personal name stored in \"family\" without \"given\" or \"literal\""
+                                .to_string(),
+                        });
+                    if entry.source != source {
+                        entry.source = "cited_and_library".to_string();
+                    }
+                    if entry.uri.is_empty() && !uri.is_empty() {
+                        entry.uri = uri.to_string();
+                    }
+                    if entry.title.is_none() && resolved_title.is_some() {
+                        entry.title = resolved_title.clone();
+                    }
+                    if let Some(loc) = location {
+                        if !entry.locations.contains(loc) {
+                            entry.locations.push(loc.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn into_reports(
+        self,
+    ) -> (
+        Vec<CjkUnsplitCreatorWarning>,
+        Vec<PlaceholderPdfTitleWarning>,
+    ) {
+        (
+            self.cjk_creators.into_values().collect(),
+            self.pdf_titles.into_values().collect(),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_zotero_citation_items(
     val: &Value,
@@ -1277,6 +1515,7 @@ fn inspect_zotero_citation_items(
     missing_map: &mut BTreeMap<String, MissingCitedItem>,
     stale_map: &mut BTreeMap<String, StaleCitedItem>,
     dup_work_tracker: &mut DuplicateWorkTracker,
+    hygiene_tracker: &mut MetadataHygieneTracker,
 ) {
     let Some(items) = val.get("citationItems").and_then(|v| v.as_array()) else {
         return;
@@ -1343,6 +1582,17 @@ fn inspect_zotero_citation_items(
             });
 
         let item_data = item.get("itemData");
+        if let Some(data) = item_data {
+            hygiene_tracker.record_csl_metadata(
+                &identity,
+                primary_key,
+                primary_uri,
+                data,
+                None,
+                "cited_item_data",
+                Some(location),
+            );
+        }
         let embedded_title = item_data
             .and_then(|d| d.get("title"))
             .and_then(|v| v.as_str())
@@ -1869,5 +2119,99 @@ mod tests {
         assert_eq!(by_ty.normalized_match, "arctic amplification dynamics::2023");
         assert_eq!(by_ty.item_keys, vec!["TTLKEY11", "TTLKEY22"]);
         assert_eq!(by_ty.field_ids, vec!["cidT1", "cidT2"]);
+    }
+
+    #[test]
+    fn audit_flags_unsplit_cjk_creators_and_placeholder_pdf_titles_and_preserves_compat_json() {
+        // Malformed cited item: unsplit CJK personal name {"family": "张三"} + raw draft_2025.pdf title.
+        let mut dirty_cited = make_entry("CJKDIRTY", "draft_2025.pdf", "2025", 101);
+        dirty_cited.csl_json["author"] = json!([
+            { "family": "张三" },
+            { "family": "清华大学" },
+            { "literal": "李四" },
+            { "family": "王", "given": "五" }
+        ]);
+        // Library item also has unsplit CJK editor & uppercase .PDF filename placeholder;
+        // clean item with "PDF" in prose title must NOT be flagged.
+        let mut dirty_lib = make_entry("LIBDIRTY", "Review_v2.PDF", "2024", 102);
+        dirty_lib.csl_json["editor"] = json!([{ "family": "欧阳明", "given": "" }]);
+        let mut clean_pdf_prose = make_entry(
+            "CLEANPDF",
+            "Automated extraction of tables from PDF documents",
+            "2024",
+            103,
+        );
+        clean_pdf_prose.csl_json["author"] = json!([{ "literal": "李四" }]);
+
+        let f1 =
+            ZoteroLiveBuilder::build_field_xml("cidCjk1", &[dirty_cited.clone()], "(1)", true)
+                .unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml(
+            "cidClean1",
+            &[clean_pdf_prose.clone()],
+            "(2)",
+            true,
+        )
+        .unwrap();
+        let bib = crate::backend::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
+        let doc = wrap_doc(&format!("<w:body><w:p>{f1}{f2}</w:p><w:p>{bib}</w:p></w:body>"));
+
+        let (custom, _) = ensure_zotero_prefs(None, None, "sess_hygiene").unwrap();
+        let custom_bib = custom
+            .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
+            .replace("hasBibliography=&quot;0&quot;", "hasBibliography=&quot;1&quot;");
+
+        let library = vec![dirty_cited, dirty_lib, clean_pdf_prose];
+        let rep = audit_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            Some(&custom_bib),
+            Some(&library),
+            None,
+        )
+        .unwrap();
+
+        assert!(!rep.is_clean);
+        assert_eq!(rep.cjk_unsplit_creators.len(), 2);
+        assert_eq!(rep.placeholder_pdf_titles.len(), 2);
+        assert_eq!(rep.issue_count, 4);
+        assert_eq!(rep.integrity_issue_count(), 4);
+
+        let cited_cjk = rep
+            .cjk_unsplit_creators
+            .iter()
+            .find(|w| w.item_key == "CJKDIRTY")
+            .unwrap();
+        assert_eq!(cited_cjk.family, "张三");
+        assert_eq!(cited_cjk.role, "author");
+        assert_eq!(cited_cjk.source, "cited_and_library");
+        assert_eq!(cited_cjk.locations.len(), 1);
+
+        let lib_cjk = rep
+            .cjk_unsplit_creators
+            .iter()
+            .find(|w| w.item_key == "LIBDIRTY")
+            .unwrap();
+        assert_eq!(lib_cjk.family, "欧阳明");
+        assert_eq!(lib_cjk.role, "editor");
+        assert_eq!(lib_cjk.source, "library");
+        assert!(lib_cjk.locations.is_empty());
+
+        let pdf_titles: Vec<&str> = rep
+            .placeholder_pdf_titles
+            .iter()
+            .map(|w| w.title.as_str())
+            .collect();
+        assert!(pdf_titles.contains(&"draft_2025.pdf"));
+        assert!(pdf_titles.contains(&"Review_v2.PDF"));
+        assert!(!pdf_titles.iter().any(|t| t.contains("PDF documents")));
+
+        // Verify backward-compatible JSON deserialization when new fields are omitted.
+        let mut legacy_val = serde_json::to_value(&rep).unwrap();
+        let obj = legacy_val.as_object_mut().unwrap();
+        obj.remove("cjk_unsplit_creators");
+        obj.remove("placeholder_pdf_titles");
+        let parsed_legacy: CiteAuditReport = serde_json::from_value(legacy_val).unwrap();
+        assert!(parsed_legacy.cjk_unsplit_creators.is_empty());
+        assert!(parsed_legacy.placeholder_pdf_titles.is_empty());
     }
 }
