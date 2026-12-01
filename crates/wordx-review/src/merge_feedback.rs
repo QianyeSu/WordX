@@ -13,7 +13,7 @@ use crate::accept::strip_comments_from_document_xml;
 use crate::comments::{
     alloc_unique_hex_id, collect_hex_ids, derive_initials, ensure_comments_in_content_types,
     ensure_comments_in_rels, ensure_w14_ns_on_comments, insert_before_closing_or_expand,
-    parse_comments, parse_comments_with_anchors,
+    parse_comments, parse_comments_full,
 };
 use crate::merge::{MergePackageRead, MergePackageWrite, is_revision_id_element};
 use crate::sanitize::scan_tag_attributes;
@@ -339,7 +339,7 @@ fn normalized_para_signature(para_xml: &str) -> Result<String, ReviewError> {
                         || matches!(attr.name, "w14:paraId" | "w14:textId")
                     {
                         patches.delete(ByteSpan {
-                            start: ev_start + attr.attr_start,
+                            start: ev_start + attr.ws_start,
                             end: ev_start + attr.attr_end,
                         });
                     }
@@ -362,7 +362,8 @@ fn extract_revision_authors(para_xml: &str) -> Result<Vec<String>, ReviewError> 
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                let qn = std::str::from_utf8(e.name().as_ref())
+                let name = e.name();
+                let qn = std::str::from_utf8(name.as_ref())
                     .map_err(|err| ReviewError::Xml(err.to_string()))?;
                 if is_revision_id_element(qn)
                     || matches!(
@@ -402,7 +403,8 @@ fn collect_comment_ids_in_xml(para_xml: &str) -> Result<Vec<String>, ReviewError
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                let qn = std::str::from_utf8(e.name().as_ref())
+                let name = e.name();
+                let qn = std::str::from_utf8(name.as_ref())
                     .map_err(|err| ReviewError::Xml(err.to_string()))?;
                 if matches!(qn, "w:commentRangeStart" | "w:commentReference") {
                     for attr in e.attributes().flatten() {
@@ -449,7 +451,8 @@ fn prepare_spliced_paragraph(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
-                let qn = std::str::from_utf8(e.name().as_ref())
+                let name = e.name();
+                let qn = std::str::from_utf8(name.as_ref())
                     .map_err(|err| ReviewError::Xml(err.to_string()))?;
                 let tag = &stripped[ev_start..ev_end];
 
@@ -576,7 +579,7 @@ where
         None
     };
     let from_comments =
-        parse_comments_with_anchors(from_doc_xml, &from_comments_xml, from_ext_xml.as_deref())?;
+        parse_comments_full(&from_comments_xml, from_doc_xml, from_ext_xml.as_deref())?;
     if from_comments.is_empty() {
         return Ok((doc_changed, 0, 0));
     }
@@ -891,6 +894,7 @@ fn anchor_comment_ids_on_paragraphs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comments::parse_comments_with_anchors;
     use std::collections::BTreeMap;
 
     #[derive(Clone, Default)]
@@ -1022,7 +1026,7 @@ mod tests {
 
         // Comment parts & registrations must be present and well-formed without ID collisions.
         let cxml = into_pkg.read_part_string("word/comments.xml").unwrap();
-        let parsed = parse_comments_with_anchors(&merged_doc, &cxml, None).unwrap();
+        let parsed = parse_comments_with_anchors(&cxml, &merged_doc).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1].id, "2");
         assert_eq!(parsed[1].para_idx, Some(1));
@@ -1086,7 +1090,7 @@ mod tests {
         assert!(!merged_idx.paragraphs[0].has_revisions);
 
         let cxml = into_pkg.read_part_string("word/comments.xml").unwrap();
-        let parsed = parse_comments_with_anchors(&merged_doc, &cxml, None).unwrap();
+        let parsed = parse_comments_with_anchors(&cxml, &merged_doc).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].para_idx, Some(0));
         assert_eq!(parsed[0].text, "Please verify citation.");
