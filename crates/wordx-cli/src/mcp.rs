@@ -79,11 +79,11 @@ use crate::review_cmds::{
     apply_review_export_clean, apply_review_merge_feedback, apply_review_reject,
 };
 use crate::table_cmds::{
-    apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_from_csv,
-    apply_table_insert_row, apply_table_link, apply_table_merge, apply_table_props,
-    apply_table_reorder, apply_table_set_formula, apply_table_split, apply_table_style_with_opts,
-    apply_table_sync, apply_table_widths, build_table_props_spec, parse_u32_list,
-    parse_usize_list, resolve_csv_delimiter, resolve_table_export_format,
+    apply_eq_link, apply_eq_sync, apply_table_convert_to_text, apply_table_delete_row_tracked,
+    apply_table_from_csv, apply_table_insert_row, apply_table_link, apply_table_merge,
+    apply_table_props, apply_table_reorder, apply_table_set_formula, apply_table_split,
+    apply_table_style_with_opts, apply_table_sync, apply_table_widths, build_table_props_spec,
+    parse_u32_list, parse_usize_list, resolve_csv_delimiter, resolve_table_export_format,
 };
 
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
@@ -2096,12 +2096,24 @@ fn dispatch_tool(
                     let row = opt_usize(args, "row")
                         .ok_or_else(|| "missing 'row' for delete_row".to_string())?;
                     let allow_citation_delete = opt_bool(args, "allow_citation_delete", false);
-                    let rep = apply_table_delete_row_with_opts(
+                    let rep = apply_table_delete_row_tracked(
                         &mut pkg,
                         table,
                         row,
                         allow_citation_delete,
+                        track,
+                        author,
                     )?;
+                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": save_rep.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "convert_to_text" => {
+                    let table = opt_usize(args, "table").unwrap_or(0);
+                    let rep = apply_table_convert_to_text(&mut pkg, table)?;
                     let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
                         "report": rep,
@@ -5493,12 +5505,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_table_edit",
-            "Modify table cells, insert/append/delete rows, merge/split cells, set column widths, set row/cell/table props (including presets and horizontal alignment), evaluate/set formula fields, apply presets (three-line/apa/ieee/grid), sync/reorder/link table xrefs, or toggle checkboxes.",
+            "Modify table cells, insert/append/delete rows, convert tables to text paragraphs, merge/split cells, set column widths, set row/cell/table props (including presets and horizontal alignment), evaluate/set formula fields, apply presets (three-line/apa/ieee/grid), sync/reorder/link table xrefs, or toggle checkboxes.",
             {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "merge", "split", "widths", "props", "style", "set_formula", "from_csv", "sync", "reorder", "link", "checkbox"] },
+                    "action": { "type": "string", "enum": ["set_cell", "append_row", "insert_row", "delete_row", "convert_to_text", "merge", "split", "widths", "props", "style", "set_formula", "from_csv", "sync", "reorder", "link", "checkbox"] },
                     "table": { "type": "integer" },
                     "row": { "type": "integer" },
                     "before_row": { "type": "integer" },
@@ -12791,6 +12803,103 @@ mod tests {
             .unwrap();
         let resp: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
         assert_eq!(resp["result"]["isError"], false, "{resp}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_table_tracked_delete_row_and_convert_to_text() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_tbl_c6_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.docx");
+        apply_new(&doc, "nature", "a4", Some("Table Test"), Some("Author"), false).unwrap();
+
+        let csv_payload = "ColA,ColB\nAlpha,10\nBeta,20\n";
+        let mut pkg = DocxPackage::open(&doc).unwrap();
+        apply_table_from_csv(&mut pkg, csv_payload, Some("p0"), Some("apa"), true, ',').unwrap();
+        pkg.save_atomic(
+            &doc,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let p = doc.display().to_string();
+        let tracked_out = dir.join("tracked.docx").display().to_string();
+        let converted_out = dir.join("converted.docx").display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_table_edit",
+                    "arguments": {
+                        "file": &p,
+                        "output": &tracked_out,
+                        "action": "delete_row",
+                        "table": 0,
+                        "row": 1,
+                        "track": true,
+                        "author": "Reviewer A"
+                    }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_table_edit",
+                    "arguments": {
+                        "file": &p,
+                        "output": &converted_out,
+                        "action": "convert_to_text",
+                        "table": 0
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 2);
+        assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+        let r0: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r0["report"]["track_changes"], true);
+        let tracked_xml = DocxPackage::open(&tracked_out)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(tracked_xml.contains("<w:trPr>") && tracked_xml.contains("<w:del "));
+        assert!(tracked_xml.contains("Reviewer A"));
+
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        let r1: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(r1["report"]["action"], "table_convert_to_text");
+        assert!(r1["report"]["paragraphs_extracted"].as_u64().unwrap() >= 4);
+        let converted_xml = DocxPackage::open(&converted_out)
+            .unwrap()
+            .read_part_string("word/document.xml")
+            .unwrap();
+        assert!(!converted_xml.contains("<w:tbl"));
+        assert!(converted_xml.contains("Alpha") && converted_xml.contains("Beta"));
 
         let _ = fs::remove_dir_all(&dir);
     }

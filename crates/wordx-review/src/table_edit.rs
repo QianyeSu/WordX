@@ -3,8 +3,8 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, TableCellSpan, TableRowSpan, escape_xml_attr,
-    escape_xml_text, extract_para_style_template, inject_ppr_revision_marker,
-    parse_table_structure, verify_well_formed_xml,
+    escape_xml_text, extract_editable_clusters, extract_para_style_template,
+    inject_ppr_revision_marker, parse_table_structure, space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::edit::{EditOptions, EditReport, ParaSelector, edit_replace_text, resolve_paragraph};
@@ -185,7 +185,122 @@ fn build_cloned_row_xml(
     }
 
     row_xml = row_patches.apply(&row_xml)?;
+    let tr_marker = if let Some(mut tb_inst) = tb {
+        let row_ins_id = tb_inst.alloc_id();
+        Some(("ins", row_ins_id, opts.author.as_str(), date_iso.as_str()))
+    } else {
+        None
+    };
+    if let Some((sp, repl)) = plan_tr_pr_marker_patch(&row_xml, 0, tr_marker)? {
+        let mut tr_patches = PatchSet::new();
+        tr_patches.replace(sp, repl);
+        row_xml = tr_patches.apply(&row_xml)?;
+    }
     Ok(row_xml)
+}
+
+fn find_row_tr_pr_span(row_xml: &str) -> Result<(usize, Option<ByteSpan>), ReviewError> {
+    let mut reader = Reader::from_str(row_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut tr_open_end = 0usize;
+    let mut tr_pr_start: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                depth += 1;
+                if depth == 1 && e.name().as_ref() == b"w:tr" {
+                    tr_open_end = ev_end;
+                } else if depth == 2 && e.name().as_ref() == b"w:trPr" && tr_pr_start.is_none() {
+                    tr_pr_start = Some(ev_start);
+                }
+            }
+            Event::Empty(ref e) => {
+                if depth == 1 && e.name().as_ref() == b"w:trPr" && tr_pr_start.is_none() {
+                    return Ok((
+                        tr_open_end,
+                        Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        }),
+                    ));
+                }
+            }
+            Event::End(ref e) => {
+                if depth == 2 && e.name().as_ref() == b"w:trPr" {
+                    if let Some(s) = tr_pr_start {
+                        return Ok((
+                            tr_open_end,
+                            Some(ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            }),
+                        ));
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok((tr_open_end, None))
+}
+
+fn plan_tr_pr_marker_patch(
+    row_xml: &str,
+    base_offset: usize,
+    marker: Option<(&str, u64, &str, &str)>,
+) -> Result<Option<(ByteSpan, String)>, ReviewError> {
+    let (tr_open_end, tr_pr_span) = find_row_tr_pr_span(row_xml)?;
+    let mut children = if let Some(sp) = tr_pr_span {
+        parse_tc_pr_direct_children(sp.slice(row_xml))?
+    } else {
+        Vec::new()
+    };
+
+    let had_stale = children.iter().any(|(n, _)| n == "w:ins" || n == "w:del");
+    if marker.is_none() && !had_stale {
+        return Ok(None);
+    }
+
+    children.retain(|(n, _)| n != "w:ins" && n != "w:del");
+    if let Some((tag, id, author, date_iso)) = marker {
+        let marker_name = format!("w:{tag}");
+        let marker_xml = format!(
+            "<{marker_name} w:id=\"{id}\" w:author=\"{}\" w:date=\"{}\"/>",
+            escape_xml_attr(author),
+            escape_xml_attr(date_iso)
+        );
+        upsert_ranked_child(&mut children, &marker_name, marker_xml, tr_pr_child_rank);
+    }
+
+    let rendered = render_pr_container("w:trPr", &children);
+    let span = if let Some(sp) = tr_pr_span {
+        ByteSpan {
+            start: base_offset + sp.start,
+            end: base_offset + sp.end,
+        }
+    } else {
+        ByteSpan {
+            start: base_offset + tr_open_end,
+            end: base_offset + tr_open_end,
+        }
+    };
+    Ok(Some((span, rendered)))
+}
+
+fn build_del_run_xml(rpr_xml: Option<&str>, text: &str) -> String {
+    let rpr = rpr_xml.unwrap_or("");
+    let space_attr = space_preserve_attr(text);
+    let escaped = escape_xml_text(text);
+    format!("<w:r>{rpr}<w:delText{space_attr}>{escaped}</w:delText></w:r>")
 }
 
 /// Replaces the text content of logical cell `(row_idx, col_idx)` in `table_idx`,
@@ -377,6 +492,22 @@ pub fn table_delete_row_with_opts(
     row_idx: usize,
     allow_citation_delete: bool,
 ) -> Result<(String, EditReport), ReviewError> {
+    let opts = EditOptions {
+        allow_citation_delete,
+        ..Default::default()
+    };
+    table_delete_row_tracked(doc_xml, table_idx, row_idx, &opts)
+}
+
+/// Deletes row `row_idx` from `table_idx`, or marks the row and its cell text as
+/// Track Changes (`<w:trPr><w:del .../></w:trPr>` + `<w:del><w:r>...<w:delText>`)
+/// when `opts.track_changes` is `true`, while preserving `<w:pPr>`, `<w:tcPr>`, and `<m:oMath>`.
+pub fn table_delete_row_tracked(
+    doc_xml: &str,
+    table_idx: usize,
+    row_idx: usize,
+    opts: &EditOptions,
+) -> Result<(String, EditReport), ReviewError> {
     let index = DocumentIndex::parse(doc_xml)?;
     let tbl = index.tables.get(table_idx).ok_or_else(|| {
         ReviewError::Edit(format!(
@@ -392,7 +523,7 @@ pub fn table_delete_row_with_opts(
         ))
     })?;
 
-    if !allow_citation_delete {
+    if !opts.allow_citation_delete {
         let cites = wordx_cite::detect_citations(doc_xml, &index);
         if cites
             .iter()
@@ -405,8 +536,83 @@ pub fn table_delete_row_with_opts(
     }
 
     let mut patches = PatchSet::new();
-    patches.delete(row.span);
+    if !opts.track_changes {
+        patches.delete(row.span);
+        let updated = patches.apply(doc_xml)?;
+        return Ok((
+            updated,
+            EditReport {
+                action: "table_delete_row".to_string(),
+                para_idx: table_idx,
+                replacements: 1,
+                track_changes: false,
+            },
+        ));
+    }
+
+    let date_iso = opts.resolved_date();
+    let mut tb = TrackChangeBuilder::new(&opts.author, &date_iso, index.revision_stats.max_id);
+    let row_del_id = tb.alloc_id();
+    if let Some((sp, repl)) = plan_tr_pr_marker_patch(
+        row.span.slice(doc_xml),
+        row.span.start,
+        Some(("del", row_del_id, &opts.author, &date_iso)),
+    )? {
+        patches.replace(sp, repl);
+    }
+
+    for cell in &row.cells {
+        for para_span in &cell.paragraph_spans {
+            let clusters = extract_editable_clusters(doc_xml, *para_span)?;
+            for cluster in &clusters {
+                if cluster.runs.is_empty() {
+                    continue;
+                }
+                let mut del_runs = String::new();
+                for r in &cluster.runs {
+                    del_runs.push_str(&build_del_run_xml(r.rpr_xml.as_deref(), &r.text));
+                }
+                let del_xml = tb.wrap_deletion(&del_runs)?;
+                let first = cluster.runs.first().unwrap();
+                let last = cluster.runs.last().unwrap();
+                if let Some(ins) = &cluster.ins_wrapper {
+                    let at_start =
+                        first.run_span.start == ins.ins_span.start + ins.open_tag.len();
+                    let at_end = last.run_span.end + "</w:ins>".len() == ins.ins_span.end;
+                    let s = if at_start {
+                        ins.ins_span.start
+                    } else {
+                        first.run_span.start
+                    };
+                    let e = if at_end {
+                        ins.ins_span.end
+                    } else {
+                        last.run_span.end
+                    };
+                    let mut repl = String::new();
+                    if !at_start {
+                        repl.push_str("</w:ins>");
+                    }
+                    repl.push_str(&del_xml);
+                    if !at_end {
+                        repl.push_str(&ins.open_tag);
+                    }
+                    patches.replace(ByteSpan { start: s, end: e }, repl);
+                } else {
+                    patches.replace(
+                        ByteSpan {
+                            start: first.run_span.start,
+                            end: last.run_span.end,
+                        },
+                        del_xml,
+                    );
+                }
+            }
+        }
+    }
+
     let updated = patches.apply(doc_xml)?;
+    verify_well_formed_xml(&updated)?;
 
     Ok((
         updated,
@@ -414,9 +620,267 @@ pub fn table_delete_row_with_opts(
             action: "table_delete_row".to_string(),
             para_idx: table_idx,
             replacements: 1,
-            track_changes: false,
+            track_changes: true,
         },
     ))
+}
+
+fn is_empty_dummy_cell_para(para_xml: &str) -> bool {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut ppr_depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return true,
+            Ok(Event::Start(ref e)) => {
+                depth += 1;
+                let local = e.local_name();
+                let lb = local.as_ref();
+                if ppr_depth == 0 && depth == 2 && lb == b"pPr" {
+                    ppr_depth = depth;
+                    continue;
+                }
+                if ppr_depth > 0 {
+                    continue;
+                }
+                if matches!(
+                    lb,
+                    b"delText"
+                        | b"instrText"
+                        | b"oMath"
+                        | b"oMathPara"
+                        | b"drawing"
+                        | b"pict"
+                        | b"object"
+                        | b"sym"
+                        | b"noBreakHyphen"
+                        | b"fldChar"
+                        | b"fldSimple"
+                        | b"hyperlink"
+                        | b"sdt"
+                        | b"commentRangeStart"
+                        | b"commentRangeEnd"
+                        | b"commentReference"
+                        | b"bookmarkStart"
+                        | b"bookmarkEnd"
+                        | b"footnoteReference"
+                        | b"endnoteReference"
+                ) {
+                    return false;
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if ppr_depth > 0 {
+                    continue;
+                }
+                let local = e.local_name();
+                if matches!(
+                    local.as_ref(),
+                    b"br"
+                        | b"cr"
+                        | b"tab"
+                        | b"sym"
+                        | b"noBreakHyphen"
+                        | b"drawing"
+                        | b"pict"
+                        | b"object"
+                        | b"fldChar"
+                        | b"fldSimple"
+                        | b"commentRangeStart"
+                        | b"commentRangeEnd"
+                        | b"commentReference"
+                        | b"bookmarkStart"
+                        | b"bookmarkEnd"
+                        | b"footnoteReference"
+                        | b"endnoteReference"
+                ) {
+                    return false;
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if ppr_depth == 0 {
+                    if let Ok(t) = e.unescape() {
+                        if !t.is_empty() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if ppr_depth == depth && e.local_name().as_ref() == b"pPr" {
+                    ppr_depth = 0;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Converts `table_idx` (`<w:tbl>...</w:tbl>`) in-place into top-level `<w:p>` body
+/// paragraphs in row-by-row reading order (supporting nested tables and stripping trailing
+/// empty dummy cell paragraphs while preserving `<w:pPr>`, `<w:ins>`/`<w:del>`,
+/// `<w:commentRangeStart/End>`, citations, and `<m:oMath>`).
+pub fn table_convert_to_text(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    table_idx: usize,
+) -> Result<(String, usize), ReviewError> {
+    let tbl = index.tables.get(table_idx).ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "table index {table_idx} out of range (0..{})",
+            index.tables.len()
+        ))
+    })?;
+    let tbl_xml = tbl.span.slice(doc_xml);
+    let mut reader = Reader::from_str(tbl_xml);
+    reader.config_mut().trim_text(false);
+
+    // Each stack entry belongs to an active <w:tc>: Vec<(item_xml, is_trailing_dummy_para)>
+    let mut tc_stack: Vec<Vec<(String, bool)>> = Vec::new();
+    let mut top_level_items: Vec<String> = Vec::new();
+
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut pr_depth = 0usize;
+    let mut active_para: Option<(usize, usize)> = None; // (start_offset, depth)
+
+    let is_structural_marker = |qname: &[u8]| -> bool {
+        matches!(
+            qname,
+            b"w:commentRangeStart"
+                | b"w:commentRangeEnd"
+                | b"w:bookmarkStart"
+                | b"w:bookmarkEnd"
+        )
+    };
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                depth += 1;
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if active_para.is_some() {
+                    continue;
+                }
+                if pr_depth > 0 {
+                    continue;
+                }
+                match qname {
+                    b"w:tblPr" | b"w:tblGrid" | b"w:trPr" | b"w:tcPr" => {
+                        pr_depth = depth;
+                    }
+                    b"w:tc" => {
+                        tc_stack.push(Vec::new());
+                    }
+                    b"w:p" if !tc_stack.is_empty() => {
+                        active_para = Some((ev_start, depth));
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || pr_depth > 0 {
+                    continue;
+                }
+                if active_para.is_some() {
+                    continue;
+                }
+                let qn = e.name();
+                let qname = qn.as_ref();
+                if qname == b"w:p" && !tc_stack.is_empty() {
+                    let p_xml = tbl_xml[ev_start..ev_end].to_string();
+                    if let Some(cur_tc) = tc_stack.last_mut() {
+                        cur_tc.push((p_xml, true));
+                    }
+                } else if is_structural_marker(qname) {
+                    let marker_xml = tbl_xml[ev_start..ev_end].to_string();
+                    if let Some(cur_tc) = tc_stack.last_mut() {
+                        cur_tc.push((marker_xml, false));
+                    } else {
+                        top_level_items.push(marker_xml);
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let closing_depth = depth;
+                depth = depth.saturating_sub(1);
+                let qn = e.name();
+                let qname = qn.as_ref();
+
+                if qname == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if let Some((p_start, p_depth)) = active_para {
+                    if closing_depth == p_depth && qname == b"w:p" {
+                        let p_xml = tbl_xml[p_start..ev_end].to_string();
+                        let is_dummy = is_empty_dummy_cell_para(&p_xml);
+                        if let Some(cur_tc) = tc_stack.last_mut() {
+                            cur_tc.push((p_xml, is_dummy));
+                        }
+                        active_para = None;
+                    }
+                    continue;
+                }
+                if pr_depth > 0 {
+                    if closing_depth == pr_depth
+                        && matches!(qname, b"w:tblPr" | b"w:tblGrid" | b"w:trPr" | b"w:tcPr")
+                    {
+                        pr_depth = 0;
+                    }
+                    continue;
+                }
+                if qname == b"w:tc" {
+                    if let Some(mut items) = tc_stack.pop() {
+                        while items.last().is_some_and(|(_, is_dummy)| *is_dummy) {
+                            items.pop();
+                        }
+                        if let Some(parent_tc) = tc_stack.last_mut() {
+                            for (xml_item, _) in items {
+                                parent_tc.push((xml_item, false));
+                            }
+                        } else {
+                            for (xml_item, _) in items {
+                                top_level_items.push(xml_item);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let para_count = top_level_items
+        .iter()
+        .filter(|s| s.starts_with("<w:p"))
+        .count();
+    let replacement: String = top_level_items.concat();
+    let mut patches = PatchSet::new();
+    patches.replace(tbl.span, replacement);
+    let updated = patches.apply(doc_xml)?;
+    verify_well_formed_xml(&updated)?;
+    Ok((updated, para_count))
 }
 
 /// Built-in table border presets (`three-line`, `apa`, `ieee`, `grid`).
@@ -4468,5 +4932,137 @@ mod tests {
             ]
         );
         assert_eq!(merged_exp.content, "Grouped,,Extra\nBand,10,Outer\n,20,30");
+    }
+
+    #[test]
+    fn tracked_row_insert_append_delete_and_accept_reject_roundtrips() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:tbl>"#,
+            r#"<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:tcW w:w="4000"/></w:tcPr><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w="4000"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Alpha</w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p></w:tc><w:tc><w:p><w:r><w:t>1.0</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl><w:sectPr/></w:body></w:document>"#,
+        );
+        let opts = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-01-01T00:00:00Z".to_string()),
+            ..Default::default()
+        };
+
+        // 1. Tracked append emits <w:trPr><w:ins .../></w:trPr> in CT_TrPr order.
+        let idx0 = DocumentIndex::parse(doc).unwrap();
+        let (appended, rep_app) = table_append_row(
+            doc,
+            &idx0,
+            0,
+            &["Beta".to_string(), "2.0".to_string()],
+            &opts,
+        )
+        .unwrap();
+        assert!(rep_app.track_changes);
+        assert!(appended.contains("<w:cantSplit/><w:ins "));
+        verify_well_formed_xml(&appended).unwrap();
+
+        // 2. Tracked insert before row 1 emits <w:trPr><w:ins .../></w:trPr>.
+        let (inserted, rep_ins) = table_insert_row(
+            &appended,
+            0,
+            1,
+            &["Gamma".to_string(), "3.0".to_string()],
+            &opts,
+        )
+        .unwrap();
+        assert!(rep_ins.track_changes);
+        verify_well_formed_xml(&inserted).unwrap();
+
+        // Rejecting all revisions deletes both newly inserted rows cleanly!
+        let idx_ins = DocumentIndex::parse(&inserted).unwrap();
+        let revs = crate::accept::list_revisions(&inserted, &idx_ins);
+        assert!(revs.iter().any(|r| r.kind == "ins" && r.author == "Reviewer"));
+        let (rejected_ins, _) = crate::accept::reject_all_revisions(&inserted, &idx_ins).unwrap();
+        let rows_after_reject =
+            parse_table_structure(&rejected_ins, DocumentIndex::parse(&rejected_ins).unwrap().tables[0].span).unwrap();
+        assert_eq!(rows_after_reject.len(), 2);
+        assert_eq!(rows_after_reject[1].cells[0].text, "Alpha");
+
+        // Accepting all revisions strips <w:trPr><w:ins/> while keeping <w:cantSplit/> and cell text!
+        let (accepted_ins, _) = crate::accept::accept_all_revisions(&inserted, &idx_ins).unwrap();
+        assert!(!accepted_ins.contains("<w:ins"));
+        assert!(accepted_ins.contains("<w:cantSplit/>"));
+        let rows_after_accept =
+            parse_table_structure(&accepted_ins, DocumentIndex::parse(&accepted_ins).unwrap().tables[0].span).unwrap();
+        assert_eq!(rows_after_accept.len(), 4);
+        assert_eq!(rows_after_accept[1].cells[0].text, "Gamma");
+        assert_eq!(rows_after_accept[3].cells[0].text, "Beta");
+
+        // 3. Tracked delete row 1 on original doc emits <w:trPr><w:del .../></w:trPr> + <w:delText>, keeping <w:pPr>, <w:tcPr>, <m:oMath>.
+        let (deleted_tr, rep_del) = table_delete_row_tracked(doc, 0, 1, &opts).unwrap();
+        assert!(rep_del.track_changes);
+        assert!(deleted_tr.contains("<w:cantSplit/><w:del "));
+        assert!(deleted_tr.contains("<w:delText>Alpha</w:delText>"));
+        assert!(deleted_tr.contains("<w:delText>1.0</w:delText>"));
+        assert!(deleted_tr.contains(r#"<w:tcW w:w="4000"/>"#));
+        assert!(deleted_tr.contains(r#"<w:jc w:val="center"/>"#));
+        assert!(deleted_tr.contains("<m:oMath>"));
+        verify_well_formed_xml(&deleted_tr).unwrap();
+
+        let idx_del = DocumentIndex::parse(&deleted_tr).unwrap();
+        // Rejecting restores the row and unwraps <w:delText> back to <w:t>!
+        let (restored, _) = crate::accept::reject_all_revisions(&deleted_tr, &idx_del).unwrap();
+        assert!(!restored.contains("<w:del"));
+        assert!(!restored.contains("<w:delText"));
+        let rows_restored =
+            parse_table_structure(&restored, DocumentIndex::parse(&restored).unwrap().tables[0].span).unwrap();
+        assert_eq!(rows_restored.len(), 2);
+        assert_eq!(rows_restored[1].cells[0].text, "Alpha");
+        assert_eq!(rows_restored[1].cells[1].text, "1.0");
+
+        // Accepting removes the entire <w:tr> row!
+        let (accepted_del, _) = crate::accept::accept_all_revisions(&deleted_tr, &idx_del).unwrap();
+        assert!(!accepted_del.contains("Alpha"));
+        assert!(!accepted_del.contains("<w:del"));
+        let rows_deleted =
+            parse_table_structure(&accepted_del, DocumentIndex::parse(&accepted_del).unwrap().tables[0].span).unwrap();
+        assert_eq!(rows_deleted.len(), 1);
+        assert_eq!(rows_deleted[0].cells[0].text, "Metric");
+    }
+
+    #[test]
+    fn table_convert_to_text_preserves_ppr_comments_math_citations_and_strips_dummy_paras() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:t>Before</w:t></w:r></w:p>"#,
+            r#"<w:tbl>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:commentRangeStart w:id="0"/><w:ins w:id="1" w:author="Ed"><w:r><w:t>Cell 1</w:t></w:r></w:ins><w:commentRangeEnd w:id="0"/></w:p><w:p/></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Math: </w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>OuterBefore</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>NestedCell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/></w:tc>"#,
+            r#"<w:tc><w:p><w:del w:id="2" w:author="Ed"><w:r><w:delText>Old</w:delText></w:r></w:del><w:r><w:t>Final</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"</w:tbl>"#,
+            r#"<w:p><w:r><w:t>After</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (converted, count) = table_convert_to_text(doc, &idx, 0).unwrap();
+        assert_eq!(count, 5);
+        assert!(!converted.contains("<w:tbl>"));
+        assert!(converted.contains(r#"<w:jc w:val="center"/>"#));
+        assert!(converted.contains(r#"<w:commentRangeStart w:id="0"/>"#));
+        assert!(converted.contains(r#"<w:ins w:id="1""#));
+        assert!(converted.contains("<m:oMath>"));
+        assert!(converted.contains(r#"<w:del w:id="2""#));
+        assert!(converted.contains("NestedCell"));
+
+        let out_idx = DocumentIndex::parse(&converted).unwrap();
+        assert_eq!(out_idx.tables.len(), 0);
+        let texts: Vec<&str> = out_idx.paragraphs.iter().map(|p| p.final_text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["Before", "Cell 1", "Math: ", "OuterBefore", "NestedCell", "Final", "After"]
+        );
     }
 }
