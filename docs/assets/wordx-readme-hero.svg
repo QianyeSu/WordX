@@ -33,9 +33,9 @@
   <text x="48" y="162" font-family="Menlo, Monaco, monospace" font-size="12" fill="#a1a1a8">  3 sections · 184 paras · 4 figures · SHA-256 9f4c...e18a</text>
 
   <text x="48" y="198" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">$ wordx edit replace-text paper.docx --para id:1A2B3C4D \</text>
-  <text x="48" y="220" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">    --old "weak trend" --new "eddy $\Delta\psi$ (*p* &lt; 0.01)" --track</text>
+  <text x="48" y="220" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">    --old "weak trend" --new "rate $\Delta\alpha$ (*p* &lt; 0.01)" --track</text>
 
-  <text x="48" y="256" font-family="Menlo, Monaco, monospace" font-size="13" fill="#f2f1ee">$ wordx cite inject paper.docx --anchor "Hadley" --keys PBII6ZPB</text>
+  <text x="48" y="256" font-family="Menlo, Monaco, monospace" font-size="12.5" fill="#f2f1ee">$ wordx cite inject paper.docx --anchor "solver" --keys ABCD1234</text>
   <text x="48" y="280" font-family="Menlo, Monaco, monospace" font-size="12" fill="#a1a1a8">  zotero.sqlite (mode=ro) -&gt; ADDIN ZOTERO_ITEM CSL_CITATION</text>
 
   <text x="48" y="316" font-family="Menlo, Monaco, monospace" font-size="13" fill="#93C5FD">$ wordx validate paper.docx --profile nature --json</text>
@@ -50,22 +50,22 @@
   <line x1="640" y1="112" x2="1144" y2="112" stroke="#111113" stroke-opacity="0.10" stroke-width="1"/>
 
   <!-- Manuscript body lines -->
-  <text x="640" y="148" font-family="Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#111113">1. Hadley Cell Meridional Overturning</text>
+  <text x="640" y="148" font-family="Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#111113">1. Adaptive Solver Convergence</text>
 
-  <text x="640" y="186" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">The winter overturning circulation exhibits a robust</text>
+  <text x="640" y="186" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">The numerical iteration loop exhibits a robust</text>
 
   <!-- Simulated Track Changes ins highlight + OMML math + italic p + Zotero [1] -->
   <rect x="640" y="204" width="308" height="28" rx="4" fill="#DBEAFE" stroke="#3B82F6" stroke-opacity="0.45" stroke-width="1"/>
-  <text x="652" y="223" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="600" fill="#1E4E8C">&lt;w:ins&gt; eddy Δψ (p &lt; 0.01) &lt;/w:ins&gt;</text>
-  <text x="958" y="223" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">across 400-700 hPa</text>
+  <text x="652" y="223" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="600" fill="#1E4E8C">&lt;w:ins&gt; rate Δα (p &lt; 0.01) &lt;/w:ins&gt;</text>
+  <text x="958" y="223" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">across 200-500 K</text>
 
-  <text x="640" y="260" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">consistent with tropopause scaling</text>
+  <text x="640" y="260" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">consistent with boundary scaling</text>
   <rect x="880" y="242" width="34" height="24" rx="4" fill="#EFF6FF" stroke="#2B579A" stroke-opacity="0.45" stroke-width="1"/>
   <text x="897" y="259" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="700" fill="#1E4E8C">[1]</text>
-  <text x="922" y="260" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">in CMIP6 ensembles.</text>
+  <text x="922" y="260" font-family="Helvetica Neue, Arial, sans-serif" font-size="14" fill="#111113">in benchmark ensembles.</text>
 
   <line x1="640" y1="292" x2="1144" y2="292" stroke="#111113" stroke-opacity="0.10" stroke-width="1"/>
-  <text x="640" y="320" font-family="Menlo, Monaco, monospace" font-size="12" font-weight="600" fill="#1E4E8C">[1] Frierson, D. M. W. et al. J. Clim. 20 (2007)</text>
+  <text x="640" y="320" font-family="Menlo, Monaco, monospace" font-size="12" font-weight="600" fill="#1E4E8C">[1] Smith, J. R. et al. J. Comp. Phys. 42 (2022)</text>
   <text x="640" y="346" font-family="Menlo, Monaco, monospace" font-size="12" fill="#55555a">Native &lt;m:oMath&gt; outside &lt;w:ins&gt; · ADDIN ZOTERO_BIBL synced</text>
 
   <!-- Bottom Metric Strip -->

@@ -5,14 +5,16 @@ Head-to-head controlled evaluation comparing the legacy Python/OpenXML workflow 
 ## Experimental Setup
 
 - **Model**: `gemini-4-hydrogen-high` (8 strictly isolated fresh subagents — zero shared conversation history).
-- **Fixture** ([`generate_fixture.py`](generate_fixture.py)): Identical ~25-paragraph climate-science manuscript (`manuscript_bench.docx`) containing 4 Zotero `ADDIN ZOTERO_ITEM CSL_CITATION` fields, native `<m:oMath>` equations (`Cambria Math`), pre-existing collaborator `<w:ins>` revisions, reviewer comment `#1` (`<w:commentRangeStart>`/`<w:commentRangeEnd>`), a legacy `<w:sym w:font="Symbol" w:char="F061"/>` (`α`), `<w:noBreakHyphen/>`, a 3×4 scientific data table, and an embedded DrawingML PNG (`fig1_old.png`).
+- **Fixture** ([`generate_fixture.py`](generate_fixture.py)): Identical ~25-paragraph numerical-solver manuscript (`manuscript_bench.docx`) containing 4 Zotero `ADDIN ZOTERO_ITEM CSL_CITATION` fields, native `<m:oMath>` equations (`Cambria Math`), pre-existing collaborator `<w:ins>` revisions, reviewer comment `#1` (`<w:commentRangeStart>`/`<w:commentRangeEnd>`), a legacy `<w:sym w:font="Symbol" w:char="F061"/>` (`α`), `<w:noBreakHyphen/>`, a 3×4 scientific data table, and an embedded DrawingML PNG (`fig1_old.png`).
 - **Tasks** (identical prompts across both arms, no Word GUI opened during timed agent execution):
-  1. **Task 1 (`word-reuse`)**: Tracked word-level revision (`author="千叶 苏"`) on English Results (en-dash `1970–2020`, `weakens moderately` → `weakens significantly` reusing unchanged words, italic *p* `< 0.01`, inline `<m:oMath>` $\psi^{\mathrm{KE}}$ outside `<w:ins>`, Zotero `[1]` & comment #1 intact) + Chinese revision (`北半球哈德莱环流显著减弱趋势明显。` reusing `哈德莱环流` & `明显`).
-  2. **Task 2 (`math-table`)**: Insert display `<m:oMathPara>` ($R_{\mathrm{TOA}} = F_S + \Delta \psi$, Cambria Math) + update `CMIP6-MMM` table cells (`−30.32` U+2212, italic *p* `< 0.01`).
+  1. **Task 1 (`word-reuse`)**: Tracked word-level revision (`author="Author A"`) on English Results (en-dash `2020–2025`, `converges steadily` → `converges rapidly` reusing unchanged words, italic *p* `< 0.01`, inline `<m:oMath>` $\alpha_k$ outside `<w:ins>`, Zotero `[1]` & comment #1 intact) + Chinese revision (`高温条件下实验样本处理流程显著优化稳定。` reusing `实验样本处理流程` & `稳定`).
+  2. **Task 2 (`math-table`)**: Insert display `<m:oMathPara>` ($E_{\mathrm{tot}} = F_T + \Delta \alpha$, Cambria Math) + update `Solver-MMM` table cells (`−1.42` U+2212, italic *p* `< 0.01`).
   3. **Task 3 (`figure-clean`)**: Replace embedded Figure 1 PNG (`fig1_new.png`), apply tracked minus/en-dash fixes, and export `submission_clean.docx` (0 `<w:ins>`/`<w:del>`, 0 comments) without modifying tracked `manuscript_bench.docx`.
-  4. **Task 4 (`read-comments`)**: Read full bilingual manuscript (incl. Symbol-font `α` & OMML), reply to comment #1, add anchored comment on `"Hadley circulation"`, and emit structured `report.json`.
+  4. **Task 4 (`read-comments`)**: Read full bilingual manuscript (incl. Symbol-font `α` & OMML), reply to comment #1, add anchored comment on `"adaptive numerical solver"`, and emit structured `report.json`.
 - **Grading** ([`grade_and_summarize.py`](grade_and_summarize.py)): 61 deterministic OOXML/Zotero/content assertions + `wordx validate` + real macOS **Microsoft Word** open check (`OPENED_OK`, 0 repair dialogs) on all 10 output `.docx` files.
 - **Telemetry**: Extracted directly from each isolated run's API response log (`transcript.jsonl`). Effective input uses the standard prompt-cache weighting `fresh_input + 0.1 × cache_read`.
+
+> *Sample manuscript prose and synthetic citation keys shown here were anonymized to generic numerical-solver text after benchmark execution; all token counts, pass/fail scores, and timings remain verbatim from the 8-run controlled experiment.*
 
 ## Aggregate Results
 

@@ -210,34 +210,34 @@
   var STAGE_PRESETS = {
     track: {
       en: {
-        cmd: '$ wordx edit replace-text paper.docx \\\n  --para id:1A2B3C4D \\\n  --old "weak trend" \\\n  --new "eddy $\\psi^{\\mathrm{KE}}$ (*p* < 0.01)" --track',
+        cmd: '$ wordx edit replace-text paper.docx \\\n  --para id:1A2B3C4D \\\n  --old "weak trend" \\\n  --new "rate $\\alpha_k$ (*p* < 0.01)" --track',
         out: '✓ PatchSet applied (1 span, root byte-identical)\n✓ <m:oMath> compiled outside <w:ins> · backup synced',
         previewTitle: 'document.xml · Track Changes + OMML',
-        previewHtml: '<p>The winter overturning exhibits <span class="w-del">weak trend</span> <span class="w-ins">eddy <span class="w-math">ψ<sup>KE</sup></span> (<em>p</em> &lt; 0.01)</span> across 400–700 hPa.</p>',
+        previewHtml: '<p>The numerical iteration exhibits <span class="w-del">weak trend</span> <span class="w-ins">rate <span class="w-math">α<sub>k</sub></span> (<em>p</em> &lt; 0.01)</span> across 200–500 K.</p>',
         previewNote: 'w14:paraId=1A2B3C4D · lowercase italic p · native Office Math'
       },
       zh: {
-        cmd: '$ wordx edit replace-text paper.docx \\\n  --para id:1A2B3C4D \\\n  --old "weak trend" \\\n  --new "eddy $\\psi^{\\mathrm{KE}}$ (*p* < 0.01)" --track',
+        cmd: '$ wordx edit replace-text paper.docx \\\n  --para id:1A2B3C4D \\\n  --old "weak trend" \\\n  --new "rate $\\alpha_k$ (*p* < 0.01)" --track',
         out: '✓ PatchSet 已原子写入（1 处字节切片，根节点完全一致）\n✓ <m:oMath> 已避开 <w:ins> 嵌套 · 会话备份已更新',
         previewTitle: 'document.xml · 修订模式 + 原生 OMML',
-        previewHtml: '<p>The winter overturning exhibits <span class="w-del">weak trend</span> <span class="w-ins">eddy <span class="w-math">ψ<sup>KE</sup></span> (<em>p</em> &lt; 0.01)</span> across 400–700 hPa.</p>',
+        previewHtml: '<p>The numerical iteration exhibits <span class="w-del">weak trend</span> <span class="w-ins">rate <span class="w-math">α<sub>k</sub></span> (<em>p</em> &lt; 0.01)</span> across 200–500 K.</p>',
         previewNote: 'w14:paraId=1A2B3C4D · 小写斜体 p 值 · 原生可编辑公式'
       }
     },
     zotero: {
       en: {
-        cmd: '$ wordx cite inject paper.docx \\\n  --anchor "Hadley circulation" \\\n  --keys PBII6ZPB --style nature --track',
+        cmd: '$ wordx cite inject paper.docx \\\n  --anchor "adaptive solver" \\\n  --keys ABCD1234 --style nature --track',
         out: '✓ zotero.sqlite opened read-only (mode=ro)\n✓ Injected ADDIN ZOTERO_ITEM CSL_CITATION + JSON gate OK',
         previewTitle: 'Zotero CSL Field · Offline Ready',
-        previewHtml: '<p>Hadley circulation width scales with tropopause height<span class="w-field">[1]</span> under warming.</p>',
-        previewNote: '1. Frierson, D. M. W. et al. J. Clim. 20 (2007) · ADDIN ZOTERO_BIBL synced'
+        previewHtml: '<p>Adaptive solver convergence scales with step size<span class="w-field">[1]</span> across trials.</p>',
+        previewNote: '1. Smith, J. R. et al. J. Comp. Phys. 42 (2022) · ADDIN ZOTERO_BIBL synced'
       },
       zh: {
-        cmd: '$ wordx cite inject paper.docx \\\n  --anchor "Hadley circulation" \\\n  --keys PBII6ZPB --style nature --track',
+        cmd: '$ wordx cite inject paper.docx \\\n  --anchor "adaptive solver" \\\n  --keys ABCD1234 --style nature --track',
         out: '✓ zotero.sqlite 只读打开成功（mode=ro）\n✓ 已注入 ADDIN ZOTERO_ITEM CSL_CITATION 并通过 JSON 门控',
         previewTitle: 'Zotero CSL 活域 · 离线注入完成',
-        previewHtml: '<p>Hadley circulation width scales with tropopause height<span class="w-field">[1]</span> under warming.</p>',
-        previewNote: '1. Frierson, D. M. W. et al. J. Clim. 20 (2007) · ADDIN ZOTERO_BIBL 已联动'
+        previewHtml: '<p>Adaptive solver convergence scales with step size<span class="w-field">[1]</span> across trials.</p>',
+        previewNote: '1. Smith, J. R. et al. J. Comp. Phys. 42 (2022) · ADDIN ZOTERO_BIBL 已联动'
       }
     },
     xref: {
@@ -245,15 +245,15 @@
         cmd: '$ wordx figure sync thesis.docx \\\n  --numbering chapter --chapter 1 --track',
         out: '✓ 4 captions upgraded to SEQ fields + _RefWordxFig* bookmarks\n✓ 6 prose mentions linked via REF \\h · updateFields=true',
         previewTitle: 'Chinese Thesis · Chapter Cross-Ref',
-        previewHtml: '<p>如图 <span class="w-field">1-2</span> 所示，北半球副热带环流在冬季明显增强（见式 <span class="w-field">(1-1)</span>）。</p>',
-        previewNote: '图 1-2  冬季经向质量流函数垂直剖面 · Word SEQ / REF 域原生联动'
+        previewHtml: '<p>如图 <span class="w-field">1-2</span> 所示，实验样本处理流程在高温条件下显著优化（见式 <span class="w-field">(1-1)</span>）。</p>',
+        previewNote: '图 1-2  高温条件下实验样本收敛曲线 · Word SEQ / REF 域原生联动'
       },
       zh: {
         cmd: '$ wordx figure sync thesis.docx \\\n  --numbering chapter --chapter 1 --track',
         out: '✓ 4 处图题已升级为 SEQ 域 + _RefWordxFig* 书签\n✓ 6 处正文引用已绑定 REF \\h 超链接 · updateFields=true',
         previewTitle: '中文论文 · 分章图号自动交叉引用',
-        previewHtml: '<p>如图 <span class="w-field">1-2</span> 所示，北半球副热带环流在冬季明显增强（见式 <span class="w-field">(1-1)</span>）。</p>',
-        previewNote: '图 1-2  冬季经向质量流函数垂直剖面 · 原生 SEQ / REF 域自动更新'
+        previewHtml: '<p>如图 <span class="w-field">1-2</span> 所示，实验样本处理流程在高温条件下显著优化（见式 <span class="w-field">(1-1)</span>）。</p>',
+        previewNote: '图 1-2  高温条件下实验样本收敛曲线 · 原生 SEQ / REF 域自动更新'
       }
     },
     mcp: {
@@ -261,14 +261,14 @@
         cmd: '$ wordx mcp --allow-dir ./manuscripts \\\n  --toolset core,cite --untrusted-fence',
         out: '→ 22/50 tools exposed · --if-match SHA-256 enforced\n→ wordx_read wrapped in <untrusted_docx_content>',
         previewTitle: 'MCP JSON-RPC 2.0 · Sandboxed Tool Call',
-        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>Methods: Daily ERA5 reanalysis data (1979–2023) were interpolated...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
+        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
         previewNote: 'sha256: 9f4c...e18a · path confined to ./manuscripts'
       },
       zh: {
         cmd: '$ wordx mcp --allow-dir ./manuscripts \\\n  --toolset core,cite --untrusted-fence',
         out: '→ 已按需开放 22/50 个工具 · 强制 --if-match SHA-256 校验\n→ wordx_read 返回正文已自动添加 <untrusted_docx_content> 围栏',
         previewTitle: 'MCP JSON-RPC 2.0 · 沙箱安全返回',
-        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>Methods: Daily ERA5 reanalysis data (1979–2023) were interpolated...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
+        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
         previewNote: 'sha256: 9f4c...e18a · 文件访问严格限制在 ./manuscripts'
       }
     }
@@ -370,10 +370,10 @@
         ],
         label: 'wordx cite · offline lifecycle',
         code: 'wordx cite db-info --json\n' +
-              'wordx cite search "Frierson" --limit 5\n' +
+              'wordx cite search "Smith" --limit 5\n' +
               'wordx cite bib-init paper.docx --after "References"\n' +
-              'wordx cite inject paper.docx --anchor "Hadley" --keys PBII6ZPB --style nature\n' +
-              'wordx cite edit paper.docx --field f0 --append-keys 7A47AKTK\n' +
+              'wordx cite inject paper.docx --anchor "adaptive solver" --keys ABCD1234 --style nature\n' +
+              'wordx cite edit paper.docx --field f0 --append-keys EFGH5678\n' +
               'wordx cite sync-preview paper.docx --style-mode nature\n' +
               'wordx cite unlink paper_clean.docx -o paper_submit.docx'
       },
@@ -387,10 +387,10 @@
         ],
         label: 'wordx cite · 离线全流程',
         code: 'wordx cite db-info --json\n' +
-              'wordx cite search "Frierson" --limit 5\n' +
+              'wordx cite search "Smith" --limit 5\n' +
               'wordx cite bib-init paper.docx --after "References"\n' +
-              'wordx cite inject paper.docx --anchor "Hadley" --keys PBII6ZPB --style nature\n' +
-              'wordx cite edit paper.docx --field f0 --append-keys 7A47AKTK\n' +
+              'wordx cite inject paper.docx --anchor "adaptive solver" --keys ABCD1234 --style nature\n' +
+              'wordx cite edit paper.docx --field f0 --append-keys EFGH5678\n' +
               'wordx cite sync-preview paper.docx --style-mode nature\n' +
               'wordx cite unlink paper_clean.docx -o paper_submit.docx'
       }

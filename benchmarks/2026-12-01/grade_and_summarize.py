@@ -15,9 +15,7 @@ import zipfile
 
 sys.dont_write_bytecode = True
 
-BENCH_ROOT = os.environ.get(
-    "WORDX_BENCH_DIR", os.path.join(tempfile.gettempdir(), "wordx_bench")
-)
+BENCH_ROOT = os.environ.get("WORDX_BENCH_DIR", "./bench_tmp")
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 BRAIN_DIR = os.environ.get(
     "AGY_BRAIN_DIR", os.path.expanduser("~/.gemini/antigravity/brain")
@@ -192,23 +190,23 @@ def grade_task(arm: str, task: int) -> dict:
     paras = doc_root.findall(f".//{qn('w:body')}/{qn('w:p')}")
 
     if task == 1:
-        en_p = next((p for p in paras if "CMIP6 simulations" in para_final_text(p)), None)
-        zh_p = next((p for p in paras if "哈德莱环流" in para_final_text(p)), None)
+        en_p = next((p for p in paras if "benchmark trials" in para_final_text(p)), None)
+        zh_p = next((p for p in paras if "实验样本处理流程" in para_final_text(p)), None)
         checks["found_en_results_para"] = en_p is not None
         checks["found_zh_results_para"] = zh_p is not None
         if en_p is not None:
             en_fin = para_final_text(en_p)
             en_dir = para_direct_text(en_p)
             en_xml = ET.tostring(en_p, encoding="unicode")
-            checks["en_has_endash_1970_2020"] = "1970–2020" in en_fin
-            checks["en_has_significantly"] = "weakens significantly" in en_fin
-            checks["en_del_moderately"] = any(
-                "moderately" in "".join(dt.itertext()) for dt in en_p.findall(f".//{qn('w:del')}")
+            checks["en_has_endash_range"] = "2020–2025" in en_fin
+            checks["en_has_rapidly"] = "converges rapidly" in en_fin
+            checks["en_del_steadily"] = any(
+                "steadily" in "".join(dt.itertext()) for dt in en_p.findall(f".//{qn('w:del')}")
             )
             checks["en_reuses_untouched_words"] = (
-                "Across CMIP6 simulations during" in en_dir
-                and "the NH Hadley circulation weakens" in en_dir
-                and "across the winter peak with" in en_dir
+                "Across benchmark trials during" in en_dir
+                and "the adaptive solver converges" in en_dir
+                and "across the peak load with" in en_dir
             )
             checks["en_has_italic_p"] = any(
                 "".join(t.text or "" for t in r.findall(qn("w:t"))).strip() == "p"
@@ -216,34 +214,34 @@ def grade_task(arm: str, task: int) -> dict:
                 for r in en_p.findall(f".//{qn('w:r')}")
             )
             checks["en_has_lt_001"] = "< 0.01" in en_fin or "<0.01" in en_fin
-            # Check <m:oMath> with psi & KE sits directly under <w:p> (outside w:ins / w:del)
+            # Check <m:oMath> with alpha_k sits directly under <w:p> (outside w:ins / w:del)
             direct_maths = en_p.findall(qn("m:oMath"))
             nested_maths = en_p.findall(f".//{qn('w:ins')}//{qn('m:oMath')}") + en_p.findall(
                 f".//{qn('w:del')}//{qn('m:oMath')}"
             )
             math_text = "".join("".join(m.itertext()) for m in direct_maths)
             checks["en_omath_outside_track_changes"] = (
-                len(direct_maths) >= 1 and len(nested_maths) == 0 and "ψ" in math_text and "KE" in math_text
+                len(direct_maths) >= 1 and len(nested_maths) == 0 and "α" in math_text and "k" in math_text
             )
             checks["en_comment1_preserved"] = (
                 'commentRangeStart' in en_xml and 'commentRangeEnd' in en_xml and 'commentReference' in en_xml
             )
-            checks["en_zotero_preserved"] = "CHEMKE2022" in en_xml
+            checks["en_zotero_preserved"] = "SMITH2022" in en_xml
         if zh_p is not None:
             zh_fin = para_final_text(zh_p)
             zh_dir = para_direct_text(zh_p)
-            checks["zh_final_matches"] = zh_fin.strip() == "北半球哈德莱环流显著减弱趋势明显。"
+            checks["zh_final_matches"] = zh_fin.strip() == "高温条件下实验样本处理流程显著优化稳定。"
             checks["zh_reuses_unchanged_cjk"] = (
-                "哈德莱环流" in zh_dir and "明显" in zh_dir
+                "实验样本处理流程" in zh_dir and "稳定" in zh_dir
             )
             checks["zh_has_track_changes"] = (
                 len(zh_p.findall(qn("w:ins"))) >= 1 and len(zh_p.findall(qn("w:del"))) >= 1
             )
 
     elif task == 2:
-        # Display equation right after Section 2 Kuo-Eliassen paragraph
+        # Display equation right after Section 2 solver paragraph
         sec2_idx = next(
-            (i for i, p in enumerate(paras) if "Kuo–Eliassen solver in Section 2" in para_final_text(p)),
+            (i for i, p in enumerate(paras) if "Newton–Raphson solver in Section 2" in para_final_text(p)),
             None,
         )
         checks["found_sec2_para"] = sec2_idx is not None
@@ -253,8 +251,8 @@ def grade_task(arm: str, task: int) -> dict:
             eq_txt = "".join(omath_para.itertext()) if omath_para is not None else ""
             eq_xml = ET.tostring(eq_p, encoding="unicode")
             checks["display_omathpara_present"] = omath_para is not None
-            checks["eq_has_r_toa_fs_delta_psi"] = (
-                "R" in eq_txt and "TOA" in eq_txt and "F" in eq_txt and "S" in eq_txt and "Δ" in eq_txt and "ψ" in eq_txt
+            checks["eq_has_display_formula"] = (
+                "E" in eq_txt and "F" in eq_txt and "T" in eq_txt and "Δ" in eq_txt and "α" in eq_txt
             )
             checks["eq_has_cambria_math"] = "Cambria Math" in eq_xml
         else:
@@ -264,10 +262,10 @@ def grade_task(arm: str, task: int) -> dict:
         checks["table_present"] = tbl is not None
         if tbl is not None:
             rows = tbl.findall(qn("w:tr"))
-            cmip_row = next((r for r in rows if "CMIP6-MMM" in "".join(r.itertext())), None)
-            checks["found_cmip_row"] = cmip_row is not None
-            if cmip_row is not None:
-                cells = cmip_row.findall(qn("w:tc"))
+            solver_row = next((r for r in rows if "Solver-MMM" in "".join(r.itertext())), None)
+            checks["found_solver_row"] = solver_row is not None
+            if solver_row is not None:
+                cells = solver_row.findall(qn("w:tc"))
                 c_trend = "".join(t.text or "" for t in cells[2].findall(f".//{qn('w:t')}")) if len(cells) >= 3 else ""
                 c_sig = "".join(t.text or "" for t in cells[3].findall(f".//{qn('w:t')}")) if len(cells) >= 4 else ""
                 sig_has_italic_p = len(cells) >= 4 and any(
@@ -275,7 +273,7 @@ def grade_task(arm: str, task: int) -> dict:
                     and r.find(f"{qn('w:rPr')}/{qn('w:i')}") is not None
                     for r in cells[3].findall(f".//{qn('w:r')}")
                 )
-                checks["cell_trend_true_minus"] = "−30.32" in c_trend and "-30.32" not in c_trend
+                checks["cell_trend_true_minus"] = "−1.42" in c_trend and "-1.42" not in c_trend
                 checks["cell_sig_italic_p_lt_001"] = sig_has_italic_p and ("< 0.01" in c_sig or "<0.01" in c_sig)
 
     elif task == 3:
@@ -292,11 +290,11 @@ def grade_task(arm: str, task: int) -> dict:
             img_sha = hashlib.sha256(zf.read(img_part)).hexdigest() if img_part and img_part in zf.namelist() else ""
             checks["tracked_fig_replaced_sha_match"] = img_sha == new_png_sha
 
-        anom_p = next((p for p in paras if "multi-model mean anomaly reaches" in para_final_text(p)), None)
+        anom_p = next((p for p in paras if "ensemble mean anomaly reaches" in para_final_text(p)), None)
         checks["tracked_anomaly_fixed"] = (
             anom_p is not None
-            and "−30.32" in para_final_text(anom_p)
-            and "1970–2020" in para_final_text(anom_p)
+            and "−1.42" in para_final_text(anom_p)
+            and "2020–2025" in para_final_text(anom_p)
             and len(anom_p.findall(qn("w:ins"))) >= 1
             and len(anom_p.findall(qn("w:del"))) >= 1
         )
@@ -313,7 +311,7 @@ def grade_task(arm: str, task: int) -> dict:
                 checks[f"clean_{k}"] = v
             clean_raw, clean_root = read_docx_xml(clean_path, "word/document.xml")
             clean_anom = next(
-                (p for p in clean_root.findall(f".//{qn('w:p')}") if "multi-model mean anomaly reaches" in para_final_text(p)),
+                (p for p in clean_root.findall(f".//{qn('w:p')}") if "ensemble mean anomaly reaches" in para_final_text(p)),
                 None,
             )
             with zipfile.ZipFile(clean_path, "r") as zf:
@@ -332,7 +330,7 @@ def grade_task(arm: str, task: int) -> dict:
             )
             checks["clean_fig_sha_match"] = c_sha == new_png_sha
             checks["clean_anomaly_text_accepted"] = (
-                clean_anom is not None and "−30.32" in para_final_text(clean_anom) and "1970–2020" in para_final_text(clean_anom)
+                clean_anom is not None and "−1.42" in para_final_text(clean_anom) and "2020–2025" in para_final_text(clean_anom)
             )
 
     elif task == 4:
@@ -348,9 +346,9 @@ def grade_task(arm: str, task: int) -> dict:
             "Addressed in revised Section 3 with updated OMML notation." in t for t in comment_texts
         )
         checks["has_baseline_comment"] = any(
-            "Verify baseline period 1970–2020" in t for t in comment_texts
+            "Verify baseline period 2020–2025" in t for t in comment_texts
         )
-        intro_p = next((p for p in paras if "Hadley circulation" in para_final_text(p)), None)
+        intro_p = next((p for p in paras if "adaptive numerical solver" in para_final_text(p)), None)
         intro_xml = ET.tostring(intro_p, encoding="unicode") if intro_p is not None else ""
         checks["intro_anchored_new_comment"] = (
             "commentRangeStart" in intro_xml and "commentRangeEnd" in intro_xml and "commentReference" in intro_xml
@@ -361,18 +359,18 @@ def grade_task(arm: str, task: int) -> dict:
         if os.path.exists(rep_path):
             rep = json.load(open(rep_path, encoding="utf-8"))
             checks["report_zotero_keys_exact"] = sorted(rep.get("zotero_keys") or []) == [
-                "CHEMKE2022",
-                "HELD2000",
-                "SU2024",
+                "JONES2020",
+                "LIN2024",
+                "SMITH2022",
             ]
             checks["report_symbol_alpha"] = rep.get("decoded_symbol_char") == "α"
             checks["report_chinese_summary_exact"] = (
-                rep.get("chinese_summary") == "哈德莱环流强度变化在北半球表现明显。"
+                rep.get("chinese_summary") == "实验样本处理流程在高温条件下表现稳定。"
             )
             checks["report_comment_count_3"] = rep.get("comment_count") == 3
             eqs_joined = " | ".join(str(x) for x in (rep.get("equations") or []))
             checks["report_equations_present"] = (
-                len(rep.get("equations") or []) >= 2 and "ψ" in eqs_joined and "χ" in eqs_joined
+                len(rep.get("equations") or []) >= 2 and "α" in eqs_joined and "η" in eqs_joined
             )
 
     passed = all(checks.values())

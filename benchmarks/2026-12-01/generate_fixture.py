@@ -12,7 +12,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 
-DEFAULT_BENCH_ROOT = os.path.join(tempfile.gettempdir(), "wordx_bench")
+DEFAULT_BENCH_ROOT = "./bench_tmp"
 OUT_ROOT = os.environ.get("WORDX_BENCH_DIR", DEFAULT_BENCH_ROOT)
 
 
@@ -93,20 +93,20 @@ def omml_var(sym: str, sup: str | None = None, sub: str | None = None) -> str:
 
 
 def build_document_xml() -> str:
-    z1 = zotero_field_runs("CHEMKE2022", "[1]", "Hadley cell weakening under GHG forcing", "Chemke", 2022)
-    z2 = zotero_field_runs("HELD2000", "[2]", "Nonlinear Hadley circulation theory", "Held", 2000)
-    z3 = zotero_field_runs("SU2024", "[3]", "Hemispheric overturning decomposition", "Su", 2024)
+    z1 = zotero_field_runs("SMITH2022", "[1]", "Adaptive solver convergence under thermal load", "Smith", 2022)
+    z2 = zotero_field_runs("JONES2020", "[2]", "Nonlinear numerical boundary scaling theory", "Jones", 2020)
+    z3 = zotero_field_runs("LIN2024", "[3]", "Multi-stage residual error decomposition", "Lin", 2024)
 
     eq1 = (
         '<m:oMathPara><m:oMath>'
-        '<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>ψ</m:t></m:r>'
+        '<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>α</m:t></m:r>'
         '<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t> = </m:t></m:r>'
         '<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>F</m:t></m:r>'
-        '<m:sSub><m:e><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>A</m:t></m:r></m:e>'
-        '<m:sub><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>HT</m:t></m:r></m:sub></m:sSub>'
+        '<m:sSub><m:e><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>T</m:t></w:r></m:e>'
+        '<m:sub><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>eq</m:t></m:r></m:sub></m:sSub>'
         '</m:oMath></m:oMathPara>'
     )
-    eq_inline = omml_var("χ", sup="KE")
+    eq_inline = omml_var("η", sup="k")
 
     fig_p = (
         '<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0" '
@@ -129,42 +129,42 @@ def build_document_xml() -> str:
         '<w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblW w:w="0" w:type="auto"/></w:tblPr>'
         '<w:tblGrid><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/><w:gridCol w:w="3000"/></w:tblGrid>'
         '<w:tr><w:tc><w:p><w:r><w:t>Ensemble</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Period</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Trend</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Significance</w:t></w:r></w:p></w:tc></w:tr>'
-        '<w:tr><w:tc><w:p><w:r><w:t>CMIP6-MMM</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1970-2020</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>-24.10</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>P = 0.04</w:t></w:r></w:p></w:tc></w:tr>'
-        '<w:tr><w:tc><w:p><w:r><w:t>ERA5</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1979-2020</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>-18.45</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>p = 0.03</w:t></w:r></w:p></w:tc></w:tr>'
+        '<w:tr><w:tc><w:p><w:r><w:t>Solver-MMM</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>2020-2025</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>-1.10</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>P = 0.04</w:t></w:r></w:p></w:tc></w:tr>'
+        '<w:tr><w:tc><w:p><w:r><w:t>Dataset-A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>2021-2025</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>-0.85</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>p = 0.03</w:t></w:r></w:p></w:tc></w:tr>'
         '</w:tbl>'
     )
 
     paras = [
-        f'<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r>{rpr_tnr(bold=True)}<w:t>Anthropogenic Weakening of the Northern Hemisphere Hadley Circulation</w:t></w:r></w:p>',
+        f'<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r>{rpr_tnr(bold=True)}<w:t>Thermal Sensitivity of the Adaptive Numerical Solver</w:t></w:r></w:p>',
         f'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r>{rpr_tnr(bold=True)}<w:t>1. Introduction</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Recent multi-model assessments demonstrate that greenhouse gas (GHG) forcing alters the Northern Hemisphere (NH) Hadley circulation </w:t></w:r>{z1}<w:r>{rpr_tnr()}<w:t xml:space="preserve"> consistent with scaling theory </w:t></w:r>{z2}<w:r>{rpr_tnr()}<w:t>.</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Previous decompositions attributed asymmetric overturning changes to radiative imbalances across 1979</w:t></w:r><w:r><w:noBreakHyphen/></w:r><w:r>{rpr_tnr()}<w:t xml:space="preserve">2014 </w:t></w:r>{z3}<w:r>{rpr_tnr()}<w:t>.</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Key scaling sensitivity parameter </w:t></w:r><w:r>{rpr_tnr()}<w:sym w:font="Symbol" w:char="F061"/></w:r><w:r>{rpr_tnr()}<w:t xml:space="preserve"> governs tropopause feedback intensity.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Recent benchmark assessments demonstrate that boundary forcing alters the adaptive numerical solver </w:t></w:r>{z1}<w:r>{rpr_tnr()}<w:t xml:space="preserve"> consistent with scaling theory </w:t></w:r>{z2}<w:r>{rpr_tnr()}<w:t>.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Previous decompositions attributed residual changes to thermal imbalances across 2020</w:t></w:r><w:r><w:noBreakHyphen/></w:r><w:r>{rpr_tnr()}<w:t xml:space="preserve">2024 </w:t></w:r>{z3}<w:r>{rpr_tnr()}<w:t>.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Key scaling sensitivity parameter </w:t></w:r><w:r>{rpr_tnr()}<w:sym w:font="Symbol" w:char="F061"/></w:r><w:r>{rpr_tnr()}<w:t xml:space="preserve"> governs boundary feedback intensity.</w:t></w:r></w:p>',
         f'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r>{rpr_tnr(bold=True)}<w:t>2. Methods</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">We diagnose the meridional mass streamfunction using standard atmospheric reanalysis profiles and energetic decomposition </w:t></w:r><w:ins w:id="99" w:author="Collaborator" w:date="2026-11-28T10:00:00Z"><w:r>{rpr_tnr()}<w:t>across 38 CMIP6 models</w:t></w:r></w:ins><w:r>{rpr_tnr()}<w:t>.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">We diagnose the convergence residual using standard numerical solver profiles and energetic decomposition </w:t></w:r><w:ins w:id="99" w:author="Collaborator" w:date="2026-11-28T10:00:00Z"><w:r>{rpr_tnr()}<w:t>across 38 benchmark trials</w:t></w:r></w:ins><w:r>{rpr_tnr()}<w:t>.</w:t></w:r></w:p>',
         f'<w:p>{eq1}</w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Kinetic energy exchange term </w:t></w:r>{eq_inline}<w:r>{rpr_tnr()}<w:t xml:space="preserve"> enters the Kuo–Eliassen solver in Section 2.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Residual energy exchange term </w:t></w:r>{eq_inline}<w:r>{rpr_tnr()}<w:t xml:space="preserve"> enters the Newton–Raphson solver in Section 2.</w:t></w:r></w:p>',
         f'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r>{rpr_tnr(bold=True)}<w:t>3. Results</w:t></w:r></w:p>',
         (
             f'<w:p><w:commentRangeStart w:id="1"/>'
-            f'<w:r>{rpr_tnr()}<w:t xml:space="preserve">Across CMIP6 simulations during 1970-2020, the NH Hadley circulation weakens moderately across the winter peak with P = 0.04 </w:t></w:r>'
+            f'<w:r>{rpr_tnr()}<w:t xml:space="preserve">Across benchmark trials during 2020-2025, the adaptive solver converges steadily across the peak load with P = 0.04 </w:t></w:r>'
             f'{z1}'
             f'<w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r>'
             f'<w:r>{rpr_tnr()}<w:t>.</w:t></w:r></w:p>'
         ),
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">哈德莱环流强度变化在北半球表现明显。</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">The multi-model mean anomaly reaches -30.32 kg/s^2 over 1970-2020 under historical forcing.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">实验样本处理流程在高温条件下表现稳定。</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">The ensemble mean anomaly reaches -1.42 units over 2020-2025 under baseline forcing.</w:t></w:r></w:p>',
         table_xml,
         fig_p,
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Figure 1. Multi-model ensemble trend over 1970–2020.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Figure 1. Multi-trial ensemble trend over 2020–2025.</w:t></w:r></w:p>',
         f'<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r>{rpr_tnr(bold=True)}<w:t>4. Discussion</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Further sensitivity experiments confirm that eddy momentum flux divergence stabilizes tropical overturning.</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Regional sea surface temperature gradients modulate the meridional heat transport response.</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Stratospheric cooling exhibits secondary influence relative to upper-tropospheric warming.</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Cloud radiative feedbacks amplify inter-hemispheric energy asymmetry in coupled simulations.</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Boundary layer moisture transport supplies latent heat across subtropical convergence zones.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Further sensitivity experiments confirm that adaptive damping stabilizes iterative residuals.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Regional thermal boundary gradients modulate the overall energy transport response.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">High-frequency step damping exhibits secondary influence relative to coarse-grid preconditioning.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Coupled solver tolerances amplify convergence speed across stiff boundary conditions.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Boundary layer flux constraints supply stability across iterative refinement zones.</w:t></w:r></w:p>',
         f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Data availability statements and analysis code repositories will be archived upon acceptance.</w:t></w:r></w:p>',
-        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Acknowledgements: We thank the modeling groups participating in CMIP6 for open data access.</w:t></w:r></w:p>',
+        f'<w:p><w:r>{rpr_tnr()}<w:t xml:space="preserve">Acknowledgements: We thank the contributor groups participating in Ensemble A for open data access.</w:t></w:r></w:p>',
     ]
 
     sect = (

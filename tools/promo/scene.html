@@ -669,13 +669,13 @@
           </div>
           <div class="code-viewport">
             <div class="code-clip">
-              <div id="a2-legacy-scroll" class="code-scroll"><span class="tok-cmt"># Author one-off script per edit</span>
+              <div id="a2-legacy-scroll" class="code-scroll"><span class="tok-cmt"># Update convergence phrase safely</span>
 <span class="tok-kw">import</span> zipfile, xml.etree.ElementTree <span class="tok-kw">as</span> ET
 xml_bytes = zf.read(<span class="tok-str">"word/document.xml"</span>)
 <span class="tok-cmt"># Guard mc:Ignorable + Zotero JSON manually</span>
-idx = xml_bytes.find(b<span class="tok-str">"weakens moderately"</span>)
+idx = xml_bytes.find(b<span class="tok-str">"converges steadily"</span>)
 <span class="tok-cmt"># Splice &lt;w:del&gt;, &lt;w:ins&gt;, Cambria Math OMML...</span>
-omml = <span class="tok-str">'&lt;m:oMath&gt;&lt;m:sSup&gt;...'</span>
+omml = <span class="tok-str">'&lt;m:oMath&gt;&lt;m:sSub&gt;...'</span>
 patched = xml_bytes[:start] + new_xml + xml_bytes[end:]
 ET.fromstring(patched)
 <span class="tok-cmt"># Repack every media &amp; theme ZIP entry...</span>
@@ -701,8 +701,8 @@ zf_out.writestr(<span class="tok-str">"word/document.xml"</span>, patched)</div>
           <div class="code-viewport">
             <div id="a2-wordx-cmd" class="code-scroll" style="white-space: pre-wrap;"><span class="tok-cmd">wordx</span> edit replace-text paper.docx \
   <span class="tok-flag">--para</span> <span class="tok-str">id:1A2B</span> \
-  <span class="tok-flag">--old</span> <span class="tok-str">"weakens moderately"</span> \
-  <span class="tok-flag">--new</span> <span class="tok-str">"weakens significantly (*p* &lt; 0.01) $\psi^{\mathrm{KE}}$"</span> \
+  <span class="tok-flag">--old</span> <span class="tok-str">"converges steadily"</span> \
+  <span class="tok-flag">--new</span> <span class="tok-str">"converges rapidly (*p* &lt; 0.01) $\alpha_k$"</span> \
   <span class="tok-flag">--track</span>
 
 <span class="tok-str">✓ Applied in 23.7 ms · Root byte-identical</span></div>
@@ -732,17 +732,17 @@ zf_out.writestr(<span class="tok-str">"word/document.xml"</span>, patched)</div>
           </div>
           <div class="paper-body">
             <div>
-              Across CMIP6 (1970–2020), the northern Hadley circulation weakens
-              <span id="a3-en-del" class="w-del">moderately</span>
-              <span id="a3-en-ins" class="w-ins">significantly (<em>p</em> &lt; 0.01)</span>
-              with <span class="w-omath">ψ<sup>KE</sup> = −30.32</span><span class="w-zotero">[1]</span>.
+              Across benchmark trials (2020–2025), the adaptive solver converges
+              <span id="a3-en-del" class="w-del">steadily</span>
+              <span id="a3-en-ins" class="w-ins">rapidly (<em>p</em> &lt; 0.01)</span>
+              with <span class="w-omath">α<sub>k</sub> = 0.94</span><span class="w-zotero">[1]</span>.
             </div>
             <div class="paper-zh">
-              <span id="a3-zh-ins" class="w-ins">北半球</span>哈德莱环流<span id="a3-zh-del" class="w-del">强度变化</span><span id="a3-zh-ins2" class="w-ins">显著减弱趋势</span>明显。
+              <span id="a3-zh-ins" class="w-ins">高温条件下</span>实验样本处理流程<span id="a3-zh-del" class="w-del">测试结果</span><span id="a3-zh-ins2" class="w-ins">显著优化</span>稳定。
             </div>
           </div>
           <div class="paper-footer">
-            Unchanged tokens (“Across CMIP6…”, “哈德莱环流”, “明显”) + &lt;m:oMath&gt; stay strictly outside &lt;w:ins&gt;/&lt;w:del&gt;
+            Unchanged tokens (“Across benchmark trials…”, “实验样本处理流程”, “稳定”) + &lt;m:oMath&gt; stay strictly outside &lt;w:ins&gt;/&lt;w:del&gt;
           </div>
         </div>
 

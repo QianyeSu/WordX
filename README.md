@@ -96,10 +96,10 @@ wordx read paper.docx --limit 40 --offset 0
 
 # Surgical Track Changes edit with native OMML math & italic p-value
 wordx edit replace-text paper.docx --para id:1A2B3C4D \
-  --old "weak trend" --new "eddy \$u'v'\$ (*p* < 0.01)" --track
+  --old "weak trend" --new "rate \$\\alpha_k\$ (*p* < 0.01)" --track
 
 # Offline Zotero citation injection & Nature pre-write validation
-wordx cite inject paper.docx --anchor "Hadley circulation" --keys ABCD1234 --style nature --track
+wordx cite inject paper.docx --anchor "adaptive solver" --keys ABCD1234 --style nature --track
 wordx validate paper.docx --profile nature --json
 ```
 
