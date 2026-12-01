@@ -467,6 +467,19 @@ pub fn lint_document_with_styles(
     index: &DocumentIndex,
     profile: LintProfile,
 ) -> Vec<LintIssue> {
+    lint_document_with_numbering(xml, styles_xml, None, index, profile)
+}
+
+/// Runs all lint checks including numbering font sync (`NUM_FONT_DESYNC`) and
+/// duplicate/reset heading numbering (`NUM_DUPLICATE_HEADING`) when `word/numbering.xml`
+/// is supplied.
+pub fn lint_document_with_numbering(
+    xml: &str,
+    styles_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    index: &DocumentIndex,
+    profile: LintProfile,
+) -> Vec<LintIssue> {
     let mut issues = Vec::new();
 
     if !index.ignorable_ok {
@@ -733,6 +746,16 @@ pub fn lint_document_with_styles(
         // ACR001 / ACR002 / SYM001: acronym bounce-back, bureaucratic parenthetical plurals,
         // and duplicate parenthetical symbol re-definitions.
         check_academic_nomenclature_rules(xml, styles_xml, index, &mut issues);
+
+        // FMT_STRAY_OUTLINE_LVL / FMT_HIDDEN_ALL_CAPS / CJK_LAYOUT_DRIFT (bib snapToGrid) /
+        // LAY_LINENUM_SUPPRESSED / NUM_FONT_DESYNC / NUM_DUPLICATE_HEADING.
+        check_format_numbering_and_layout_rules(
+            xml,
+            styles_xml,
+            numbering_xml,
+            index,
+            &mut issues,
+        );
     }
 
     // Cross-platform font drift check (using accumulated document + styles fonts).
@@ -1969,6 +1992,942 @@ fn extract_preceding_symbol_term(before: &str) -> Option<(String, String)> {
     Some((clean.to_string(), lower))
 }
 
+fn hidden_caps_unit_panel_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\([a-z]\)|\bpanels?\s+[a-z]\b|\b(?:m/s|m\s*s(?:-|−)?1|s(?:-|−)1|kg|Td|hPa|kPa|Pa|km|mm|cm|nm|µm|um|yr|mol|kJ|MW|GW|ppmv|ppb|psu|dB)\b|\bp\s*[<>=]\s*0\.\d+",
+        )
+        .unwrap()
+    })
+}
+
+fn read_xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref() == key {
+            if let Ok(v) = a.unescape_value() {
+                return Some(v.into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_xml_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    match read_xml_attr(e, b"w:val") {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+    }
+}
+
+fn is_bibliography_style_name(name_or_id: &str) -> bool {
+    let low = name_or_id.trim().to_ascii_lowercase();
+    let compact = low.replace(' ', "");
+    matches!(
+        compact.as_str(),
+        "bibliography" | "references" | "zoterobibliography" | "参考文献"
+    )
+}
+
+#[derive(Default)]
+struct ScannedParaFmt {
+    inline_outline_lvl: Option<u8>,
+    inline_snap_to_grid: Option<bool>,
+    inline_num_id: Option<u64>,
+    inline_ilvl: Option<u8>,
+    in_zotero_bibl_field: bool,
+    runs: Vec<ScannedRunFmt>,
+}
+
+#[derive(Default)]
+struct ScannedRunFmt {
+    caps: Option<bool>,
+    font_ascii: Option<String>,
+    font_east_asia: Option<String>,
+    size_half_pt: Option<u32>,
+    color: Option<String>,
+    text: String,
+}
+
+#[derive(Default)]
+struct PendingTableScan {
+    tbl_borders_present: bool,
+    any_real_border: bool,
+    tbl_style: Option<String>,
+    para_count: usize,
+    first_para_idx: Option<usize>,
+}
+
+fn parse_bordered_table_styles(styles_xml: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut reader = Reader::from_str(styles_xml);
+    let mut cur_table_id: Option<String> = None;
+    let mut in_tbl_borders = false;
+    let mut has_real_border = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"w:style" => {
+                    let is_tbl = read_xml_attr(e, b"w:type").as_deref() == Some("table");
+                    cur_table_id = if is_tbl {
+                        read_xml_attr(e, b"w:styleId")
+                    } else {
+                        None
+                    };
+                    in_tbl_borders = false;
+                    has_real_border = false;
+                }
+                b"w:tblBorders" if cur_table_id.is_some() => in_tbl_borders = true,
+                b"w:top" | b"w:left" | b"w:bottom" | b"w:right" | b"w:insideH" | b"w:insideV"
+                    if in_tbl_borders =>
+                {
+                    if let Some(v) = read_xml_attr(e, b"w:val") {
+                        let low = v.trim().to_ascii_lowercase();
+                        if !low.is_empty() && low != "none" && low != "nil" {
+                            has_real_border = true;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => {
+                if in_tbl_borders
+                    && matches!(
+                        e.name().as_ref(),
+                        b"w:top" | b"w:left" | b"w:bottom" | b"w:right" | b"w:insideH" | b"w:insideV"
+                    )
+                {
+                    if let Some(v) = read_xml_attr(e, b"w:val") {
+                        let low = v.trim().to_ascii_lowercase();
+                        if !low.is_empty() && low != "none" && low != "nil" {
+                            has_real_border = true;
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                b"w:tblBorders" => in_tbl_borders = false,
+                b"w:style" => {
+                    if let Some(id) = cur_table_id.take() {
+                        if has_real_border {
+                            out.insert(id.to_ascii_lowercase());
+                        }
+                    }
+                    in_tbl_borders = false;
+                    has_real_border = false;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+fn check_format_numbering_and_layout_rules(
+    xml: &str,
+    styles_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    index: &DocumentIndex,
+    issues: &mut Vec<LintIssue>,
+) {
+    let styles_cat = styles_xml.and_then(|s| crate::styles::parse_styles_runtime_catalog(s).ok());
+    let bordered_tbl_styles = styles_xml
+        .map(parse_bordered_table_styles)
+        .unwrap_or_default();
+    let numbering_map = numbering_xml.and_then(|n| crate::numbering::inspect_numbering_map(n).ok());
+
+    let mut para_scans: HashMap<usize, ScannedParaFmt> =
+        HashMap::with_capacity(index.paragraphs.len());
+    let mut any_active_line_pitch = false;
+    let mut linenum_issues: Vec<LintIssue> = Vec::new();
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut fallback_depth = 0usize;
+    let mut next_para_idx = 0usize;
+    let mut p_stack: Vec<usize> = Vec::new();
+    let mut ppr_depth = 0usize;
+    let mut numpr_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut sect_depth = 0usize;
+    let mut cur_sect_has_linenum = false;
+    let mut pending_borderless_tables: Vec<(Option<usize>, String)> = Vec::new();
+    let mut pending_neg_anchors: Vec<(Option<usize>, i64, &'static str)> = Vec::new();
+
+    let mut tbl_stack: Vec<PendingTableScan> = Vec::new();
+    let mut tbl_pr_depth = 0usize;
+    let mut tbl_borders_depth = 0usize;
+
+    let mut anchor_depth = 0usize;
+    let mut cur_anchor_axis: &'static str = "H";
+    let mut in_pos_offset = false;
+    let mut pos_offset_buf = String::new();
+
+    let mut cur_run: Option<ScannedRunFmt> = None;
+    let mut in_run_rpr = false;
+    let mut in_wt = false;
+    let mut in_instr = false;
+    let mut instr_buf = String::new();
+    let mut fld_stack: Vec<bool> = Vec::new(); // true => ADDIN ZOTERO_BIBL active after separate
+    let mut fld_wait_instr: Vec<bool> = Vec::new();
+
+    let is_grid_style = |st: &str| {
+        let low = st.trim().to_ascii_lowercase();
+        bordered_tbl_styles.contains(&low)
+            || low.contains("grid")
+            || low.contains("网格")
+    };
+
+    let flush_section = |linenum_active: bool,
+                         tables: &mut Vec<(Option<usize>, String)>,
+                         anchors: &mut Vec<(Option<usize>, i64, &'static str)>,
+                         out: &mut Vec<LintIssue>| {
+        if linenum_active {
+            for (p_idx, desc) in tables.drain(..) {
+                out.push(LintIssue {
+                    code: "LAY_LINENUM_SUPPRESSED".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: p_idx,
+                    message: format!(
+                        "active <w:lnNumType> with multi-paragraph {desc} may suppress or desynchronize margin line numbers"
+                    ),
+                    snippet: desc,
+                });
+            }
+            for (p_idx, offset, axis) in anchors.drain(..) {
+                out.push(LintIssue {
+                    code: "LAY_LINENUM_SUPPRESSED".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: p_idx,
+                    message: format!(
+                        "active <w:lnNumType> with floating <wp:anchor> negative {axis} offset (<wp:posOffset>{offset}</wp:posOffset>) encroaches on margin line numbers"
+                    ),
+                    snippet: format!("<wp:posOffset>{offset}</wp:posOffset>"),
+                });
+            }
+        } else {
+            tables.clear();
+            anchors.clear();
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:tbl" => {
+                        tbl_stack.push(PendingTableScan::default());
+                    }
+                    b"w:tblPr" if !tbl_stack.is_empty() && p_stack.is_empty() => {
+                        tbl_pr_depth += 1;
+                    }
+                    b"w:tblBorders" if tbl_pr_depth > 0 => {
+                        tbl_borders_depth += 1;
+                        if let Some(t) = tbl_stack.last_mut() {
+                            t.tbl_borders_present = true;
+                        }
+                    }
+                    b"w:p" => {
+                        let idx = next_para_idx;
+                        next_para_idx += 1;
+                        p_stack.push(idx);
+                        for t in &mut tbl_stack {
+                            t.para_count += 1;
+                            if t.first_para_idx.is_none() {
+                                t.first_para_idx = Some(idx);
+                            }
+                        }
+                        let mut info = ScannedParaFmt::default();
+                        if fld_stack.iter().any(|&active| active) {
+                            info.in_zotero_bibl_field = true;
+                        }
+                        para_scans.insert(idx, info);
+                    }
+                    b"w:pPr" if !p_stack.is_empty() => ppr_depth += 1,
+                    b"w:numPr" if ppr_depth > 0 => numpr_depth += 1,
+                    b"w:sectPr" => {
+                        sect_depth += 1;
+                        cur_sect_has_linenum = false;
+                    }
+                    b"w:lnNumType" if sect_depth > 0 => {
+                        let count_zero = read_xml_attr(e, b"w:countBy")
+                            .is_some_and(|v| v.trim() == "0");
+                        if !count_zero {
+                            cur_sect_has_linenum = true;
+                        }
+                    }
+                    b"w:docGrid" if sect_depth > 0 => {
+                        let is_default = read_xml_attr(e, b"w:type")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
+                        let has_pitch = read_xml_attr(e, b"w:linePitch")
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .is_some_and(|p| p > 0);
+                        if !is_default && has_pitch {
+                            any_active_line_pitch = true;
+                        }
+                    }
+                    b"w:fldSimple" => {
+                        if let Some(p_idx) = p_stack.last().copied() {
+                            if read_xml_attr(e, b"w:instr")
+                                .is_some_and(|s| s.contains("ZOTERO_BIBL"))
+                            {
+                                if let Some(info) = para_scans.get_mut(&p_idx) {
+                                    info.in_zotero_bibl_field = true;
+                                }
+                            }
+                        }
+                    }
+                    b"m:oMath" | b"m:oMathPara" => math_depth += 1,
+                    b"w:del" if ppr_depth == 0 => del_depth += 1,
+                    b"w:r" if !p_stack.is_empty() && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
+                        cur_run = Some(ScannedRunFmt::default());
+                        in_run_rpr = false;
+                    }
+                    b"w:rPr" if cur_run.is_some() => in_run_rpr = true,
+                    b"w:t" if cur_run.is_some() => in_wt = true,
+                    b"w:instrText" if !p_stack.is_empty() => {
+                        in_instr = true;
+                        instr_buf.clear();
+                    }
+                    b"wp:anchor" => {
+                        anchor_depth += 1;
+                    }
+                    b"wp:positionH" if anchor_depth > 0 => cur_anchor_axis = "H",
+                    b"wp:positionV" if anchor_depth > 0 => cur_anchor_axis = "V",
+                    b"wp:posOffset" if anchor_depth > 0 => {
+                        in_pos_offset = true;
+                        pos_offset_buf.clear();
+                    }
+                    b"w:snapToGrid" if ppr_depth > 0 => {
+                        if let Some(p_idx) = p_stack.last().copied() {
+                            if let Some(info) = para_scans.get_mut(&p_idx) {
+                                info.inline_snap_to_grid = Some(parse_xml_on_off(e));
+                            }
+                        }
+                    }
+                    b"w:outlineLvl" if ppr_depth > 0 => {
+                        if let (Some(&p_idx), Some(lvl)) = (
+                            p_stack.last(),
+                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                        ) {
+                            if let Some(info) = para_scans.get_mut(&p_idx) {
+                                info.inline_outline_lvl = Some(lvl);
+                            }
+                        }
+                    }
+                    b"w:numId" if numpr_depth > 0 => {
+                        if let (Some(&p_idx), Some(nid)) = (
+                            p_stack.last(),
+                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u64>().ok()),
+                        ) {
+                            if let Some(info) = para_scans.get_mut(&p_idx) {
+                                info.inline_num_id = Some(nid);
+                            }
+                        }
+                    }
+                    b"w:ilvl" if numpr_depth > 0 => {
+                        if let (Some(&p_idx), Some(ilvl)) = (
+                            p_stack.last(),
+                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                        ) {
+                            if let Some(info) = para_scans.get_mut(&p_idx) {
+                                info.inline_ilvl = Some(ilvl);
+                            }
+                        }
+                    }
+                    b"w:caps" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.caps = Some(parse_xml_on_off(e));
+                        }
+                    }
+                    b"w:rFonts" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            if let Some(f) = read_xml_attr(e, b"w:ascii")
+                                .or_else(|| read_xml_attr(e, b"w:hAnsi"))
+                            {
+                                let t = f.trim();
+                                if !t.is_empty() {
+                                    r.font_ascii = Some(t.to_string());
+                                }
+                            }
+                            if let Some(ea) = read_xml_attr(e, b"w:eastAsia") {
+                                let t = ea.trim();
+                                if !t.is_empty() {
+                                    r.font_east_asia = Some(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                    b"w:sz" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.size_half_pt =
+                                read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u32>().ok());
+                        }
+                    }
+                    b"w:color" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            if let Some(c) = read_xml_attr(e, b"w:val") {
+                                let t = c.trim();
+                                if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
+                                    r.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                match qn.as_ref() {
+                    b"w:p" => {
+                        let idx = next_para_idx;
+                        next_para_idx += 1;
+                        for t in &mut tbl_stack {
+                            t.para_count += 1;
+                            if t.first_para_idx.is_none() {
+                                t.first_para_idx = Some(idx);
+                            }
+                        }
+                    }
+                    b"w:tblStyle" if tbl_pr_depth > 0 => {
+                        if let Some(t) = tbl_stack.last_mut() {
+                            t.tbl_style = read_xml_attr(e, b"w:val");
+                        }
+                    }
+                    b"w:tblBorders" if tbl_pr_depth > 0 => {
+                        if let Some(t) = tbl_stack.last_mut() {
+                            t.tbl_borders_present = true;
+                        }
+                    }
+                    b"w:top" | b"w:left" | b"w:bottom" | b"w:right" | b"w:insideH"
+                    | b"w:insideV"
+                        if tbl_borders_depth > 0 =>
+                    {
+                        if let Some(v) = read_xml_attr(e, b"w:val") {
+                            let low = v.trim().to_ascii_lowercase();
+                            if !low.is_empty() && low != "none" && low != "nil" {
+                                if let Some(t) = tbl_stack.last_mut() {
+                                    t.any_real_border = true;
+                                }
+                            }
+                        }
+                    }
+                    b"w:lnNumType" if sect_depth > 0 => {
+                        let count_zero = read_xml_attr(e, b"w:countBy")
+                            .is_some_and(|v| v.trim() == "0");
+                        if !count_zero {
+                            cur_sect_has_linenum = true;
+                        }
+                    }
+                    b"w:docGrid" if sect_depth > 0 => {
+                        let is_default = read_xml_attr(e, b"w:type")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
+                        let has_pitch = read_xml_attr(e, b"w:linePitch")
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .is_some_and(|p| p > 0);
+                        if !is_default && has_pitch {
+                            any_active_line_pitch = true;
+                        }
+                    }
+                    b"w:fldChar" => {
+                        if let Some(kind) = read_xml_attr(e, b"w:fldCharType") {
+                            match kind.as_str() {
+                                "begin" => {
+                                    fld_stack.push(false);
+                                    fld_wait_instr.push(true);
+                                }
+                                "separate" => {
+                                    if let Some(w) = fld_wait_instr.last_mut() {
+                                        *w = false;
+                                    }
+                                    if fld_stack.last().copied() == Some(true) {
+                                        if let Some(&p_idx) = p_stack.last() {
+                                            if let Some(info) = para_scans.get_mut(&p_idx) {
+                                                info.in_zotero_bibl_field = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                "end" => {
+                                    fld_stack.pop();
+                                    fld_wait_instr.pop();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    b"w:snapToGrid" if ppr_depth > 0 => {
+                        if let Some(&p_idx) = p_stack.last() {
+                            if let Some(info) = para_scans.get_mut(&p_idx) {
+                                info.inline_snap_to_grid = Some(parse_xml_on_off(e));
+                            }
+                        }
+                    }
+                    b"w:outlineLvl" if ppr_depth > 0 => {
+                        if let (Some(&p_idx), Some(lvl)) = (
+                            p_stack.last(),
+                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                        ) {
+                            if let Some(info) = para_scans.get_mut(&p_idx) {
+                                info.inline_outline_lvl = Some(lvl);
+                            }
+                        }
+                    }
+                    b"w:numId" if numpr_depth > 0 => {
+                        if let (Some(&p_idx), Some(nid)) = (
+                            p_stack.last(),
+                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u64>().ok()),
+                        ) {
+                            if let Some(info) = para_scans.get_mut(&p_idx) {
+                                info.inline_num_id = Some(nid);
+                            }
+                        }
+                    }
+                    b"w:ilvl" if numpr_depth > 0 => {
+                        if let (Some(&p_idx), Some(ilvl)) = (
+                            p_stack.last(),
+                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                        ) {
+                            if let Some(info) = para_scans.get_mut(&p_idx) {
+                                info.inline_ilvl = Some(ilvl);
+                            }
+                        }
+                    }
+                    b"w:caps" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.caps = Some(parse_xml_on_off(e));
+                        }
+                    }
+                    b"w:rFonts" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            if let Some(f) = read_xml_attr(e, b"w:ascii")
+                                .or_else(|| read_xml_attr(e, b"w:hAnsi"))
+                            {
+                                let t = f.trim();
+                                if !t.is_empty() {
+                                    r.font_ascii = Some(t.to_string());
+                                }
+                            }
+                            if let Some(ea) = read_xml_attr(e, b"w:eastAsia") {
+                                let t = ea.trim();
+                                if !t.is_empty() {
+                                    r.font_east_asia = Some(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                    b"w:sz" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.size_half_pt =
+                                read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u32>().ok());
+                        }
+                    }
+                    b"w:color" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            if let Some(c) = read_xml_attr(e, b"w:val") {
+                                let t = c.trim();
+                                if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
+                                    r.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(ref e)) if fallback_depth == 0 => {
+                if in_wt {
+                    if let (Some(r), Ok(t)) = (cur_run.as_mut(), e.unescape()) {
+                        r.text.push_str(&t);
+                    }
+                } else if in_instr {
+                    if let Ok(t) = e.unescape() {
+                        instr_buf.push_str(&t);
+                    }
+                } else if in_pos_offset {
+                    if let Ok(t) = e.unescape() {
+                        pos_offset_buf.push_str(&t);
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:tblBorders" => tbl_borders_depth = tbl_borders_depth.saturating_sub(1),
+                    b"w:tblPr" if tbl_pr_depth > 0 && p_stack.is_empty() => {
+                        tbl_pr_depth = tbl_pr_depth.saturating_sub(1);
+                    }
+                    b"w:tbl" => {
+                        if let Some(t) = tbl_stack.pop() {
+                            let borderless = if t.tbl_borders_present {
+                                !t.any_real_border
+                            } else {
+                                !t.tbl_style.as_deref().is_some_and(&is_grid_style)
+                            };
+                            if borderless && t.para_count >= 2 {
+                                pending_borderless_tables.push((
+                                    t.first_para_idx,
+                                    format!("borderless layout table ({} paragraphs)", t.para_count),
+                                ));
+                            }
+                        }
+                    }
+                    b"w:sectPr" => {
+                        sect_depth = sect_depth.saturating_sub(1);
+                        if sect_depth == 0 {
+                            flush_section(
+                                cur_sect_has_linenum,
+                                &mut pending_borderless_tables,
+                                &mut pending_neg_anchors,
+                                &mut linenum_issues,
+                            );
+                            cur_sect_has_linenum = false;
+                        }
+                    }
+                    b"wp:posOffset" if in_pos_offset => {
+                        in_pos_offset = false;
+                        if let Ok(val) = pos_offset_buf.trim().parse::<i64>() {
+                            if val < 0 {
+                                pending_neg_anchors.push((
+                                    p_stack.last().copied(),
+                                    val,
+                                    cur_anchor_axis,
+                                ));
+                            }
+                        }
+                        pos_offset_buf.clear();
+                    }
+                    b"wp:anchor" => anchor_depth = anchor_depth.saturating_sub(1),
+                    b"w:instrText" if in_instr => {
+                        in_instr = false;
+                        if instr_buf.contains("ZOTERO_BIBL") && fld_wait_instr.last().copied() == Some(true) {
+                            if let Some(flag) = fld_stack.last_mut() {
+                                *flag = true;
+                            }
+                        }
+                        instr_buf.clear();
+                    }
+                    b"w:t" => in_wt = false,
+                    b"w:rPr" if cur_run.is_some() => in_run_rpr = false,
+                    b"w:r" => {
+                        if let Some(r) = cur_run.take() {
+                            if let Some(&p_idx) = p_stack.last() {
+                                if let Some(info) = para_scans.get_mut(&p_idx) {
+                                    info.runs.push(r);
+                                }
+                            }
+                        }
+                        in_run_rpr = false;
+                        in_wt = false;
+                    }
+                    b"w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                    b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    b"w:numPr" => numpr_depth = numpr_depth.saturating_sub(1),
+                    b"w:pPr" if !p_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
+                    b"w:p" => {
+                        p_stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    issues.extend(linenum_issues);
+
+    let re_caps = hidden_caps_unit_panel_regex();
+    let mut first_heading_num_by_lvl: BTreeMap<u8, (usize, u64)> = BTreeMap::new();
+    let mut any_bib_para_flagged = false;
+
+    for p in &index.paragraphs {
+        let Some(scan) = para_scans.get(&p.index) else {
+            continue;
+        };
+        let eff_sid = p.style.as_deref().or_else(|| {
+            styles_cat
+                .as_ref()
+                .and_then(|c| c.default_paragraph_style_id.as_deref())
+        });
+        let style_eff = styles_cat
+            .as_ref()
+            .zip(eff_sid)
+            .map(|(cat, sid)| cat.resolve(sid));
+
+        let style_is_heading = eff_sid.is_some_and(|sid| {
+            styles_cat
+                .as_ref()
+                .map(|c| c.is_heading_style(sid))
+                .unwrap_or_else(|| crate::stats::infer_heading_level_from_name(sid).is_some())
+        });
+        let style_is_title = eff_sid.is_some_and(|sid| {
+            let low = sid.trim().to_ascii_lowercase();
+            matches!(low.as_str(), "title" | "subtitle" | "标题" | "副标题")
+                || style_eff
+                    .as_ref()
+                    .and_then(|s| s.name.as_deref())
+                    .is_some_and(|n| {
+                        matches!(
+                            n.trim().to_ascii_lowercase().as_str(),
+                            "title" | "subtitle" | "标题" | "副标题"
+                        )
+                    })
+        });
+
+        // 1. FMT_STRAY_OUTLINE_LVL: inline <w:outlineLvl w:val="0..8"/> on non-heading style.
+        if let Some(lvl) = scan.inline_outline_lvl {
+            if lvl <= 8 && !style_is_heading {
+                issues.push(LintIssue {
+                    code: "FMT_STRAY_OUTLINE_LVL".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: Some(p.index),
+                    message: format!(
+                        "non-heading paragraph carries inline <w:outlineLvl w:val=\"{lvl}\"/>; clear with `wordx format para --para p{} --outline-lvl clear`",
+                        p.index
+                    ),
+                    snippet: p.final_text.trim().chars().take(100).collect(),
+                });
+            }
+        }
+
+        // 2. FMT_HIDDEN_ALL_CAPS: active <w:caps/> on non-heading runs with lowercase units/panels.
+        if !style_is_heading && !style_is_title {
+            let style_caps = style_eff.as_ref().and_then(|s| s.caps).unwrap_or(false);
+            let mut matched_run_snippet: Option<String> = None;
+            for r in &scan.runs {
+                if r.text.is_empty() {
+                    continue;
+                }
+                let eff_caps = r.caps.unwrap_or(style_caps);
+                if eff_caps && re_caps.is_match(&r.text) {
+                    matched_run_snippet = Some(r.text.chars().take(100).collect());
+                    break;
+                }
+            }
+            if let Some(snippet) = matched_run_snippet {
+                issues.push(LintIssue {
+                    code: "FMT_HIDDEN_ALL_CAPS".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: Some(p.index),
+                    message: format!(
+                        "hidden <w:caps/> on non-heading run alters lowercase units or panel markers; clear with `wordx format text --para p{} --caps clear`",
+                        p.index
+                    ),
+                    snippet,
+                });
+            }
+        }
+
+        // 3. CJK_LAYOUT_DRIFT (bibliography snapToGrid under active docGrid linePitch).
+        if any_active_line_pitch {
+            let style_is_bib = eff_sid.is_some_and(|sid| {
+                is_bibliography_style_name(sid)
+                    || style_eff
+                        .as_ref()
+                        .and_then(|s| s.name.as_deref())
+                        .is_some_and(is_bibliography_style_name)
+            });
+            if scan.in_zotero_bibl_field || style_is_bib {
+                let eff_snap = scan
+                    .inline_snap_to_grid
+                    .or_else(|| style_eff.as_ref().and_then(|s| s.snap_to_grid));
+                if eff_snap != Some(false) {
+                    any_bib_para_flagged = true;
+                    issues.push(LintIssue {
+                        code: "CJK_LAYOUT_DRIFT".to_string(),
+                        severity: LintSeverity::Warning,
+                        para_idx: Some(p.index),
+                        message: format!(
+                            "active <w:docGrid w:linePitch> with bibliography paragraph missing <w:snapToGrid w:val=\"0\"/> causes line-pitch drift at p{}",
+                            p.index
+                        ),
+                        snippet: p.final_text.trim().chars().take(100).collect(),
+                    });
+                }
+            }
+        }
+
+        // 4. NUM_FONT_DESYNC & 5. NUM_DUPLICATE_HEADING for heading paragraphs.
+        let eff_outline_lvl = scan
+            .inline_outline_lvl
+            .filter(|&l| l <= 8)
+            .or_else(|| style_eff.as_ref().and_then(|s| s.outline_lvl).filter(|&l| l <= 8))
+            .or_else(|| {
+                eff_sid
+                    .and_then(crate::stats::infer_heading_level_from_name)
+                    .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
+            })
+            .or_else(|| {
+                style_eff
+                    .as_ref()
+                    .and_then(|s| s.name.as_deref())
+                    .and_then(crate::stats::infer_heading_level_from_name)
+                    .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
+            });
+
+        if let Some(olvl) = eff_outline_lvl {
+            let eff_nid = scan
+                .inline_num_id
+                .or_else(|| style_eff.as_ref().and_then(|s| s.num_id));
+            let eff_ilvl = scan
+                .inline_ilvl
+                .or_else(|| style_eff.as_ref().and_then(|s| s.ilvl))
+                .unwrap_or(olvl);
+
+            if let Some(nid) = eff_nid.filter(|&n| n > 0) {
+                // NUM_DUPLICATE_HEADING: disconnected numIds at the same outline level.
+                match first_heading_num_by_lvl.get(&olvl).copied() {
+                    None => {
+                        first_heading_num_by_lvl.insert(olvl, (p.index, nid));
+                    }
+                    Some((first_idx, first_nid)) if first_nid != nid => {
+                        let override_note = numbering_map
+                            .as_ref()
+                            .and_then(|nm| nm.num_start_overrides.get(&(nid, eff_ilvl)))
+                            .map(|s| format!(" (startOverride={s})"))
+                            .unwrap_or_default();
+                        issues.push(LintIssue {
+                            code: "NUM_DUPLICATE_HEADING".to_string(),
+                            severity: LintSeverity::Warning,
+                            para_idx: Some(p.index),
+                            message: format!(
+                                "outline level {} heading uses disconnected numId={}{} instead of numId={} (seen at p{}), resetting numbering",
+                                olvl + 1,
+                                nid,
+                                override_note,
+                                first_nid,
+                                first_idx
+                            ),
+                            snippet: p.final_text.trim().chars().take(100).collect(),
+                        });
+                    }
+                    _ => {}
+                }
+
+                // NUM_FONT_DESYNC: compare <w:lvl><w:rPr> vs heading runs/style.
+                if let Some(ref nm) = numbering_map {
+                    let abs_id_opt = nm.num_to_abstract.get(&nid).copied();
+                    let lvl_info = abs_id_opt
+                        .and_then(|abs_id| nm.abstract_levels.get(&(abs_id, eff_ilvl)));
+                    if let Some(lvl) = lvl_info {
+                        let first_text_run = scan.runs.iter().find(|r| !r.text.trim().is_empty());
+                        let head_font = first_text_run
+                            .and_then(|r| r.font_ascii.as_deref())
+                            .or_else(|| style_eff.as_ref().and_then(|s| s.font_ascii.as_deref()));
+                        let head_ea = first_text_run
+                            .and_then(|r| r.font_east_asia.as_deref())
+                            .or_else(|| style_eff.as_ref().and_then(|s| s.font_east_asia.as_deref()));
+                        let head_size = first_text_run
+                            .and_then(|r| r.size_half_pt)
+                            .or_else(|| style_eff.as_ref().and_then(|s| s.size_half_pt));
+                        let head_color = first_text_run
+                            .and_then(|r| r.color.as_deref())
+                            .or_else(|| style_eff.as_ref().and_then(|s| s.color.as_deref()));
+
+                        let lvl_eff_font = lvl
+                            .font_ascii
+                            .as_deref()
+                            .or_else(|| style_eff.as_ref().and_then(|s| s.font_ascii.as_deref()));
+                        let lvl_eff_ea = lvl
+                            .font_east_asia
+                            .as_deref()
+                            .or_else(|| style_eff.as_ref().and_then(|s| s.font_east_asia.as_deref()));
+                        let lvl_eff_size = lvl
+                            .size_half_pt
+                            .or_else(|| style_eff.as_ref().and_then(|s| s.size_half_pt));
+                        let lvl_eff_color = lvl
+                            .color
+                            .as_deref()
+                            .or_else(|| style_eff.as_ref().and_then(|s| s.color.as_deref()));
+
+                        let mut diffs: Vec<String> = Vec::new();
+                        if let (Some(hf), Some(lf)) = (head_font, lvl_eff_font) {
+                            if !hf.eq_ignore_ascii_case(lf) {
+                                diffs.push(format!("font '{lf}' != '{hf}'"));
+                            }
+                        }
+                        if let (Some(hea), Some(lea)) = (head_ea, lvl_eff_ea) {
+                            if !hea.eq_ignore_ascii_case(lea) {
+                                diffs.push(format!("eastAsia '{lea}' != '{hea}'"));
+                            }
+                        }
+                        if let (Some(hs), Some(ls)) = (head_size, lvl_eff_size) {
+                            if hs != ls {
+                                diffs.push(format!("size {}pt != {}pt", ls as f32 / 2.0, hs as f32 / 2.0));
+                            }
+                        }
+                        if let (Some(hc), Some(lc)) = (head_color, lvl_eff_color) {
+                            if !hc.eq_ignore_ascii_case(lc) {
+                                diffs.push(format!("color #{lc} != #{hc}"));
+                            }
+                        }
+                        if !diffs.is_empty() {
+                            issues.push(LintIssue {
+                                code: "NUM_FONT_DESYNC".to_string(),
+                                severity: LintSeverity::Warning,
+                                para_idx: Some(p.index),
+                                message: format!(
+                                    "heading numbering level (ilvl={eff_ilvl}) in numbering.xml differs from heading typography ({}); pass --sync-numbering",
+                                    diffs.join(", ")
+                                ),
+                                snippet: p.final_text.trim().chars().take(100).collect(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // If Bibliography style exists in styles.xml without snapToGrid="0" while docGrid linePitch is active,
+    // flag even when no Bibliography paragraphs have been populated yet.
+    if any_active_line_pitch && !any_bib_para_flagged {
+        if let Some(ref cat) = styles_cat {
+            for sid in cat.styles.keys() {
+                let info = cat.resolve(sid);
+                let is_bib = is_bibliography_style_name(sid)
+                    || info.name.as_deref().is_some_and(is_bibliography_style_name);
+                if is_bib && info.snap_to_grid != Some(false) {
+                    issues.push(LintIssue {
+                        code: "CJK_LAYOUT_DRIFT".to_string(),
+                        severity: LintSeverity::Warning,
+                        para_idx: None,
+                        message: format!(
+                            "active <w:docGrid w:linePitch> with Bibliography style '{sid}' missing <w:snapToGrid w:val=\"0\"/>"
+                        ),
+                        snippet: sid.clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2385,6 +3344,179 @@ mod tests {
                 .iter()
                 .all(|i| !matches!(i.code.as_str(), "ACR001" | "ACR002" | "SYM001")),
             "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn issue_164_fmt_stray_outline_lvl_and_fmt_hidden_all_caps() {
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/></w:pPr><w:r><w:rPr><w:caps/></w:rPr><w:t>1. Methods in kg and m/s</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:rPr><w:caps/></w:rPr><w:t>Panel (a) wind speed 10 m/s and Td 280 K, plus 5 kg and s-1.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:rPr><w:caps w:val="0"/></w:rPr><w:t>Clean override (b) 4 m/s.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        let gen = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::General);
+        assert!(gen.iter().all(|i| !matches!(
+            i.code.as_str(),
+            "FMT_STRAY_OUTLINE_LVL" | "FMT_HIDDEN_ALL_CAPS"
+        )));
+
+        for prof in [LintProfile::Academic, LintProfile::Nature, LintProfile::Submission] {
+            let issues = lint_document_with_styles(doc, Some(styles), &idx, prof);
+            let stray: Vec<_> = issues
+                .iter()
+                .filter(|i| i.code == "FMT_STRAY_OUTLINE_LVL")
+                .collect();
+            let caps: Vec<_> = issues
+                .iter()
+                .filter(|i| i.code == "FMT_HIDDEN_ALL_CAPS")
+                .collect();
+            assert_eq!(stray.len(), 1, "{stray:?}");
+            assert_eq!(stray[0].para_idx, Some(1));
+            assert_eq!(caps.len(), 1, "{caps:?}");
+            assert_eq!(caps[0].para_idx, Some(1));
+        }
+    }
+
+    #[test]
+    fn issue_166_num_font_desync_and_duplicate_heading_rules() {
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:b/><w:color w:val="000000"/><w:sz w:val="28"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let numbering = concat!(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:rPr><w:rFonts w:ascii="Calibri"/><w:color w:val="FF0000"/><w:sz w:val="24"/></w:rPr></w:lvl></w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:rPr><w:rFonts w:ascii="Times New Roman"/><w:color w:val="000000"/><w:sz w:val="28"/></w:rPr></w:lvl></w:abstractNum>"#,
+            r#"<w:num w:numId="1"><w:abstractNumId w:val="1"/></w:num>"#,
+            r#"<w:num w:numId="2"><w:abstractNumId w:val="2"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num>"#,
+            r#"</w:numbering>"#,
+        );
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>1. First section</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>1. Reset section</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document_with_numbering(
+            doc,
+            Some(styles),
+            Some(numbering),
+            &idx,
+            LintProfile::Nature,
+        );
+        let desync: Vec<_> = issues
+            .iter()
+            .filter(|i| i.code == "NUM_FONT_DESYNC")
+            .collect();
+        let dup: Vec<_> = issues
+            .iter()
+            .filter(|i| i.code == "NUM_DUPLICATE_HEADING")
+            .collect();
+        assert_eq!(desync.len(), 1, "{desync:?}");
+        assert_eq!(desync[0].para_idx, Some(0));
+        assert_eq!(dup.len(), 1, "{dup:?}");
+        assert_eq!(dup[0].para_idx, Some(1));
+
+        // After syncing numId=1 lvl 0 and using consistent numId=1 on both headings, both rules clear.
+        let (synced_nxml, _) = crate::numbering::sync_heading_numbering_fonts(
+            doc,
+            numbering,
+            Some(styles),
+            &[0],
+            Some("Heading1"),
+            &crate::format::TextFormatSpec {
+                font: Some("Times New Roman".to_string()),
+                size_pt: Some(14.0),
+                color: Some("000000".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let clean_doc = doc.replace(r#"<w:numId w:val="2"/>"#, r#"<w:numId w:val="1"/>"#);
+        let clean_idx = DocumentIndex::parse(&clean_doc).unwrap();
+        let clean_issues = lint_document_with_numbering(
+            &clean_doc,
+            Some(styles),
+            Some(&synced_nxml),
+            &clean_idx,
+            LintProfile::Nature,
+        );
+        assert!(
+            clean_issues
+                .iter()
+                .all(|i| !matches!(i.code.as_str(), "NUM_FONT_DESYNC" | "NUM_DUPLICATE_HEADING")),
+            "{clean_issues:?}"
+        );
+    }
+
+    #[test]
+    fn issue_162_and_165_cjk_bib_snap_to_grid_and_linenum_suppressed() {
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Bibliography"><w:name w:val="Bibliography"/></w:style>"#,
+            r#"<w:style w:type="table" w:styleId="TableNormal"><w:name w:val="Normal Table"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>[1] Reference entry without snapToGrid=0.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL {} CSL_BIBLIOGRAPHY </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[2] Zotero bib entry.</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:tbl><w:tblPr><w:tblStyle w:val="TableNormal"/><w:tblBorders><w:top w:val="none"/><w:bottom w:val="none"/></w:tblBorders></w:tblPr><w:tr><w:tc><w:p><w:r><w:t>Cell 1</w:t></w:r></w:p><w:p><w:r><w:t>Cell 2</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:drawing><wp:anchor><wp:positionH relativeFrom="margin"><wp:posOffset>-360000</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV></wp:anchor></w:drawing></w:r></w:p>"#,
+            r#"<w:sectPr><w:lnNumType w:countBy="1" w:restart="continuous"/><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::Nature);
+
+        let cjk: Vec<_> = issues
+            .iter()
+            .filter(|i| i.code == "CJK_LAYOUT_DRIFT")
+            .collect();
+        let lay: Vec<_> = issues
+            .iter()
+            .filter(|i| i.code == "LAY_LINENUM_SUPPRESSED")
+            .collect();
+        assert_eq!(cjk.len(), 2, "{cjk:?}");
+        assert_eq!(lay.len(), 2, "{lay:?}");
+
+        // Clean counterpart with snapToGrid=0 on Bibliography style + Zotero bib para, and bordered table + positive offset.
+        let clean_styles = styles.replace(
+            r#"<w:name w:val="Bibliography"/></w:style>"#,
+            r#"<w:name w:val="Bibliography"/><w:pPr><w:snapToGrid w:val="0"/></w:pPr></w:style>"#,
+        );
+        let clean_doc = doc
+            .replace(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/>"#,
+                r#"<w:p><w:pPr><w:snapToGrid w:val="0"/></w:pPr><w:r><w:fldChar w:fldCharType="begin"/>"#,
+            )
+            .replace(
+                r#"<w:top w:val="none"/><w:bottom w:val="none"/>"#,
+                r#"<w:top w:val="single"/><w:bottom w:val="single"/>"#,
+            )
+            .replace("<wp:posOffset>-360000</wp:posOffset>", "<wp:posOffset>360000</wp:posOffset>");
+        let clean_idx = DocumentIndex::parse(&clean_doc).unwrap();
+        let clean_issues =
+            lint_document_with_styles(&clean_doc, Some(&clean_styles), &clean_idx, LintProfile::Nature);
+        assert!(
+            clean_issues.iter().all(|i| !matches!(
+                i.code.as_str(),
+                "CJK_LAYOUT_DRIFT" | "LAY_LINENUM_SUPPRESSED"
+            )),
+            "{clean_issues:?}"
         );
     }
 }

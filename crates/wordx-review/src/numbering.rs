@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_attr,
-    extract_para_style_template,
+    extract_para_style_template, verify_well_formed_xml,
 };
 
+use crate::format::TextFormatSpec;
 use crate::{ParaSelector, ReviewError, resolve_paragraph};
 
 const NUMBERING_CONTENT_TYPE: &str =
@@ -994,10 +995,544 @@ pub fn restart_list_range(
     })
 }
 
+/// Summary returned by [`sync_heading_numbering_fonts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NumberingSyncReport {
+    pub abstract_num_ids_updated: Vec<u64>,
+    pub levels_updated: usize,
+}
+
+/// Parsed `<w:lvl>` typography and metadata in `word/numbering.xml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NumberingLvlInfo {
+    pub ilvl: u8,
+    pub num_fmt: Option<String>,
+    pub lvl_text: Option<String>,
+    pub p_style: Option<String>,
+    pub start: Option<u64>,
+    pub font_ascii: Option<String>,
+    pub font_east_asia: Option<String>,
+    pub size_half_pt: Option<u32>,
+    pub color: Option<String>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+}
+
+/// Rich inspection map over `word/numbering.xml` used for numbering sync and linting.
+#[derive(Debug, Clone, Default)]
+pub struct NumberingInspectionMap {
+    pub num_to_abstract: HashMap<u64, u64>,
+    pub num_start_overrides: HashMap<(u64, u8), u64>,
+    pub abstract_levels: HashMap<(u64, u8), NumberingLvlInfo>,
+    pub style_to_lvl: BTreeMap<String, (u64, u8)>,
+}
+
+fn read_attr_unescaped(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == key {
+            if let Ok(v) = attr.unescape_value() {
+                return Some(v.into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn read_attr_u64_unescaped(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<u64> {
+    read_attr_unescaped(e, key)?.trim().parse::<u64>().ok()
+}
+
+fn parse_on_off_attr(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    match read_attr_unescaped(e, b"w:val") {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+    }
+}
+
+/// Inspects `word/numbering.xml`, extracting `w:num -> w:abstractNumId`, `<w:lvlOverride>`,
+/// `<w:lvl><w:pStyle>`, and `<w:lvl><w:rPr>` typography.
+pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionMap, ReviewError> {
+    let mut out = NumberingInspectionMap::default();
+    let mut reader = Reader::from_str(numbering_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut cur_abs_id: Option<u64> = None;
+    let mut cur_num_id: Option<u64> = None;
+    let mut cur_override_ilvl: Option<u8> = None;
+    let mut cur_lvl: Option<NumberingLvlInfo> = None;
+    let mut lvl_depth = 0usize;
+    let mut in_lvl_rpr = false;
+
+    let mut record_rpr = |qn: &[u8],
+                          e: &quick_xml::events::BytesStart<'_>,
+                          lvl: &mut NumberingLvlInfo| {
+        match qn {
+            b"w:rFonts" => {
+                if let Some(f) = read_attr_unescaped(e, b"w:ascii")
+                    .or_else(|| read_attr_unescaped(e, b"w:hAnsi"))
+                {
+                    let t = f.trim();
+                    if !t.is_empty() {
+                        lvl.font_ascii = Some(t.to_string());
+                    }
+                }
+                if let Some(ea) = read_attr_unescaped(e, b"w:eastAsia") {
+                    let t = ea.trim();
+                    if !t.is_empty() {
+                        lvl.font_east_asia = Some(t.to_string());
+                    }
+                }
+            }
+            b"w:sz" => {
+                if let Some(hp) =
+                    read_attr_unescaped(e, b"w:val").and_then(|v| v.trim().parse::<u32>().ok())
+                {
+                    lvl.size_half_pt = Some(hp);
+                }
+            }
+            b"w:color" => {
+                if let Some(c) = read_attr_unescaped(e, b"w:val") {
+                    let t = c.trim();
+                    if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
+                        lvl.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
+                    }
+                }
+            }
+            b"w:b" => lvl.bold = Some(parse_on_off_attr(e)),
+            b"w:i" => lvl.italic = Some(parse_on_off_attr(e)),
+            _ => {}
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(ReviewError::Xml(format!("invalid numbering.xml: {e}"))),
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if let Some(ref mut lvl) = cur_lvl {
+                    lvl_depth += 1;
+                    if lvl_depth == 2 && qn.as_ref() == b"w:rPr" {
+                        in_lvl_rpr = true;
+                    } else if in_lvl_rpr && lvl_depth == 3 {
+                        record_rpr(qn.as_ref(), e, lvl);
+                    } else if lvl_depth == 2 {
+                        match qn.as_ref() {
+                            b"w:numFmt" => lvl.num_fmt = read_attr_unescaped(e, b"w:val"),
+                            b"w:lvlText" => lvl.lvl_text = read_attr_unescaped(e, b"w:val"),
+                            b"w:pStyle" => lvl.p_style = read_attr_unescaped(e, b"w:val"),
+                            b"w:start" => lvl.start = read_attr_u64_unescaped(e, b"w:val"),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+
+                match qn.as_ref() {
+                    b"w:abstractNum" => {
+                        cur_abs_id = read_attr_u64_unescaped(e, b"w:abstractNumId");
+                    }
+                    b"w:lvl" if cur_abs_id.is_some() => {
+                        if let Some(ilvl) =
+                            read_attr_u64_unescaped(e, b"w:ilvl").and_then(|v| u8::try_from(v).ok())
+                        {
+                            cur_lvl = Some(NumberingLvlInfo {
+                                ilvl,
+                                ..Default::default()
+                            });
+                            lvl_depth = 1;
+                            in_lvl_rpr = false;
+                        }
+                    }
+                    b"w:num" => {
+                        cur_num_id = read_attr_u64_unescaped(e, b"w:numId");
+                    }
+                    b"w:lvlOverride" if cur_num_id.is_some() => {
+                        cur_override_ilvl =
+                            read_attr_u64_unescaped(e, b"w:ilvl").and_then(|v| u8::try_from(v).ok());
+                    }
+                    b"w:abstractNumId" => {
+                        if let (Some(nid), Some(abs)) =
+                            (cur_num_id, read_attr_u64_unescaped(e, b"w:val"))
+                        {
+                            out.num_to_abstract.insert(nid, abs);
+                        }
+                    }
+                    b"w:startOverride" => {
+                        if let (Some(nid), Some(ilvl), Some(s)) = (
+                            cur_num_id,
+                            cur_override_ilvl,
+                            read_attr_u64_unescaped(e, b"w:val"),
+                        ) {
+                            out.num_start_overrides.insert((nid, ilvl), s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let qn = e.name();
+                if let Some(ref mut lvl) = cur_lvl {
+                    if in_lvl_rpr && lvl_depth == 2 {
+                        record_rpr(qn.as_ref(), e, lvl);
+                    } else if lvl_depth == 1 {
+                        match qn.as_ref() {
+                            b"w:numFmt" => lvl.num_fmt = read_attr_unescaped(e, b"w:val"),
+                            b"w:lvlText" => lvl.lvl_text = read_attr_unescaped(e, b"w:val"),
+                            b"w:pStyle" => lvl.p_style = read_attr_unescaped(e, b"w:val"),
+                            b"w:start" => lvl.start = read_attr_u64_unescaped(e, b"w:val"),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:abstractNumId" => {
+                        if let (Some(nid), Some(abs)) =
+                            (cur_num_id, read_attr_u64_unescaped(e, b"w:val"))
+                        {
+                            out.num_to_abstract.insert(nid, abs);
+                        }
+                    }
+                    b"w:startOverride" => {
+                        if let (Some(nid), Some(ilvl), Some(s)) = (
+                            cur_num_id,
+                            cur_override_ilvl,
+                            read_attr_u64_unescaped(e, b"w:val"),
+                        ) {
+                            out.num_start_overrides.insert((nid, ilvl), s);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if let Some(mut lvl) = cur_lvl.take() {
+                    if lvl_depth == 2 && qn.as_ref() == b"w:rPr" {
+                        in_lvl_rpr = false;
+                    }
+                    lvl_depth = lvl_depth.saturating_sub(1);
+                    if lvl_depth == 0 {
+                        if let Some(abs) = cur_abs_id {
+                            if let Some(ref ps) = lvl.p_style {
+                                out.style_to_lvl
+                                    .entry(ps.clone())
+                                    .or_insert((abs, lvl.ilvl));
+                            }
+                            out.abstract_levels.insert((abs, lvl.ilvl), lvl);
+                        }
+                    } else {
+                        cur_lvl = Some(lvl);
+                    }
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:abstractNum" => cur_abs_id = None,
+                    b"w:lvlOverride" => cur_override_ilvl = None,
+                    b"w:num" => cur_num_id = None,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
+}
+
+fn extract_inline_para_num_pr(para_xml: &str) -> (Option<u64>, Option<u8>, Option<u8>) {
+    let mut num_id: Option<u64> = None;
+    let mut ilvl: Option<u8> = None;
+    let mut outline_lvl: Option<u8> = None;
+    if !para_xml.contains("<w:pPr") {
+        return (None, None, None);
+    }
+    let mut reader = Reader::from_str(para_xml);
+    let mut in_ppr = false;
+    let mut in_num_pr = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"w:pPr" => in_ppr = true,
+                b"w:numPr" if in_ppr => in_num_pr = true,
+                b"w:numId" if in_num_pr => num_id = read_attr_u64_unescaped(e, b"w:val"),
+                b"w:ilvl" if in_num_pr => {
+                    ilvl = read_attr_u64_unescaped(e, b"w:val").and_then(|v| u8::try_from(v).ok());
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) if in_ppr => match e.name().as_ref() {
+                b"w:numId" if in_num_pr => num_id = read_attr_u64_unescaped(e, b"w:val"),
+                b"w:ilvl" if in_num_pr => {
+                    ilvl = read_attr_u64_unescaped(e, b"w:val").and_then(|v| u8::try_from(v).ok());
+                }
+                b"w:outlineLvl" => {
+                    outline_lvl =
+                        read_attr_u64_unescaped(e, b"w:val").and_then(|v| u8::try_from(v).ok());
+                }
+                _ => {}
+            },
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                b"w:numPr" => in_num_pr = false,
+                b"w:pPr" => break,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    (num_id, ilvl, outline_lvl)
+}
+
+/// Synchronizes `<w:lvl><w:rPr>` typography in `word/numbering.xml` to match `spec` for
+/// heading paragraphs in `target_paras` and/or a targeted `target_style_id` (resolving
+/// inline `<w:numPr>`, style `<w:numPr>`, and `<w:lvl><w:pStyle>` bindings in strict `CT_Lvl`
+/// and `CT_RPr` schema order via `PatchSet`).
+pub fn sync_heading_numbering_fonts(
+    doc_xml: &str,
+    numbering_xml: &str,
+    styles_xml: Option<&str>,
+    target_paras: &[usize],
+    target_style_id: Option<&str>,
+    spec: &TextFormatSpec,
+) -> Result<(String, NumberingSyncReport), ReviewError> {
+    let nmap = inspect_numbering_map(numbering_xml)?;
+    let styles_cat = styles_xml
+        .map(crate::styles::parse_styles_runtime_catalog)
+        .transpose()?;
+
+    let mut target_levels: BTreeSet<(u64, u8)> = BTreeSet::new();
+    let mut target_style_ids: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(raw_sid) = target_style_id {
+        let resolved_sid = styles_xml
+            .and_then(|sx| crate::styles::resolve_style_id(sx, raw_sid))
+            .unwrap_or_else(|| raw_sid.to_string());
+        target_style_ids.insert(raw_sid.to_string());
+        target_style_ids.insert(resolved_sid.clone());
+        if let Some(ref cat) = styles_cat {
+            let eff = cat.resolve(&resolved_sid);
+            if let Some(nid) = eff.num_id.filter(|&n| n > 0) {
+                if let Some(&abs_id) = nmap.num_to_abstract.get(&nid) {
+                    target_levels.insert((abs_id, eff.ilvl.unwrap_or(0)));
+                }
+            }
+        }
+    }
+
+    if !target_paras.is_empty() {
+        let idx = DocumentIndex::parse(doc_xml)?;
+        let wanted: BTreeSet<usize> = target_paras.iter().copied().collect();
+        for p in &idx.paragraphs {
+            if !wanted.contains(&p.index) {
+                continue;
+            }
+            let p_xml = p.span.slice(doc_xml);
+            let (inline_nid, inline_ilvl, inline_ol) = extract_inline_para_num_pr(p_xml);
+            let effective_sid = p.style.as_deref().or_else(|| {
+                styles_cat
+                    .as_ref()
+                    .and_then(|c| c.default_paragraph_style_id.as_deref())
+            });
+
+            let style_eff = styles_cat
+                .as_ref()
+                .zip(effective_sid)
+                .map(|(cat, sid)| cat.resolve(sid));
+            let is_heading = inline_ol.is_some_and(|l| l <= 8)
+                || effective_sid.is_some_and(|sid| {
+                    styles_cat
+                        .as_ref()
+                        .map(|c| c.is_heading_style(sid))
+                        .unwrap_or_else(|| crate::stats::infer_heading_level_from_name(sid).is_some())
+                });
+
+            if !is_heading {
+                continue;
+            }
+
+            if let Some(sid) = effective_sid {
+                target_style_ids.insert(sid.to_string());
+            }
+
+            let eff_nid = inline_nid.or_else(|| style_eff.as_ref().and_then(|s| s.num_id));
+            let eff_ilvl = inline_ilvl
+                .or_else(|| style_eff.as_ref().and_then(|s| s.ilvl))
+                .unwrap_or(0);
+            if let Some(nid) = eff_nid.filter(|&n| n > 0) {
+                if let Some(&abs_id) = nmap.num_to_abstract.get(&nid) {
+                    target_levels.insert((abs_id, eff_ilvl));
+                }
+            }
+        }
+    }
+
+    // Also include abstractNum levels directly bound via <w:lvl><w:pStyle w:val="..."/>.
+    let target_style_keys: BTreeSet<String> = target_style_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    for ((abs_id, ilvl), info) in &nmap.abstract_levels {
+        if let Some(ref ps) = info.p_style {
+            if target_style_keys.contains(&ps.trim().to_ascii_lowercase()) {
+                target_levels.insert((*abs_id, *ilvl));
+            }
+        }
+    }
+
+    if target_levels.is_empty() {
+        return Ok((numbering_xml.to_string(), NumberingSyncReport::default()));
+    }
+
+    // Patch matching <w:lvl> elements inside <w:abstractNum> via PatchSet.
+    let mut patches = PatchSet::new();
+    let mut updated_abs: BTreeSet<u64> = BTreeSet::new();
+    let mut levels_updated = 0usize;
+
+    let mut reader = Reader::from_str(numbering_xml);
+    reader.config_mut().trim_text(false);
+    let mut cur_abs_id: Option<u64> = None;
+    let mut cur_lvl_info: Option<(u64, u8, usize)> = None; // (abs_id, ilvl, open_start)
+    let mut lvl_depth = 0usize;
+    let mut rpr_start: Option<usize> = None;
+    let mut rpr_span: Option<ByteSpan> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(format!("invalid numbering.xml: {e}")))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if cur_lvl_info.is_some() {
+                    lvl_depth += 1;
+                    if lvl_depth == 2 && qn.as_ref() == b"w:rPr" && rpr_span.is_none() {
+                        rpr_start = Some(ev_start);
+                    }
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:abstractNum" => {
+                        cur_abs_id = read_attr_u64_unescaped(e, b"w:abstractNumId");
+                    }
+                    b"w:lvl" if cur_abs_id.is_some() => {
+                        let abs_id = cur_abs_id.unwrap();
+                        if let Some(ilvl) =
+                            read_attr_u64_unescaped(e, b"w:ilvl").and_then(|v| u8::try_from(v).ok())
+                        {
+                            if target_levels.contains(&(abs_id, ilvl)) {
+                                cur_lvl_info = Some((abs_id, ilvl, ev_start));
+                                lvl_depth = 1;
+                                rpr_start = None;
+                                rpr_span = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                if let Some((abs_id, ilvl, _)) = cur_lvl_info {
+                    if lvl_depth == 1 && qn.as_ref() == b"w:rPr" && rpr_span.is_none() {
+                        rpr_span = Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        });
+                    }
+                    let _ = (abs_id, ilvl);
+                } else if qn.as_ref() == b"w:lvl" {
+                    if let Some(abs_id) = cur_abs_id {
+                        if let Some(ilvl) =
+                            read_attr_u64_unescaped(e, b"w:ilvl").and_then(|v| u8::try_from(v).ok())
+                        {
+                            if target_levels.contains(&(abs_id, ilvl)) {
+                                let new_rpr = crate::format::patch_rpr_xml("<w:rPr/>", spec)?;
+                                if new_rpr != "<w:rPr></w:rPr>" {
+                                    let open = numbering_xml[ev_start..ev_end]
+                                        .trim_end_matches("/>")
+                                        .trim_end();
+                                    patches.replace(
+                                        ByteSpan {
+                                            start: ev_start,
+                                            end: ev_end,
+                                        },
+                                        format!("{open}>{new_rpr}</w:lvl>"),
+                                    );
+                                    updated_abs.insert(abs_id);
+                                    levels_updated += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if let Some((abs_id, _ilvl, _)) = cur_lvl_info {
+                    if lvl_depth == 2 && qn.as_ref() == b"w:rPr" {
+                        if let Some(st) = rpr_start.take() {
+                            rpr_span = Some(ByteSpan {
+                                start: st,
+                                end: ev_end,
+                            });
+                        }
+                    }
+                    lvl_depth = lvl_depth.saturating_sub(1);
+                    if lvl_depth == 0 {
+                        cur_lvl_info = None;
+                        if let Some(sp) = rpr_span.take() {
+                            let existing = sp.slice(numbering_xml);
+                            let new_rpr = crate::format::patch_rpr_xml(existing, spec)?;
+                            if new_rpr != existing {
+                                patches.replace(sp, new_rpr);
+                                updated_abs.insert(abs_id);
+                                levels_updated += 1;
+                            }
+                        } else {
+                            let new_rpr = crate::format::patch_rpr_xml("<w:rPr/>", spec)?;
+                            if new_rpr != "<w:rPr></w:rPr>" {
+                                patches.insert_at(ev_start, new_rpr);
+                                updated_abs.insert(abs_id);
+                                levels_updated += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if qn.as_ref() == b"w:abstractNum" {
+                    cur_abs_id = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let updated = if patches.is_empty() {
+        numbering_xml.to_string()
+    } else {
+        let res = patches.apply(numbering_xml)?;
+        verify_well_formed_xml(&res)?;
+        res
+    };
+
+    Ok((
+        updated,
+        NumberingSyncReport {
+            abstract_num_ids_updated: updated_abs.into_iter().collect(),
+            levels_updated,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wordx_span::verify_well_formed_xml;
 
     #[test]
     fn creates_multilevel_outline_and_bullet_lists_and_lists_paragraphs() {
@@ -1225,5 +1760,85 @@ mod tests {
         assert_eq!(listed[2].num_id, 3); // p3 (rebound)
         assert_eq!(listed[3].num_id, 2); // p4
         assert_eq!(listed[4].num_id, 2); // p5
+    }
+
+    #[test]
+    fn sync_heading_numbering_fonts_updates_direct_style_and_lvl_pstyle_in_schema_order() {
+        let styles_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc_xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Introduction</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/><w:numPr><w:ilvl w:val="1"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>1.1 Methods</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="9"/></w:numPr></w:pPr><w:r><w:t>Regular list item</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let numbering_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:abstractNum w:abstractNumId="5">"#,
+            r#"<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading1"/><w:lvlText w:val="%1."/><w:pPr><w:ind w:left="432" w:hanging="432"/></w:pPr><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:color w:val="444444"/><w:sz w:val="24"/></w:rPr></w:lvl>"#,
+            r#"<w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:pStyle w:val="Heading2"/><w:lvlText w:val="%1.%2"/></w:lvl>"#,
+            r#"</w:abstractNum>"#,
+            r#"<w:abstractNum w:abstractNumId="9">"#,
+            r#"<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr></w:lvl>"#,
+            r#"</w:abstractNum>"#,
+            r#"<w:num w:numId="2"><w:abstractNumId w:val="5"/></w:num>"#,
+            r#"<w:num w:numId="9"><w:abstractNumId w:val="9"/></w:num>"#,
+            r#"</w:numbering>"#,
+        );
+
+        let spec = TextFormatSpec {
+            font: Some("Times New Roman".to_string()),
+            east_asia: Some("黑体".to_string()),
+            size_pt: Some(14.0),
+            color: Some("000000".to_string()),
+            bold: Some(true),
+            ..Default::default()
+        };
+
+        // Sync both Heading1 (by style) and Heading2 (by para idx 1), leaving Normal list (para 2) untouched.
+        let (updated_nxml, rep) = sync_heading_numbering_fonts(
+            doc_xml,
+            numbering_xml,
+            Some(styles_xml),
+            &[0, 1, 2],
+            Some("Heading1"),
+            &spec,
+        )
+        .unwrap();
+
+        assert_eq!(rep.abstract_num_ids_updated, vec![5]);
+        assert_eq!(rep.levels_updated, 2);
+
+        let nmap = inspect_numbering_map(&updated_nxml).unwrap();
+        for ilvl in [0u8, 1u8] {
+            let lvl = nmap.abstract_levels.get(&(5, ilvl)).unwrap();
+            assert_eq!(lvl.font_ascii.as_deref(), Some("Times New Roman"));
+            assert_eq!(lvl.font_east_asia.as_deref(), Some("黑体"));
+            assert_eq!(lvl.size_half_pt, Some(28));
+            assert_eq!(lvl.color.as_deref(), Some("000000"));
+            assert_eq!(lvl.bold, Some(true));
+        }
+
+        // Untouched regular list stays Calibri!
+        let list_lvl = nmap.abstract_levels.get(&(9, 0)).unwrap();
+        assert_eq!(list_lvl.font_ascii.as_deref(), Some("Calibri"));
+        assert_eq!(list_lvl.bold, None);
+
+        // CT_Lvl (<w:pStyle> ... <w:pPr> <w:rPr>) & CT_RPr (<w:rFonts> <w:b/> <w:color> <w:sz>) schema order.
+        let lvl0_start = updated_nxml.find(r#"<w:lvl w:ilvl="0">"#).unwrap();
+        let lvl0_end = updated_nxml[lvl0_start..].find("</w:lvl>").unwrap() + lvl0_start;
+        let lvl0 = &updated_nxml[lvl0_start..lvl0_end];
+        assert!(lvl0.find("<w:pPr>").unwrap() < lvl0.find("<w:rPr>").unwrap());
+        let rpr0 = &lvl0[lvl0.find("<w:rPr>").unwrap()..];
+        assert!(rpr0.find("<w:rFonts ").unwrap() < rpr0.find("<w:b/>").unwrap());
+        assert!(rpr0.find("<w:b/>").unwrap() < rpr0.find("<w:color ").unwrap());
+        assert!(rpr0.find("<w:color ").unwrap() < rpr0.find("<w:sz ").unwrap());
     }
 }
