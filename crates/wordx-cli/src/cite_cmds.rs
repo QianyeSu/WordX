@@ -2259,8 +2259,8 @@ fn ensure_pkg_zotero_prefs(pkg: &mut DocxPackage, style_id: Option<&str>) -> Res
 fn load_word_sources_entries(pkg: &DocxPackage) -> Result<Vec<BibEntry>, String> {
     let names: Vec<String> = pkg
         .part_names()
+        .into_iter()
         .filter(|n| n.starts_with("customXml/") && n.ends_with(".xml"))
-        .map(str::to_string)
         .collect();
     if names.is_empty() {
         return Ok(Vec::new());
