@@ -851,6 +851,7 @@ fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError
     })
 }
 
+#[cfg(test)]
 fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, String)>, ReviewError> {
     Ok(scan_comment_anchors(doc_xml)?.ranges)
 }
