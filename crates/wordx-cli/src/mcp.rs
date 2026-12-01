@@ -11814,4 +11814,69 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mcp_lint_acronym_plural_and_duplicate_symbol_fenced_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_acr_sym_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nomenclature.docx");
+        apply_new(&path, "nature", "a4", Some("Nomenclature"), Some("Author"), false).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Effective radiative forcing (ERF) alters streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) across model(s).</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Changes in effective radiative forcing shift streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>).</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        let p = path.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let opts = McpOptions {
+            toolsets: Vec::new(),
+            untrusted_fence: true,
+        };
+        let cfg = WordxConfig::default();
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_lint", "arguments": { "file": &p, "profile": "nature" } } }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 2);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        let raw = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(raw.starts_with("<untrusted_docx_content>\n"));
+        let inner = raw
+            .strip_prefix("<untrusted_docx_content>\n")
+            .unwrap()
+            .strip_suffix("\n</untrusted_docx_content>")
+            .unwrap();
+        let lint: Value = serde_json::from_str(inner).unwrap();
+        let items = lint["items"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["code"] == "ACR001"), "{items:?}");
+        assert!(items.iter().any(|i| i["code"] == "ACR002"), "{items:?}");
+        assert!(items.iter().any(|i| i["code"] == "SYM001"), "{items:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
