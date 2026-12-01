@@ -8842,8 +8842,7 @@ mod tests {
         commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
 
         let p = path.display().to_string();
-        let mut sandbox = McpSandbox::from_roots(vec![dir.clone()]);
-        sandbox.allow_write = true;
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
 

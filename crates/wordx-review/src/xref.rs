@@ -192,7 +192,7 @@ pub struct XrefOptions {
 // Scopes, blocks, and reports
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FigureScope {
     Main,
@@ -1879,7 +1879,7 @@ fn adjust_fig_word_plurality(word: &str, new_expr: &str) -> String {
 // Table cross-reference engine
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TableScope {
     Main,
