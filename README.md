@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/QianyeSu/wordx/actions/workflows/ci.yml"><img src="https://github.com/QianyeSu/wordx/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/QianyeSu/WordX/actions/workflows/ci.yml"><img src="https://github.com/QianyeSu/WordX/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/status-v0.1.0_pre--release-1E4E8C?style=flat-square" alt="status: v0.1.0 pre-release" />
   <img src="https://img.shields.io/badge/pure-Rust-2B579A?style=flat-square" alt="pure-Rust" />
   <img src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-111113?style=flat-square" alt="macOS · Linux · Windows" />
@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="https://qianyesu.github.io/wordx/">Documentation</a> ·
+  <a href="https://qianyesu.github.io/WordX/">Documentation</a> ·
   <a href="#a-look-around">A look around</a> ·
   <a href="#why-wordx">Why WordX</a> ·
   <a href="#built-for-agents">Built for agents</a> ·
@@ -111,7 +111,7 @@ Run `wordx` as a zero-dependency stdio MCP server for Antigravity, Claude Code, 
 }
 ```
 
-A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/wordx/SKILL.md), and the interactive static documentation site is hosted at [qianyesu.github.io/wordx](https://qianyesu.github.io/wordx/) ([`docs/index.html`](docs/index.html)).
+A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/wordx/SKILL.md), and the interactive static documentation site is hosted at [qianyesu.github.io/WordX](https://qianyesu.github.io/WordX/) ([`docs/index.html`](docs/index.html)).
 
 ---
 
@@ -132,7 +132,7 @@ A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/
   - `wordx format inspect | text | para | page | preset | sections | page-break | landscape | page-num | styles | style-set | clear | toc`.
   - `wordx comments list | add | resolve | strip | export` (`comments.xml`, `commentsExtended.xml`, `commentsIds.xml`), `wordx footnote list | add | delete [--endnote]`, `wordx link list | add | check`.
   - `wordx diff <old> <new> -o <out>`, `wordx review stats | summary | list | accept | reject | accept-all`, `wordx sanitize`, `wordx doctor`, `wordx completions`, and transactional `wordx batch --script ops.json`.
-- **Pluggable Citation Guard & Engine (`wordx-cite`)**: `wordx cite db-info | search | inject | bib-init | edit | sync-preview | unlink | import | styles | switch-style | audit | repair | export-bib | upgrade-temp` supporting live Zotero CSL fields, placeholders, `.bib`/`.ris` files, EndNote `{Author, Year #Rec}`, and `ZOTERO_TRACK_HAZARD` detection.
+- **Pluggable Citation Guard & Engine (`wordx-cite`)**: `wordx cite db-info | search | inject | bib-init | edit | merge | sync-preview | unlink | import | styles | switch-style | audit | repair | export-bib | upgrade-temp` supporting live Zotero CSL fields, placeholders, `.bib`/`.ris` files, EndNote `{Author, Year #Rec}`, and `ZOTERO_TRACK_HAZARD` detection.
 - **Figures & Auto Cross-Refs (`wordx figure` / `table` / `eq` / `xref` / `sync-fields`)**: `asvg:svgBlip` + PNG fallback, collision-free `<wp:docPr>`, English (`Fig. 1a`, `Fig. S1`, `Extended Data Table 1`, `Eq. (2)`), Chinese (`图1-2`, `表1-2`, `式(1-2)`), custom `--label Scheme` `SEQ`/`REF \h` linking, and `wordx sync-fields` full field/Zotero refresh.
 - **LaTeX-Subset ↔ OMML & Linter (`wordx-omml` / `wordx-review`)**: `wordx math insert-numbered` and `<m:oMath>`, `<m:f>`, `<m:d>`, and Nature `<m:eqArr>` `#(n)` compilation; lints dash rules (`-` / `–` / `−`, no prose `—`), italic *p*-values, `xml:space="preserve"`, and `FONT_PLATFORM_DRIFT`.
 - **Word Bridge & Export (`wordx-bridge`)**: macOS AppleScript & Windows PowerShell COM `--word-sync`, real page/line `wordx locate`, and `wordx export pdf | pages | md`.
