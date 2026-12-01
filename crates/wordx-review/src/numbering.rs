@@ -1063,9 +1063,9 @@ pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionM
     let mut lvl_depth = 0usize;
     let mut in_lvl_rpr = false;
 
-    let mut record_rpr = |qn: &[u8],
-                          e: &quick_xml::events::BytesStart<'_>,
-                          lvl: &mut NumberingLvlInfo| {
+    let record_rpr = |qn: &[u8],
+                      e: &quick_xml::events::BytesStart<'_>,
+                      lvl: &mut NumberingLvlInfo| {
         match qn {
             b"w:rFonts" => {
                 if let Some(f) = read_attr_unescaped(e, b"w:ascii")
@@ -1208,7 +1208,7 @@ pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionM
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if let Some(mut lvl) = cur_lvl.take() {
+                if let Some(lvl) = cur_lvl.take() {
                     if lvl_depth == 2 && qn.as_ref() == b"w:rPr" {
                         in_lvl_rpr = false;
                     }

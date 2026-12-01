@@ -3365,8 +3365,8 @@ mod tests {
         );
         let idx = DocumentIndex::parse(doc).unwrap();
 
-        let gen = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::General);
-        assert!(gen.iter().all(|i| !matches!(
+        let general_issues = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::General);
+        assert!(general_issues.iter().all(|i| !matches!(
             i.code.as_str(),
             "FMT_STRAY_OUTLINE_LVL" | "FMT_HIDDEN_ALL_CAPS"
         )));
