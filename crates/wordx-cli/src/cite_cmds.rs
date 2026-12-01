@@ -1,14 +1,16 @@
 use std::path::Path;
+use std::time::Duration;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::Serialize;
 use wordx_cite::{
-    BibEntry, BibExportFormat, BibFileBackend, CitationInsertMode, CitationItemSpec,
-    CiteAuditReport, CiteRepairReport, CustomXmlCiteMetadata, EndnoteTempBuilder,
-    ExportedBibReport, MutateCitationResult, PreviewCiteStyle, ResolvedCitationItem,
-    SyncPreviewReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
-    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
+    BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationInsertMode, CitationItemSpec,
+    CiteAuditReport, CiteRepairReport, CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT,
+    DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport, MutateCitationResult,
+    PreviewCiteStyle, ResolvedCitationItem, SyncPreviewReport, ZoteroLiveBuilder,
+    ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter,
+    ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
     ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
     export_embedded_citations_in_parts, format_author_year_items, generate_citation_id,
     inspect_custom_xml_zotero_metadata, mark_zotero_has_bibliography,
@@ -61,6 +63,58 @@ pub fn search_citations_data_filtered(
     bib_file: Option<&Path>,
     filter: &ZoteroSearchFilter,
 ) -> Result<(String, Vec<BibEntry>), String> {
+    search_citations_data_with_bbt(
+        query,
+        limit,
+        explicit_db,
+        config_override,
+        bib_file,
+        filter,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_citations_data_with_bbt(
+    query: &str,
+    limit: usize,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    filter: &ZoteroSearchFilter,
+    use_bbt: bool,
+    bbt_endpoint: Option<&str>,
+) -> Result<(String, Vec<BibEntry>), String> {
+    if use_bbt {
+        if bib_file.is_some() {
+            return Err("cannot combine --bbt with --bib".to_string());
+        }
+        let has_sqlite_filters = filter.collection.is_some()
+            || !filter.tags.is_empty()
+            || !filter.item_types.is_empty();
+        if !has_sqlite_filters {
+            let client = BbtClient::new(
+                bbt_endpoint.unwrap_or(DEFAULT_BBT_ENDPOINT),
+                Duration::from_millis(DEFAULT_BBT_TIMEOUT_MS),
+            );
+            match client.search_entries(query, limit) {
+                Ok(hits) => return Ok((format!("bbt:{}", client.endpoint()), hits)),
+                Err(bbt_err) => {
+                    let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
+                        .map_err(|sql_err| {
+                            format!("Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}")
+                        })?;
+                    let hits = backend
+                        .search_entries_filtered(query, limit, filter)
+                        .map_err(|sql_err| {
+                            format!("Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}")
+                        })?;
+                    return Ok((backend.db_path().display().to_string(), hits));
+                }
+            }
+        }
+    }
     if let Some(bib_path) = bib_file {
         if filter.collection.is_some() || !filter.tags.is_empty() {
             return Err(
@@ -149,13 +203,40 @@ pub fn cmd_cite_search(
     filter: &ZoteroSearchFilter,
     json_out: bool,
 ) -> Result<(), String> {
-    let (source_path, hits) = search_citations_data_filtered(
+    cmd_cite_search_with_bbt(
         query,
         limit,
         explicit_db,
         config_override,
         bib_file,
         filter,
+        false,
+        None,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_search_with_bbt(
+    query: &str,
+    limit: usize,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    filter: &ZoteroSearchFilter,
+    use_bbt: bool,
+    bbt_endpoint: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let (source_path, hits) = search_citations_data_with_bbt(
+        query,
+        limit,
+        explicit_db,
+        config_override,
+        bib_file,
+        filter,
+        use_bbt,
+        bbt_endpoint,
     )?;
 
     if json_out {
@@ -540,6 +621,57 @@ pub fn apply_cite_inject_targeted(
     track: bool,
     author: &str,
 ) -> Result<CiteInjectReport, String> {
+    apply_cite_inject_with_bbt(
+        pkg,
+        target_part,
+        note_id,
+        table,
+        row,
+        col,
+        para,
+        anchor,
+        after,
+        keys,
+        display_override,
+        item_specs,
+        mode,
+        explicit_db,
+        config_override,
+        bib_file,
+        false,
+        None,
+        style_id,
+        superscript,
+        track,
+        author,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cite_inject_with_bbt(
+    pkg: &mut DocxPackage,
+    target_part: Option<&str>,
+    note_id: Option<u64>,
+    table: Option<usize>,
+    row: Option<usize>,
+    col: Option<usize>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    after: Option<&str>,
+    keys: &[String],
+    display_override: Option<&str>,
+    item_specs: &[CitationItemSpec],
+    mode: CitationInsertMode,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    use_bbt: bool,
+    bbt_endpoint: Option<&str>,
+    style_id: Option<&str>,
+    superscript: bool,
+    track: bool,
+    author: &str,
+) -> Result<CiteInjectReport, String> {
     let part_path = resolve_target_part_path(target_part)?;
     let table_cell = match (table, row, col) {
         (None, None, None) => None,
@@ -584,11 +716,32 @@ pub fn apply_cite_inject_targeted(
         return Err("must specify at least one citation key (--keys KEY1,KEY2)".to_string());
     }
 
+    if use_bbt && bib_file.is_some() {
+        return Err("cannot combine --bbt with --bib".to_string());
+    }
     let key_refs: Vec<&str> = eff_keys.iter().map(String::as_str).collect();
     let (source_db, entries): (String, Vec<BibEntry>) = if let Some(bib_path) = bib_file {
         let backend = BibFileBackend::open(bib_path).map_err(|e| e.to_string())?;
         let items = backend.get_by_keys(&key_refs).map_err(|e| e.to_string())?;
         (backend.path().display().to_string(), items)
+    } else if use_bbt {
+        let client = BbtClient::new(
+            bbt_endpoint.unwrap_or(DEFAULT_BBT_ENDPOINT),
+            Duration::from_millis(DEFAULT_BBT_TIMEOUT_MS),
+        );
+        match client.resolve_citekeys(&key_refs) {
+            Ok(items) => (format!("bbt:{}", client.endpoint()), items),
+            Err(bbt_err) => {
+                let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
+                    .map_err(|sql_err| {
+                        format!("Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}")
+                    })?;
+                let items = backend.get_by_keys(&key_refs).map_err(|sql_err| {
+                    format!("Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}")
+                })?;
+                (backend.db_path().display().to_string(), items)
+            }
+        }
     } else {
         let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
             .map_err(|e| e.to_string())?;
@@ -959,7 +1112,7 @@ fn default_display_label(entries: &[BibEntry], mode: CitationInsertMode) -> Stri
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn cmd_cite_inject(
+pub fn cmd_cite_inject_with_bbt(
     input: &Path,
     output: Option<&Path>,
     target_part: Option<&str>,
@@ -983,6 +1136,8 @@ pub fn cmd_cite_inject(
     explicit_db: Option<&Path>,
     config_override: Option<&Path>,
     bib_file: Option<&Path>,
+    use_bbt: bool,
+    bbt_endpoint: Option<&str>,
     style_id: Option<&str>,
     superscript: bool,
     track: bool,
@@ -1004,7 +1159,7 @@ pub fn cmd_cite_inject(
 
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let mut rep = apply_cite_inject_targeted(
+    let mut rep = apply_cite_inject_with_bbt(
         &mut pkg,
         target_part,
         note_id,
@@ -1021,6 +1176,8 @@ pub fn cmd_cite_inject(
         explicit_db,
         config_override,
         bib_file,
+        use_bbt,
+        bbt_endpoint,
         style_id,
         superscript,
         track,
