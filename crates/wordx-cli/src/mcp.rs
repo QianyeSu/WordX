@@ -8813,4 +8813,73 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mcp_xref_sync_pageref_and_lint_xref001_xref002() {
+        assert_eq!(tool_definitions().len(), 48);
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_xref_lint_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("xref.docx");
+
+        apply_new(&path, "blank", "a4", Some("Xref"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _BmF1 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>99</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> broken </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _MissingRef \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Fig. X</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#,
+                r#"<w:p><w:bookmarkStart w:id="1" w:name="_BmF1"/><w:r><w:t>Figure 1. Caption on page 2.</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+                r#"<w:p><w:r><w:t>Figure 2. Orphan caption.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let p = path.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_xref_sync", "arguments": { "file": &p, "action": "sync" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_lint", "arguments": { "file": &p, "profile": "academic" } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 2);
+
+        let sync_val: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(sync_val["report"]["pageref_updated"], 1);
+        assert_eq!(sync_val["report"]["broken_refs"].as_array().unwrap().len(), 1);
+
+        let lint_val: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let items = lint_val["items"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["code"] == "XREF001"), "{lint_val:?}");
+        assert!(items.iter().any(|i| i["code"] == "XREF002"), "{lint_val:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

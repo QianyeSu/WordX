@@ -918,9 +918,10 @@ pub fn cmd_xref_sync(
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Updated {} SEQ field(s) and {} REF field(s) ({} broken ref(s))",
+            "{prefix} Updated {} SEQ field(s), {} REF field(s), and {} PAGEREF field(s) ({} broken ref(s))",
             rep.seq_updated,
             rep.ref_updated,
+            rep.pageref_updated,
             rep.broken_refs.len()
         );
         for d in &rep.broken_refs {
