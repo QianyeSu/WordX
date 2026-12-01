@@ -88,6 +88,126 @@ use crate::table_cmds::{
     parse_u32_list, parse_usize_list, resolve_csv_delimiter, resolve_table_export_format,
 };
 
+/// Rejects Windows UNC/network paths, NT/device namespaces, and reserved DOS
+/// device names lexically before any `exists()` or `fs::canonicalize()` call.
+fn validate_lexical_path(raw: &Path) -> Result<(), String> {
+    let s = raw.to_string_lossy();
+    if s.is_empty() || s.contains('\0') {
+        return Err(format!(
+            "invalid empty or NUL-byte path '{}'",
+            raw.display()
+        ));
+    }
+
+    if s.eq_ignore_ascii_case(r"\??")
+        || s.starts_with(r"\??\")
+        || s.starts_with(r"\??/")
+        || s.eq_ignore_ascii_case("/??")
+        || s.starts_with(r"/??\")
+        || s.starts_with("/??/")
+    {
+        return Err(format!(
+            "access denied: Windows NT/device namespace path '{}' is not allowed",
+            raw.display()
+        ));
+    }
+
+    if s.starts_with(r"\\") {
+        let is_verbatim_drive = s.strip_prefix(r"\\?\").is_some_and(|rest| {
+            let b = rest.as_bytes();
+            b.len() >= 2
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+        });
+        if !is_verbatim_drive {
+            return Err(format!(
+                "access denied: Windows UNC or device path '{}' is not allowed",
+                raw.display()
+            ));
+        }
+    }
+
+    if (s.starts_with("//") && !s.starts_with("///"))
+        || s.starts_with(r"\/")
+        || s.starts_with(r"/\")
+    {
+        return Err(format!(
+            "access denied: UNC or network path '{}' is not allowed",
+            raw.display()
+        ));
+    }
+
+    let body = if let Some(rest) = s.strip_prefix(r"\\?\") {
+        &rest[2..]
+    } else {
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            &s[2..]
+        } else {
+            s.as_ref()
+        }
+    };
+
+    for segment in body.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        if is_reserved_dos_device_name(segment) {
+            return Err(format!(
+                "access denied: reserved DOS device name in path '{}'",
+                raw.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_reserved_dos_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split(['.', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
+fn strip_verbatim_drive_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    let stripped = strip_verbatim_drive_path(&path);
+    if stripped != path && stripped.to_string_lossy().len() < 260 {
+        stripped
+    } else {
+        path
+    }
+}
+
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
 #[derive(Debug, Clone)]
 pub struct McpSandbox {
@@ -108,9 +228,10 @@ impl McpSandbox {
 
         let mut allowed_roots = Vec::with_capacity(roots_raw.len());
         for raw in roots_raw {
+            validate_lexical_path(&raw)?;
             let canon = fs::canonicalize(&raw)
                 .map_err(|e| format!("invalid --allow-dir '{}': {e}", raw.display()))?;
-            allowed_roots.push(canon);
+            allowed_roots.push(normalize_canonical_path(canon));
         }
 
         Ok(Self {
@@ -124,14 +245,16 @@ impl McpSandbox {
     }
 
     pub fn check_read_path(&self, raw: &Path) -> Result<PathBuf, String> {
+        validate_lexical_path(raw)?;
         let canon =
             fs::canonicalize(raw).map_err(|e| format!("cannot access '{}': {e}", raw.display()))?;
+        let canon_cmp = strip_verbatim_drive_path(&canon);
         if self
             .allowed_roots
             .iter()
-            .any(|root| canon.starts_with(root))
+            .any(|root| canon_cmp.starts_with(strip_verbatim_drive_path(root)))
         {
-            Ok(canon)
+            Ok(normalize_canonical_path(canon))
         } else {
             Err(format!(
                 "access denied: '{}' is outside allowed MCP sandbox directory",
@@ -146,6 +269,7 @@ impl McpSandbox {
                 "MCP server is running in --read-only mode; write tools are disabled".to_string(),
             );
         }
+        validate_lexical_path(raw)?;
         if raw.exists() {
             return self.check_read_path(raw);
         }
@@ -169,12 +293,13 @@ impl McpSandbox {
             )
         })?;
         let candidate = canon_parent.join(file_name);
+        let cand_cmp = strip_verbatim_drive_path(&candidate);
         if self
             .allowed_roots
             .iter()
-            .any(|root| candidate.starts_with(root))
+            .any(|root| cand_cmp.starts_with(strip_verbatim_drive_path(root)))
         {
-            Ok(candidate)
+            Ok(normalize_canonical_path(candidate))
         } else {
             Err(format!(
                 "access denied: '{}' is outside allowed MCP sandbox directory",
@@ -6375,6 +6500,88 @@ mod tests {
         let rw = McpSandbox::new(&[dir.clone()], false).unwrap();
         assert!(rw.check_write_path(&dir.join("new_out.docx")).is_ok());
         assert!(rw.check_write_path(&dir.join("../escape.docx")).is_err());
+
+        #[cfg(windows)]
+        for p in [
+            ro.check_read_path(&inside).unwrap(),
+            rw.check_write_path(&dir.join("new_out.docx")).unwrap(),
+        ] {
+            if p.to_string_lossy().len() < 260 {
+                assert!(!p.to_string_lossy().starts_with(r"\\?\"));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_rejects_windows_unc_device_and_dos_names_lexically() {
+        let dir = std::env::temp_dir().join("wordx_mcp_lexical_guard_test");
+        fs::create_dir_all(&dir).unwrap();
+        let rw = McpSandbox::new(&[dir.clone()], false).unwrap();
+
+        let blocked = [
+            r"\\server\share\doc.docx",
+            "//server/share/doc.docx",
+            r"\\?\UNC\server\share\doc.docx",
+            r"\\?\unc\server\share\doc.docx",
+            r"\\.\PhysicalDrive0",
+            r"\\.\CON",
+            r"\??\D:\synthetic\doc.docx",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\doc.docx",
+            "CON",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "COM9",
+            "LPT1",
+            "LPT9",
+            r"D:\synthetic\con.docx",
+            r"D:\synthetic\nul.tar.gz",
+            r"D:\synthetic\COM3\doc.docx",
+            r"D:\synthetic\lpt4 .txt",
+            "dir/aux.xml",
+        ];
+
+        for raw in blocked {
+            let p = Path::new(raw);
+            assert!(
+                validate_lexical_path(p).is_err(),
+                "expected lexical rejection for {raw}"
+            );
+            assert!(
+                rw.check_read_path(p).is_err(),
+                "expected check_read_path rejection for {raw}"
+            );
+            assert!(
+                rw.check_write_path(p).is_err(),
+                "expected check_write_path rejection for {raw}"
+            );
+        }
+
+        assert!(McpSandbox::new(&[PathBuf::from(r"\\server\share")], false).is_err());
+
+        for ok in [
+            r"D:\synthetic\console.docx",
+            r"D:\synthetic\COM10.docx",
+            r"D:\synthetic\doc.nul",
+            r"\\?\D:\synthetic\ok.docx",
+        ] {
+            assert!(
+                validate_lexical_path(Path::new(ok)).is_ok(),
+                "unexpected lexical rejection for {ok}"
+            );
+        }
+
+        let short_verb = PathBuf::from(r"\\?\D:\synthetic\short.docx");
+        assert_eq!(
+            normalize_canonical_path(short_verb),
+            PathBuf::from(r"D:\synthetic\short.docx")
+        );
+        let long_tail = "a".repeat(260);
+        let long_verb = PathBuf::from(format!(r"\\?\D:\synthetic\{long_tail}.docx"));
+        assert_eq!(normalize_canonical_path(long_verb.clone()), long_verb);
 
         let _ = fs::remove_dir_all(&dir);
     }

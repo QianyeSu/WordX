@@ -1,8 +1,11 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::PkgError;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the single rolling session backup path (`<stem>.backup_session.docx`)
 /// in the same directory as `dest`.
@@ -31,7 +34,8 @@ pub(crate) fn temp_path_for(dest: &Path) -> PathBuf {
         .and_then(|s| s.to_str())
         .unwrap_or("document.docx");
     let pid = std::process::id();
-    parent.join(format!(".{file_name}.{pid}.wordx.tmp"))
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{file_name}.{pid}.{seq}.wordx.tmp"))
 }
 
 /// Refreshes the single rolling session backup from `src` by streaming through a
@@ -84,7 +88,10 @@ pub fn write_bytes_atomic(
     let tmp_path = temp_path_for(dest);
 
     let write_res = (|| -> Result<(), PkgError> {
-        let mut f = fs::File::create(&tmp_path)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -111,18 +118,141 @@ pub(crate) fn replace_file_cross_platform(tmp: &Path, dest: &Path) -> Result<(),
 }
 
 #[cfg(windows)]
-pub(crate) fn replace_file_cross_platform(tmp: &Path, dest: &Path) -> Result<(), PkgError> {
-    // Check if destination is exclusively locked by Word before removing/renaming.
-    if dest.exists() {
-        if let Err(err) = fs::OpenOptions::new().read(true).write(true).open(dest) {
-            if err.raw_os_error() == Some(32) || err.raw_os_error() == Some(33) {
-                return Err(PkgError::FileLocked(dest.display().to_string()));
-            }
-        }
-        fs::remove_file(dest)?;
+mod win32 {
+    use std::ffi::c_void;
+    use std::fs;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    use crate::PkgError;
+
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PATH_NOT_FOUND: i32 = 3;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    const ERROR_UNABLE_TO_REMOVE_REPLACED: i32 = 1175;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReplaceFileW(
+            replaced_file_name: *const u16,
+            replacement_file_name: *const u16,
+            backup_file_name: *const u16,
+            replace_flags: u32,
+            exclude: *mut c_void,
+            reserved: *mut c_void,
+        ) -> i32;
+
+        fn MoveFileExW(
+            existing_file_name: *const u16,
+            new_file_name: *const u16,
+            flags: u32,
+        ) -> i32;
     }
-    fs::rename(tmp, dest)?;
-    Ok(())
+
+    fn to_wide_null(path: &Path) -> Result<Vec<u16>, PkgError> {
+        if path.as_os_str().is_empty() {
+            return Err(PkgError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty Windows path",
+            )));
+        }
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(PkgError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Windows path contains interior NUL",
+            )));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+
+    fn is_lock_error_code(code: Option<i32>) -> bool {
+        matches!(
+            code,
+            Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION)
+        )
+    }
+
+    fn confirm_dest_locked(dest: &Path) -> bool {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(dest)
+        {
+            Ok(_) => false,
+            Err(err) => is_lock_error_code(err.raw_os_error()),
+        }
+    }
+
+    fn move_file_replace(tmp_w: &[u16], dest_w: &[u16], dest: &Path) -> Result<(), PkgError> {
+        // SAFETY: `tmp_w` and `dest_w` are valid NUL-terminated UTF-16 path buffers.
+        let ok = unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                dest_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if is_lock_error_code(err.raw_os_error()) {
+            return Err(PkgError::FileLocked(dest.display().to_string()));
+        }
+        Err(PkgError::Io(err))
+    }
+
+    pub(super) fn replace_file(tmp: &Path, dest: &Path) -> Result<(), PkgError> {
+        let tmp_w = to_wide_null(tmp)?;
+        let dest_w = to_wide_null(dest)?;
+
+        if !dest.exists() {
+            return move_file_replace(&tmp_w, &dest_w, dest);
+        }
+
+        // SAFETY: `dest_w` and `tmp_w` are valid NUL-terminated UTF-16 path buffers;
+        // optional backup/exclude/reserved pointers are null.
+        let ok = unsafe {
+            ReplaceFileW(
+                dest_w.as_ptr(),
+                tmp_w.as_ptr(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(ERROR_FILE_NOT_FOUND) | Some(ERROR_PATH_NOT_FOUND) => {
+                move_file_replace(&tmp_w, &dest_w, dest)
+            }
+            Some(code) if is_lock_error_code(Some(code)) => {
+                Err(PkgError::FileLocked(dest.display().to_string()))
+            }
+            Some(ERROR_UNABLE_TO_REMOVE_REPLACED) if confirm_dest_locked(dest) => {
+                Err(PkgError::FileLocked(dest.display().to_string()))
+            }
+            _ => Err(PkgError::Io(err)),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn replace_file_cross_platform(tmp: &Path, dest: &Path) -> Result<(), PkgError> {
+    win32::replace_file(tmp, dest)
 }
 
 /// Clears macOS `com.apple.quarantine` extended attribute if present so Word
@@ -130,10 +260,42 @@ pub(crate) fn replace_file_cross_platform(tmp: &Path, dest: &Path) -> Result<(),
 pub fn strip_quarantine(path: &Path) {
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("/usr/bin/xattr")
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const XATTR_TIMEOUT: Duration = Duration::from_secs(2);
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+        let Ok(mut child) = Command::new("/usr/bin/xattr")
             .args(["-d", "com.apple.quarantine"])
             .arg(path)
-            .output();
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+
+        let deadline = Instant::now() + XATTR_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -301,8 +463,65 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, PkgError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{sha256_file_hex, sha256_hex};
+    use super::{PkgError, sha256_file_hex, sha256_hex, temp_path_for, write_bytes_atomic};
+    use std::collections::HashSet;
     use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDirGuard {
+        path: PathBuf,
+    }
+
+    impl TestDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "wordx_atomic_{label}_{}_{}",
+                std::process::id(),
+                seq
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestDirGuard {
+        fn drop(&mut self) {
+            if let Ok(entries) = fs::read_dir(&self.path) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Ok(meta) = fs::metadata(&p) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(&p, perms);
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn count_tmp_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".wordx.tmp"))
+            })
+            .count()
+    }
 
     #[test]
     fn matches_nist_sha256_vectors_and_streaming_boundaries() {
@@ -347,5 +566,136 @@ mod tests {
         fs::write(&tmp, &p130k).unwrap();
         assert_eq!(sha256_file_hex(&tmp).unwrap(), sha256_hex(&p130k));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn concurrent_temp_path_for_produces_distinct_paths() {
+        let dir = TestDirGuard::new("concurrent_tmp");
+        let dest = dir.path().join("paper.docx");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let target = dest.clone();
+                std::thread::spawn(move || {
+                    (0..100).map(|_| temp_path_for(&target)).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        let pid_marker = format!(".{}.", std::process::id());
+        let mut unique = HashSet::new();
+        for handle in handles {
+            for path in handle.join().unwrap() {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                assert!(name.starts_with(".paper.docx."));
+                assert!(name.contains(&pid_marker));
+                assert!(name.ends_with(".wordx.tmp"));
+                assert!(unique.insert(path));
+            }
+        }
+        assert_eq!(unique.len(), 800);
+    }
+
+    #[test]
+    fn write_bytes_atomic_creates_and_replaces_existing_file() {
+        let dir = TestDirGuard::new("create_replace");
+        let dest = dir.path().join("doc.docx");
+
+        write_bytes_atomic(&dest, b"first-version", false).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"first-version");
+        assert_eq!(count_tmp_files(dir.path()), 0);
+
+        write_bytes_atomic(&dest, b"second-version", false).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"second-version");
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn write_bytes_atomic_preserves_dest_when_target_is_directory() {
+        let dir = TestDirGuard::new("dir_blocked");
+        let dest = dir.path().join("protected.docx");
+        fs::create_dir(&dest).unwrap();
+        let sentinel = dest.join("keep.txt");
+        fs::write(&sentinel, b"intact").unwrap();
+
+        let res = write_bytes_atomic(&dest, b"replacement", false);
+        assert!(res.is_err());
+        assert!(dest.is_dir());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"intact");
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_bytes_atomic_locked_dest_returns_file_locked_and_preserves_dest() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDirGuard::new("win_locked");
+        let dest = dir.path().join("locked.docx");
+        write_bytes_atomic(&dest, b"original-locked", false).unwrap();
+
+        let lock_guard = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&dest)
+            .unwrap();
+
+        let res = write_bytes_atomic(&dest, b"new-payload", false);
+        assert!(
+            matches!(res, Err(PkgError::FileLocked(_))),
+            "expected FileLocked, got {res:?}"
+        );
+        drop(lock_guard);
+
+        assert_eq!(fs::read(&dest).unwrap(), b"original-locked");
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_bytes_atomic_no_delete_share_returns_file_locked_and_preserves_dest() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDirGuard::new("win_no_delete_share");
+        let dest = dir.path().join("shared_no_del.docx");
+        write_bytes_atomic(&dest, b"original-no-delete", false).unwrap();
+
+        // FILE_SHARE_READ | FILE_SHARE_WRITE without FILE_SHARE_DELETE triggers
+        // ERROR_UNABLE_TO_REMOVE_REPLACED (1175) in ReplaceFileW.
+        let lock_guard = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2)
+            .open(&dest)
+            .unwrap();
+
+        let res = write_bytes_atomic(&dest, b"new-payload", false);
+        assert!(
+            matches!(res, Err(PkgError::FileLocked(_))),
+            "expected FileLocked, got {res:?}"
+        );
+        drop(lock_guard);
+
+        assert_eq!(fs::read(&dest).unwrap(), b"original-no-delete");
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_bytes_atomic_readonly_dest_fails_and_preserves_dest() {
+        let dir = TestDirGuard::new("win_readonly");
+        let dest = dir.path().join("readonly.docx");
+        write_bytes_atomic(&dest, b"original-readonly", false).unwrap();
+
+        let mut perms = fs::metadata(&dest).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dest, perms).unwrap();
+
+        let res = write_bytes_atomic(&dest, b"new-payload", false);
+        assert!(
+            matches!(res, Err(PkgError::Io(_))),
+            "expected Io error on read-only target, got {res:?}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"original-readonly");
+        assert_eq!(count_tmp_files(dir.path()), 0);
     }
 }

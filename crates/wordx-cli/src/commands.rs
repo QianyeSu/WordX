@@ -6,17 +6,17 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
 use serde::Serialize;
-use wordx_bridge::select_bridge;
+use wordx_bridge::{WordBridge, select_bridge};
 use wordx_cite::{
     CitationKind, DetectedCitation, UnlinkReport, UnlinkScope, ZoteroTrackChangeHazard,
     classify_instr, detect_citations_in_part, detect_zotero_track_changes_hazards,
-    extract_zotero_metadata, unlink_citations, validate_citations,
+    extract_zotero_metadata, redact_home_path, unlink_citations, validate_citations,
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{
     DocxPackage, DotxInstantiateOpts, NewDocOptions, NewDocPreset, PaperPreset, SaveOptions,
     SaveReport, create_new_docx, decode_xml_bytes_to_string, instantiate_from_dotx,
-    resolve_rel_target_checked,
+    resolve_rel_target_checked, sha256_file_hex,
 };
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
@@ -147,6 +147,92 @@ pub struct CommitOptions {
     pub diff: bool,
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc_rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return strip_verbatim_prefix(&canon);
+    }
+
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let abs = strip_verbatim_prefix(&abs);
+
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() && !normalized.has_root() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    // Canonicalize the deepest existing ancestor so non-existent destinations
+    // still match canonicalized relative/symlink/case-variant targets.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = normalized.as_path();
+    loop {
+        if probe.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon) = std::fs::canonicalize(probe) {
+            let mut out = strip_verbatim_prefix(&canon);
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (probe.file_name(), probe.parent()) {
+            (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                tail.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => break,
+        }
+    }
+
+    normalized
+}
+
+fn is_same_target_path(input: &Path, output: &Path) -> bool {
+    if input == output {
+        return true;
+    }
+    let norm_in = normalize_path_for_compare(input);
+    let norm_out = normalize_path_for_compare(output);
+    #[cfg(windows)]
+    {
+        norm_in
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&norm_out.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        norm_in == norm_out
+    }
+}
+
 /// Runs the Triple Pre-Write Gate (`DocumentIndex::parse` + `mc:Ignorable` +
 /// `validate_citations`) and atomically saves `pkg` (with optional `--word-sync`).
 pub fn commit_package(
@@ -155,6 +241,17 @@ pub fn commit_package(
     output: &Path,
     track_used: bool,
     opts: CommitOptions,
+) -> Result<Option<SaveReport>, String> {
+    commit_package_with_bridge(pkg, input, output, track_used, opts, None)
+}
+
+fn commit_package_with_bridge(
+    pkg: &mut DocxPackage,
+    input: &Path,
+    output: &Path,
+    track_used: bool,
+    opts: CommitOptions,
+    test_bridge: Option<&dyn WordBridge>,
 ) -> Result<Option<SaveReport>, String> {
     if track_used && pkg.has_part("word/settings.xml") {
         let settings_xml = pkg
@@ -209,37 +306,75 @@ pub fn commit_package(
         return Ok(None);
     }
 
-    let in_place = input == output;
-    let bridge = if opts.word_sync && in_place {
+    let in_place = is_same_target_path(input, output);
+    let owned_bridge = if opts.word_sync && in_place && test_bridge.is_none() {
         Some(select_bridge(true))
     } else {
         None
     };
+    let bridge: Option<&dyn WordBridge> = if opts.word_sync && in_place {
+        test_bridge.or(owned_bridge.as_deref())
+    } else {
+        None
+    };
 
-    let was_open = if let Some(ref b) = bridge {
+    let pre_close_sha256 = if bridge.is_some() && opts.expected_sha256.is_some() && output.exists()
+    {
+        Some(sha256_file_hex(output).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let was_open = if let Some(b) = bridge {
         b.save_and_close(output).map_err(|e| e.to_string())?
     } else {
         false
     };
 
-    let rep = pkg
-        .save_atomic(
+    let expected_sha256 = opts.expected_sha256;
+    let save_res: Result<SaveReport, String> = (|| {
+        if let Some(pre_sha) = pre_close_sha256.as_deref() {
+            let post_sha = if output.exists() {
+                sha256_file_hex(output).map_err(|e| e.to_string())?
+            } else {
+                "<missing>".to_string()
+            };
+            if post_sha != pre_sha {
+                return Err(format!(
+                    "concurrent modification detected (CONFLICT_SHA256): Word save_and_close modified on-disk document (pre-close sha256 '{pre_sha}', post-close sha256 '{post_sha}')"
+                ));
+            }
+        }
+
+        pkg.save_atomic(
             output,
             SaveOptions {
                 session_backup: opts.session_backup && in_place,
                 strip_quarantine: true,
-                expected_sha256: opts.expected_sha256,
+                expected_sha256,
             },
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+    })();
 
-    if was_open {
-        if let Some(ref b) = bridge {
-            b.reopen(output).map_err(|e| e.to_string())?;
+    match save_res {
+        Ok(rep) => {
+            if was_open {
+                if let Some(b) = bridge {
+                    b.reopen(output).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(Some(rep))
+        }
+        Err(err) => {
+            if was_open {
+                if let Some(b) = bridge {
+                    let _ = b.reopen(output);
+                }
+            }
+            Err(err)
         }
     }
-
-    Ok(Some(rep))
 }
 
 /// Strips comment anchors/references from all reviewable parts and removes
@@ -4969,6 +5104,256 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn commit_package_canonical_in_place_reopen_on_error_and_post_close_sha256_guard() {
+        use std::cell::RefCell;
+        use wordx_bridge::{BridgeError, FieldSyncBridgeReport, PageLine, WordBridge};
+
+        struct MockCommitBridge {
+            was_open: bool,
+            flush_edit_on_close: Option<String>,
+            fail_reopen: bool,
+            events: RefCell<Vec<String>>,
+        }
+
+        impl WordBridge for MockCommitBridge {
+            fn is_live(&self) -> bool {
+                true
+            }
+
+            fn save_and_close(&self, doc_path: &Path) -> Result<bool, BridgeError> {
+                self.events.borrow_mut().push("save_and_close".to_string());
+                if let Some(ref flushed_text) = self.flush_edit_on_close {
+                    let mut disk_pkg = DocxPackage::open(doc_path)
+                        .map_err(|e| BridgeError::Automation(e.to_string()))?;
+                    let xml = disk_pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| BridgeError::Automation(e.to_string()))?;
+                    let updated = xml.replace("Initial Body", flushed_text);
+                    disk_pkg.set_part_string("word/document.xml", &updated);
+                    disk_pkg
+                        .save_atomic(
+                            doc_path,
+                            SaveOptions {
+                                session_backup: false,
+                                strip_quarantine: false,
+                                expected_sha256: None,
+                            },
+                        )
+                        .map_err(|e| BridgeError::Automation(e.to_string()))?;
+                }
+                Ok(self.was_open)
+            }
+
+            fn reopen(&self, _doc_path: &Path) -> Result<(), BridgeError> {
+                self.events.borrow_mut().push("reopen".to_string());
+                if self.fail_reopen {
+                    Err(BridgeError::Automation("mock reopen failure".to_string()))
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn locate_phrase(
+                &self,
+                _doc_path: &Path,
+                _phrase: &str,
+            ) -> Result<Option<PageLine>, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+
+            fn export_pdf(&self, _doc_path: &Path, _out_pdf: &Path) -> Result<(), BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+
+            fn sync_fields(&self, _doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_commit_bridge_{}_{ts}",
+            std::process::id()
+        ));
+        let sub_dir = dir.join("sub");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let doc_path = dir.join("paper.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Initial Body"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        // 1. Relative/non-canonical/case-variant path equivalence checks (no CWD mutation).
+        let dot_traversal = dir.join("sub").join("..").join(".").join("paper.docx");
+        assert!(is_same_target_path(&doc_path, &dot_traversal));
+        assert!(!is_same_target_path(&doc_path, &dir.join("other.docx")));
+        if let Ok(cwd) = std::env::current_dir() {
+            let rel_probe = Path::new("wordx_nonexistent_probe_210.docx");
+            let abs_probe = cwd.join(".").join("wordx_nonexistent_probe_210.docx");
+            assert!(is_same_target_path(rel_probe, &abs_probe));
+            #[cfg(windows)]
+            {
+                let upper_probe = cwd.join(".").join("WORDX_NONEXISTENT_PROBE_210.DOCX");
+                assert!(is_same_target_path(rel_probe, &upper_probe));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let case_variant = dir.join("PAPER.DOCX");
+            assert!(is_same_target_path(&doc_path, &case_variant));
+            let verbatim = PathBuf::from(format!(r"\\?\{}", doc_path.display()));
+            assert!(is_same_target_path(&doc_path, &verbatim));
+        }
+
+        // 2. Non-raw-equal in-place path triggers word_sync + session_backup.
+        let mut pkg_inplace = DocxPackage::open(&doc_path).unwrap();
+        let sync_bridge = MockCommitBridge {
+            was_open: true,
+            flush_edit_on_close: None,
+            fail_reopen: false,
+            events: RefCell::new(Vec::new()),
+        };
+        #[cfg(windows)]
+        let target_equiv = dir.join("sub").join("..").join(".").join("PAPER.DOCX");
+        #[cfg(not(windows))]
+        let target_equiv = dot_traversal.clone();
+
+        let rep = commit_package_with_bridge(
+            &mut pkg_inplace,
+            &doc_path,
+            &target_equiv,
+            false,
+            CommitOptions {
+                word_sync: true,
+                session_backup: true,
+                ..Default::default()
+            },
+            Some(&sync_bridge),
+        )
+        .unwrap()
+        .expect("non-dry-run save report");
+        assert!(rep.backup_path.is_some());
+        assert_eq!(
+            *sync_bridge.events.borrow(),
+            vec!["save_and_close", "reopen"]
+        );
+
+        // Distinct output path does not trigger word_sync or session_backup.
+        let other_out = dir.join("copy_out.docx");
+        let skipped_bridge = MockCommitBridge {
+            was_open: true,
+            flush_edit_on_close: None,
+            fail_reopen: false,
+            events: RefCell::new(Vec::new()),
+        };
+        let mut pkg_copy = DocxPackage::open(&doc_path).unwrap();
+        let copy_rep = commit_package_with_bridge(
+            &mut pkg_copy,
+            &doc_path,
+            &other_out,
+            false,
+            CommitOptions {
+                word_sync: true,
+                session_backup: true,
+                ..Default::default()
+            },
+            Some(&skipped_bridge),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(copy_rep.backup_path.is_none());
+        assert!(skipped_bridge.events.borrow().is_empty());
+
+        // 3. Reopen is always attempted on save_atomic error without masking the primary error.
+        let mut pkg_err = DocxPackage::open(&doc_path).unwrap();
+        let reopen_err_bridge = MockCommitBridge {
+            was_open: true,
+            flush_edit_on_close: None,
+            fail_reopen: true,
+            events: RefCell::new(Vec::new()),
+        };
+        let err = commit_package_with_bridge(
+            &mut pkg_err,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions {
+                word_sync: true,
+                expected_sha256: Some("0".repeat(64)),
+                ..Default::default()
+            },
+            Some(&reopen_err_bridge),
+        )
+        .unwrap_err();
+        assert_eq!(classify_error_exit_code(&err), EXIT_SHA256_CONFLICT);
+        assert!(
+            err.contains("concurrent modification detected"),
+            "unexpected primary error: {err}"
+        );
+        assert_eq!(
+            *reopen_err_bridge.events.borrow(),
+            vec!["save_and_close", "reopen"]
+        );
+
+        // 4. Post-close SHA-256 guard detects edits flushed by save_and_close, reopens, and preserves disk.
+        let pre_sha = sha256_file_hex(&doc_path).unwrap();
+        let mut pkg_stale = DocxPackage::open(&doc_path).unwrap();
+        let orig_xml = pkg_stale.read_part_string("word/document.xml").unwrap();
+        pkg_stale.set_part_string(
+            "word/document.xml",
+            &orig_xml.replace("Initial Body", "CLI Stale Overwrite"),
+        );
+        let flush_bridge = MockCommitBridge {
+            was_open: true,
+            flush_edit_on_close: Some("Flushed Word Edit".to_string()),
+            fail_reopen: false,
+            events: RefCell::new(Vec::new()),
+        };
+        let conflict_err = commit_package_with_bridge(
+            &mut pkg_stale,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions {
+                word_sync: true,
+                expected_sha256: Some(pre_sha),
+                ..Default::default()
+            },
+            Some(&flush_bridge),
+        )
+        .unwrap_err();
+        assert_eq!(
+            classify_error_exit_code(&conflict_err),
+            EXIT_SHA256_CONFLICT
+        );
+        assert!(
+            conflict_err.contains("save_and_close"),
+            "unexpected conflict error: {conflict_err}"
+        );
+        assert_eq!(
+            *flush_bridge.events.borrow(),
+            vec!["save_and_close", "reopen"]
+        );
+
+        let disk_after = DocxPackage::open(&doc_path).unwrap();
+        let disk_xml = disk_after.read_part_string("word/document.xml").unwrap();
+        assert!(disk_xml.contains("Flushed Word Edit"), "{disk_xml}");
+        assert!(!disk_xml.contains("CLI Stale Overwrite"), "{disk_xml}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Builds a unified diff preview comparing disk `input` against in-memory `modified_pkg`.
@@ -5206,17 +5591,6 @@ pub struct DoctorReport {
     pub arch: String,
     pub mcp_tools_count: usize,
     pub checks: Vec<DoctorCheck>,
-}
-
-fn redact_home_path(raw: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home_str = home.to_string_lossy();
-        let trimmed = home_str.trim_end_matches(['/', '\\']);
-        if !trimmed.is_empty() {
-            return raw.replace(trimmed, "~");
-        }
-    }
-    raw.to_string()
 }
 
 fn find_binary_in_path(names: &[&str]) -> Option<String> {

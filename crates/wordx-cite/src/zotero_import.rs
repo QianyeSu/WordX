@@ -114,30 +114,16 @@ pub fn resolve_zotero_port(explicit: Option<u16>) -> u16 {
 }
 
 pub fn redact_home_path(raw: &str) -> String {
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("USERPROFILE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
-    redact_home_with(raw, home.as_deref())
+    crate::csl_styles::redact_home_path(raw)
 }
 
+#[cfg(test)]
 pub(crate) fn redact_home_with(raw: &str, home: Option<&str>) -> String {
-    let Some(home_raw) = home else {
-        return raw.to_string();
-    };
-    let trimmed = home_raw.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return raw.to_string();
-    }
-    raw.replace(trimmed, "~")
+    crate::csl_styles::redact_home_with(raw, home)
 }
 
 pub fn redact_path_display(path: &Path) -> String {
-    redact_home_path(&path.display().to_string())
+    crate::csl_styles::redact_home_path(&path.display().to_string())
 }
 
 fn csl_type_to_zotero_item_type(csl_type: &str) -> &'static str {

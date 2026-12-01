@@ -4,6 +4,7 @@ pub mod offline;
 #[cfg(any(target_os = "windows", test))]
 pub mod windows;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -193,6 +194,23 @@ pub fn probe_zotero_connector(port: u16) -> Result<(), BridgeError> {
     }
 }
 
+const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn configure_subprocess_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 pub(crate) fn absolutize_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -200,6 +218,97 @@ pub(crate) fn absolutize_path(path: &Path) -> PathBuf {
         cwd.join(path)
     } else {
         path.to_path_buf()
+    }
+}
+
+pub(crate) fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\unc\"))
+    {
+        format!(r"\\{}", &raw[8..])
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+pub(crate) fn normalize_external_tool_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") {
+        let stripped = strip_windows_verbatim_prefix(&raw);
+        let stripped_path = PathBuf::from(&stripped);
+        return fs::canonicalize(&stripped_path)
+            .map(|p| PathBuf::from(strip_windows_verbatim_prefix(&p.to_string_lossy())))
+            .unwrap_or(stripped_path);
+    }
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| absolutize_path(path));
+    PathBuf::from(strip_windows_verbatim_prefix(&abs.to_string_lossy()))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn collect_windows_libreoffice_candidates(
+    program_files: Option<&OsStr>,
+    program_w6432: Option<&OsStr>,
+    program_files_x86: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from("soffice.exe"),
+        PathBuf::from("soffice"),
+        PathBuf::from("libreoffice"),
+    ];
+    let mut push_unique = |candidate: PathBuf| {
+        let norm = candidate.to_string_lossy();
+        if !candidates
+            .iter()
+            .any(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&norm))
+        {
+            candidates.push(candidate);
+        }
+    };
+    for root in [program_files, program_w6432, program_files_x86]
+        .into_iter()
+        .flatten()
+    {
+        if !root.is_empty() {
+            push_unique(
+                PathBuf::from(root)
+                    .join("LibreOffice")
+                    .join("program")
+                    .join("soffice.exe"),
+            );
+        }
+    }
+    push_unique(PathBuf::from(
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+    ));
+    push_unique(PathBuf::from(
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ));
+    candidates
+}
+
+fn libreoffice_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        collect_windows_libreoffice_candidates(
+            std::env::var_os("ProgramFiles").as_deref(),
+            std::env::var_os("ProgramW6432").as_deref(),
+            std::env::var_os("ProgramFiles(x86)").as_deref(),
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("soffice"),
+            PathBuf::from("libreoffice"),
+            PathBuf::from("/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+        ]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        vec![PathBuf::from("soffice"), PathBuf::from("libreoffice")]
     }
 }
 
@@ -224,7 +333,7 @@ pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<
         }
     }
 
-    let abs_doc = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
+    let clean_doc = normalize_external_tool_path(doc_path);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -232,31 +341,24 @@ pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<
     let tmp_dir = std::env::temp_dir().join(format!("wordx-lo-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&tmp_dir)?;
     let _guard = TempDirGuard(tmp_dir.clone());
+    let clean_tmp_dir = normalize_external_tool_path(&tmp_dir);
 
-    #[allow(unused_mut)]
-    let mut candidates = vec!["soffice", "libreoffice"];
-    #[cfg(target_os = "macos")]
-    candidates.push("/Applications/LibreOffice.app/Contents/MacOS/soffice");
-    #[cfg(target_os = "windows")]
-    {
-        candidates.push(r"C:\Program Files\LibreOffice\program\soffice.exe");
-        candidates.push(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe");
-    }
-
+    let candidates = libreoffice_candidates();
     let mut any_binary_found = false;
     let mut last_err: Option<String> = None;
 
     for bin in candidates {
-        let mut cmd = Command::new(bin);
+        let mut cmd = Command::new(&bin);
+        configure_subprocess_window(&mut cmd);
         cmd.args(["--headless", "--convert-to", "pdf", "--outdir"])
-            .arg(&tmp_dir)
-            .arg(&abs_doc);
+            .arg(&clean_tmp_dir)
+            .arg(&clean_doc);
 
-        match run_command_with_timeout(cmd, Duration::from_secs(60)) {
+        match run_command_with_timeout(cmd, PDF_RENDER_TIMEOUT) {
             Ok(out) => {
                 any_binary_found = true;
                 if out.status.success() {
-                    let expected = abs_doc
+                    let expected = clean_doc
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .map(|stem| tmp_dir.join(format!("{stem}.pdf")));
@@ -270,24 +372,45 @@ pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<
                         })
                     });
                     if let Some(pdf_src) = produced {
+                        let non_empty = fs::metadata(&pdf_src).is_ok_and(|m| m.len() > 0);
+                        if !non_empty {
+                            let _ = fs::remove_file(&pdf_src);
+                            last_err = Some(format!(
+                                "{} produced an empty PDF in {}",
+                                bin.display(),
+                                tmp_dir.display()
+                            ));
+                            continue;
+                        }
                         move_file_cross_fs(&pdf_src, out_pdf)?;
+                        if !fs::metadata(out_pdf).is_ok_and(|m| m.len() > 0) {
+                            return Err(BridgeError::Automation(format!(
+                                "LibreOffice produced an empty PDF at {}",
+                                out_pdf.display()
+                            )));
+                        }
                         return Ok(());
                     }
                     last_err = Some(format!(
-                        "{bin} exited cleanly but produced no PDF in {}",
+                        "{} exited cleanly but produced no PDF in {}",
+                        bin.display(),
                         tmp_dir.display()
                     ));
                 } else {
-                    last_err = Some(format!("{bin} exited with status {}", out.status));
+                    last_err = Some(format!(
+                        "{} exited with status {}",
+                        bin.display(),
+                        out.status
+                    ));
                 }
             }
             Err(BridgeError::Io(e)) if e.kind() == ErrorKind::NotFound => continue,
             Err(BridgeError::Automation(msg)) => {
                 any_binary_found = true;
-                last_err = Some(format!("{bin} PDF conversion timed out: {msg}"));
+                last_err = Some(format!("{} PDF conversion timed out: {msg}", bin.display()));
             }
             Err(e) => {
-                last_err = Some(format!("failed to launch {bin}: {e}"));
+                last_err = Some(format!("failed to launch {}: {e}", bin.display()));
             }
         }
     }
@@ -329,9 +452,210 @@ fn collect_sorted_page_pngs(out_dir: &Path) -> Result<Vec<PathBuf>, BridgeError>
     Ok(pages)
 }
 
+fn collect_sorted_non_empty_page_pngs(out_dir: &Path) -> Result<Vec<PathBuf>, BridgeError> {
+    let pages = collect_sorted_page_pngs(out_dir)?;
+    if pages.is_empty()
+        || pages
+            .iter()
+            .any(|p| !fs::metadata(p).is_ok_and(|m| m.len() > 0))
+    {
+        return Ok(Vec::new());
+    }
+    Ok(pages)
+}
+
+fn clear_page_pngs(out_dir: &Path) {
+    if let Ok(existing) = collect_sorted_page_pngs(out_dir) {
+        for p in existing {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn escape_ps_single(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn build_winrt_pdf_render_script(clean_pdf_path: &str, clean_out_dir: &str, dpi: u32) -> String {
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
+$null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and
+    $_.GetParameters().Count -eq 1 -and
+    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+}})[0]
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and
+    $_.GetParameters().Count -eq 1 -and
+    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+}})[0]
+function Await-WinRtOp($op, [Type]$resultType) {{
+    $netTask = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}}
+function Await-WinRtAction($action) {{
+    $netTask = $asTaskAction.Invoke($null, @($action))
+    $netTask.Wait(-1) | Out-Null
+}}
+$pdfPath = '{pdf_path}'
+$outDir = '{out_dir}'
+$dpi = {dpi}
+$file = Await-WinRtOp ([Windows.Storage.StorageFile]::GetFileFromPathAsync($pdfPath)) ([Windows.Storage.StorageFile])
+$pdfDoc = Await-WinRtOp ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+try {{
+    $count = [int]$pdfDoc.PageCount
+    for ($i = 0; $i -lt $count; $i++) {{
+        $page = $pdfDoc.GetPage([uint32]$i)
+        $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+        $netStream = $null
+        $fs = $null
+        try {{
+            $opts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+            $opts.DestinationWidth = [uint32][Math]::Max(1, [Math]::Round($page.Size.Width * $dpi / 96.0))
+            $opts.DestinationHeight = [uint32][Math]::Max(1, [Math]::Round($page.Size.Height * $dpi / 96.0))
+            Await-WinRtAction ($page.RenderToStreamAsync($stream, $opts))
+            $stream.Seek(0)
+            $netStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream)
+            $outPng = [System.IO.Path]::Combine($outDir, ('page-' + ($i + 1) + '.png'))
+            $fs = [System.IO.File]::Create($outPng)
+            $netStream.CopyTo($fs)
+            $fs.Flush()
+        }} finally {{
+            if ($null -ne $fs) {{ $fs.Dispose() }}
+            if ($null -ne $netStream) {{ $netStream.Dispose() }}
+            if ($null -ne $stream) {{ $stream.Dispose() }}
+            if ($null -ne $page) {{ $page.Dispose() }}
+        }}
+    }}
+}} finally {{
+    if ($pdfDoc -is [System.IDisposable]) {{ $pdfDoc.Dispose() }}
+}}"#,
+        pdf_path = escape_ps_single(clean_pdf_path),
+        out_dir = escape_ps_single(clean_out_dir),
+        dpi = dpi,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn render_pdf_pages_winrt(
+    clean_pdf: &Path,
+    clean_out_dir: &Path,
+    out_dir: &Path,
+    dpi: u32,
+) -> Result<Vec<PathBuf>, BridgeError> {
+    let pdf_str = clean_pdf.to_string_lossy();
+    let out_str = clean_out_dir.to_string_lossy();
+    let script = build_winrt_pdf_render_script(&pdf_str, &out_str, dpi);
+    let mut cmd = Command::new("powershell");
+    configure_subprocess_window(&mut cmd);
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    let out = run_command_with_timeout(cmd, PDF_RENDER_TIMEOUT)?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(BridgeError::Automation(format!(
+            "WinRT PdfDocument exited with status {}: {stderr}",
+            out.status
+        )));
+    }
+    let pages = collect_sorted_non_empty_page_pngs(out_dir)?;
+    if pages.is_empty() {
+        return Err(BridgeError::Automation(
+            "WinRT PdfDocument exited cleanly but produced no non-empty page-*.png".to_string(),
+        ));
+    }
+    Ok(pages)
+}
+
+#[cfg(target_os = "windows")]
+fn render_pdf_pages_soffice_fallback(
+    clean_pdf: &Path,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>, BridgeError> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("wordx-pdf-png-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&tmp_dir)?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+    let clean_tmp_dir = normalize_external_tool_path(&tmp_dir);
+
+    let mut last_err: Option<String> = None;
+    for bin in libreoffice_candidates() {
+        let mut cmd = Command::new(&bin);
+        configure_subprocess_window(&mut cmd);
+        cmd.args(["--headless", "--convert-to", "png", "--outdir"])
+            .arg(&clean_tmp_dir)
+            .arg(clean_pdf);
+
+        match run_command_with_timeout(cmd, PDF_RENDER_TIMEOUT) {
+            Ok(out) if out.status.success() => {
+                let mut pngs: Vec<PathBuf> = fs::read_dir(&tmp_dir)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                            && fs::metadata(p).is_ok_and(|m| m.len() > 0)
+                    })
+                    .collect();
+                pngs.sort();
+                if !pngs.is_empty() {
+                    for (idx, src) in pngs.into_iter().enumerate() {
+                        let dest = out_dir.join(format!("page-{}.png", idx + 1));
+                        move_file_cross_fs(&src, &dest)?;
+                    }
+                    let pages = collect_sorted_non_empty_page_pngs(out_dir)?;
+                    if !pages.is_empty() {
+                        return Ok(pages);
+                    }
+                }
+                last_err = Some(format!(
+                    "{} exited cleanly but produced no non-empty PNG in {}",
+                    bin.display(),
+                    tmp_dir.display()
+                ));
+            }
+            Ok(out) => {
+                last_err = Some(format!(
+                    "{} exited with status {}",
+                    bin.display(),
+                    out.status
+                ));
+            }
+            Err(BridgeError::Io(e)) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                last_err = Some(format!("{} PNG conversion failed: {e}", bin.display()));
+            }
+        }
+        if let Ok(rd) = fs::read_dir(&tmp_dir) {
+            for entry in rd.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    Err(BridgeError::Automation(last_err.unwrap_or_else(|| {
+        "LibreOffice soffice PNG fallback unavailable".to_string()
+    })))
+}
+
 /// Renders pages of `pdf_path` into PNG images inside `out_dir` at `dpi`.
-/// Uses `pdftoppm -png -r <dpi>` first, falling back on macOS to `qlmanage -t` / `sips`.
-/// All child stdout/stderr streams are strictly redirected to `Stdio::null()`.
+/// Uses `pdftoppm -png -r <dpi>` first, falling back on Windows to WinRT
+/// `Windows.Data.Pdf.PdfDocument` -> LibreOffice `soffice`, and on macOS to
+/// `qlmanage -t` / `sips`.
 pub fn render_pdf_pages(
     pdf_path: &Path,
     out_dir: &Path,
@@ -347,83 +671,129 @@ pub fn render_pdf_pages(
     }
 
     fs::create_dir_all(out_dir)?;
+    clear_page_pngs(out_dir);
 
-    // Clear any stale page-*.png in out_dir before rendering.
-    if let Ok(existing) = collect_sorted_page_pngs(out_dir) {
-        for p in existing {
-            let _ = fs::remove_file(p);
-        }
-    }
+    let clean_pdf = normalize_external_tool_path(pdf_path);
+    let clean_out_dir = normalize_external_tool_path(out_dir);
+    let mut errs: Vec<String> = Vec::new();
 
-    let prefix = out_dir.join("page");
+    let prefix = clean_out_dir.join("page");
     let dpi_str = dpi.to_string();
-    let pdftoppm_status = Command::new("pdftoppm")
+    let mut pdftoppm_cmd = Command::new("pdftoppm");
+    configure_subprocess_window(&mut pdftoppm_cmd);
+    pdftoppm_cmd
         .arg("-png")
         .arg("-r")
         .arg(&dpi_str)
-        .arg(pdf_path)
-        .arg(&prefix)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .arg(&clean_pdf)
+        .arg(&prefix);
 
-    if let Ok(st) = pdftoppm_status {
-        if st.success() {
-            let pages = collect_sorted_page_pngs(out_dir)?;
+    match run_command_with_timeout(pdftoppm_cmd, PDF_RENDER_TIMEOUT) {
+        Ok(out) if out.status.success() => {
+            let pages = collect_sorted_non_empty_page_pngs(out_dir)?;
             if !pages.is_empty() {
                 return Ok(pages);
             }
+            errs.push("pdftoppm produced no non-empty page-*.png outputs".to_string());
         }
+        Ok(out) => {
+            errs.push(format!("pdftoppm exited with status {}", out.status));
+        }
+        Err(BridgeError::Io(e)) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            errs.push(format!("pdftoppm failed: {e}"));
+        }
+    }
+    clear_page_pngs(out_dir);
+
+    #[cfg(target_os = "windows")]
+    {
+        match render_pdf_pages_winrt(&clean_pdf, &clean_out_dir, out_dir, dpi) {
+            Ok(pages) => return Ok(pages),
+            Err(e) => {
+                errs.push(e.to_string());
+            }
+        }
+        clear_page_pngs(out_dir);
+
+        match render_pdf_pages_soffice_fallback(&clean_pdf, out_dir) {
+            Ok(pages) => return Ok(pages),
+            Err(e) => {
+                errs.push(e.to_string());
+            }
+        }
+        clear_page_pngs(out_dir);
     }
 
     #[cfg(target_os = "macos")]
     {
         let size_px = dpi.saturating_mul(11).max(512).to_string();
-        let ql_status = Command::new("qlmanage")
+        let mut ql_cmd = Command::new("qlmanage");
+        ql_cmd
             .args(["-t", "-s", &size_px, "-o"])
-            .arg(out_dir)
-            .arg(pdf_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .arg(&clean_out_dir)
+            .arg(&clean_pdf);
 
-        if let Ok(st) = ql_status {
-            if st.success() {
-                if let Some(fname) = pdf_path.file_name().and_then(|n| n.to_str()) {
+        match run_command_with_timeout(ql_cmd, PDF_RENDER_TIMEOUT) {
+            Ok(out) if out.status.success() => {
+                if let Some(fname) = clean_pdf.file_name().and_then(|n| n.to_str()) {
                     let ql_out = out_dir.join(format!("{fname}.png"));
-                    if ql_out.exists() {
+                    if ql_out.exists() && fs::metadata(&ql_out).is_ok_and(|m| m.len() > 0) {
                         let dest = out_dir.join("page-1.png");
                         move_file_cross_fs(&ql_out, &dest)?;
-                        return Ok(vec![dest]);
+                        if fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
+                            return Ok(vec![dest]);
+                        }
                     }
                 }
             }
+            Ok(out) => {
+                errs.push(format!("qlmanage exited with status {}", out.status));
+            }
+            Err(BridgeError::Io(e)) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                errs.push(format!("qlmanage failed: {e}"));
+            }
         }
 
-        let sips_dest = out_dir.join("page-1.png");
-        let sips_status = Command::new("sips")
+        let sips_dest = clean_out_dir.join("page-1.png");
+        let mut sips_cmd = Command::new("sips");
+        sips_cmd
             .args(["-s", "format", "png"])
-            .arg(pdf_path)
+            .arg(&clean_pdf)
             .arg("--out")
-            .arg(&sips_dest)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .arg(&sips_dest);
 
-        if let Ok(st) = sips_status {
-            if st.success() && sips_dest.exists() {
-                return Ok(vec![sips_dest]);
+        match run_command_with_timeout(sips_cmd, PDF_RENDER_TIMEOUT) {
+            Ok(out) if out.status.success() => {
+                let ret_dest = out_dir.join("page-1.png");
+                if fs::metadata(&ret_dest).is_ok_and(|m| m.len() > 0) {
+                    return Ok(vec![ret_dest]);
+                }
+            }
+            Ok(out) => {
+                errs.push(format!("sips exited with status {}", out.status));
+            }
+            Err(BridgeError::Io(e)) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                errs.push(format!("sips failed: {e}"));
             }
         }
     }
 
-    Err(BridgeError::Automation(
+    let summary = if cfg!(target_os = "windows") {
+        "no PDF page rasterizer available or conversion failed (tried pdftoppm / Windows.Data.Pdf.PdfDocument / soffice)"
+    } else if cfg!(target_os = "macos") {
         "no PDF page rasterizer available or conversion failed (tried pdftoppm / macOS qlmanage / sips)"
-            .to_string(),
-    ))
+    } else {
+        "no PDF page rasterizer available or conversion failed (tried pdftoppm)"
+    };
+    let detail = if errs.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", errs.join("; "))
+    };
+    Err(BridgeError::Automation(format!("{summary}{detail}")))
 }
 
 #[cfg(test)]
@@ -530,5 +900,101 @@ mod tests {
             matches!(err, BridgeError::Automation(ref m) if m.contains("timed out")),
             "unexpected timeout error: {err:?}"
         );
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_for_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\docs\paper.pdf"),
+            r"C:\docs\paper.pdf"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\fileserver\share\paper.pdf"),
+            r"\\fileserver\share\paper.pdf"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\unc\fileserver\share\paper.pdf"),
+            r"\\fileserver\share\paper.pdf"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"D:\work\out.pdf"),
+            r"D:\work\out.pdf"
+        );
+
+        assert_eq!(
+            normalize_external_tool_path(Path::new(r"\\?\C:\docs\paper.docx")),
+            PathBuf::from(r"C:\docs\paper.docx")
+        );
+        assert_eq!(
+            normalize_external_tool_path(Path::new(r"\\?\UNC\srv\share\paper.docx")),
+            PathBuf::from(r"\\srv\share\paper.docx")
+        );
+
+        let dir = std::env::temp_dir().join(format!("wordx-norm-test-{}", std::process::id()));
+        let _guard = TempDirGuard(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.pdf");
+        fs::write(&file, b"%PDF-1.4\n%%EOF\n").unwrap();
+        let normalized = normalize_external_tool_path(&file);
+        assert!(normalized.is_absolute());
+        assert!(!normalized.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn winrt_pdf_script_builder_includes_cleanup_and_escapes_quotes() {
+        let script = build_winrt_pdf_render_script(
+            r"C:\docs\O'Brien\paper.pdf",
+            r"C:\docs\O'Brien\pages",
+            150,
+        );
+        assert!(script.contains("Add-Type -AssemblyName System.Runtime.WindowsRuntime"));
+        assert!(script.contains("AsTask"));
+        assert!(script.contains("AsStreamForRead"));
+        assert!(script.contains("Windows.Storage.StorageFile"));
+        assert!(script.contains("GetFileFromPathAsync"));
+        assert!(script.contains("Windows.Data.Pdf.PdfDocument"));
+        assert!(script.contains("RenderToStreamAsync"));
+        assert!(script.contains("$fs.Dispose()"));
+        assert!(script.contains("$netStream.Dispose()"));
+        assert!(script.contains("$stream.Dispose()"));
+        assert!(script.contains("$page.Dispose()"));
+        assert!(script.contains("$pdfDoc.Dispose()"));
+        assert!(script.contains(r"C:\docs\O''Brien\paper.pdf"));
+        assert!(script.contains(r"C:\docs\O''Brien\pages"));
+        assert!(script.contains("$dpi = 150"));
+        assert!(!script.contains(r"\\?\"));
+    }
+
+    #[test]
+    fn windows_libreoffice_candidates_prefer_soffice_exe_and_probe_program_files() {
+        let candidates = collect_windows_libreoffice_candidates(
+            Some(OsStr::new(r"D:\Program Files")),
+            Some(OsStr::new(r"D:\Program Files")),
+            Some(OsStr::new(r"D:\Program Files (x86)")),
+        );
+        assert_eq!(candidates[0], PathBuf::from("soffice.exe"));
+        assert_eq!(candidates[1], PathBuf::from("soffice"));
+        assert_eq!(candidates[2], PathBuf::from("libreoffice"));
+        assert!(candidates.contains(&PathBuf::from(
+            r"D:\Program Files\LibreOffice\program\soffice.exe"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            r"D:\Program Files (x86)\LibreOffice\program\soffice.exe"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            r"C:\Program Files\LibreOffice\program\soffice.exe"
+        )));
+    }
+
+    #[test]
+    fn rejects_empty_page_png_outputs() {
+        let dir = std::env::temp_dir().join(format!("wordx-empty-png-test-{}", std::process::id()));
+        let _guard = TempDirGuard(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("page-1.png"), b"").unwrap();
+        assert!(collect_sorted_non_empty_page_pngs(&dir).unwrap().is_empty());
+
+        fs::write(dir.join("page-1.png"), b"pngdata").unwrap();
+        assert_eq!(collect_sorted_non_empty_page_pngs(&dir).unwrap().len(), 1);
     }
 }
