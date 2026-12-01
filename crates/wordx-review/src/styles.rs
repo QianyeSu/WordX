@@ -494,13 +494,12 @@ fn merge_existing_style(existing_style_xml: &str, spec: &StyleSpec) -> Result<St
                     open_tag = existing_style_xml[ev_start..ev_end].to_string();
                 } else if depth == 1 {
                     child_start = ev_start;
-                    child_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    child_name = crate::bytes_to_string(e.name().as_ref());
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if depth == 0 && name == "w:style" {
+                if depth == 0 && e.name().as_ref() == b"w:style" {
                     open_tag = existing_style_xml[ev_start..ev_end]
                         .trim_end_matches("/>")
                         .trim_end()
@@ -508,7 +507,10 @@ fn merge_existing_style(existing_style_xml: &str, spec: &StyleSpec) -> Result<St
                         + ">";
                     break;
                 } else if depth == 1 {
-                    children.push((name, existing_style_xml[ev_start..ev_end].to_string()));
+                    children.push((
+                        crate::bytes_to_string(e.name().as_ref()),
+                        existing_style_xml[ev_start..ev_end].to_string(),
+                    ));
                 }
             }
             Event::End(_) => {

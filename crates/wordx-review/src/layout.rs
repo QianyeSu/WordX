@@ -189,17 +189,16 @@ fn parse_sect_children(sect_xml: &str) -> Result<(String, Vec<SectChild>), Revie
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 if depth == 0 {
                     open_tag = sect_xml[ev_start..ev_end].to_string();
                 } else if depth == 1 {
                     child_start = ev_start;
-                    child_name = name;
+                    child_name = crate::bytes_to_string(e.name().as_ref());
                     child_attrs = e
                         .attributes()
                         .flatten()
                         .filter_map(|a| {
-                            let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+                            let k = crate::bytes_to_string(a.key.as_ref());
                             let v = a.unescape_value().ok()?.into_owned();
                             Some((k, v))
                         })
@@ -208,8 +207,7 @@ fn parse_sect_children(sect_xml: &str) -> Result<(String, Vec<SectChild>), Revie
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if depth == 0 && name == "w:sectPr" {
+                if depth == 0 && e.name().as_ref() == b"w:sectPr" {
                     open_tag = sect_xml[ev_start..ev_end]
                         .trim_end_matches("/>")
                         .trim_end()
@@ -217,11 +215,12 @@ fn parse_sect_children(sect_xml: &str) -> Result<(String, Vec<SectChild>), Revie
                         + ">";
                     break;
                 } else if depth == 1 {
+                    let name = crate::bytes_to_string(e.name().as_ref());
                     let attrs = e
                         .attributes()
                         .flatten()
                         .filter_map(|a| {
-                            let k = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+                            let k = crate::bytes_to_string(a.key.as_ref());
                             let v = a.unescape_value().ok()?.into_owned();
                             Some((k, v))
                         })
@@ -1111,11 +1110,10 @@ fn settings_has_even_and_odd(settings_xml: Option<&str>) -> bool {
             {
                 let mut val_ok = true;
                 for attr in e.attributes().flatten() {
-                    if attr.key.local_name().as_ref() == b"val" {
-                        let v = String::from_utf8_lossy(&attr.value);
-                        if matches!(v.trim(), "0" | "false" | "off") {
-                            val_ok = false;
-                        }
+                    if attr.key.local_name().as_ref() == b"val"
+                        && crate::is_bytes_disabled_on_off(&attr.value)
+                    {
+                        val_ok = false;
                     }
                 }
                 return val_ok;
@@ -1228,7 +1226,7 @@ fn ensure_hf_in_content_types(
             {
                 for attr in e.attributes().flatten() {
                     if attr.key.as_ref() == b"PartName"
-                        && String::from_utf8_lossy(&attr.value) == target_part
+                        && attr.value.as_ref() == target_part.as_bytes()
                     {
                         return Ok((ct_xml.to_string(), false));
                     }
@@ -2020,13 +2018,13 @@ fn parse_direct_xml_children(container_xml: &str) -> Result<Vec<(String, String)
             Event::Start(ref e) => {
                 if depth == 1 {
                     child_start = ev_start;
-                    child_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    child_name = crate::bytes_to_string(e.name().as_ref());
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
                 if depth == 1 {
-                    let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let name = crate::bytes_to_string(e.name().as_ref());
                     children.push((name, container_xml[ev_start..ev_end].to_string()));
                 }
             }

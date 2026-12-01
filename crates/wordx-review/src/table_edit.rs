@@ -1209,14 +1209,16 @@ fn parse_tc_pr_direct_children(tc_pr_xml: &str) -> Result<Vec<(String, String)>,
             Event::Start(ref e) => {
                 if depth == 1 {
                     child_start = ev_start;
-                    child_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    child_name = crate::bytes_to_string(e.name().as_ref());
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
                 if depth == 1 {
-                    let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                    children.push((name, tc_pr_xml[ev_start..ev_end].to_string()));
+                    children.push((
+                        crate::bytes_to_string(e.name().as_ref()),
+                        tc_pr_xml[ev_start..ev_end].to_string(),
+                    ));
                 }
             }
             Event::End(_) => {
@@ -3293,7 +3295,7 @@ fn try_toggle_w14_checkbox(
                         b"w:alias" | b"w:tag" if in_sdt => {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:val" {
-                                    let val = String::from_utf8_lossy(&attr.value);
+                                    let val = crate::bytes_to_cow_str(&attr.value);
                                     if val.contains(label) {
                                         alias_or_tag_matches = true;
                                     }

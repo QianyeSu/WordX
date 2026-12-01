@@ -163,6 +163,47 @@ pub enum ReviewError {
     Edit(String),
 }
 
+#[inline]
+pub(crate) fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+#[inline]
+pub(crate) fn is_bytes_disabled_on_off(bytes: &[u8]) -> bool {
+    let t = trim_ascii_bytes(bytes);
+    t == b"0" || t.eq_ignore_ascii_case(b"false") || t.eq_ignore_ascii_case(b"off")
+}
+
+#[inline]
+pub(crate) fn bytes_to_cow_str(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
+    }
+}
+
+#[inline]
+pub(crate) fn bytes_to_string(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,5 +458,88 @@ mod tests {
         assert!(d3.contains(r#"w:val="21""#));
         assert!(d3.contains(r#"w:top="864""#));
         assert!(DocumentIndex::parse(&d3).is_ok());
+    }
+
+    #[test]
+    fn utf8_cjk_unicode_parity_across_zero_alloc_review_modules() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" "#,
+            r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+            r#"xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体"/><w:sz w:val="24"/><w:color w:val="1F4E79"/></w:rPr><w:t>图1：环流诊断（Δψ）</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="1" name="图一" descr="哈德里环流示意图"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcW w:w="2400" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>指标</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:footnoteReference w:id="2"/></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/图1.png"/></Relationships>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="CNHead"><w:name w:val="标题 1"/></w:style></w:styles>"#;
+        let notes = r#"<?xml version="1.0" encoding="UTF-8"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:type="separator" w:id="0"><w:p/></w:footnote><w:footnote w:id="2"><w:p><w:r><w:t>中文脚注说明</w:t></w:r></w:p></w:footnote></w:footnotes>"#;
+        let core = r#"<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>研究者甲</dc:creator></cp:coreProperties>"#;
+
+        let figs = list_figures(doc, Some(rels)).unwrap();
+        assert_eq!(figs.len(), 1);
+        assert_eq!(figs[0].name.as_deref(), Some("图一"));
+        assert_eq!(figs[0].descr.as_deref(), Some("哈德里环流示意图"));
+        assert_eq!(figs[0].media_target.as_deref(), Some("word/media/图1.png"));
+        assert_eq!(figs[0].cx_emu, Some(914400));
+
+        let updated_styles = create_or_update_style(
+            styles,
+            &StyleSpec {
+                style_id: "CNHead".to_string(),
+                style_type: "paragraph".to_string(),
+                east_asia_font: Some("黑体".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(updated_styles.contains("黑体"));
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let fmt = inspect_formatting(doc, &idx, None).unwrap();
+        assert_eq!(fmt.font_counts.get("宋体"), Some(&1));
+
+        let (tbl_doc, tbl_rep) = table_set_props(
+            doc,
+            0,
+            &TablePropsSpec {
+                cant_split: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(tbl_doc.contains("<w:cantSplit/>"));
+        assert!(tbl_rep.replacements >= 1);
+
+        let sections = list_sections(doc).unwrap();
+        assert_eq!(sections.len(), 1);
+
+        let fn_items = list_notes(notes, doc, NoteKind::Footnote).unwrap();
+        assert_eq!(fn_items.len(), 1);
+        assert_eq!(fn_items[0].text, "中文脚注说明");
+
+        let meta = inspect_metadata(Some(core), None).unwrap();
+        assert_eq!(meta.creator.as_deref(), Some("研究者甲"));
+        let media = audit_media_references(
+            &[("word/media/图1.png".to_string(), 123)],
+            &[("word/document.xml", doc)],
+            &[("word/_rels/document.xml.rels", rels)],
+        )
+        .unwrap();
+        assert!(media.unused_media_parts.is_empty());
+        assert!(find_duplicate_docpr_ids(&[("word/document.xml", doc)]).unwrap().is_empty());
+        let sec = audit_package_security(
+            &["word/document.xml".to_string()],
+            &[("word/document.xml", doc)],
+            &[("word/_rels/document.xml.rels", rels)],
+        )
+        .unwrap();
+        assert!(sec.is_clean);
     }
 }
