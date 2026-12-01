@@ -3351,7 +3351,6 @@ mod tests {
             None,
             None,
             None,
-            None,
             Some(true),
             CommitOptions::default(),
             false,
