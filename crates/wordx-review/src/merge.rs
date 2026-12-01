@@ -214,7 +214,7 @@ fn is_rid_attr_name(name: &str) -> bool {
         )
 }
 
-fn is_revision_id_element(name: &str) -> bool {
+pub(crate) fn is_revision_id_element(name: &str) -> bool {
     matches!(
         name,
         "w:ins"

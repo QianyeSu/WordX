@@ -1897,7 +1897,7 @@ pub fn ensure_comments_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewE
     Ok((out, true))
 }
 
-fn insert_before_closing_or_expand(
+pub(crate) fn insert_before_closing_or_expand(
     xml: &str,
     close_tag: &str,
     open_prefix: &str,
@@ -1928,7 +1928,7 @@ fn insert_before_closing_or_expand(
     )))
 }
 
-fn collect_hex_ids(xml: &str, used_hex: &mut HashSet<String>) {
+pub(crate) fn collect_hex_ids(xml: &str, used_hex: &mut HashSet<String>) {
     let mut reader = Reader::from_str(xml);
     loop {
         match reader.read_event() {
@@ -1948,7 +1948,7 @@ fn collect_hex_ids(xml: &str, used_hex: &mut HashSet<String>) {
     }
 }
 
-fn ensure_w14_ns_on_comments(comments_xml: &str) -> String {
+pub(crate) fn ensure_w14_ns_on_comments(comments_xml: &str) -> String {
     if comments_xml.contains("xmlns:w14=") {
         return comments_xml.to_string();
     }
@@ -1969,7 +1969,7 @@ fn ensure_w14_ns_on_comments(comments_xml: &str) -> String {
     comments_xml.to_string()
 }
 
-fn alloc_unique_hex_id(used: &mut HashSet<String>, seed_hint: u64) -> String {
+pub(crate) fn alloc_unique_hex_id(used: &mut HashSet<String>, seed_hint: u64) -> String {
     let mut seed = (seed_hint.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1) & 0x7FFF_FFFF;
     loop {
         let cand = format!("{seed:08X}");
@@ -1980,7 +1980,7 @@ fn alloc_unique_hex_id(used: &mut HashSet<String>, seed_hint: u64) -> String {
     }
 }
 
-fn derive_initials(author: &str) -> String {
+pub(crate) fn derive_initials(author: &str) -> String {
     let chars: String = author
         .split_whitespace()
         .filter_map(|w| w.chars().next())

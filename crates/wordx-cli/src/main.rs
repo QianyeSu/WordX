@@ -63,7 +63,7 @@ use wordx_cite::ZoteroSearchFilter;
 use wordx_review::HeaderFooterSlot;
 use review_cmds::{
     cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_list,
-    cmd_review_reject, cmd_review_reject_all, cmd_review_summary,
+    cmd_review_merge_feedback, cmd_review_reject, cmd_review_reject_all, cmd_review_summary,
 };
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_export, cmd_table_from_csv,
@@ -1147,6 +1147,25 @@ enum ReviewCmd {
         author: Option<String>,
         #[arg(long)]
         format: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 3-way merge non-conflicting co-author Track Changes and comments
+    MergeFeedback {
+        #[arg(long)]
+        base: PathBuf,
+        #[arg(long)]
+        into: PathBuf,
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        comments_only: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -4130,6 +4149,24 @@ fn main() -> ExitCode {
                 format,
                 json,
             } => cmd_review_summary(&file, author.as_deref(), format.as_deref(), json),
+            ReviewCmd::MergeFeedback {
+                base,
+                into,
+                from,
+                output,
+                comments_only,
+                dry_run,
+                if_match,
+                json,
+            } => cmd_review_merge_feedback(
+                &base,
+                &into,
+                &from,
+                &output,
+                comments_only,
+                make_commit(dry_run, false, &cfg, if_match),
+                json,
+            ),
         },
         Commands::Comments { action } => match action {
             CommentsCmd::List {
