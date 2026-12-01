@@ -864,8 +864,10 @@ fn infer_preview_style(
     let is_zh = default_locale
         .is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"))
         || low.contains("gb7714")
-        || low.contains("gbt7714");
-    let is_numeric = citation_format.is_some_and(|f| f.eq_ignore_ascii_case("numeric"));
+        || low.contains("gbt7714")
+        || low.contains("gb-t-7714");
+    let is_numeric = citation_format.is_some_and(|f| f.eq_ignore_ascii_case("numeric"))
+        || (citation_format.is_none() && (low.contains("numeric") || low.contains("number")));
 
     if is_zh {
         return if is_numeric {
@@ -985,13 +987,30 @@ pub fn resolve_journal_style(
 
     if low.starts_with("http://") || low.starts_with("https://") {
         let slug = slug_from_id_or_path(raw, None);
-        let preview = infer_preview_style(&slug, None, None);
+        let slug_low = slug.to_ascii_lowercase();
+        let default_locale = if slug_low.contains("gb7714")
+            || slug_low.contains("gbt7714")
+            || slug_low.contains("gb-t-7714")
+        {
+            "zh-CN".to_string()
+        } else {
+            "en-US".to_string()
+        };
+        let preview = infer_preview_style(&slug, None, Some(&default_locale));
+        let citation_format = match preview {
+            PreviewCiteStyle::NatureNumeric
+            | PreviewCiteStyle::Gbt7714Numeric
+            | PreviewCiteStyle::IeeeNumeric => "numeric".to_string(),
+            PreviewCiteStyle::AuthorYear
+            | PreviewCiteStyle::Gbt7714AuthorYear
+            | PreviewCiteStyle::Apa7 => "author-date".to_string(),
+        };
         return Ok(ResolvedJournalStyle {
             style_uri: raw.to_string(),
             slug: slug.clone(),
             title: slug,
-            default_locale: "en-US".to_string(),
-            citation_format: "author-date".to_string(),
+            default_locale,
+            citation_format,
             preview_style: preview,
             installed: false,
             installed_path: None,

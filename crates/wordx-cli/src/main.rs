@@ -15,11 +15,12 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cite_cmds::{
-    cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_export_bib,
-    cmd_cite_import, cmd_cite_inject_with_bbt, cmd_cite_prefs_get, cmd_cite_prefs_set,
-    cmd_cite_repair, cmd_cite_search, cmd_cite_search_with_bbt, cmd_cite_styles_info,
-    cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_sync_preview,
-    cmd_cite_unformat_endnote, cmd_cite_upgrade_temp, parse_citation_mode,
+    CiteSwitchStyleOptions, cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit,
+    cmd_cite_export_bib, cmd_cite_import, cmd_cite_inject_with_bbt, cmd_cite_prefs_get,
+    cmd_cite_prefs_set, cmd_cite_repair, cmd_cite_search, cmd_cite_search_with_bbt,
+    cmd_cite_styles_info, cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_search,
+    cmd_cite_switch_style, cmd_cite_sync_preview, cmd_cite_unformat_endnote,
+    cmd_cite_upgrade_temp, parse_citation_mode,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -1537,6 +1538,32 @@ enum CiteCmd {
         skip_duplicates: bool,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// One-shot journal citation style switch (ZOTERO_PREF_* + CSL check + offline preview + optional bib sync)
+    SwitchStyle {
+        file: PathBuf,
+        #[arg(long)]
+        style: String,
+        #[arg(long)]
+        locale: Option<String>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        sync_preview: bool,
+        #[arg(long)]
+        with_bib: bool,
+        #[arg(long)]
+        init_bib_after: Option<String>,
+        #[arg(long)]
+        styles_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -4428,6 +4455,33 @@ fn main() -> ExitCode {
                 port,
                 skip_duplicates,
                 dry_run,
+                json,
+            ),
+            CiteCmd::SwitchStyle {
+                file,
+                style,
+                locale,
+                sync_preview,
+                with_bib,
+                init_bib_after,
+                styles_dir,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_switch_style(
+                &file,
+                output.as_deref(),
+                &CiteSwitchStyleOptions {
+                    style,
+                    locale,
+                    sync_preview,
+                    with_bib,
+                    init_bib_after,
+                    styles_dir,
+                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
         },
