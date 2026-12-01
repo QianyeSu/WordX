@@ -156,6 +156,15 @@ pub fn parse_table_structure(
                     }
                     b"w:del" if cur_cell_start.is_some() => del_depth += 1,
                     b"w:t" if cur_cell_start.is_some() => in_wt = true,
+                    b"w:noBreakHyphen" if cur_cell_start.is_some() && del_depth == 0 => {
+                        cur_cell_text.push('\u{2011}');
+                    }
+                    b"w:softHyphen" => {}
+                    b"w:sym" if cur_cell_start.is_some() && del_depth == 0 => {
+                        if let Some(ch) = crate::index::decode_w_sym_elem(e) {
+                            cur_cell_text.push(ch);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -206,6 +215,15 @@ pub fn parse_table_structure(
                     }
                     b"w:tab" if cur_cell_start.is_some() && del_depth == 0 => {
                         cur_cell_text.push('\t');
+                    }
+                    b"w:noBreakHyphen" if cur_cell_start.is_some() && del_depth == 0 => {
+                        cur_cell_text.push('\u{2011}');
+                    }
+                    b"w:softHyphen" => {}
+                    b"w:sym" if cur_cell_start.is_some() && del_depth == 0 => {
+                        if let Some(ch) = crate::index::decode_w_sym_elem(e) {
+                            cur_cell_text.push(ch);
+                        }
                     }
                     _ => {}
                 }
@@ -356,5 +374,19 @@ mod tests {
         assert_eq!(inner_rows[0].cells.len(), 2);
         assert_eq!(inner_rows[0].cells[0].text, "Inner1");
         assert_eq!(inner_rows[0].cells[1].text, "Inner2");
+    }
+
+    #[test]
+    fn extracts_sym_nobreak_hyphen_soft_hyphen_and_cjk_in_table_cells() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>温度</w:t><w:noBreakHyphen/><w:t>指数</w:t><w:softHyphen/><w:sym w:font="Symbol" w:char="F061"/><w:sym w:font="Symbol" w:char="F0B1"></w:sym><w:t>0.5</w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="Ed"><w:r><w:sym w:font="Symbol" w:char="F062"/></w:r></w:del></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let rows = parse_table_structure(doc, idx.tables[0].span).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells[0].text, "温度\u{2011}指数α±0.5");
     }
 }

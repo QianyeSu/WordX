@@ -32,7 +32,8 @@ use wordx_review::{
     strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
-    DocumentIndex, DocumentStats, ensure_track_revisions, scan_paragraphs_streaming,
+    DocumentIndex, DocumentStats, ensure_track_revisions, index::decode_w_sym_elem,
+    scan_paragraphs_streaming,
 };
 
 pub fn resolve_part_path(part: Option<&str>) -> String {
@@ -1148,6 +1149,32 @@ pub fn parse_range(range: Option<&str>, total: usize) -> Result<(usize, usize), 
     }
 }
 
+#[inline]
+fn push_visible_compact_char(
+    ch: char,
+    view: ReadView,
+    del_depth: usize,
+    ins_depth: usize,
+    field_depth: usize,
+    field_after_sep: bool,
+    out: &mut String,
+    field_disp: &mut String,
+) {
+    let visible = match view {
+        ReadView::Final => del_depth == 0,
+        ReadView::Original => ins_depth == 0,
+        ReadView::Markup => true,
+    };
+    if !visible {
+        return;
+    }
+    if field_depth > 0 && field_after_sep {
+        field_disp.push(ch);
+    } else if field_depth == 0 {
+        out.push(ch);
+    }
+}
+
 pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
     let mut reader = Reader::from_str(para_xml);
     reader.config_mut().trim_text(false);
@@ -1237,6 +1264,51 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     b"w:t" => in_wt = true,
                     b"w:delText" => in_del_text = true,
                     b"w:instrText" => in_instr = true,
+                    b"w:tab" => push_visible_compact_char(
+                        '\t',
+                        view,
+                        del_depth,
+                        ins_depth,
+                        field_depth,
+                        field_after_sep,
+                        &mut out,
+                        &mut field_disp,
+                    ),
+                    b"w:br" | b"w:cr" => push_visible_compact_char(
+                        ' ',
+                        view,
+                        del_depth,
+                        ins_depth,
+                        field_depth,
+                        field_after_sep,
+                        &mut out,
+                        &mut field_disp,
+                    ),
+                    b"w:noBreakHyphen" => push_visible_compact_char(
+                        '\u{2011}',
+                        view,
+                        del_depth,
+                        ins_depth,
+                        field_depth,
+                        field_after_sep,
+                        &mut out,
+                        &mut field_disp,
+                    ),
+                    b"w:softHyphen" => {}
+                    b"w:sym" => {
+                        if let Some(ch) = decode_w_sym_elem(e) {
+                            push_visible_compact_char(
+                                ch,
+                                view,
+                                del_depth,
+                                ins_depth,
+                                field_depth,
+                                field_after_sep,
+                                &mut out,
+                                &mut field_disp,
+                            );
+                        }
+                    }
                     b"w:fldChar" => {
                         for a in e.attributes().flatten() {
                             if a.key.as_ref() == b"w:fldCharType" {
@@ -1269,8 +1341,51 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                             }
                         }
                     }
-                    b"w:tab" => out.push('\t'),
-                    b"w:br" | b"w:cr" => out.push(' '),
+                    b"w:tab" => push_visible_compact_char(
+                        '\t',
+                        view,
+                        del_depth,
+                        ins_depth,
+                        field_depth,
+                        field_after_sep,
+                        &mut out,
+                        &mut field_disp,
+                    ),
+                    b"w:br" | b"w:cr" => push_visible_compact_char(
+                        ' ',
+                        view,
+                        del_depth,
+                        ins_depth,
+                        field_depth,
+                        field_after_sep,
+                        &mut out,
+                        &mut field_disp,
+                    ),
+                    b"w:noBreakHyphen" => push_visible_compact_char(
+                        '\u{2011}',
+                        view,
+                        del_depth,
+                        ins_depth,
+                        field_depth,
+                        field_after_sep,
+                        &mut out,
+                        &mut field_disp,
+                    ),
+                    b"w:softHyphen" => {}
+                    b"w:sym" => {
+                        if let Some(ch) = decode_w_sym_elem(e) {
+                            push_visible_compact_char(
+                                ch,
+                                view,
+                                del_depth,
+                                ins_depth,
+                                field_depth,
+                                field_after_sep,
+                                &mut out,
+                                &mut field_disp,
+                            );
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3959,6 +4074,35 @@ mod tests {
         assert_eq!(rendered[3], "STANDALONE_VML");
         let joined = rendered.join("\n");
         assert!(!joined.contains("FALLBACK_TOKEN"), "Fallback leaked: {joined}");
+    }
+
+    #[test]
+    fn render_paragraph_compact_decodes_sym_nobreak_hyphen_across_views_and_fields() {
+        let para = concat!(
+            r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
+            r#"<w:r><w:t>哈德莱</w:t><w:noBreakHyphen/><w:t>环流 </w:t><w:softHyphen/><w:sym w:font="Symbol" w:char="F061"/><w:t> </w:t><w:sym w:font="Symbol" w:char="F0B1"></w:sym></w:r>"#,
+            r#"<w:ins w:id="1" w:author="Ed"><w:r><w:sym w:font="Symbol" w:char="F044"/></w:r></w:ins>"#,
+            r#"<w:del w:id="2" w:author="Ed"><w:r><w:sym w:font="Symbol" w:char="F062"/></w:r></w:del>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText> REF Eq1 \h </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>Eq.</w:t><w:noBreakHyphen/><w:sym w:font="Symbol" w:char="F061"/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"#,
+            r#"</w:p>"#
+        );
+        assert_eq!(
+            render_paragraph_compact(para, ReadView::Final),
+            "哈德莱\u{2011}环流 α ±ΔEq.\u{2011}α$x$"
+        );
+        assert_eq!(
+            render_paragraph_compact(para, ReadView::Original),
+            "哈德莱\u{2011}环流 α ±βEq.\u{2011}α$x$"
+        );
+        assert_eq!(
+            render_paragraph_compact(para, ReadView::Markup),
+            "哈德莱\u{2011}环流 α ±{+Δ+}{-β-}Eq.\u{2011}α$x$"
+        );
     }
 
     #[test]

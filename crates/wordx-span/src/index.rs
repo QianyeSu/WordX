@@ -393,6 +393,30 @@ impl FallbackTextboxTracker {
                 b"w:del" | b"w:moveFrom" => active.del_depth += 1,
                 b"w:t" => active.in_t = true,
                 b"w:delText" => active.in_del_t = true,
+                b"w:noBreakHyphen" => {
+                    if let Some(p) = active.p_stack.last_mut() {
+                        if active.del_depth == 0 {
+                            p.plain_text.push('\u{2011}');
+                            p.final_text.push('\u{2011}');
+                        }
+                        if active.ins_depth == 0 {
+                            p.original_text.push('\u{2011}');
+                        }
+                    }
+                }
+                b"w:sym" => {
+                    if let Some(ch) = decode_w_sym_elem(e) {
+                        if let Some(p) = active.p_stack.last_mut() {
+                            if active.del_depth == 0 {
+                                p.plain_text.push(ch);
+                                p.final_text.push(ch);
+                            }
+                            if active.ins_depth == 0 {
+                                p.original_text.push(ch);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -401,6 +425,7 @@ impl FallbackTextboxTracker {
     fn handle_empty(
         &mut self,
         qname: &[u8],
+        e: &quick_xml::events::BytesStart<'_>,
         ev_start: usize,
         ev_end: usize,
         ac_stack: &mut [ActiveAlternateContent],
@@ -470,6 +495,30 @@ impl FallbackTextboxTracker {
                         }
                         if active.ins_depth == 0 {
                             p.original_text.push('\t');
+                        }
+                    }
+                }
+                b"w:noBreakHyphen" => {
+                    if let Some(p) = active.p_stack.last_mut() {
+                        if active.del_depth == 0 {
+                            p.plain_text.push('\u{2011}');
+                            p.final_text.push('\u{2011}');
+                        }
+                        if active.ins_depth == 0 {
+                            p.original_text.push('\u{2011}');
+                        }
+                    }
+                }
+                b"w:sym" => {
+                    if let Some(ch) = decode_w_sym_elem(e) {
+                        if let Some(p) = active.p_stack.last_mut() {
+                            if active.del_depth == 0 {
+                                p.plain_text.push(ch);
+                                p.final_text.push(ch);
+                            }
+                            if active.ins_depth == 0 {
+                                p.original_text.push(ch);
+                            }
                         }
                     }
                 }
@@ -747,6 +796,184 @@ fn bytes_to_cow_str(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 #[inline]
 fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
     bytes_to_string(&attr.value)
+}
+
+/// Decodes an OOXML `<w:sym w:font="..." w:char="..."/>` element into a standard Unicode scalar.
+///
+/// Handles `"Symbol"` (case-insensitive) and Word Symbol PUA codepoints `0xF020..=0xF0FF`
+/// by mapping the Adobe Symbol encoding byte (`cp & 0xFF`) to Greek letters, mathematical
+/// operators, arrows, and typography symbols, and passes through valid non-PUA Unicode.
+pub fn decode_w_sym(font: Option<&str>, char_hex: Option<&str>) -> Option<char> {
+    let raw = char_hex?.trim();
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    if hex.is_empty() {
+        return None;
+    }
+    let cp = u32::from_str_radix(hex, 16).ok()?;
+    let is_symbol_font = font
+        .map(|f| f.trim().eq_ignore_ascii_case("Symbol"))
+        .unwrap_or(false);
+    if is_symbol_font || (0xF020..=0xF0FF).contains(&cp) {
+        let byte = (cp & 0xFF) as u8;
+        return match byte {
+            0x41 => Some('Α'),
+            0x42 => Some('Β'),
+            0x43 => Some('Χ'),
+            0x44 => Some('Δ'),
+            0x45 => Some('Ε'),
+            0x46 => Some('Φ'),
+            0x47 => Some('Γ'),
+            0x48 => Some('Η'),
+            0x49 => Some('Ι'),
+            0x4A => Some('ϑ'),
+            0x4B => Some('Κ'),
+            0x4C => Some('Λ'),
+            0x4D => Some('Μ'),
+            0x4E => Some('Ν'),
+            0x4F => Some('Ο'),
+            0x50 => Some('Π'),
+            0x51 => Some('Θ'),
+            0x52 => Some('Ρ'),
+            0x53 => Some('Σ'),
+            0x54 => Some('Τ'),
+            0x55 => Some('Υ'),
+            0x56 => Some('ς'),
+            0x57 => Some('Ω'),
+            0x58 => Some('Ξ'),
+            0x59 => Some('Ψ'),
+            0x5A => Some('Ζ'),
+            0x61 => Some('α'),
+            0x62 => Some('β'),
+            0x63 => Some('χ'),
+            0x64 => Some('δ'),
+            0x65 => Some('ε'),
+            0x66 => Some('φ'),
+            0x67 => Some('γ'),
+            0x68 => Some('η'),
+            0x69 => Some('ι'),
+            0x6A => Some('ϕ'),
+            0x6B => Some('κ'),
+            0x6C => Some('λ'),
+            0x6D => Some('μ'),
+            0x6E => Some('ν'),
+            0x6F => Some('ο'),
+            0x70 => Some('π'),
+            0x71 => Some('θ'),
+            0x72 => Some('ρ'),
+            0x73 => Some('σ'),
+            0x74 => Some('τ'),
+            0x75 => Some('υ'),
+            0x76 => Some('ϖ'),
+            0x77 => Some('ω'),
+            0x78 => Some('ξ'),
+            0x79 => Some('ψ'),
+            0x7A => Some('ζ'),
+            0x20 => Some(' '),
+            0x22 => Some('∀'),
+            0x24 => Some('∃'),
+            0x27 => Some('∋'),
+            0x2A => Some('∗'),
+            0x2D => Some('−'),
+            0x40 => Some('≅'),
+            0x5C => Some('∴'),
+            0x5E => Some('⊥'),
+            0x7E => Some('∼'),
+            0xA0 => Some('€'),
+            0xA1 => Some('ϒ'),
+            0xA2 => Some('′'),
+            0xA3 => Some('≤'),
+            0xA4 => Some('⁄'),
+            0xA5 => Some('∞'),
+            0xA6 => Some('ƒ'),
+            0xA7 => Some('♣'),
+            0xA8 => Some('♦'),
+            0xA9 => Some('♥'),
+            0xAA => Some('♠'),
+            0xAB => Some('↔'),
+            0xAC => Some('←'),
+            0xAD => Some('↑'),
+            0xAE => Some('→'),
+            0xAF => Some('↓'),
+            0xB0 => Some('°'),
+            0xB1 => Some('±'),
+            0xB2 => Some('″'),
+            0xB3 => Some('≥'),
+            0xB4 => Some('×'),
+            0xB5 => Some('∝'),
+            0xB6 => Some('∂'),
+            0xB7 => Some('•'),
+            0xB8 => Some('÷'),
+            0xB9 => Some('≠'),
+            0xBA => Some('≡'),
+            0xBB => Some('≈'),
+            0xBC => Some('…'),
+            0xC0 => Some('ℵ'),
+            0xC4 => Some('⊗'),
+            0xC5 => Some('⊕'),
+            0xC6 => Some('∅'),
+            0xC7 => Some('∩'),
+            0xC8 => Some('∪'),
+            0xC9 => Some('⊃'),
+            0xCA => Some('⊇'),
+            0xCB => Some('⊄'),
+            0xCC => Some('⊂'),
+            0xCD => Some('⊆'),
+            0xCE => Some('∈'),
+            0xCF => Some('∉'),
+            0xD0 => Some('∠'),
+            0xD1 => Some('∇'),
+            0xD5 => Some('∏'),
+            0xD6 => Some('√'),
+            0xD7 => Some('·'),
+            0xD8 => Some('¬'),
+            0xD9 => Some('∧'),
+            0xDA => Some('∨'),
+            0xDB => Some('⇔'),
+            0xDC => Some('⇐'),
+            0xDD => Some('⇑'),
+            0xDE => Some('⇒'),
+            0xDF => Some('⇓'),
+            0xE0 => Some('◊'),
+            0xE5 => Some('∑'),
+            0xF2 => Some('∫'),
+            0x21..=0x7F => char::from_u32(byte as u32),
+            _ => None,
+        };
+    }
+    if !(0xE000..=0xF8FF).contains(&cp) && cp >= 0x20 && !(0x7F..=0x9F).contains(&cp) {
+        char::from_u32(cp)
+    } else {
+        None
+    }
+}
+
+/// Extracts `w:font` / `w:char` attributes from a `<w:sym>` XML element and decodes it via [`decode_w_sym`].
+pub fn decode_w_sym_elem(e: &quick_xml::events::BytesStart<'_>) -> Option<char> {
+    let mut font = None;
+    let mut ch = None;
+    for attr in e.attributes().flatten() {
+        match attr.key.local_name().as_ref() {
+            b"font" => {
+                font = Some(
+                    attr.unescape_value()
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| attr_str(&attr)),
+                );
+            }
+            b"char" => {
+                ch = Some(
+                    attr.unescape_value()
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| attr_str(&attr)),
+                );
+            }
+            _ => {}
+        }
+    }
+    decode_w_sym(font.as_deref(), ch.as_deref())
 }
 
 fn extract_fld_simple_instr(e: &quick_xml::events::BytesStart<'_>) -> String {
@@ -1350,6 +1577,51 @@ impl DocumentIndex {
                                 }
                             }
                         }
+                        b"w:noBreakHyphen" => {
+                            if let Some(p) = p_stack.last_mut() {
+                                if del_depth == 0 {
+                                    p.plain_text.push('\u{2011}');
+                                    p.final_text.push('\u{2011}');
+                                }
+                                if ins_depth == 0 {
+                                    p.original_text.push('\u{2011}');
+                                }
+                            }
+                            if let Some(active_f) = field_stack.last_mut() {
+                                if active_f.separate_run_span.is_some() {
+                                    active_f.display_text.push('\u{2011}');
+                                }
+                            }
+                            if del_depth == 0 {
+                                if let Some(active_sf) = simple_field_stack.last_mut() {
+                                    active_sf.display_text.push('\u{2011}');
+                                }
+                            }
+                        }
+                        b"w:softHyphen" => {}
+                        b"w:sym" => {
+                            if let Some(ch) = decode_w_sym_elem(e) {
+                                if let Some(p) = p_stack.last_mut() {
+                                    if del_depth == 0 {
+                                        p.plain_text.push(ch);
+                                        p.final_text.push(ch);
+                                    }
+                                    if ins_depth == 0 {
+                                        p.original_text.push(ch);
+                                    }
+                                }
+                                if let Some(active_f) = field_stack.last_mut() {
+                                    if active_f.separate_run_span.is_some() {
+                                        active_f.display_text.push(ch);
+                                    }
+                                }
+                                if del_depth == 0 {
+                                    if let Some(active_sf) = simple_field_stack.last_mut() {
+                                        active_sf.display_text.push(ch);
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1359,6 +1631,7 @@ impl DocumentIndex {
                     if fallback_depth > 0 {
                         fb_tracker.handle_empty(
                             qname,
+                            e,
                             ev_start,
                             ev_end,
                             &mut ac_stack,
@@ -1682,6 +1955,51 @@ impl DocumentIndex {
                                 }
                                 if ins_depth == 0 {
                                     p.original_text.push('\t');
+                                }
+                            }
+                        }
+                        b"w:noBreakHyphen" => {
+                            if let Some(p) = p_stack.last_mut() {
+                                if del_depth == 0 {
+                                    p.plain_text.push('\u{2011}');
+                                    p.final_text.push('\u{2011}');
+                                }
+                                if ins_depth == 0 {
+                                    p.original_text.push('\u{2011}');
+                                }
+                            }
+                            if let Some(active_f) = field_stack.last_mut() {
+                                if active_f.separate_run_span.is_some() {
+                                    active_f.display_text.push('\u{2011}');
+                                }
+                            }
+                            if del_depth == 0 {
+                                if let Some(active_sf) = simple_field_stack.last_mut() {
+                                    active_sf.display_text.push('\u{2011}');
+                                }
+                            }
+                        }
+                        b"w:softHyphen" => {}
+                        b"w:sym" => {
+                            if let Some(ch) = decode_w_sym_elem(e) {
+                                if let Some(p) = p_stack.last_mut() {
+                                    if del_depth == 0 {
+                                        p.plain_text.push(ch);
+                                        p.final_text.push(ch);
+                                    }
+                                    if ins_depth == 0 {
+                                        p.original_text.push(ch);
+                                    }
+                                }
+                                if let Some(active_f) = field_stack.last_mut() {
+                                    if active_f.separate_run_span.is_some() {
+                                        active_f.display_text.push(ch);
+                                    }
+                                }
+                                if del_depth == 0 {
+                                    if let Some(active_sf) = simple_field_stack.last_mut() {
+                                        active_sf.display_text.push(ch);
+                                    }
                                 }
                             }
                         }
@@ -2379,5 +2697,30 @@ mod tests {
         assert_eq!(idx.paragraphs[0].para_id.as_deref(), Some("1A2B"));
         assert_eq!(idx.revision_stats.authors, vec!["千叶苏"]);
         assert_eq!(idx.sdt_citation_spans.len(), 1);
+    }
+
+    #[test]
+    fn decodes_w_sym_nobreak_hyphen_and_soft_hyphen_across_revisions_and_cjk() {
+        assert_eq!(decode_w_sym(Some("Symbol"), Some("F061")), Some('α'));
+        assert_eq!(decode_w_sym(Some("symbol"), Some("F0B1")), Some('±'));
+        assert_eq!(decode_w_sym(Some("Symbol"), Some("0x44")), Some('Δ'));
+        assert_eq!(decode_w_sym(Some("Symbol"), Some("F056")), Some('ς'));
+        assert_eq!(decode_w_sym(Some("Symbol"), Some("F0A3")), Some('≤'));
+        assert_eq!(decode_w_sym(Some("Symbol"), Some("F0AE")), Some('→'));
+        assert_eq!(decode_w_sym(Some("Arial"), Some("00B0")), Some('°'));
+        assert_eq!(decode_w_sym(Some("Wingdings"), Some("F0FC")), None);
+
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>非</w:t><w:noBreakHyphen/><w:t>断行</w:t><w:softHyphen/><w:sym w:font="Symbol" w:char="F061"/><w:t> </w:t><w:sym w:font="Symbol" w:char="F0B1"></w:sym><w:t> 1</w:t></w:r>"#,
+            r#"<w:ins w:id="1" w:author="Ed"><w:r><w:sym w:font="Symbol" w:char="F044"/><w:noBreakHyphen/><w:t>T</w:t></w:r></w:ins>"#,
+            r#"<w:del w:id="2" w:author="Ed"><w:r><w:sym w:font="Symbol" w:char="F062"/></w:r></w:del>"#,
+            r#"<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.paragraphs.len(), 1);
+        assert_eq!(idx.paragraphs[0].final_text, "非\u{2011}断行α ± 1Δ\u{2011}T");
+        assert_eq!(idx.paragraphs[0].original_text, "非\u{2011}断行α ± 1β");
     }
 }
