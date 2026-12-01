@@ -766,7 +766,7 @@ mod tests {
         let ct_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
 
         let spec = MetaSetSpec {
-            title: Some("Hadley Cell Attribution".to_string()),
+            title: Some("Adaptive Solver Benchmark".to_string()),
             creator: Some("Lead Author".to_string()),
             keywords: Some("climate, circulation".to_string()),
             company: Some("Ocean Institute".to_string()),
@@ -804,7 +804,7 @@ mod tests {
         assert!(ct_out.contains("/docProps/app.xml"));
 
         let got = inspect_full_metadata(Some(core), Some(app), Some(custom)).unwrap();
-        assert_eq!(got.core_app.title.as_deref(), Some("Hadley Cell Attribution"));
+        assert_eq!(got.core_app.title.as_deref(), Some("Adaptive Solver Benchmark"));
         assert_eq!(got.core_app.creator.as_deref(), Some("Lead Author"));
         assert_eq!(got.core_app.keywords.as_deref(), Some("climate, circulation"));
         assert_eq!(got.core_app.company.as_deref(), Some("Ocean Institute"));

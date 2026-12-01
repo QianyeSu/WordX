@@ -1338,14 +1338,14 @@ mod tests {
 
     #[test]
     fn adds_lists_and_deletes_footnotes_from_scratch_and_endnotes() {
-        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>The Hadley cell shifts poleward in CMIP6.</w:t></w:r></w:p></w:body></w:document>"#;
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>The adaptive solver converges rapidly in Ensemble A.</w:t></w:r></w:p></w:body></w:document>"#;
 
         let res1 = add_note(
             doc,
             None,
             &ParaSelector::Index(0),
-            Some("Hadley cell"),
-            "Defined via zonal-mean streamfunction.",
+            Some("adaptive solver"),
+            "Defined via residual norm tolerance.",
             NoteKind::Footnote,
         )
         .unwrap();
@@ -1365,7 +1365,7 @@ mod tests {
         let idx1 = DocumentIndex::parse(&res1.updated_doc_xml).unwrap();
         assert_eq!(
             idx1.paragraphs[0].final_text,
-            "The Hadley cell shifts poleward in CMIP6."
+            "The adaptive solver converges rapidly in Ensemble A."
         );
 
         let res2 = add_note(
@@ -1387,7 +1387,7 @@ mod tests {
         .unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].id, 1);
-        assert_eq!(listed[0].text, "Defined via zonal-mean streamfunction.");
+        assert_eq!(listed[0].text, "Defined via residual norm tolerance.");
         assert_eq!(listed[0].para_idx, Some(0));
         assert_eq!(listed[1].id, 2);
         assert_eq!(listed[1].text, "See Methods for details.");
@@ -1405,8 +1405,8 @@ mod tests {
             doc,
             None,
             &ParaSelector::Index(0),
-            Some("CMIP6"),
-            "Coupled Model Intercomparison Project Phase 6.",
+            Some("Ensemble A"),
+            "Synthetic Benchmark Ensemble A.",
             NoteKind::Endnote,
         )
         .unwrap();
@@ -1504,7 +1504,7 @@ mod tests {
         // Inject a live Zotero citation field inside footnote #2 body and an existing endnote #1.
         let footnotes_with_cite = fn2.updated_notes_xml.replace(
             " Second footnote note.",
-            r#" Second footnote note.</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"fn2","citationItems":[]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Chemke, 2024)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>"#,
+            r#" Second footnote note.</w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"fn2","citationItems":[]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Smith, 2024)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>"#,
         );
         let existing_en = add_note(
             &fn2.updated_doc_xml,

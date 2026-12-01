@@ -6270,7 +6270,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#, "\n",
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "\n",
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, "\n",
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_math_render","arguments":{"latex":"\\psi^{KE}","display":null}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_math_render","arguments":{"latex":"\\alpha_{k}","display":null}}}"#, "\n",
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wordx_inspect","arguments":{"file":"/etc/hosts"}}}"#, "\n"
         );
 
@@ -6885,7 +6885,7 @@ mod tests {
         fs::write(
             &bib_path,
             concat!(
-                "@article{Chemke2024,\n  author={Chemke, R.},\n  title={Hadley cell},\n  journal={Nature},\n  year={2024}\n}\n",
+                "@article{Smith2024,\n  author={Smith, A.},\n  title={Adaptive solver},\n  journal={Nature},\n  year={2024}\n}\n",
                 "@article{Hu2018,\n  author={Hu, Y.},\n  title={Widening},\n  journal={Science},\n  year={2018}\n}\n",
             ),
         )
@@ -6955,7 +6955,7 @@ mod tests {
                     "arguments": {
                         "file": path_s,
                         "para": "p0",
-                        "keys": ["Chemke2024"],
+                        "keys": ["Smith2024"],
                         "bib": bib_s,
                         "superscript": false,
                         "locator": "12",
@@ -6993,14 +6993,14 @@ mod tests {
                                 "bib": bib_s,
                                 "superscript": false,
                                 "item_specs": [
-                                    { "key": "Chemke2024", "suppress-author": true, "locator": "7", "label": "section" }
+                                    { "key": "Smith2024", "suppress-author": true, "locator": "7", "label": "section" }
                                 ]
                             },
                             {
                                 "op": "cite_edit",
                                 "field": "1",
                                 "update_attrs": [
-                                    { "key": "Chemke2024", "prefix": "cf." }
+                                    { "key": "Smith2024", "prefix": "cf." }
                                 ]
                             }
                         ]
@@ -7973,30 +7973,30 @@ mod tests {
         let docx_path = dir.join("repair.docx");
 
         let e1 = wordx_cite::BibEntry {
-            key: "CHEM2020".to_string(),
-            uri: "http://zotero.org/users/100/items/CHEM2020".to_string(),
-            title: "Hadley Cell Contraction".to_string(),
-            first_author: "Chemke".to_string(),
+            key: "SMITH2020".to_string(),
+            uri: "http://zotero.org/users/100/items/SMITH2020".to_string(),
+            title: "Adaptive Solver Analysis".to_string(),
+            first_author: "Smith".to_string(),
             year: "2020".to_string(),
             csl_json: json!({
-                "id": "CHEM2020",
+                "id": "SMITH2020",
                 "type": "article-journal",
-                "title": "Hadley Cell Contraction",
-                "author": [{ "family": "Chemke" }],
+                "title": "Adaptive Solver Analysis",
+                "author": [{ "family": "Smith" }],
                 "issued": { "date-parts": [[2020]] }
             }),
         };
         let e2 = wordx_cite::BibEntry {
-            key: "FRIE2013".to_string(),
-            uri: "http://zotero.org/users/100/items/FRIE2013".to_string(),
-            title: "Heat Transport".to_string(),
-            first_author: "Frierson".to_string(),
+            key: "TAYL2013".to_string(),
+            uri: "http://zotero.org/users/100/items/TAYL2013".to_string(),
+            title: "Error Bounds".to_string(),
+            first_author: "Taylor".to_string(),
             year: "2013".to_string(),
             csl_json: json!({
-                "id": "FRIE2013",
+                "id": "TAYL2013",
                 "type": "article-journal",
-                "title": "Heat Transport",
-                "author": [{ "family": "Frierson" }],
+                "title": "Error Bounds",
+                "author": [{ "family": "Taylor" }],
                 "issued": { "date-parts": [[2013]] }
             }),
         };
@@ -8011,11 +8011,11 @@ mod tests {
         let f_fn_dup_empty = wordx_cite::ZoteroLiveBuilder::build_field_xml(
             "dupID001",
             &[e2],
-            "(Frierson, 2013)",
+            "(Taylor, 2013)",
             false,
         )
         .unwrap()
-        .replace("<w:t>(Frierson, 2013)</w:t>", "<w:t></w:t>");
+        .replace("<w:t>(Taylor, 2013)</w:t>", "<w:t></w:t>");
         let bib = wordx_cite::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
 
         let long_pref = wordx_cite::default_zotero_pref_xml(
@@ -8350,7 +8350,7 @@ mod tests {
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": {
                     "name": "wordx_cite_search",
-                    "arguments": { "bib": &bib_s, "collection": "Hadley", "tag": "review" }
+                    "arguments": { "bib": &bib_s, "collection": "Benchmarks", "tag": "review" }
                 }
             }))
             .unwrap(),
@@ -8583,7 +8583,7 @@ mod tests {
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
-                r#"<w:p><w:r><w:t>Span 1970–2020:</w:t></w:r>"#,
+                r#"<w:p><w:r><w:t>Span 2020–2025:</w:t></w:r>"#,
                 r#"<m:oMath><m:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><m:t>x-y</m:t></m:r><m:r><m:t>-1</m:t></m:r><m:r><m:rPr><m:nor/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math"/></w:rPr><m:t>multi-model</m:t></m:r></m:oMath>"#,
                 r#"</w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
             ),
@@ -8784,14 +8784,14 @@ mod tests {
         fs::write(
             &bib_path,
             concat!(
-                "@article{chemke2020,\n",
-                "  author = {Chemke, Rei},\n",
-                "  title = {Hadley Cell Contraction},\n",
+                "@article{smith2020,\n",
+                "  author = {Smith, Alice},\n",
+                "  title = {Adaptive Solver Analysis},\n",
                 "  year = {2020}\n",
                 "}\n",
-                "@article{frierson2013,\n",
-                "  author = {Frierson, Dargan},\n",
-                "  title = {Heat Transport},\n",
+                "@article{taylor2013,\n",
+                "  author = {Taylor, Morgan},\n",
+                "  title = {Error Bounds},\n",
                 "  year = {2013}\n",
                 "}\n",
             ),
@@ -8861,7 +8861,7 @@ mod tests {
                     "name": "wordx_cite_inject",
                     "arguments": {
                         "file": &p, "part": "footnotes", "note_id": 1,
-                        "keys": ["chemke2020"], "bib": &bib_s, "superscript": false
+                        "keys": ["smith2020"], "bib": &bib_s, "superscript": false
                     }
                 }
             }))
@@ -8873,7 +8873,7 @@ mod tests {
                     "name": "wordx_cite_inject",
                     "arguments": {
                         "file": &p, "table": 0, "row": 1, "col": 1,
-                        "keys": ["frierson2013"], "bib": &bib_s, "superscript": false
+                        "keys": ["taylor2013"], "bib": &bib_s, "superscript": false
                     }
                 }
             }))
@@ -9479,9 +9479,9 @@ mod tests {
         fs::write(
             &seed_bib,
             concat!(
-                "@article{Chemke2024,\n",
-                "  author = {Chemke, Rei},\n",
-                "  title = {Hadley Cell Contraction},\n",
+                "@article{Smith2024,\n",
+                "  author = {Smith, Alice},\n",
+                "  title = {Adaptive Solver Analysis},\n",
                 "  journal = {Nature Climate Change},\n",
                 "  volume = {14},\n",
                 "  pages = {123-130},\n",
@@ -9549,7 +9549,7 @@ mod tests {
                     "name": "wordx_cite_inject",
                     "arguments": {
                         "file": &p, "anchor": "Zotero site",
-                        "keys": ["Chemke2024"], "bib": &seed_s, "superscript": true
+                        "keys": ["Smith2024"], "bib": &seed_s, "superscript": true
                     }
                 }
             }))
@@ -9609,7 +9609,7 @@ mod tests {
         // Exported .bib and .ris parse back cleanly via BibFileBackend
         let back_bib = wordx_cite::BibFileBackend::open(&out_bib).unwrap();
         assert_eq!(back_bib.entries().len(), 2);
-        assert_eq!(back_bib.get_by_keys(&["Chemke2024", "Lee2023"]).unwrap().len(), 2);
+        assert_eq!(back_bib.get_by_keys(&["Smith2024", "Lee2023"]).unwrap().len(), 2);
 
         let back_ris = wordx_cite::BibFileBackend::open(&out_ris).unwrap();
         assert_eq!(back_ris.entries().len(), 2);
@@ -9951,11 +9951,11 @@ mod tests {
             r#"[
               {
                 "id": "http://zotero.org/users/99/items/ITEMCSL1",
-                "citation-key": "Chemke2024",
+                "citation-key": "Smith2024",
                 "type": "article-journal",
-                "title": "Hadley Cell Contraction",
-                "author": [{ "family": "Chemke", "given": "Rei" }],
-                "container-title": "Nature Climate Change",
+                "title": "Adaptive Solver Analysis",
+                "author": [{ "family": "Smith", "given": "Alice" }],
+                "container-title": "Journal of Computational Physics",
                 "DOI": "10.1038/s41558-024-0001",
                 "issued": { "date-parts": [[2024]] }
               },
@@ -10053,7 +10053,7 @@ mod tests {
             "{}\n{}\n{}\n{}\n{}\n",
             serde_json::to_string(&json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "wordx_cite_search", "arguments": { "query": "Chemke", "bib": &csl_s } }
+                "params": { "name": "wordx_cite_search", "arguments": { "query": "Smith", "bib": &csl_s } }
             }))
             .unwrap(),
             serde_json::to_string(&json!({
@@ -10062,7 +10062,7 @@ mod tests {
                     "name": "wordx_cite_inject",
                     "arguments": {
                         "file": &p, "anchor": "Claim one",
-                        "keys": ["@Chemke2024", "Zhang2023"], "bib": &csl_s
+                        "keys": ["@Smith2024", "Zhang2023"], "bib": &csl_s
                     }
                 }
             }))
@@ -10118,7 +10118,7 @@ mod tests {
 
         let final_pkg = DocxPackage::open(&docx_path).unwrap();
         let doc_xml = final_pkg.read_part_string("word/document.xml").unwrap();
-        assert!(doc_xml.contains("Hadley Cell Contraction"));
+        assert!(doc_xml.contains("Adaptive Solver Analysis"));
         assert!(doc_xml.contains("Mock BBT Discovery"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -10818,7 +10818,7 @@ mod tests {
                         "action": "import",
                         "files": [&bib_s],
                         "collection": "Inbox",
-                        "tags": ["hadley"],
+                        "tags": ["benchmark"],
                         "port": live_port
                     }
                 }
@@ -11128,15 +11128,15 @@ mod tests {
         let entry = wordx_cite::BibEntry {
             key: "SMITH2021".to_string(),
             uri: "http://zotero.org/users/1/items/SMITH2021".to_string(),
-            title: "Hadley Cell Dynamics".to_string(),
+            title: "Adaptive Solver Dynamics".to_string(),
             first_author: "Smith".to_string(),
             year: "2021".to_string(),
             csl_json: json!({
                 "id": "SMITH2021",
                 "type": "article-journal",
-                "title": "Hadley Cell Dynamics",
+                "title": "Adaptive Solver Dynamics",
                 "author": [{ "family": "Smith", "given": "Jane" }],
-                "container-title": "Nature Climate Change",
+                "container-title": "Journal of Computational Physics",
                 "volume": "11",
                 "page": "12-19",
                 "issued": { "date-parts": [[2021]] }
@@ -11453,7 +11453,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "list" } } }),
             json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "inspect", "index": 0 } } }),
             json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "update_data", "index": 0, "title": "Fail", "if_match": &bad_sha } } }),
-            json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "update_data", "index": 0, "title": "Fenced Title", "series": 0, "series_name": "ERA5", "values": "7.5,9.5,11.5", "categories": "DJF,MAM,JJA", "if_match": &sha0 } } }),
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "wordx_chart", "arguments": { "file": &src_s, "action": "update_data", "index": 0, "title": "Fenced Title", "series": 0, "series_name": "Dataset A", "values": "7.5,9.5,11.5", "categories": "DJF,MAM,JJA", "if_match": &sha0 } } }),
         );
         let mut out = Vec::new();
         run_mcp_server_with_opts(
@@ -12066,8 +12066,8 @@ mod tests {
                 "issued": { "date-parts": [[2024]] }
             }),
         };
-        let e1 = mk("K1", "Chemke", "10.1038/s41558-024-0010-1");
-        let e1_dup = mk("K1_DUP", "Chemke", "https://doi.org/10.1038/S41558-024-0010-1");
+        let e1 = mk("K1", "Smith", "10.1038/s41558-024-0010-1");
+        let e1_dup = mk("K1_DUP", "Smith", "https://doi.org/10.1038/S41558-024-0010-1");
         let e2 = mk("K2", "Hu", "10.1038/s41558-024-0020-2");
         let e3 = mk("K3", "Lee", "10.1038/s41558-024-0030-3");
 
@@ -12194,8 +12194,8 @@ mod tests {
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
                     r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
-                    r#"<w:p><w:r><w:t>Effective radiative forcing (ERF) alters streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) across model(s).</w:t></w:r></w:p>"#,
-                    r#"<w:p><w:r><w:t>Changes in effective radiative forcing shift streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>).</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Effective forcing (EF) alters damping ratio (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) across model(s).</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Changes in effective forcing shift damping ratio (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>).</w:t></w:r></w:p>"#,
                     r#"<w:sectPr/></w:body></w:document>"#,
                 ),
             );

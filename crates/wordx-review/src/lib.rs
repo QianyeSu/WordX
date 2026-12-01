@@ -271,7 +271,7 @@ mod tests {
     fn linter_flags_spacing_emdash_hyphen_uppercase_p_and_slash_math() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
-            r#"<w:p><w:r><w:t> leading</w:t></w:r><w:r><w:t xml:space="preserve"> during 1970-2020 — slope -1.2 (P &lt; 0.01).</w:t></w:r><m:oMath><m:r><m:t>a/b</m:t></m:r></m:oMath></w:p>"#,
+            r#"<w:p><w:r><w:t> leading</w:t></w:r><w:r><w:t xml:space="preserve"> during 2020-2025 — slope -1.2 (P &lt; 0.01).</w:t></w:r><m:oMath><m:r><m:t>a/b</m:t></m:r></m:oMath></w:p>"#,
             r#"</w:body></w:document>"#
         );
         let idx = DocumentIndex::parse(doc).unwrap();
@@ -307,7 +307,7 @@ mod tests {
             &idx,
             &ParaSelector::Index(0),
             "old flux",
-            "eddy $u'v'$ (*p* < 0.01)",
+            "rate $x_i$ (*p* < 0.01)",
             false,
             &opts,
         )
@@ -315,7 +315,7 @@ mod tests {
         assert_eq!(rep.replacements, 1);
 
         let idx2 = DocumentIndex::parse(&updated).unwrap();
-        assert_eq!(idx2.paragraphs[0].final_text, "The eddy  (p < 0.01) value1");
+        assert_eq!(idx2.paragraphs[0].final_text, "The rate  (p < 0.01) value1");
         assert!(idx2.math_spans.iter().all(|m| !m.wrapped_in_revision));
         assert!(validate_citations(&updated, &idx2).is_ok());
     }

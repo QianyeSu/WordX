@@ -7720,7 +7720,7 @@ mod tests {
         let src_doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>"#,
-            r#"<w:p w14:paraId="11111111"><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Updated Hadley Cell Attribution</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="11111111"><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Updated Adaptive Solver Benchmark</w:t></w:r></w:p>"#,
             r#"<w:p w14:paraId="22222222"><w:r><w:t>Alice Smith</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r><w:r><w:t xml:space="preserve">, Bob Lee</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:p>"#,
             r#"<w:p w14:paraId="33333333"><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Ocean University, China</w:t></w:r></w:p>"#,
             r#"<w:p w14:paraId="44444444"><w:r><w:t>*Correspondence to: alice@example.edu</w:t></w:r></w:p>"#,
@@ -7730,7 +7730,7 @@ mod tests {
         let tgt_doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
-            r#"<w:p w14:paraId="11111111"><w:pPr><w:pStyle w:val="CustomTitle"/></w:pPr><w:r><w:t>Old Hadley Title</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="11111111"><w:pPr><w:pStyle w:val="CustomTitle"/></w:pPr><w:r><w:t>Old Benchmark Title</w:t></w:r></w:p>"#,
             r#"<w:p w14:paraId="55555555"><w:r><w:t>Alice Smith1*, Bob Lee2</w:t></w:r></w:p>"#,
             r#"<w:p><w:r><w:t>Extended Data Fig. 1 | Caption stays intact.</w:t></w:r></w:p>"#,
             r#"<w:sectPr/></w:body></w:document>"#
@@ -7760,7 +7760,7 @@ mod tests {
         assert_eq!(rep.inserted_count, 2);
         assert!(synced.contains(r#"mc:Ignorable="w14""#));
         assert!(synced.contains(r#"<w:pStyle w:val="CustomTitle"/>"#));
-        assert!(synced.contains("Updated Hadley Cell Attribution"));
+        assert!(synced.contains("Updated Adaptive Solver Benchmark"));
         assert!(synced.contains(r#"<w:vertAlign w:val="superscript"/>"#));
         assert!(synced.contains("Ocean University, China"));
         assert!(synced.contains("alice@example.edu"));

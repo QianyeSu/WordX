@@ -625,15 +625,15 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
             r#"<w:p><w:r><w:t>Hello, state-of-the-art world! Don't stop.</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>气候变化显著影响了热带哈德莱环流。</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>在CMIP6模式中评估</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>数值实验显著提升了自适应收敛性能。</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>在ModelA模式中评估</w:t></w:r></w:p>"#,
             r#"<w:sectPr/></w:body></w:document>"#,
         );
 
         let rep = compute_document_stats(doc, None, None, None, &StatsOptions::default()).unwrap();
         // P0: Hello(1) state-of-the-art(2) world(3) Don't(4) stop(5) -> 5
         // P1: 16 CJK ideographs (excluding trailing '。') -> 0 EN, 16 CJK
-        // P2: "在"(1) + "CMIP6"(1 EN) + "模式中评估"(5 CJK) -> 1 EN, 6 CJK
+        // P2: "在"(1) + "ModelA"(1 EN) + "模式中评估"(5 CJK) -> 1 EN, 6 CJK
         assert_eq!(rep.en_words, 6);
         assert_eq!(rep.cjk_chars, 22);
         assert_eq!(rep.total_words_equivalent, 28);

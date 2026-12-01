@@ -2295,16 +2295,16 @@ mod tests {
     fn acr001_catches_bounce_backs_and_exempts_headings_and_captions() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
-            r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Greenhouse gas forcing in climate models</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Anthropogenic greenhouse gas (GHG) emissions drive effective radiative forcing (ERF), weakening the Hadley circulation (HC) and shifting the intertropical convergence zone (ITCZ) (IPCC, 2021) (Fig. 1) (II).</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Under GHG forcing, HC weakens while ITCZ shifts poleward (2020).</w:t></w:r></w:p>"#,
-            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Effective radiative forcing and greenhouse gas response</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Greenhouse gas forcing in benchmark models</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Synthetic greenhouse gas (GHG) drivers alter effective forcing (EF), modifying the adaptive loop (AL) and the finite element method (FEM) (Smith, 2021) (Fig. 1) (II).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Under GHG forcing, AL scales while FEM shifts smoothly (2020).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Effective forcing and greenhouse gas response</w:t></w:r></w:p>"#,
             r#"<w:p><w:r><w:t>1. Greenhouse gas response</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Fig. 1 Observed greenhouse gases and effective radiative forcing changes.</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Extended Data Fig. 2 Changes in Hadley circulation and intertropical convergence zone.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Fig. 1 Observed greenhouse gases and effective forcing changes.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Extended Data Fig. 2 Changes in adaptive loop and finite element method.</w:t></w:r></w:p>"#,
             r#"<w:p><w:r><w:t>Table 1 Summary of greenhouse gas experiments.</w:t></w:r></w:p>"#,
             r#"<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr><w:r><w:t>图1 Greenhouse gas sensitivity.</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>These greenhouse gases increase effective radiative forcing across the intertropical convergence zone.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>These greenhouse gases increase effective forcing across the finite element method.</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#,
         );
         let idx = DocumentIndex::parse(doc).unwrap();
@@ -2318,8 +2318,8 @@ mod tests {
             assert_eq!(acr001.len(), 3, "expected 3 ACR001 bounce-backs in final body para only: {acr001:?}");
             assert!(acr001.iter().all(|i| i.para_idx == Some(9)));
             assert!(acr001.iter().any(|i| i.message.contains("GHG")));
-            assert!(acr001.iter().any(|i| i.message.contains("ERF")));
-            assert!(acr001.iter().any(|i| i.message.contains("ITCZ")));
+            assert!(acr001.iter().any(|i| i.message.contains("EF")));
+            assert!(acr001.iter().any(|i| i.message.contains("FEM")));
         }
     }
 
@@ -2327,7 +2327,7 @@ mod tests {
     fn acr002_catches_bureaucratic_plurals_and_ignores_math_and_trig() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
-            r#"<w:p><w:r><w:t>We analyze greenhouse gas(es), CMIP6 model(s), and forcing trend(s), plus cos(s) and max(s).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>We analyze greenhouse gas(es), solver model(s), and forcing trend(s), plus cos(s) and max(s).</w:t></w:r></w:p>"#,
             r#"<w:p><w:r><w:t>Inside math: </w:t></w:r><m:oMath><m:r><m:t>model(s) + cos(s)</m:t></m:r></m:oMath><w:r><w:t>.</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#,
         );
@@ -2347,10 +2347,10 @@ mod tests {
     fn sym001_catches_duplicate_plain_and_omml_symbols_and_ignores_units_panels() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
-            r#"<w:p><w:r><w:t>The meridional overturning streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) and sea-level pressure gradient (PSLy) measure circulation strength.</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Later, the streamfunction </w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t> and pressure gradient PSLy change smoothly at 500 (hPa), 100 (km), 10 (yr), 5 (m s−1), f(ψ), panel (a), panel (b), and eq (1).</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Fig. 1 The streamfunction (ψ) and gradient (PSLy) across panels (a)–(h).</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Repeating streamfunction (ψ) and gradient (</w:t></w:r><m:oMath><m:sSub><m:e><m:r><m:t>PSL</m:t></m:r></m:e><m:sub><m:r><m:t>y</m:t></m:r></m:sub></m:sSub></m:oMath><w:r><w:t>) at 850 (hPa) and panel (c).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>The spectral damping ratio (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) and residual error norm (ERNx) measure solver stability.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Later, the damping ratio </w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t> and error norm ERNx change smoothly at 500 (hPa), 100 (km), 10 (yr), 5 (m s−1), f(ψ), panel (a), panel (b), and eq (1).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Fig. 1 The damping ratio (ψ) and error norm (ERNx) across panels (a)–(h).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Repeating damping ratio (ψ) and error norm (</w:t></w:r><m:oMath><m:sSub><m:e><m:r><m:t>ERN</m:t></m:r></m:e><m:sub><m:r><m:t>x</m:t></m:r></m:sub></m:sSub></m:oMath><w:r><w:t>) at 850 (hPa) and panel (c).</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#,
         );
         let idx = DocumentIndex::parse(doc).unwrap();
@@ -2360,8 +2360,8 @@ mod tests {
         let sym001: Vec<_> = nature_issues.iter().filter(|i| i.code == "SYM001").collect();
         assert_eq!(sym001.len(), 2, "{sym001:?}");
         assert!(sym001.iter().all(|i| i.para_idx == Some(3)));
-        assert!(sym001.iter().any(|i| i.message.contains("streamfunction (ψ)")));
-        assert!(sym001.iter().any(|i| i.message.contains("gradient (PSLy)")));
+        assert!(sym001.iter().any(|i| i.message.contains("damping ratio (ψ)")));
+        assert!(sym001.iter().any(|i| i.message.contains("error norm (ERNx)")));
     }
 
     #[test]
@@ -2370,11 +2370,11 @@ mod tests {
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
         );
         doc.push_str(
-            r#"<w:p><w:r><w:t>Effective radiative forcing (ERF) and streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) are diagnosed.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Effective forcing (EF) and damping ratio (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) are diagnosed.</w:t></w:r></w:p>"#,
         );
         for i in 1..1500 {
             doc.push_str(&format!(
-                r#"<w:p><w:r><w:t>In simulation {i}, ERF drives changes in streamfunction ψ without bounce-backs.</w:t></w:r></w:p>"#
+                r#"<w:p><w:r><w:t>In simulation {i}, EF drives changes in damping ratio ψ without bounce-backs.</w:t></w:r></w:p>"#
             ));
         }
         doc.push_str("</w:body></w:document>");

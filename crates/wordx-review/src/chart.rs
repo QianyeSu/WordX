@@ -2821,9 +2821,9 @@ mod tests {
             &mut pkg,
             "0",
             &ChartUpdateSpec {
-                title: Some("Hadley Trend".to_string()),
+                title: Some("Benchmark Trend".to_string()),
                 series: Some(0),
-                series_name: Some("CMIP6 MMM".to_string()),
+                series_name: Some("Ensemble A".to_string()),
                 categories: Some(vec![
                     "2000".to_string(),
                     "2010".to_string(),
@@ -2847,8 +2847,8 @@ mod tests {
         assert_eq!(report.xlsx_cells_updated, 9);
 
         let after = inspect_chart(&pkg, "word/charts/chart1.xml").unwrap();
-        assert_eq!(after.title.as_deref(), Some("Hadley Trend"));
-        assert_eq!(after.series[0].name.as_deref(), Some("CMIP6 MMM"));
+        assert_eq!(after.title.as_deref(), Some("Benchmark Trend"));
+        assert_eq!(after.series[0].name.as_deref(), Some("Ensemble A"));
         assert_eq!(
             after.series[0].categories,
             vec!["2000", "2010", "2020", "2030"]
@@ -2873,7 +2873,7 @@ mod tests {
             .unwrap();
         let xlsx = MemXlsx::decode(&xlsx_bytes).unwrap();
         let sheet1 = xlsx.read_part_string("xl/worksheets/sheet1.xml").unwrap();
-        assert!(sheet1.contains(r#"<c r="B1" s="2" t="inlineStr"><is><t>CMIP6 MMM</t></is></c>"#));
+        assert!(sheet1.contains(r#"<c r="B1" s="2" t="inlineStr"><is><t>Ensemble A</t></is></c>"#));
         assert!(sheet1.contains(r#"<c r="A5" t="inlineStr"><is><t>2030</t></is></c>"#));
         assert!(sheet1.contains(r#"<c r="B5"><v>4.75</v></c>"#));
         assert!(sheet1.contains(r#"<c r="B2" s="3"><v>1.5</v></c>"#));

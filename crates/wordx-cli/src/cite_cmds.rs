@@ -3106,15 +3106,15 @@ mod tests {
         BibEntry {
             key: key.to_string(),
             uri: format!("http://zotero.org/users/1/items/{key}"),
-            title: format!("Atmospheric Circulation Study {key}"),
+            title: format!("Numerical Solver Study {key}"),
             first_author: family.to_string(),
             year: year.to_string(),
             csl_json: serde_json::json!({
                 "id": key,
                 "type": "article-journal",
-                "title": format!("Atmospheric Circulation Study {key}"),
+                "title": format!("Numerical Solver Study {key}"),
                 "author": [{ "family": family, "given": given }],
-                "container-title": "Journal of Climate",
+                "container-title": "Journal of Computational Physics",
                 "volume": "37",
                 "issue": "4",
                 "page": "100-115",
@@ -3124,7 +3124,7 @@ mod tests {
     }
 
     fn build_switch_style_fixture(include_bib: bool) -> DocxPackage {
-        let e1 = sample_bib_entry("CHEM2022", "Chemke", "Rei", "2022");
+        let e1 = sample_bib_entry("SMITH2022", "Smith", "Alice", "2022");
         let f1 = ZoteroLiveBuilder::build_field_xml("cid_doc_1", &[e1.clone()], "1", true).unwrap();
         let f_fn = ZoteroLiveBuilder::build_field_xml("cid_fn_1", &[e1], "1", true).unwrap();
         let bib_para = if include_bib {
@@ -3181,7 +3181,7 @@ mod tests {
                     r#"mc:Ignorable="w14 wp14" "#,
                     r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
                     r#"<w:body>"#,
-                    r#"<w:p w14:paraId="11111111"><w:r><w:t>Climate change affects circulation</w:t></w:r>{f1}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                    r#"<w:p w14:paraId="11111111"><w:r><w:t>Numerical errors affect convergence</w:t></w:r>{f1}<w:r><w:t>.</w:t></w:r></w:p>"#,
                     r#"<w:p w14:paraId="11111112"><w:r><w:t>References</w:t></w:r></w:p>"#,
                     r#"{bib_para}"#,
                     r#"<w:sectPr/></w:body></w:document>"#,
@@ -3281,7 +3281,7 @@ mod tests {
         assert!(doc_xml.contains(r#"mc:Ignorable="w14 wp14""#));
         assert_eq!(doc_idx.fields[0].display_text, "[1]");
         assert_eq!(doc_cites[1].kind, CitationKind::ZoteroBibl);
-        assert!(doc_xml.contains("Journal of Climate"));
+        assert!(doc_xml.contains("Journal of Computational Physics"));
 
         let fn_xml = pkg.read_part_string("word/footnotes.xml").unwrap();
         let fn_idx = DocumentIndex::parse(&fn_xml).unwrap();
@@ -3324,7 +3324,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(doc_idx2.fields[0].display_text.contains("Chemke"));
+        assert!(doc_idx2.fields[0].display_text.contains("Smith"));
 
         // Verify strict <= 255 char chunking (after XML unescaping) in docProps/custom.xml
         let custom_xml = pkg.read_part_string("docProps/custom.xml").unwrap();
@@ -3427,9 +3427,9 @@ mod tests {
 
     #[test]
     fn cite_merge_adjacent_and_audit_duplicate_works_end_to_end() {
-        let mut e1 = sample_bib_entry("CHEM2022", "Chemke", "Rei", "2022");
+        let mut e1 = sample_bib_entry("SMITH2022", "Smith", "Alice", "2022");
         e1.csl_json["DOI"] = serde_json::json!("10.1038/s41558-022-0001-x");
-        let mut e1_dup = sample_bib_entry("CHEM2022_B", "Chemke", "Rei", "2022");
+        let mut e1_dup = sample_bib_entry("SMITH2022_B", "Smith", "Alice", "2022");
         e1_dup.csl_json["DOI"] = serde_json::json!("https://doi.org/10.1038/S41558-022-0001-X");
         let e2 = sample_bib_entry("HU2018", "Hu", "Yongyun", "2018");
         let e3 = sample_bib_entry("LEE2020", "Lee", "Sukyoung", "2020");

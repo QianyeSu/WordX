@@ -784,16 +784,16 @@ mod tests {
         apply_new(&tracked, "nature", "a4", Some("Manuscript"), Some("Author"), false).unwrap();
 
         let entry = wordx_cite::BibEntry {
-            key: "CHEMKE2024".to_string(),
-            uri: "http://zotero.org/users/1/items/CHEMKE2024".to_string(),
-            title: "Tropical circulation".to_string(),
-            first_author: "Chemke".to_string(),
+            key: "SMITH2024".to_string(),
+            uri: "http://zotero.org/users/1/items/SMITH2024".to_string(),
+            title: "Adaptive convergence".to_string(),
+            first_author: "Smith".to_string(),
             year: "2024".to_string(),
             csl_json: serde_json::json!({
-                "id": "CHEMKE2024",
+                "id": "SMITH2024",
                 "type": "article-journal",
-                "title": "Tropical circulation",
-                "author": [{ "family": "Chemke", "given": "R" }],
+                "title": "Adaptive convergence",
+                "author": [{ "family": "Smith", "given": "A" }],
                 "issued": { "date-parts": [[2024]] }
             }),
         };

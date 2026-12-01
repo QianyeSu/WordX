@@ -3831,7 +3831,7 @@ mod tests {
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#,
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
                 r#"<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>1. Intro</w:t></w:r></w:p>"#,
-                r#"<w:p><w:r><w:t>在CMIP6模式中评估</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>在ModelA模式中评估</w:t></w:r></w:p>"#,
                 r#"<w:sectPr/></w:body></w:document>"#,
             ),
         );
@@ -3856,7 +3856,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(stats.en_words, 3); // "1", "Intro", "CMIP6"
+        assert_eq!(stats.en_words, 3); // "1", "Intro", "ModelA"
         assert_eq!(stats.cjk_chars, 6);
         assert_eq!(stats.total_words_equivalent, 9);
         assert_eq!(stats.sections.len(), 1);
@@ -4080,7 +4080,7 @@ mod tests {
     fn render_paragraph_compact_decodes_sym_nobreak_hyphen_across_views_and_fields() {
         let para = concat!(
             r#"<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">"#,
-            r#"<w:r><w:t>哈德莱</w:t><w:noBreakHyphen/><w:t>环流 </w:t><w:softHyphen/><w:sym w:font="Symbol" w:char="F061"/><w:t> </w:t><w:sym w:font="Symbol" w:char="F0B1"></w:sym></w:r>"#,
+            r#"<w:r><w:t>实验</w:t><w:noBreakHyphen/><w:t>样本 </w:t><w:softHyphen/><w:sym w:font="Symbol" w:char="F061"/><w:t> </w:t><w:sym w:font="Symbol" w:char="F0B1"></w:sym></w:r>"#,
             r#"<w:ins w:id="1" w:author="Ed"><w:r><w:sym w:font="Symbol" w:char="F044"/></w:r></w:ins>"#,
             r#"<w:del w:id="2" w:author="Ed"><w:r><w:sym w:font="Symbol" w:char="F062"/></w:r></w:del>"#,
             r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
@@ -4093,15 +4093,15 @@ mod tests {
         );
         assert_eq!(
             render_paragraph_compact(para, ReadView::Final),
-            "哈德莱\u{2011}环流 α ±ΔEq.\u{2011}α$x$"
+            "实验\u{2011}样本 α ±ΔEq.\u{2011}α$x$"
         );
         assert_eq!(
             render_paragraph_compact(para, ReadView::Original),
-            "哈德莱\u{2011}环流 α ±βEq.\u{2011}α$x$"
+            "实验\u{2011}样本 α ±βEq.\u{2011}α$x$"
         );
         assert_eq!(
             render_paragraph_compact(para, ReadView::Markup),
-            "哈德莱\u{2011}环流 α ±{+Δ+}{-β-}Eq.\u{2011}α$x$"
+            "实验\u{2011}样本 α ±{+Δ+}{-β-}Eq.\u{2011}α$x$"
         );
     }
 
@@ -4400,8 +4400,8 @@ mod tests {
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
-                r#"<w:p><w:r><w:t>Greenhouse gas (GHG) forcing drives changes in streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) across model(s).</w:t></w:r></w:p>"#,
-                r#"<w:p><w:r><w:t>These greenhouse gases also alter streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>).</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Greenhouse gas (GHG) forcing drives changes in damping ratio (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) across model(s).</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>These greenhouse gases also alter damping ratio (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>).</w:t></w:r></w:p>"#,
                 r#"<w:sectPr/></w:body></w:document>"#,
             ),
         );
@@ -4468,7 +4468,7 @@ mod tests {
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
-                r#"<w:p><w:r><w:t>Span 1970-2020 here.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Span 2020-2025 here.</w:t></w:r></w:p>"#,
                 r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
             ),
         );

@@ -3907,7 +3907,7 @@ mod tests {
             &mut pkg,
             Some("p0"),
             None,
-            r"u'v'",
+            r"x_i",
             Some("1"),
             Some("tabs"),
             false,
@@ -3918,7 +3918,7 @@ mod tests {
             &mut pkg,
             Some("p1"),
             None,
-            r"\psi^{\mathrm{KE}}",
+            r"\alpha_{k}",
             None,
             Some("table"),
             true,
@@ -4143,12 +4143,12 @@ mod tests {
                 r#"<w:body>"#,
                 r#"<w:p><w:r><w:t>Figure </w:t></w:r><w:bookmarkStart w:id="1" w:name="_RefFig_1"/><w:fldSimple w:instr=" SEQ Figure \* ARABIC "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:bookmarkEnd w:id="1"/><w:r><w:t>: Test caption.</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:t>See Fig. </w:t></w:r><w:fldSimple w:instr=" REF _RefFig_1 \h "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:r><w:t> </w:t></w:r>"#,
-                r#"<w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {&quot;citationID&quot;:&quot;C1&quot;,&quot;citationItems&quot;:[{&quot;itemData&quot;:{&quot;id&quot;:1,&quot;type&quot;:&quot;article-journal&quot;,&quot;title&quot;:&quot;Paper&quot;,&quot;author&quot;:[{&quot;family&quot;:&quot;Chemke&quot;,&quot;given&quot;:&quot;Rei&quot;}],&quot;issued&quot;:{&quot;date-parts&quot;:[[2020]]}}}]} "><w:r><w:t>[1]</w:t></w:r></w:fldSimple>"#,
+                r#"<w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {&quot;citationID&quot;:&quot;C1&quot;,&quot;citationItems&quot;:[{&quot;itemData&quot;:{&quot;id&quot;:1,&quot;type&quot;:&quot;article-journal&quot;,&quot;title&quot;:&quot;Paper&quot;,&quot;author&quot;:[{&quot;family&quot;:&quot;Smith&quot;,&quot;given&quot;:&quot;Alice&quot;}],&quot;issued&quot;:{&quot;date-parts&quot;:[[2020]]}}}]} "><w:r><w:t>[1]</w:t></w:r></w:fldSimple>"#,
                 r#"</w:p>"#,
                 r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
             ),
         );
-        // Set APA Zotero preference so auto-detected style switches [1] -> (Chemke, 2020)
+        // Set APA Zotero preference so auto-detected style switches [1] -> (Smith, 2020)
         crate::cite_cmds::apply_cite_prefs_set(
             &mut pkg,
             &wordx_cite::ZoteroPrefsPatch {
@@ -4200,7 +4200,7 @@ mod tests {
                 .contains("settings.xml")
         );
         let after_doc = after.read_part_string("word/document.xml").unwrap();
-        assert!(after_doc.contains("(Chemke, 2020)"));
+        assert!(after_doc.contains("(Smith, 2020)"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4330,10 +4330,10 @@ mod tests {
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#,
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
-                r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Unified Hadley Attribution</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Unified Solver Attribution</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:t>Jane Doe</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
-                r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Climate Institute, UK</w:t></w:r></w:p>"#,
-                r#"<w:p><w:r><w:t>*Correspondence to: jane@climate.org</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Benchmark Institute, UK</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>*Correspondence to: jane@example.org</w:t></w:r></w:p>"#,
                 r#"<w:p><w:r><w:t>Abstract</w:t></w:r></w:p>"#,
                 r#"</w:body></w:document>"#,
             ),
@@ -4385,7 +4385,7 @@ mod tests {
         let ed_pkg = DocxPackage::open(&ed_path).unwrap();
         let ed_xml = ed_pkg.read_part_string("word/document.xml").unwrap();
         assert!(ed_xml.contains(r#"<w:pStyle w:val="EdTitle"/>"#));
-        assert!(ed_xml.contains("Unified Hadley Attribution"));
+        assert!(ed_xml.contains("Unified Solver Attribution"));
         assert!(ed_xml.contains(r#"<w:vertAlign w:val="superscript"/>"#));
         assert!(ed_xml.contains("Extended Data Fig. 1 | Panel A."));
         assert!(ed_xml.contains(r#"mc:Ignorable="w14""#));

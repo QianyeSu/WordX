@@ -1398,11 +1398,11 @@ mod tests {
     fn cross_format_and_prooferr_replace_preserves_unaffected_runs() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
-            r#"<w:r><w:t xml:space="preserve">Hadley </w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve">Adaptive </w:t></w:r>"#,
             r#"<w:proofErr w:type="spellStart"/>"#,
-            r#"<w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t>circulation</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t>solver</w:t></w:r>"#,
             r#"<w:proofErr w:type="spellEnd"/>"#,
-            r#"<w:r><w:t xml:space="preserve"> weakens steadily.</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> converges steadily.</w:t></w:r>"#,
             r#"</w:p></w:body></w:document>"#
         );
         let idx = DocumentIndex::parse(doc).unwrap();
@@ -1418,26 +1418,26 @@ mod tests {
             doc,
             &idx,
             &ParaSelector::Index(0),
-            "Hadley circulation",
-            "Walker **cell**",
+            "Adaptive solver",
+            "Newton **method**",
             false,
             &opts,
         )
         .unwrap();
         assert_eq!(rep.replacements, 1);
-        assert!(updated.contains(r#"<w:r><w:t xml:space="preserve"> weakens steadily.</w:t></w:r>"#));
+        assert!(updated.contains(r#"<w:r><w:t xml:space="preserve"> converges steadily.</w:t></w:r>"#));
         assert!(updated.contains("<w:b/><w:bCs/>"));
         let idx2 = DocumentIndex::parse(&updated).unwrap();
-        assert_eq!(idx2.paragraphs[0].final_text, "Walker cell weakens steadily.");
+        assert_eq!(idx2.paragraphs[0].final_text, "Newton method converges steadily.");
     }
 
     #[test]
     fn cross_cluster_replace_across_ins_and_replace_all_preserve_rpr() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
-            r#"<w:r><w:t xml:space="preserve">Hadley </w:t></w:r>"#,
-            r#"<w:ins w:id="5" w:author="A" w:date="2026-11-01T00:00:00Z"><w:r><w:rPr><w:b/></w:rPr><w:t>circulation</w:t></w:r></w:ins>"#,
-            r#"<w:r><w:t xml:space="preserve"> weakens.</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve">Adaptive </w:t></w:r>"#,
+            r#"<w:ins w:id="5" w:author="A" w:date="2026-11-01T00:00:00Z"><w:r><w:rPr><w:b/></w:rPr><w:t>solver</w:t></w:r></w:ins>"#,
+            r#"<w:r><w:t xml:space="preserve"> converges.</w:t></w:r>"#,
             r#"</w:p></w:body></w:document>"#
         );
         let idx = DocumentIndex::parse(doc).unwrap();
@@ -1453,15 +1453,15 @@ mod tests {
             doc,
             &idx,
             &ParaSelector::Index(0),
-            "Hadley circulation",
-            "Pacific cell",
+            "Adaptive solver",
+            "Linear scheme",
             false,
             &opts,
         )
         .unwrap();
         assert_eq!(rep.replacements, 1);
         let idx2 = DocumentIndex::parse(&updated).unwrap();
-        assert_eq!(idx2.paragraphs[0].final_text, "Pacific cell weakens.");
+        assert_eq!(idx2.paragraphs[0].final_text, "Linear scheme converges.");
 
         // Also check replace_all=true across runs with distinct rPr.
         let doc_multi = concat!(
@@ -1675,7 +1675,7 @@ mod tests {
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#,
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
-                r#"<w:p><w:r>{rpr}<w:t>We report old metric trends during 1950–2000 across models.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r>{rpr}<w:t>We report old metric trends during 2010–2015 across runs.</w:t></w:r></w:p>"#,
                 r#"</w:body></w:document>"#,
             ),
             rpr = rpr,
@@ -1690,12 +1690,12 @@ mod tests {
             allow_citation_delete: false,
             word_diff: true,
         };
-        let new_rich = r"We report *p* < 0.01 metric ($\psi^{\mathrm{KE}}$) trends for CO~2~ during 1970–2020 across models.";
+        let new_rich = r"We report *p* < 0.01 metric ($\alpha_{k}$) trends for CO~2~ during 2020–2025 across runs.";
         let (updated, rep) = edit_replace_text(
             &doc,
             &idx,
             &ParaSelector::Index(0),
-            "We report old metric trends during 1950–2000 across models.",
+            "We report old metric trends during 2010–2015 across runs.",
             new_rich,
             false,
             &opts,
@@ -1705,15 +1705,15 @@ mod tests {
 
         // Unchanged prefix/middle/suffix remain outside <w:del> and <w:ins>.
         assert!(updated.contains(r#"<w:t xml:space="preserve">We report </w:t></w:r><w:del "#));
-        assert!(updated.contains(r#"<w:t xml:space="preserve"> across models.</w:t></w:r>"#));
+        assert!(updated.contains(r#"<w:t xml:space="preserve"> across runs.</w:t></w:r>"#));
         assert!(!updated.contains("<w:delText>We report old metric trends"));
         // Rich formatting inside <w:ins>: italic *p* and subscript CO~2~.
         assert!(updated.contains("<w:i/><w:iCs/>"));
         assert!(updated.contains(r#"<w:vertAlign w:val="subscript"/>"#));
         // En-dash token is reused outside revisions between minimal numeric replacements.
-        assert!(updated.contains("<w:t>1970</w:t>"));
-        assert!(updated.contains("<w:t>\u{2013}</w:t>"));
         assert!(updated.contains("<w:t>2020</w:t>"));
+        assert!(updated.contains("<w:t>\u{2013}</w:t>"));
+        assert!(updated.contains("<w:t>2025</w:t>"));
 
         // <m:oMath> must sit directly under <w:p> outside <w:ins>.
         let parsed = DocumentIndex::parse(&updated).unwrap();
@@ -1725,7 +1725,7 @@ mod tests {
             .final_text
             .clone();
         assert!(acc_text.contains("We report p < 0.01 metric ("));
-        assert!(acc_text.contains(") trends for CO2 during 1970\u{2013}2020 across models."));
+        assert!(acc_text.contains(") trends for CO2 during 2020\u{2013}2025 across runs."));
 
         // --no-word-diff fallback emits full-span deletion + rich insertion (still flushing OMML outside <w:ins>).
         let opts_whole = EditOptions {
@@ -1736,14 +1736,14 @@ mod tests {
             &doc,
             &idx,
             &ParaSelector::Index(0),
-            "We report old metric trends during 1950–2000 across models.",
+            "We report old metric trends during 2010–2015 across runs.",
             new_rich,
             false,
             &opts_whole,
         )
         .unwrap();
         assert!(whole_doc.contains(
-            "<w:delText>We report old metric trends during 1950\u{2013}2000 across models.</w:delText>"
+            "<w:delText>We report old metric trends during 2010\u{2013}2015 across runs.</w:delText>"
         ));
         let whole_idx = DocumentIndex::parse(&whole_doc).unwrap();
         assert_eq!(whole_idx.math_spans.len(), 1);
@@ -1753,8 +1753,8 @@ mod tests {
     #[test]
     fn cjk_word_diff_reuses_unchanged_characters_outside_revisions() {
         let rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体"/></w:rPr>"#;
-        let old_zh = "哈德莱环流强度变化在北半球表现明显";
-        let new_zh = "北半球哈德莱环流显著减弱趋势明显";
+        let old_zh = "实验样本处理流程在高温条件下表现稳定";
+        let new_zh = "高温条件下实验样本处理流程显著优化稳定";
         let doc = format!(
             concat!(
                 r#"<?xml version="1.0" encoding="UTF-8"?>"#,
@@ -1785,8 +1785,8 @@ mod tests {
         assert_eq!(rep.replacements, 1);
 
         // Unchanged CJK runs stay directly in untracked <w:r><w:t>...</w:t></w:r> preserving rPr.
-        assert!(updated.contains(&format!("<w:r>{rpr}<w:t>哈德莱环流</w:t></w:r>")));
-        assert!(updated.contains(&format!("<w:r>{rpr}<w:t>明显</w:t></w:r>")));
+        assert!(updated.contains(&format!("<w:r>{rpr}<w:t>实验样本处理流程</w:t></w:r>")));
+        assert!(updated.contains(&format!("<w:r>{rpr}<w:t>稳定</w:t></w:r>")));
         assert!(!updated.contains(&format!("<w:delText>{old_zh}</w:delText>")));
 
         let parsed = DocumentIndex::parse(&updated).unwrap();

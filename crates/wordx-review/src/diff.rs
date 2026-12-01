@@ -2398,13 +2398,13 @@ mod tests {
     fn aligns_inserted_paragraph_before_modified_paragraph_and_diffs_tables() {
         let old_doc = wrap_doc(concat!(
             r#"<w:p><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>The global Hadley cell weakens slowly.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>The global adaptive solver converges slowly.</w:t></w:r></w:p>"#,
             r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Model A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>0.12</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#
         ));
         let new_doc = wrap_doc(concat!(
             r#"<w:p><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
             r#"<w:p><w:r><w:t>Motivation overview</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>The global Hadley cell weakens rapidly.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>The global adaptive solver converges rapidly.</w:t></w:r></w:p>"#,
             r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Model A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>0.18</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#
         ));
 
@@ -2417,7 +2417,7 @@ mod tests {
         assert_eq!(idx.paragraphs[1].final_text, "Motivation overview");
         assert_eq!(
             idx.paragraphs[2].final_text,
-            "The global Hadley cell weakens rapidly."
+            "The global adaptive solver converges rapidly."
         );
         assert_eq!(idx.paragraphs[4].final_text, "0.18");
     }
@@ -2609,11 +2609,11 @@ mod tests {
     #[test]
     fn cjk_tokenization_and_word_diff_reuse_unchanged_characters() {
         assert_eq!(
-            tokenize_for_diff("CMIP6模式"),
-            vec!["CMIP6", "模", "式"]
+            tokenize_for_diff("ModelA模式"),
+            vec!["ModelA", "模", "式"]
         );
-        let old_s = "哈德莱环流强度变化在北半球表现明显";
-        let new_s = "北半球哈德莱环流显著减弱趋势明显";
+        let old_s = "实验样本处理流程在高温条件下表现稳定";
+        let new_s = "高温条件下实验样本处理流程显著优化稳定";
         let spans = compute_word_diff(old_s, new_s);
         let equal_texts: Vec<&str> = spans
             .iter()
@@ -2624,7 +2624,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(equal_texts.contains(&"哈德莱环流"), "{equal_texts:?}");
-        assert!(equal_texts.contains(&"明显"), "{equal_texts:?}");
+        assert!(equal_texts.contains(&"实验样本处理流程"), "{equal_texts:?}");
+        assert!(equal_texts.contains(&"稳定"), "{equal_texts:?}");
     }
 }
