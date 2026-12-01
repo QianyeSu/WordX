@@ -10521,7 +10521,7 @@ mod tests {
                         "file": &doc_s,
                         "style": "gbt7714-numeric",
                         "with_bib": true,
-                        "init_bib_after": "p2",
+                        "init_bib_after": "p1",
                         "styles_dir": &sd_s,
                         "if_match": &sha0
                     }

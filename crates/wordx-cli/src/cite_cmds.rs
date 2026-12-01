@@ -3122,7 +3122,7 @@ mod tests {
                 locale: None,
                 sync_preview: true,
                 with_bib: true,
-                init_bib_after: Some("p2".to_string()),
+                init_bib_after: Some("p1".to_string()),
                 styles_dir: Some(styles_dir.clone()),
             },
         )
@@ -3163,7 +3163,7 @@ mod tests {
                 locale: None,
                 sync_preview: true,
                 with_bib: true,
-                init_bib_after: Some("p2".to_string()),
+                init_bib_after: Some("p1".to_string()),
                 styles_dir: Some(styles_dir),
             },
         )
