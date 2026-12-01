@@ -1673,7 +1673,7 @@ mod tests {
         let recorded_srv = Arc::clone(&recorded);
 
         let handle = thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let req = read_http_request(&mut stream);
                 let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
@@ -1686,7 +1686,6 @@ mod tests {
                         json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] }).to_string(),
                     ),
                     ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
-                    ("POST", "/connector/updateSession") => ("HTTP/1.1 200 OK", "{}".to_string()),
                     other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
                 };
                 recorded_srv.lock().unwrap().push(req);
