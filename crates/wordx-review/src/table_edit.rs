@@ -2737,9 +2737,7 @@ pub fn table_export(
                 lines.join("\n")
             }
         }
-        TableExportFormat::Json => {
-            serde_json::to_string_pretty(&matrix).map_err(|e| ReviewError::Edit(e.to_string()))?
-        }
+        TableExportFormat::Json => format_matrix_json(&matrix),
     };
 
     Ok(TableExportReport {
@@ -2751,6 +2749,49 @@ pub fn table_export(
         content,
         matrix,
     })
+}
+
+fn push_escaped_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            '\x08' => out.push_str(r#"\b"#),
+            '\x0c' => out.push_str(r#"\f"#),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!(r#"\u{:04x}"#, c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn format_matrix_json(matrix: &[Vec<String>]) -> String {
+    if matrix.is_empty() {
+        return "[]".to_string();
+    }
+    let mut out = String::from("[\n");
+    for (r_idx, row) in matrix.iter().enumerate() {
+        out.push_str("  [");
+        for (c_idx, cell) in row.iter().enumerate() {
+            if c_idx > 0 {
+                out.push_str(", ");
+            }
+            push_escaped_json_str(&mut out, cell);
+        }
+        out.push(']');
+        if r_idx + 1 < matrix.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push(']');
+    out
 }
 
 /// Parses RFC-4180 delimited text (`csv` or `tsv`) into normalized rectangular rows.
@@ -4393,8 +4434,13 @@ mod tests {
         assert!(exp_md.content.contains("Line1<br>Line2"));
 
         let exp_json = table_export(&doc_with_tbl, 0, TableExportFormat::Json).unwrap();
-        let json_back: Vec<Vec<String>> = serde_json::from_str(&exp_json.content).unwrap();
-        assert_eq!(json_back, exp_csv.matrix);
+        assert!(exp_json.content.starts_with('['));
+        assert!(exp_json.content.ends_with(']'));
+        assert!(exp_json.content.contains(r#""Metric, Unit""#));
+        assert!(exp_json.content.contains(r#""Quote \"Test\"""#));
+        assert!(exp_json.content.contains(r#""Line1\nLine2""#));
+        assert!(exp_json.content.contains(r#""中文列""#));
+        assert_eq!(exp_json.matrix, exp_csv.matrix);
 
         // Verify gridSpan + vMerge + nested table normalization on export.
         let merged_doc = concat!(

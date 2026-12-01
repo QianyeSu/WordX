@@ -1363,6 +1363,7 @@ mod tests {
             },
         )
         .unwrap();
+
         let val = build_validate_report(&path).unwrap();
         assert!(val.ok, "validation failed: {:?}", val.part_errors);
 
@@ -1405,6 +1406,11 @@ mod tests {
         assert_eq!(parsed[0], vec!["Region, Name", "Mean", "Note"]);
         assert_eq!(parsed[1], vec!["North \"Arctic\"", "1.25", "Line A\nLine B"]);
         assert_eq!(parsed[2], vec!["South", "0.75", "中文测试"]);
+
+        let pkg_exp = DocxPackage::open(&path).unwrap();
+        let json_rep = apply_table_export(&pkg_exp, 0, TableExportFormat::Json).unwrap();
+        let json_matrix: Vec<Vec<String>> = serde_json::from_str(&json_rep.content).unwrap();
+        assert_eq!(json_matrix, parsed);
 
         let val = build_validate_report(&path).unwrap();
         assert!(val.ok, "validation failed: {:?}", val.part_errors);
