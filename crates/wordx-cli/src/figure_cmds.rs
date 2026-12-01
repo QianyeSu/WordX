@@ -3,17 +3,18 @@ use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
-use wordx_pkg::DocxPackage;
+use wordx_cite::redact_home_path;
+use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex};
 use wordx_review::{
-    EditOptions, FigureHAlign, FigureReorderReport, FigureScope, FigureSyncReport,
-    FigureWrapMode, ImageFormat, LinkXrefReport, NumberingMode, ParaSelector, RenumberReport,
-    RenumberRule, RichMode, XrefOptions, XrefSyncReport, append_image_relationship,
-    build_drawing_xml, build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width,
-    ensure_image_content_type, ensure_svg_content_type, insert_figure_paragraph,
-    link_figure_xrefs_with_opts, list_figures, list_xrefs, next_doc_pr_id_across_parts,
-    next_media_paths, patch_drawing_dimensions, read_image_info, renumber_figures,
-    reorder_figures_by_label, replace_figure_media_in_drawing, resolve_paragraph,
-    section_textwidth_emu, sync_figures_auto_with_opts, sync_native_xrefs,
+    EditOptions, FigureAuditOptions, FigureAuditReport, FigureHAlign, FigureReorderReport,
+    FigureScope, FigureSyncReport, FigureWrapMode, ImageFormat, LinkXrefReport, NumberingMode,
+    ParaSelector, RenumberReport, RenumberRule, RichMode, SourceMediaCandidate, XrefOptions,
+    XrefSyncReport, append_image_relationship, audit_figures_with_sources, build_drawing_xml,
+    build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width, ensure_image_content_type,
+    ensure_svg_content_type, insert_figure_paragraph, link_figure_xrefs_with_opts, list_figures,
+    list_xrefs, next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions,
+    read_image_info, renumber_figures, reorder_figures_by_label, replace_figure_media_in_drawing,
+    resolve_paragraph, section_textwidth_emu, sync_figures_auto_with_opts, sync_native_xrefs,
 };
 use wordx_span::{DocumentIndex, ensure_update_fields};
 
@@ -929,6 +930,172 @@ pub fn cmd_xref_sync(
                 "  [BROKEN] p{}: '{}' ({})",
                 d.para_index, d.text, d.reason
             );
+        }
+    }
+    Ok(())
+}
+
+fn scan_source_dir_candidates(source_dir: &Path) -> Result<Vec<SourceMediaCandidate>, String> {
+    if !source_dir.exists() {
+        return Err(format!(
+            "source directory '{}' does not exist",
+            redact_home_path(&source_dir.display().to_string())
+        ));
+    }
+    if !source_dir.is_dir() {
+        return Err(format!(
+            "source path '{}' is not a directory",
+            redact_home_path(&source_dir.display().to_string())
+        ));
+    }
+
+    let mut out = Vec::new();
+    let mut dirs_to_scan = vec![(source_dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = dirs_to_scan.pop() {
+        let rd = fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "failed reading source directory '{}': {e}",
+                redact_home_path(&dir.display().to_string())
+            )
+        })?;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() && depth == 0 {
+                let is_hidden = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with('.'));
+                if !is_hidden {
+                    dirs_to_scan.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "svg" | "webp") {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let sha256 = sha256_file_hex(&path).map_err(|e| {
+                format!(
+                    "failed hashing source image '{}': {e}",
+                    redact_home_path(&path.display().to_string())
+                )
+            })?;
+            out.push(SourceMediaCandidate {
+                redacted_path: redact_home_path(&path.display().to_string()),
+                file_name,
+                stem,
+                ext,
+                sha256,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.redacted_path.cmp(&b.redacted_path));
+    Ok(out)
+}
+
+pub fn apply_figure_audit(
+    pkg: &DocxPackage,
+    source_dir: Option<&Path>,
+    min_dpi: f64,
+    require_opaque: bool,
+) -> Result<FigureAuditReport, String> {
+    if !min_dpi.is_finite() || min_dpi <= 0.0 {
+        return Err("--min-dpi must be a positive finite number".to_string());
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
+
+    let (source_dir_redacted, candidates) = match source_dir {
+        Some(dir) => (
+            Some(redact_home_path(&dir.display().to_string())),
+            Some(scan_source_dir_candidates(dir)?),
+        ),
+        None => (None, None),
+    };
+
+    audit_figures_with_sources(
+        &doc_xml,
+        rels_xml.as_deref(),
+        source_dir_redacted,
+        candidates.as_deref(),
+        &FigureAuditOptions {
+            min_dpi,
+            require_opaque,
+        },
+        |part| pkg.read_part_bytes(part).ok(),
+        sha256_hex,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn cmd_figure_audit(
+    path: &Path,
+    source_dir: Option<&Path>,
+    min_dpi: f64,
+    require_opaque: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_figure_audit(&pkg, source_dir, min_dpi, require_opaque)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Figure Audit ({} figures, min_dpi={:.0}, require_opaque={}, stale={}, low_dpi={}, alpha={}, distorted={}, issues={}):",
+            rep.total_figures,
+            rep.min_dpi,
+            rep.require_opaque,
+            rep.stale_count,
+            rep.low_dpi_count,
+            rep.alpha_count,
+            rep.distortion_count,
+            rep.total_issues
+        );
+        for f in &rep.figures {
+            let dpi_str = match (f.dpi_x, f.dpi_y) {
+                (Some(dx), Some(dy)) => format!("{dx:.1}x{dy:.1} DPI"),
+                _ if f.is_vector => "vector".to_string(),
+                _ => "n/a".to_string(),
+            };
+            println!(
+                "  [fig {} | p{}] {} | {} | alpha={} | status={:?} | issues={}",
+                f.index,
+                f.para_index,
+                f.media_target.as_deref().unwrap_or("-"),
+                dpi_str,
+                f.has_alpha,
+                f.source_status,
+                f.issues.len()
+            );
+            for iss in &f.issues {
+                println!("    [{}] {}", iss.code, iss.message);
+            }
         }
     }
     Ok(())

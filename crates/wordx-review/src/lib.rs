@@ -58,13 +58,16 @@ pub use edit::{
     edit_replace_text, edit_replace_text_with_opts, resolve_paragraph,
 };
 pub use figure::{
-    ExtentSpan, FigureEntry, FigureHAlign, FigureWrapMode, ImageFormat, ImageInfo, RenumberChange,
-    RenumberReport, RenumberRule, append_image_relationship, build_drawing_xml,
+    ExtentSpan, FigureAuditEntry, FigureAuditIssue, FigureAuditOptions, FigureAuditReport,
+    FigureEntry, FigureHAlign, FigureSourceStatus, FigureWrapMode, ImageDimensionsMeta,
+    ImageFormat, ImageInfo, RenumberChange, RenumberReport, RenumberRule, SourceMediaCandidate,
+    append_image_relationship, audit_figures_with_sources, build_drawing_xml,
     build_inline_drawing_xml, build_svg_drawing_xml, build_svg_drawing_xml_with_wrap,
     compute_target_emu, compute_target_emu_with_max_width, ensure_image_content_type,
-    ensure_svg_content_type, insert_figure_paragraph, list_figures, next_doc_pr_id,
-    next_doc_pr_id_across_parts, next_media_paths, parse_image_rels, patch_drawing_dimensions,
-    read_image_info, renumber_figures, replace_figure_media_in_drawing, section_textwidth_emu,
+    ensure_svg_content_type, insert_figure_paragraph, inspect_image_dimensions, list_figures,
+    next_doc_pr_id, next_doc_pr_id_across_parts, next_media_paths, parse_image_rels,
+    patch_drawing_dimensions, read_image_info, renumber_figures, replace_figure_media_in_drawing,
+    section_textwidth_emu,
 };
 pub use footnotes::{
     AddNoteResult, ConvertNotesResult, ConvertedNoteMapping, NoteItem, NoteKind, add_note,
