@@ -4248,10 +4248,11 @@ mod tests {
         assert!(val.ok, "validate failed: {:?}", val.part_errors);
         let filled_doc = filled_pkg.read_part_string("word/document.xml").unwrap();
         let filled_hdr = filled_pkg.read_part_string("word/header1.xml").unwrap();
-        assert!(filled_doc.contains("Hello Dr. Chen"));
+        assert!(filled_doc.contains("Dr. Chen"));
         assert!(filled_doc.contains("<w:b/>"));
         assert!(filled_hdr.contains("Ref: WX-72"));
         let idx = DocumentIndex::parse(&filled_doc).unwrap();
+        assert_eq!(idx.paragraphs[0].final_text, "Hello Dr. Chen");
         let rows = wordx_span::parse_table_structure(&filled_doc, idx.tables[0].span).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].cells[0].text, "A");

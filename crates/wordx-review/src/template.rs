@@ -1631,7 +1631,8 @@ mod tests {
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
             r#"<w:body>"#,
             r#"<w:p><w:r><w:t>{{</w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:t>title</w:t></w:r><w:proofErr w:type="spellEnd"/><w:r><w:t>}} by {{author}}</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Broken {{unclosed and stray }}</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Broken {{unclosed</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Stray }}</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#
         );
         let hdr = concat!(
@@ -1666,6 +1667,7 @@ mod tests {
                 .any(|v| v.name == "notes" && v.kind == TemplateVarKind::Array)
         );
         assert!(rep.warnings.iter().any(|w| w.kind == "unclosed_open_brace"));
+        assert!(rep.warnings.iter().any(|w| w.kind == "stray_close_brace"));
     }
 
     #[test]

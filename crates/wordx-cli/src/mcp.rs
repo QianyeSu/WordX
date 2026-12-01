@@ -8305,9 +8305,14 @@ mod tests {
         assert_eq!(fill_rep["report"]["placeholders_replaced"], 1);
         assert_eq!(fill_rep["report"]["track_changes"], true);
 
-        let val: Value =
-            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
+        let val_raw = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(val_raw.starts_with("<untrusted_docx_content>\n"));
+        let val_json_str = val_raw
+            .strip_prefix("<untrusted_docx_content>\n")
+            .unwrap()
+            .strip_suffix("\n</untrusted_docx_content>")
+            .unwrap();
+        let val: Value = serde_json::from_str(val_json_str).unwrap();
         assert_eq!(val["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
