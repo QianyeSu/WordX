@@ -9728,7 +9728,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             r5["report"]["changes"][0]["after"],
-            "(Smith, 2024b; Smith, 2024a; 张三 等, 2024)"
+            "(Smith, 2024b, 2024a; 张三 等, 2024)"
         );
         assert_eq!(r5["report"]["bib_entries_updated"], 3);
 
@@ -9737,7 +9737,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             r6["report"]["changes"][0]["after"],
-            "(Smith, 2024b; Smith, 2024a; 张三 et al., 2024)"
+            "(Smith, 2024b, 2024a; 张三 et al., 2024)"
         );
         assert_eq!(r6["report"]["bib_entries_updated"], 3);
 
