@@ -3151,11 +3151,11 @@ fn resolve_sync_preview_style(
                     } else if lower.contains("apa") {
                         PreviewCiteStyle::Apa7
                     } else if lower.contains("ieee") {
-                        PreviewCiteStyle::Ieee
+                        PreviewCiteStyle::IeeeNumeric
                     } else if lower.contains("author") || lower.contains("harvard") {
                         PreviewCiteStyle::AuthorYear
                     } else {
-                        PreviewCiteStyle::Nature
+                        PreviewCiteStyle::NatureNumeric
                     };
                     return Ok((inferred, format!("{inferred:?}")));
                 }
@@ -3163,7 +3163,7 @@ fn resolve_sync_preview_style(
         }
     }
 
-    Ok((PreviewCiteStyle::Nature, "Nature".to_string()))
+    Ok((PreviewCiteStyle::NatureNumeric, "NatureNumeric".to_string()))
 }
 
 pub fn apply_sync_fields_full(
@@ -3300,7 +3300,7 @@ pub fn cmd_sync_fields(
         if let Some(ref cp) = rep.cite_preview {
             println!(
                 "  Offline cite preview ({}): {}/{} fields, bib={}",
-                rep.cite_style_used.as_deref().unwrap_or("Nature"),
+                rep.cite_style_used.as_deref().unwrap_or("NatureNumeric"),
                 cp.fields_updated,
                 cp.fields_scanned,
                 cp.bib_entries_updated

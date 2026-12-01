@@ -87,6 +87,7 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
