@@ -374,6 +374,7 @@ pub struct TextFormatSpec {
     pub color: Option<String>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    pub caps: Option<Option<bool>>,
     pub underline: Option<Option<String>>,
     pub highlight: Option<Option<String>>,
 }
@@ -398,6 +399,7 @@ pub struct ParaFormatSpec {
     pub overflow_punct: Option<bool>,
     pub bidi: Option<bool>,
     pub suppress_line_numbers: Option<bool>,
+    pub outline_lvl: Option<Option<u8>>,
 }
 
 /// Character formatting overrides for the `LineNumber` style in `word/styles.xml`.
@@ -1334,7 +1336,9 @@ pub fn format_text(
                                     .map(|sp| sp.slice(doc_xml))
                                     .unwrap_or("<w:rPr/>");
                                 let new_rpr = patch_rpr_xml(existing_rpr, spec)?;
-                                if new_rpr != existing_rpr || r.rpr_span.is_none() {
+                                if r.rpr_span.is_none() && new_rpr == "<w:rPr></w:rPr>" {
+                                    // Clearing absent attributes should not insert empty <w:rPr>.
+                                } else if new_rpr != existing_rpr || r.rpr_span.is_none() {
                                     if let Some(sp) = r.rpr_span {
                                         patches.replace(sp, new_rpr);
                                     } else {
@@ -1366,7 +1370,7 @@ pub fn format_text(
     ))
 }
 
-fn patch_rpr_xml(existing_rpr: &str, spec: &TextFormatSpec) -> Result<String, ReviewError> {
+pub(crate) fn patch_rpr_xml(existing_rpr: &str, spec: &TextFormatSpec) -> Result<String, ReviewError> {
     let mut children = parse_direct_children(existing_rpr, "w:rPr")?;
     let is_super = children.iter().any(|c| {
         c.name == "w:vertAlign"
@@ -1424,6 +1428,18 @@ fn patch_rpr_xml(existing_rpr: &str, spec: &TextFormatSpec) -> Result<String, Re
             upsert_rpr_child(&mut children, "w:iCs", Vec::new());
         } else {
             children.retain(|c| c.name != "w:i" && c.name != "w:iCs");
+        }
+    }
+
+    if let Some(caps) = spec.caps {
+        match caps {
+            Some(true) => upsert_rpr_child(&mut children, "w:caps", Vec::new()),
+            Some(false) => upsert_rpr_child(
+                &mut children,
+                "w:caps",
+                vec![("w:val".to_string(), "0".to_string())],
+            ),
+            None => children.retain(|c| c.name != "w:caps"),
         }
     }
 
@@ -1492,7 +1508,9 @@ pub fn format_para(
         };
 
         let new_ppr = patch_ppr_xml(&existing_ppr, spec)?;
-        if new_ppr != existing_ppr || ppr_span.is_none() {
+        if ppr_span.is_none() && new_ppr == "<w:pPr></w:pPr>" {
+            // Clearing absent paragraph properties should not insert empty <w:pPr>.
+        } else if new_ppr != existing_ppr || ppr_span.is_none() {
             if let Some(sp) = ppr_span {
                 patches.replace(sp, new_ppr);
             } else if para_xml.ends_with("/>") {
@@ -1673,6 +1691,24 @@ fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, Re
             "w:jc",
             vec![("w:val".to_string(), al.as_w_val().to_string())],
         );
+    }
+
+    if let Some(ol) = spec.outline_lvl {
+        match ol {
+            Some(lvl) => {
+                if lvl > 9 {
+                    return Err(ReviewError::Edit(format!(
+                        "invalid outline_lvl {lvl} (expected 0..=9; use 9 to clear heading level)"
+                    )));
+                }
+                upsert_ppr_child(
+                    &mut children,
+                    "w:outlineLvl",
+                    vec![("w:val".to_string(), lvl.to_string())],
+                );
+            }
+            None => children.retain(|c| c.name != "w:outlineLvl"),
+        }
     }
 
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
@@ -2768,5 +2804,104 @@ mod tests {
         assert!(!cs.embeds[1].present_in_package);
         assert_eq!(rep.broken_embeds.len(), 1);
         assert_eq!(rep.unembedded_non_standard_fonts, vec!["RareDisplay"]);
+    }
+
+    #[test]
+    fn outline_lvl_and_caps_set_override_clear_and_schema_order() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:jc w:val="left"/><w:outlineLvl w:val="1"/><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:rPr><w:i/><w:caps/><w:color w:val="111111"/></w:rPr><w:t>Body text with hidden caps.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Plain paragraph.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        // 1. Set outline_lvl=9 and caps=Some(false) (explicit <w:caps w:val="0"/>)
+        let (doc1, rep1) = format_para(
+            doc,
+            &idx,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                outline_lvl: Some(Some(9)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep1.items_updated, 1);
+        let ppr = &doc1[doc1.find("<w:pPr>").unwrap()..doc1.find("</w:pPr>").unwrap()];
+        assert!(ppr.contains(r#"<w:outlineLvl w:val="9"/>"#));
+        assert!(ppr.find("<w:jc").unwrap() < ppr.find("<w:outlineLvl").unwrap());
+        assert!(ppr.find("<w:outlineLvl").unwrap() < ppr.find("<w:rPr").unwrap());
+
+        let idx1 = DocumentIndex::parse(&doc1).unwrap();
+        let (doc2, rep2) = format_text(
+            &doc1,
+            &idx1,
+            &ParaScope::Range(0, 1),
+            &TextFormatSpec {
+                caps: Some(Some(false)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep2.items_updated, 1);
+        let rpr = &doc2[doc2.find("<w:rPr><w:i").unwrap()..doc2.find("</w:rPr><w:t>").unwrap()];
+        assert!(rpr.contains(r#"<w:caps w:val="0"/>"#));
+        assert!(rpr.find("<w:i").unwrap() < rpr.find("<w:caps").unwrap());
+        assert!(rpr.find("<w:caps").unwrap() < rpr.find("<w:color").unwrap());
+
+        // 2. Clear outline_lvl and caps completely with Some(None)
+        let idx2 = DocumentIndex::parse(&doc2).unwrap();
+        let (doc3, _) = format_para(
+            &doc2,
+            &idx2,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                outline_lvl: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!doc3.contains("w:outlineLvl"));
+
+        let idx3 = DocumentIndex::parse(&doc3).unwrap();
+        let (doc4, _) = format_text(
+            &doc3,
+            &idx3,
+            &ParaScope::Range(0, 2),
+            &TextFormatSpec {
+                caps: Some(None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!doc4.contains("w:caps"));
+        // Plain paragraph should NOT acquire an empty <w:rPr></w:rPr>.
+        assert!(doc4.contains("<w:p><w:r><w:t>Plain paragraph.</w:t></w:r></w:p>"));
+
+        // 3. Re-enable caps with Some(Some(true)) and reject out-of-range outline_lvl > 9
+        let idx4 = DocumentIndex::parse(&doc4).unwrap();
+        let (doc5, _) = format_text(
+            &doc4,
+            &idx4,
+            &ParaScope::Range(0, 1),
+            &TextFormatSpec {
+                caps: Some(Some(true)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(doc5.contains("<w:caps/>"));
+
+        let err = format_para(
+            &doc5,
+            &idx4,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                outline_lvl: Some(Some(10)),
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err());
     }
 }

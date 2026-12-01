@@ -25,7 +25,7 @@ use wordx_review::{
     TextboxReplaceReport, TextboxSelector, audit_media_references, audit_package_security, compute_document_stats,
     extract_inline_outline_lvl, fill_templates_in_parts, find_duplicate_docpr_ids,
     infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
-    lint_document_with_styles, lint_font_table_parts, lint_submission_package_parts,
+    lint_font_table_parts, lint_submission_package_parts,
     list_textboxes, merge_packages, parse_comments, parse_comments_full,
     parse_styles_heading_levels, read_textbox, replace_textbox_text,
     strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
@@ -2178,6 +2178,7 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
         &[
             "word/document.xml",
             "word/styles.xml",
+            "word/numbering.xml",
             "word/fontTable.xml",
             "word/_rels/fontTable.xml.rels",
             "docProps/core.xml",
@@ -2189,6 +2190,7 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
         &[
             "word/document.xml",
             "word/styles.xml",
+            "word/numbering.xml",
             "word/fontTable.xml",
             "word/_rels/fontTable.xml.rels",
         ]
@@ -2200,9 +2202,10 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
         .get("word/document.xml")
         .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
     let idx = DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())?;
-    let mut issues = lint_document_with_styles(
+    let mut issues = wordx_review::lint::lint_document_with_numbering(
         doc_xml,
         batch.get("word/styles.xml").map(String::as_str),
+        batch.get("word/numbering.xml").map(String::as_str),
         &idx,
         profile,
     );

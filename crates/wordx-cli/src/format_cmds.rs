@@ -19,6 +19,8 @@ use wordx_review::{
     sync_line_number_character_style, unlink_header_footer, update_section_layout,
     wrap_range_as_landscape_section,
 };
+use wordx_review::format::resolve_scope;
+use wordx_review::numbering::sync_heading_numbering_fonts;
 use wordx_span::DocumentIndex;
 
 use crate::commands::{CommitOptions, commit_package, parse_range};
@@ -115,6 +117,39 @@ pub fn cmd_format_inspect(path: &Path, range: Option<&str>, json_out: bool) -> R
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Parses a tri-state boolean CLI value (`true|1|yes|on` -> `Some(true)`, `false|0|no|off` -> `Some(false)`, `clear|none|unset` -> `None`).
+pub fn parse_tri_bool(raw: &str) -> Result<Option<bool>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "clear" | "none" | "unset" => Ok(None),
+        "true" | "1" | "yes" | "on" => Ok(Some(true)),
+        "false" | "0" | "no" | "off" => Ok(Some(false)),
+        other => Err(format!(
+            "invalid tri-state boolean '{other}' (expected true|false|clear)"
+        )),
+    }
+}
+
+/// Parses an outline level option (`0..=9`, `body` -> `Some(9)`, or `clear|none|unset` -> `None`).
+pub fn parse_outline_level_opt(raw: &str) -> Result<Option<u8>, String> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "clear" | "none" | "unset" => Ok(None),
+        "body" | "body-text" | "bodytext" => Ok(Some(9)),
+        _ => {
+            let v = low.parse::<u8>().map_err(|_| {
+                format!("invalid outline level '{raw}' (expected 0..=9, body, or clear)")
+            })?;
+            if v > 9 {
+                return Err(format!(
+                    "invalid outline level '{v}' (expected 0..=9, where 9 marks body text)"
+                ));
+            }
+            Ok(Some(v))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_text(
     input: &Path,
     output: Option<&Path>,
@@ -135,6 +170,53 @@ pub fn cmd_format_text(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_format_text_with_opts(
+        input,
+        output,
+        all,
+        include_tables,
+        range,
+        para,
+        anchor,
+        style,
+        font,
+        east_asia,
+        size,
+        color,
+        bold,
+        italic,
+        None,
+        underline,
+        highlight,
+        false,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_text_with_opts(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    style: Option<&str>,
+    font: Option<&str>,
+    east_asia: Option<&str>,
+    size: Option<&str>,
+    color: Option<&str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    caps: Option<&str>,
+    underline: Option<&str>,
+    highlight: Option<&str>,
+    sync_numbering: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let doc_xml = pkg
@@ -142,6 +224,7 @@ pub fn cmd_format_text(
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let scope = build_para_scope(idx.paragraphs.len(), all, include_tables, range, para, anchor, style)?;
+    let target_paras = resolve_scope(&idx, &scope).map_err(|e| e.to_string())?;
 
     let spec = TextFormatSpec {
         font: font.map(|s| s.to_string()),
@@ -150,6 +233,7 @@ pub fn cmd_format_text(
         color: color.map(normalize_color).transpose().map_err(|e| e.to_string())?,
         bold,
         italic,
+        caps: caps.map(parse_tri_bool).transpose()?,
         underline: underline.map(|u| {
             let low = u.trim().to_ascii_lowercase();
             if low == "none" || low == "off" { None } else { Some(u.to_string()) }
@@ -162,19 +246,55 @@ pub fn cmd_format_text(
 
     let (updated, rep) = format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
+
+    let mut synced_levels = 0usize;
+    if sync_numbering && pkg.has_part("word/numbering.xml") {
+        let numbering_xml = pkg
+            .read_part_string("word/numbering.xml")
+            .map_err(|e| e.to_string())?;
+        let styles_xml = if pkg.has_part("word/styles.xml") {
+            Some(pkg.read_part_string("word/styles.xml").map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let (updated_nxml, sync_rep) = sync_heading_numbering_fonts(
+            &updated,
+            &numbering_xml,
+            styles_xml.as_deref(),
+            &target_paras,
+            style,
+            &spec,
+        )
+        .map_err(|e| e.to_string())?;
+        if sync_rep.levels_updated > 0 {
+            pkg.set_part_string("word/numbering.xml", &updated_nxml);
+            synced_levels = sync_rep.levels_updated;
+        }
+    }
+
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
     } else if let Some(sr) = save_rep {
-        println!("[OK] Formatted {} text run(s) -> {}", rep.items_updated, sr.destination.display());
+        let sync_note = if synced_levels > 0 {
+            format!(" (synced {synced_levels} numbering level(s))")
+        } else {
+            String::new()
+        };
+        println!(
+            "[OK] Formatted {} text run(s){} -> {}",
+            rep.items_updated,
+            sync_note,
+            sr.destination.display()
+        );
     } else {
         println!("[DRY-RUN] Would format {} text run(s).", rep.items_updated);
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_para(
     input: &Path,
     output: Option<&Path>,
@@ -205,6 +325,71 @@ pub fn cmd_format_para(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_format_para_with_opts(
+        input,
+        output,
+        all,
+        include_tables,
+        range,
+        para,
+        anchor,
+        style,
+        align,
+        line_spacing,
+        space_before,
+        space_after,
+        first_line,
+        hanging,
+        left_indent,
+        right_indent,
+        set_style,
+        keep_next,
+        keep_lines,
+        page_break_before,
+        widow_control,
+        auto_space_cjk,
+        kinsoku,
+        overflow_punct,
+        bidi,
+        suppress_line_numbers,
+        None,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_para_with_opts(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    style: Option<&str>,
+    align: Option<&str>,
+    line_spacing: Option<&str>,
+    space_before: Option<f32>,
+    space_after: Option<f32>,
+    first_line: Option<&str>,
+    hanging: Option<&str>,
+    left_indent: Option<&str>,
+    right_indent: Option<&str>,
+    set_style: Option<&str>,
+    keep_next: Option<bool>,
+    keep_lines: Option<bool>,
+    page_break_before: Option<bool>,
+    widow_control: Option<bool>,
+    auto_space_cjk: Option<bool>,
+    kinsoku: Option<bool>,
+    overflow_punct: Option<bool>,
+    bidi: Option<bool>,
+    suppress_line_numbers: Option<bool>,
+    outline_lvl: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let doc_xml = pkg
@@ -232,6 +417,7 @@ pub fn cmd_format_para(
         overflow_punct,
         bidi,
         suppress_line_numbers,
+        outline_lvl: outline_lvl.map(parse_outline_level_opt).transpose()?,
     };
 
     let (updated, rep) = format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
@@ -819,6 +1005,8 @@ pub struct StyleSetReport {
     pub resolved_style_id: String,
     pub style_updated: bool,
     pub paragraphs_updated: usize,
+    #[serde(default)]
+    pub numbering_levels_synced: usize,
     pub dry_run: bool,
     pub destination: Option<String>,
 }
@@ -836,12 +1024,50 @@ pub fn apply_format_style_set(
     color: Option<&str>,
     align: Option<&str>,
 ) -> Result<StyleSetReport, String> {
+    apply_format_style_set_with_opts(
+        pkg,
+        requested_style,
+        range,
+        font,
+        east_asia,
+        size_str,
+        bold,
+        italic,
+        color,
+        align,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_format_style_set_with_opts(
+    pkg: &mut DocxPackage,
+    requested_style: &str,
+    range: Option<&str>,
+    font: Option<&str>,
+    east_asia: Option<&str>,
+    size_str: Option<&str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    color: Option<&str>,
+    align: Option<&str>,
+    sync_numbering: bool,
+) -> Result<StyleSetReport, String> {
+    let size_pt = size_str
+        .map(parse_font_size_pt)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let normalized_color = color
+        .map(normalize_color)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+
     let has_style_props = font.is_some()
         || east_asia.is_some()
-        || size_str.is_some()
+        || size_pt.is_some()
         || bold.is_some()
         || italic.is_some()
-        || color.is_some()
+        || normalized_color.is_some()
         || align.is_some();
 
     let resolved_id = if pkg.has_part("word/styles.xml") {
@@ -858,16 +1084,10 @@ pub fn apply_format_style_set(
                 based_on: None,
                 font: font.map(str::to_string),
                 east_asia_font: east_asia.map(str::to_string),
-                size_pt: size_str
-                    .map(parse_font_size_pt)
-                    .transpose()
-                    .map_err(|e| e.to_string())?,
+                size_pt,
                 bold,
                 italic,
-                color: color
-                    .map(normalize_color)
-                    .transpose()
-                    .map_err(|e| e.to_string())?,
+                color: normalized_color.clone(),
                 align: align
                     .map(AlignKind::parse)
                     .transpose()
@@ -900,17 +1120,64 @@ pub fn apply_format_style_set(
         0
     };
 
+    let has_text_props = font.is_some()
+        || east_asia.is_some()
+        || size_pt.is_some()
+        || bold.is_some()
+        || italic.is_some()
+        || normalized_color.is_some();
+    let mut numbering_levels_synced = 0usize;
+    if sync_numbering && has_text_props && pkg.has_part("word/numbering.xml") {
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let numbering_xml = pkg
+            .read_part_string("word/numbering.xml")
+            .map_err(|e| e.to_string())?;
+        let styles_xml = if pkg.has_part("word/styles.xml") {
+            Some(pkg.read_part_string("word/styles.xml").map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        let target_paras = resolve_scope(&idx, &ParaScope::Style(resolved_id.clone()))
+            .unwrap_or_default();
+        let text_spec = TextFormatSpec {
+            font: font.map(str::to_string),
+            east_asia: east_asia.map(str::to_string),
+            size_pt,
+            color: normalized_color,
+            bold,
+            italic,
+            ..Default::default()
+        };
+        let (updated_nxml, sync_rep) = sync_heading_numbering_fonts(
+            &doc_xml,
+            &numbering_xml,
+            styles_xml.as_deref(),
+            &target_paras,
+            Some(&resolved_id),
+            &text_spec,
+        )
+        .map_err(|e| e.to_string())?;
+        if sync_rep.levels_updated > 0 {
+            pkg.set_part_string("word/numbering.xml", &updated_nxml);
+            numbering_levels_synced = sync_rep.levels_updated;
+        }
+    }
+
     Ok(StyleSetReport {
         requested_style: requested_style.to_string(),
         resolved_style_id: resolved_id,
         style_updated: has_style_props,
         paragraphs_updated,
+        numbering_levels_synced,
         dry_run: false,
         destination: None,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_style_set(
     input: &Path,
     output: Option<&Path>,
@@ -926,10 +1193,45 @@ pub fn cmd_format_style_set(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_format_style_set_with_opts(
+        input,
+        output,
+        style_id,
+        range,
+        font,
+        east_asia,
+        size_str,
+        bold,
+        italic,
+        color,
+        align,
+        false,
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_style_set_with_opts(
+    input: &Path,
+    output: Option<&Path>,
+    style_id: &str,
+    range: Option<&str>,
+    font: Option<&str>,
+    east_asia: Option<&str>,
+    size_str: Option<&str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    color: Option<&str>,
+    align: Option<&str>,
+    sync_numbering: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let mut rep = apply_format_style_set(
+    let mut rep = apply_format_style_set_with_opts(
         &mut pkg,
         style_id,
         range,
@@ -940,6 +1242,7 @@ pub fn cmd_format_style_set(
         italic,
         color,
         align,
+        sync_numbering,
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
     rep.dry_run = dry_run;
@@ -952,8 +1255,13 @@ pub fn cmd_format_style_set(
         );
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let sync_note = if rep.numbering_levels_synced > 0 {
+            format!(", numbering_synced={}", rep.numbering_levels_synced)
+        } else {
+            String::new()
+        };
         println!(
-            "{prefix} Style '{}' -> '{}' (style_updated={}, paragraphs_updated={}){}",
+            "{prefix} Style '{}' -> '{}' (style_updated={}, paragraphs_updated={}{sync_note}){}",
             rep.requested_style,
             rep.resolved_style_id,
             rep.style_updated,
@@ -1711,4 +2019,27 @@ pub fn cmd_format_page_border(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tri_bool_and_outline_level_options() {
+        assert_eq!(parse_tri_bool("true"), Ok(Some(true)));
+        assert_eq!(parse_tri_bool("1"), Ok(Some(true)));
+        assert_eq!(parse_tri_bool("false"), Ok(Some(false)));
+        assert_eq!(parse_tri_bool("0"), Ok(Some(false)));
+        assert_eq!(parse_tri_bool("clear"), Ok(None));
+        assert_eq!(parse_tri_bool("none"), Ok(None));
+        assert!(parse_tri_bool("maybe").is_err());
+
+        assert_eq!(parse_outline_level_opt("0"), Ok(Some(0)));
+        assert_eq!(parse_outline_level_opt("9"), Ok(Some(9)));
+        assert_eq!(parse_outline_level_opt("body"), Ok(Some(9)));
+        assert_eq!(parse_outline_level_opt("clear"), Ok(None));
+        assert!(parse_outline_level_opt("10").is_err());
+        assert!(parse_outline_level_opt("abc").is_err());
+    }
 }

@@ -70,9 +70,10 @@ use crate::figure_cmds::{
 use crate::format_cmds::{
     apply_format_break, apply_format_clear, apply_format_fonts, apply_format_landscape,
     apply_format_math, apply_format_page_border, apply_format_page_break, apply_format_page_num,
-    apply_format_page_pkg, apply_format_style_set, apply_format_toc, apply_format_watermark,
-    apply_header_footer_list, apply_header_footer_set, apply_header_footer_unlink,
-    build_para_scope, parse_twips_or_length,
+    apply_format_page_pkg, apply_format_style_set_with_opts, apply_format_toc,
+    apply_format_watermark, apply_header_footer_list, apply_header_footer_set,
+    apply_header_footer_unlink, build_para_scope, parse_outline_level_opt, parse_tri_bool,
+    parse_twips_or_length,
 };
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept,
@@ -2802,6 +2803,17 @@ fn dispatch_tool(
                         opt_str(args, "anchor"),
                         opt_str(args, "style"),
                     )?;
+                    let caps = match args.get("caps") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Bool(b)) => Some(Some(*b)),
+                        Some(Value::String(s)) => Some(parse_tri_bool(s)?),
+                        Some(_) => {
+                            return Err(
+                                "invalid 'caps' (expected boolean or 'true'|'false'|'clear')"
+                                    .to_string(),
+                            );
+                        }
+                    };
                     let spec = TextFormatSpec {
                         font: opt_str(args, "font").map(str::to_string),
                         east_asia: opt_str(args, "east_asia").map(str::to_string),
@@ -2815,6 +2827,7 @@ fn dispatch_tool(
                             .map_err(|e| e.to_string())?,
                         bold: args.get("bold").and_then(|v| v.as_bool()),
                         italic: args.get("italic").and_then(|v| v.as_bool()),
+                        caps,
                         underline: opt_str(args, "underline").map(|u| {
                             let low = u.trim().to_ascii_lowercase();
                             if low == "none" || low == "off" {
@@ -2832,7 +2845,37 @@ fn dispatch_tool(
                             }
                         }),
                     };
-                    format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?
+                    let (updated, rep) =
+                        format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
+                    if opt_bool(args, "sync_numbering", false) && pkg.has_part("word/numbering.xml") {
+                        let numbering_xml = pkg
+                            .read_part_string("word/numbering.xml")
+                            .map_err(|e| e.to_string())?;
+                        let styles_xml = if pkg.has_part("word/styles.xml") {
+                            Some(
+                                pkg.read_part_string("word/styles.xml")
+                                    .map_err(|e| e.to_string())?,
+                            )
+                        } else {
+                            None
+                        };
+                        let target_paras = wordx_review::format::resolve_scope(&idx, &scope)
+                            .map_err(|e| e.to_string())?;
+                        let (updated_nxml, sync_rep) =
+                            wordx_review::numbering::sync_heading_numbering_fonts(
+                                &updated,
+                                &numbering_xml,
+                                styles_xml.as_deref(),
+                                &target_paras,
+                                opt_str(args, "style"),
+                                &spec,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if sync_rep.levels_updated > 0 {
+                            pkg.set_part_string("word/numbering.xml", &updated_nxml);
+                        }
+                    }
+                    (updated, rep)
                 }
                 "para" => {
                     let scope = build_para_scope(
@@ -2844,6 +2887,29 @@ fn dispatch_tool(
                         opt_str(args, "anchor"),
                         opt_str(args, "style"),
                     )?;
+                    let outline_lvl = match args
+                        .get("outline_lvl")
+                        .or_else(|| args.get("outline_level"))
+                    {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Number(n)) => {
+                            let v = n
+                                .as_u64()
+                                .and_then(|u| u8::try_from(u).ok())
+                                .filter(|&v| v <= 9)
+                                .ok_or_else(|| {
+                                    "invalid 'outline_lvl' (expected integer 0..=9)".to_string()
+                                })?;
+                            Some(Some(v))
+                        }
+                        Some(Value::String(s)) => Some(parse_outline_level_opt(s)?),
+                        Some(_) => {
+                            return Err(
+                                "invalid 'outline_lvl' (expected 0..=9, 'body', or 'clear')"
+                                    .to_string(),
+                            );
+                        }
+                    };
                     let spec = ParaFormatSpec {
                         align: opt_str(args, "align")
                             .map(AlignKind::parse)
@@ -2889,6 +2955,7 @@ fn dispatch_tool(
                         suppress_line_numbers: args
                             .get("suppress_line_numbers")
                             .and_then(|v| v.as_bool()),
+                        outline_lvl,
                     };
                     format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?
                 }
@@ -3095,7 +3162,7 @@ fn dispatch_tool(
                     let style_id = opt_str(args, "style_id")
                         .or_else(|| opt_str(args, "style"))
                         .ok_or_else(|| "missing 'style_id' for style_set".to_string())?;
-                    let rep = apply_format_style_set(
+                    let rep = apply_format_style_set_with_opts(
                         &mut pkg,
                         style_id,
                         opt_str(args, "range"),
@@ -3106,6 +3173,7 @@ fn dispatch_tool(
                         args.get("italic").and_then(|v| v.as_bool()),
                         opt_str(args, "color"),
                         opt_str(args, "align"),
+                        opt_bool(args, "sync_numbering", false),
                     )?;
                     let sr = commit_package(
                         &mut pkg,
@@ -5714,8 +5782,10 @@ fn build_tool_definitions() -> Vec<Value> {
                     "color": { "type": "string" },
                     "bold": { "type": "boolean" },
                     "italic": { "type": "boolean" },
+                    "caps": { "type": ["boolean", "string"] },
                     "underline": { "type": "string" },
                     "highlight": { "type": "string" },
+                    "sync_numbering": { "type": "boolean" },
                     "align": { "type": "string" },
                     "line_spacing": { "type": "string" }
                 }) {
@@ -5738,6 +5808,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "overflow_punct": { "type": "boolean" },
                     "bidi": { "type": "boolean" },
                     "suppress_line_numbers": { "type": "boolean" },
+                    "outline_lvl": { "type": ["integer", "string"] },
                     "paper": { "type": "string" },
                     "orientation": { "type": "string" },
                     "margin": { "type": "string" },

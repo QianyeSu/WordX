@@ -1616,6 +1616,371 @@ pub fn sync_line_number_character_style(
     Ok(out)
 }
 
+/// Resolved style metadata extracted from `<w:docDefaults>` and `<w:style>` entries in `word/styles.xml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StyleRuntimeInfo {
+    pub style_id: String,
+    pub style_type: String,
+    pub is_default: bool,
+    pub name: Option<String>,
+    pub based_on: Option<String>,
+    pub outline_lvl: Option<u8>,
+    pub snap_to_grid: Option<bool>,
+    pub num_id: Option<u64>,
+    pub ilvl: Option<u8>,
+    pub font_ascii: Option<String>,
+    pub font_east_asia: Option<String>,
+    pub size_half_pt: Option<u32>,
+    pub color: Option<String>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub caps: Option<bool>,
+}
+
+/// Parsed `<w:docDefaults>` and `<w:style>` table supporting `w:basedOn` resolution.
+#[derive(Debug, Clone, Default)]
+pub struct StylesRuntimeCatalog {
+    pub defaults: StyleRuntimeInfo,
+    pub styles: BTreeMap<String, StyleRuntimeInfo>,
+    pub default_paragraph_style_id: Option<String>,
+}
+
+fn parse_style_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    match read_attr(e, b"w:val") {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+    }
+}
+
+/// Parses `<w:docDefaults>` and `<w:style>` properties from `word/styles.xml`.
+pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCatalog, ReviewError> {
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut cat = StylesRuntimeCatalog::default();
+    let mut in_doc_defaults = false;
+    let mut in_ppr_default = false;
+    let mut in_rpr_default = false;
+    let mut default_ppr = false;
+    let mut default_rpr = false;
+
+    let mut in_style = false;
+    let mut style_depth = 0usize;
+    let mut cur_style = StyleRuntimeInfo::default();
+    let mut in_style_ppr = false;
+    let mut in_style_numpr = false;
+    let mut in_style_rpr = false;
+
+    let record_rpr_elem = |name: &[u8],
+                           e: &quick_xml::events::BytesStart<'_>,
+                           target: &mut StyleRuntimeInfo| {
+        match name {
+            b"w:rFonts" => {
+                if let Some(f) = read_attr(e, b"w:ascii").or_else(|| read_attr(e, b"w:hAnsi")) {
+                    let t = f.trim();
+                    if !t.is_empty() {
+                        target.font_ascii = Some(t.to_string());
+                    }
+                }
+                if let Some(ea) = read_attr(e, b"w:eastAsia") {
+                    let t = ea.trim();
+                    if !t.is_empty() {
+                        target.font_east_asia = Some(t.to_string());
+                    }
+                }
+            }
+            b"w:sz" => {
+                if let Some(hp) = read_attr(e, b"w:val").and_then(|v| v.trim().parse::<u32>().ok())
+                {
+                    target.size_half_pt = Some(hp);
+                }
+            }
+            b"w:color" => {
+                if let Some(c) = read_attr(e, b"w:val") {
+                    let t = c.trim();
+                    if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
+                        target.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
+                    }
+                }
+            }
+            b"w:b" => target.bold = Some(parse_style_on_off(e)),
+            b"w:i" => target.italic = Some(parse_style_on_off(e)),
+            b"w:caps" => target.caps = Some(parse_style_on_off(e)),
+            _ => {}
+        }
+    };
+
+    let record_ppr_elem = |name: &[u8],
+                           e: &quick_xml::events::BytesStart<'_>,
+                           in_numpr: bool,
+                           target: &mut StyleRuntimeInfo| {
+        match name {
+            b"w:outlineLvl" => {
+                if let Some(v) = read_attr(e, b"w:val").and_then(|s| s.trim().parse::<u8>().ok()) {
+                    target.outline_lvl = Some(v);
+                }
+            }
+            b"w:snapToGrid" => target.snap_to_grid = Some(parse_style_on_off(e)),
+            b"w:numId" if in_numpr => {
+                if let Some(v) = read_attr(e, b"w:val").and_then(|s| s.trim().parse::<u64>().ok())
+                {
+                    target.num_id = Some(v);
+                }
+            }
+            b"w:ilvl" if in_numpr => {
+                if let Some(v) = read_attr(e, b"w:val").and_then(|s| s.trim().parse::<u8>().ok()) {
+                    target.ilvl = Some(v);
+                }
+            }
+            _ => {}
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"w:docDefaults" {
+                    in_doc_defaults = true;
+                } else if in_doc_defaults {
+                    match qn.as_ref() {
+                        b"w:pPrDefault" => in_ppr_default = true,
+                        b"w:rPrDefault" => in_rpr_default = true,
+                        b"w:pPr" if in_ppr_default => default_ppr = true,
+                        b"w:rPr" if in_rpr_default => default_rpr = true,
+                        _ if default_rpr => record_rpr_elem(qn.as_ref(), e, &mut cat.defaults),
+                        _ if default_ppr => {
+                            record_ppr_elem(qn.as_ref(), e, false, &mut cat.defaults);
+                        }
+                        _ => {}
+                    }
+                } else if qn.as_ref() == b"w:style" && !in_style {
+                    in_style = true;
+                    style_depth = 1;
+                    cur_style = StyleRuntimeInfo {
+                        style_id: read_attr(e, b"w:styleId").unwrap_or_default(),
+                        style_type: read_attr(e, b"w:type").unwrap_or_default(),
+                        is_default: read_attr(e, b"w:default")
+                            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
+                        ..Default::default()
+                    };
+                    in_style_ppr = false;
+                    in_style_numpr = false;
+                    in_style_rpr = false;
+                } else if in_style {
+                    style_depth += 1;
+                    if style_depth == 2 {
+                        match qn.as_ref() {
+                            b"w:name" => cur_style.name = read_attr(e, b"w:val"),
+                            b"w:basedOn" => cur_style.based_on = read_attr(e, b"w:val"),
+                            b"w:pPr" => in_style_ppr = true,
+                            b"w:rPr" => in_style_rpr = true,
+                            _ => {}
+                        }
+                    } else if in_style_ppr {
+                        if style_depth == 3 && qn.as_ref() == b"w:numPr" {
+                            in_style_numpr = true;
+                        } else if style_depth == 3 || in_style_numpr {
+                            record_ppr_elem(qn.as_ref(), e, in_style_numpr, &mut cur_style);
+                        }
+                    } else if in_style_rpr && style_depth == 3 {
+                        record_rpr_elem(qn.as_ref(), e, &mut cur_style);
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let qn = e.name();
+                if in_doc_defaults {
+                    if default_rpr {
+                        record_rpr_elem(qn.as_ref(), e, &mut cat.defaults);
+                    } else if default_ppr {
+                        record_ppr_elem(qn.as_ref(), e, false, &mut cat.defaults);
+                    }
+                } else if in_style {
+                    if style_depth == 1 {
+                        match qn.as_ref() {
+                            b"w:name" => cur_style.name = read_attr(e, b"w:val"),
+                            b"w:basedOn" => cur_style.based_on = read_attr(e, b"w:val"),
+                            _ => {}
+                        }
+                    } else if in_style_ppr && (style_depth == 2 || in_style_numpr) {
+                        record_ppr_elem(qn.as_ref(), e, in_style_numpr, &mut cur_style);
+                    } else if in_style_rpr && style_depth == 2 {
+                        record_rpr_elem(qn.as_ref(), e, &mut cur_style);
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if in_doc_defaults {
+                    match qn.as_ref() {
+                        b"w:pPr" => default_ppr = false,
+                        b"w:rPr" => default_rpr = false,
+                        b"w:pPrDefault" => in_ppr_default = false,
+                        b"w:rPrDefault" => in_rpr_default = false,
+                        b"w:docDefaults" => in_doc_defaults = false,
+                        _ => {}
+                    }
+                } else if in_style {
+                    match qn.as_ref() {
+                        b"w:numPr" if in_style_numpr => in_style_numpr = false,
+                        b"w:pPr" if style_depth == 2 => {
+                            in_style_ppr = false;
+                            in_style_numpr = false;
+                        }
+                        b"w:rPr" if style_depth == 2 => in_style_rpr = false,
+                        _ => {}
+                    }
+                    style_depth = style_depth.saturating_sub(1);
+                    if style_depth == 0 {
+                        in_style = false;
+                        if !cur_style.style_id.is_empty() {
+                            if cur_style.is_default
+                                && cur_style.style_type == "paragraph"
+                                && cat.default_paragraph_style_id.is_none()
+                            {
+                                cat.default_paragraph_style_id = Some(cur_style.style_id.clone());
+                            }
+                            cat.styles.insert(cur_style.style_id.clone(), std::mem::take(&mut cur_style));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(cat)
+}
+
+impl StylesRuntimeCatalog {
+    /// Resolves effective properties for `style_id` across its `w:basedOn` chain and `w:docDefaults`.
+    pub fn resolve(&self, style_id: &str) -> StyleRuntimeInfo {
+        let mut out = StyleRuntimeInfo {
+            style_id: style_id.to_string(),
+            ..Default::default()
+        };
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut cur = Some(style_id);
+
+        for _ in 0..32 {
+            let Some(sid) = cur else {
+                break;
+            };
+            if !visited.insert(sid) {
+                break;
+            }
+            let Some(node) = self.styles.get(sid) else {
+                break;
+            };
+            if out.style_type.is_empty() && !node.style_type.is_empty() {
+                out.style_type = node.style_type.clone();
+            }
+            if out.name.is_none() {
+                out.name = node.name.clone();
+            }
+            if out.based_on.is_none() {
+                out.based_on = node.based_on.clone();
+            }
+            if out.outline_lvl.is_none() {
+                out.outline_lvl = node.outline_lvl;
+            }
+            if out.snap_to_grid.is_none() {
+                out.snap_to_grid = node.snap_to_grid;
+            }
+            if out.num_id.is_none() {
+                out.num_id = node.num_id;
+                out.ilvl = node.ilvl;
+            } else if out.ilvl.is_none() {
+                out.ilvl = node.ilvl;
+            }
+            if out.font_ascii.is_none() {
+                out.font_ascii = node.font_ascii.clone();
+            }
+            if out.font_east_asia.is_none() {
+                out.font_east_asia = node.font_east_asia.clone();
+            }
+            if out.size_half_pt.is_none() {
+                out.size_half_pt = node.size_half_pt;
+            }
+            if out.color.is_none() {
+                out.color = node.color.clone();
+            }
+            if out.bold.is_none() {
+                out.bold = node.bold;
+            }
+            if out.italic.is_none() {
+                out.italic = node.italic;
+            }
+            if out.caps.is_none() {
+                out.caps = node.caps;
+            }
+            cur = node.based_on.as_deref();
+        }
+
+        if out.snap_to_grid.is_none() {
+            out.snap_to_grid = self.defaults.snap_to_grid;
+        }
+        if out.font_ascii.is_none() {
+            out.font_ascii = self.defaults.font_ascii.clone();
+        }
+        if out.font_east_asia.is_none() {
+            out.font_east_asia = self.defaults.font_east_asia.clone();
+        }
+        if out.size_half_pt.is_none() {
+            out.size_half_pt = self.defaults.size_half_pt;
+        }
+        if out.color.is_none() {
+            out.color = self.defaults.color.clone();
+        }
+        if out.bold.is_none() {
+            out.bold = self.defaults.bold;
+        }
+        if out.italic.is_none() {
+            out.italic = self.defaults.italic;
+        }
+        if out.caps.is_none() {
+            out.caps = self.defaults.caps;
+        }
+        out
+    }
+
+    /// Returns true if `style_id` (or its `w:basedOn` chain / style name) represents a heading style.
+    pub fn is_heading_style(&self, style_id: &str) -> bool {
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut cur = Some(style_id);
+        for _ in 0..32 {
+            let Some(sid) = cur else {
+                break;
+            };
+            if !visited.insert(sid) {
+                break;
+            }
+            if crate::stats::infer_heading_level_from_name(sid).is_some() {
+                return true;
+            }
+            let Some(node) = self.styles.get(sid) else {
+                break;
+            };
+            if node
+                .name
+                .as_deref()
+                .and_then(crate::stats::infer_heading_level_from_name)
+                .is_some()
+            {
+                return true;
+            }
+            if node.outline_lvl.is_some_and(|lvl| lvl <= 8) {
+                return true;
+            }
+            cur = node.based_on.as_deref();
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1800,5 +2165,36 @@ mod tests {
         assert!(updated.contains(r#"w:ascii="Times New Roman""#));
         assert!(updated.contains(r#"<w:sz w:val="18"/>"#));
         assert!(updated.contains(r#"<w:color w:val="888888"/>"#));
+    }
+
+    #[test]
+    fn runtime_catalog_resolves_based_on_numbering_and_heading_flags() {
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="宋体"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr><w:outlineLvl w:val="0"/></w:pPr><w:rPr><w:rFonts w:ascii="Arial"/><w:b/><w:color w:val="1f4e79"/><w:sz w:val="28"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Bibliography"><w:name w:val="Bibliography"/><w:basedOn w:val="Normal"/><w:pPr><w:snapToGrid w:val="0"/></w:pPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let cat = parse_styles_runtime_catalog(xml).unwrap();
+        assert_eq!(cat.default_paragraph_style_id.as_deref(), Some("Normal"));
+
+        let h1 = cat.resolve("Heading1");
+        assert_eq!(h1.font_ascii.as_deref(), Some("Arial"));
+        assert_eq!(h1.font_east_asia.as_deref(), Some("宋体"));
+        assert_eq!(h1.size_half_pt, Some(28));
+        assert_eq!(h1.color.as_deref(), Some("1F4E79"));
+        assert_eq!(h1.bold, Some(true));
+        assert_eq!(h1.num_id, Some(7));
+        assert_eq!(h1.ilvl, Some(0));
+        assert_eq!(h1.outline_lvl, Some(0));
+        assert!(cat.is_heading_style("Heading1"));
+        assert!(!cat.is_heading_style("Normal"));
+
+        let bib = cat.resolve("Bibliography");
+        assert_eq!(bib.snap_to_grid, Some(false));
+        assert_eq!(bib.font_ascii.as_deref(), Some("Calibri"));
     }
 }
