@@ -2751,17 +2751,19 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             let conn = Connection::open(&db_file).unwrap();
             conn.execute_batch(
                 "
-                CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);
-                INSERT INTO settings VALUES ('account', 'userID', '123');
+                CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
+                INSERT INTO version VALUES ('userdata', 120);
+                CREATE TABLE settings (setting TEXT NOT NULL, key TEXT NOT NULL, value);
+                INSERT INTO settings VALUES ('account', 'userID', 123);
                 CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
                 INSERT INTO itemTypes VALUES (1, 'journalArticle');
-                CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, dateAdded TEXT, dateModified TEXT, key TEXT);
+                CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT NOT NULL, dateAdded TEXT, dateModified TEXT, key TEXT NOT NULL);
                 INSERT INTO items VALUES (1, 1, '2026-01-01', '2026-01-01', 'CJK00001');
                 INSERT INTO items VALUES (2, 1, '2026-01-01', '2026-01-01', 'ORG00002');
                 INSERT INTO items VALUES (3, 1, '2026-01-01', '2026-01-01', 'LAT00003');
                 CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
-                CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
-                INSERT INTO fields VALUES (1, 'title'), (2, 'date');
+                CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+                INSERT INTO fieldsCombined VALUES (1, 'title'), (2, 'date');
                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);
                 INSERT INTO itemDataValues VALUES (10, '中文文献测试'), (11, '2024'),
                                                  (20, '机构作者测试'), (21, '2024'),
