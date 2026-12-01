@@ -24,6 +24,37 @@ enum NaryLimLoc {
 }
 
 #[derive(Debug, Clone)]
+struct PreScriptExpr {
+    sub: Expr,
+    sup: Expr,
+    base: Expr,
+}
+
+#[derive(Debug, Clone)]
+struct DelimExpr {
+    beg: String,
+    sep: Option<String>,
+    end: String,
+    parts: Vec<Expr>,
+}
+
+#[derive(Debug, Clone)]
+struct NaryExpr {
+    chr: &'static str,
+    lim_loc: NaryLimLoc,
+    sub: Option<Expr>,
+    sup: Option<Expr>,
+    body: Expr,
+}
+
+#[derive(Debug, Clone)]
+struct MatrixExpr {
+    rows: Vec<Vec<Expr>>,
+    default_align: &'static str,
+    col_aligns: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone)]
 enum Expr {
     Seq(Vec<Expr>),
     Run {
@@ -48,17 +79,8 @@ enum Expr {
         sub: Box<Expr>,
         sup: Box<Expr>,
     },
-    PreScript {
-        sub: Box<Expr>,
-        sup: Box<Expr>,
-        base: Box<Expr>,
-    },
-    Delim {
-        beg: String,
-        sep: Option<String>,
-        end: String,
-        parts: Vec<Expr>,
-    },
+    PreScript(Box<PreScriptExpr>),
+    Delim(Box<DelimExpr>),
     BorderBox {
         inner: Box<Expr>,
     },
@@ -79,13 +101,7 @@ enum Expr {
         pos: &'static str,
         inner: Box<Expr>,
     },
-    Nary {
-        chr: &'static str,
-        lim_loc: NaryLimLoc,
-        sub: Option<Box<Expr>>,
-        sup: Option<Box<Expr>>,
-        body: Box<Expr>,
-    },
+    Nary(Box<NaryExpr>),
     LimLow {
         base: Box<Expr>,
         lim: Box<Expr>,
@@ -94,11 +110,7 @@ enum Expr {
         base: Box<Expr>,
         lim: Box<Expr>,
     },
-    Matrix {
-        rows: Vec<Vec<Expr>>,
-        default_align: &'static str,
-        col_aligns: Vec<&'static str>,
-    },
+    Matrix(Box<MatrixExpr>),
     EqArr {
         lines: Vec<Expr>,
     },
@@ -627,13 +639,13 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr, OmmlError> {
         let (sub, sup) = self.parse_optional_sub_sup()?;
         let body = self.parse_nary_body()?;
-        Ok(Expr::Nary {
+        Ok(Expr::Nary(Box::new(NaryExpr {
             chr,
             lim_loc,
-            sub: sub.map(Box::new),
-            sup: sup.map(Box::new),
-            body: Box::new(body),
-        })
+            sub,
+            sup,
+            body,
+        })))
     }
 
     #[inline(never)]
@@ -661,7 +673,7 @@ impl<'a> Parser<'a> {
     fn parse_binom_cmd(&mut self) -> Result<Expr, OmmlError> {
         let num = self.parse_group()?;
         let den = self.parse_group()?;
-        Ok(Expr::Delim {
+        Ok(Expr::Delim(Box::new(DelimExpr {
             beg: "(".to_string(),
             sep: None,
             end: ")".to_string(),
@@ -670,7 +682,7 @@ impl<'a> Parser<'a> {
                 den: Box::new(den),
                 no_bar: true,
             }],
-        })
+        })))
     }
 
     #[inline(never)]
@@ -770,12 +782,12 @@ impl<'a> Parser<'a> {
         }
         self.pos += r"\right".len();
         let end = self.read_delim()?;
-        Ok(Expr::Delim {
+        Ok(Expr::Delim(Box::new(DelimExpr {
             beg,
             sep,
             end,
             parts,
-        })
+        })))
     }
 
     #[inline(never)]
@@ -841,11 +853,11 @@ impl<'a> Parser<'a> {
                     no_bar: true,
                 }
             }
-            _ => Expr::Matrix {
+            _ => Expr::Matrix(Box::new(MatrixExpr {
                 rows: lines.into_iter().map(|line| vec![line]).collect(),
                 default_align: "center",
                 col_aligns: Vec::new(),
-            },
+            })),
         })
     }
 
@@ -862,11 +874,11 @@ impl<'a> Parser<'a> {
                 let spec = self.read_brace_text()?;
                 let col_aligns = parse_array_col_spec(&spec);
                 let rows = self.parse_matrix_rows(env)?;
-                return Ok(Expr::Matrix {
+                return Ok(Expr::Matrix(Box::new(MatrixExpr {
                     rows,
                     default_align: "center",
                     col_aligns,
-                });
+                })));
             }
             _ => {}
         }
@@ -881,18 +893,18 @@ impl<'a> Parser<'a> {
             other => return Err(OmmlError::UnsupportedCommand(format!("begin{{{other}}}"))),
         };
         let rows = self.parse_matrix_rows(env)?;
-        let mat = Expr::Matrix {
+        let mat = Expr::Matrix(Box::new(MatrixExpr {
             rows,
             default_align: if left_align { "left" } else { "center" },
             col_aligns: Vec::new(),
-        };
+        }));
         Ok(match delim {
-            Some((beg, end)) => Expr::Delim {
+            Some((beg, end)) => Expr::Delim(Box::new(DelimExpr {
                 beg,
                 sep: None,
                 end,
                 parts: vec![mat],
-            },
+            })),
             None => mat,
         })
     }
@@ -907,6 +919,67 @@ impl<'a> Parser<'a> {
     fn parse_styled_group(&mut self, style: MathRunStyle) -> Result<Expr, OmmlError> {
         let inner = self.parse_group()?;
         Ok(apply_run_style(inner, style))
+    }
+
+    #[inline(never)]
+    fn parse_boxed_cmd(&mut self) -> Result<Expr, OmmlError> {
+        Ok(Expr::BorderBox {
+            inner: Box::new(self.parse_group()?),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_prescript_cmd(&mut self) -> Result<Expr, OmmlError> {
+        let sup = self.parse_group()?;
+        let sub = self.parse_group()?;
+        let base = self.parse_group()?;
+        Ok(Expr::PreScript(Box::new(PreScriptExpr { sub, sup, base })))
+    }
+
+    #[inline(never)]
+    fn parse_bar_cmd(&mut self, pos: &'static str) -> Result<Expr, OmmlError> {
+        Ok(Expr::Bar {
+            pos,
+            inner: Box::new(self.parse_group()?),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_acc_cmd(&mut self, chr: &'static str) -> Result<Expr, OmmlError> {
+        Ok(Expr::Acc {
+            chr,
+            inner: Box::new(self.parse_group()?),
+        })
+    }
+
+    #[inline(never)]
+    fn parse_lim_cmd(&mut self, upper: bool) -> Result<Expr, OmmlError> {
+        let lim = self.parse_group()?;
+        let base = self.parse_group()?;
+        Ok(if upper {
+            Expr::LimUpp {
+                base: Box::new(base),
+                lim: Box::new(lim),
+            }
+        } else {
+            Expr::LimLow {
+                base: Box::new(base),
+                lim: Box::new(lim),
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn parse_mapped_font_cmd(
+        &mut self,
+        mapper: fn(&str) -> String,
+        style: MathRunStyle,
+    ) -> Result<Expr, OmmlError> {
+        let txt = self.read_brace_text()?;
+        Ok(Expr::Run {
+            text: mapper(&txt),
+            style,
+        })
     }
 
     #[inline(never)]
@@ -953,78 +1026,20 @@ impl<'a> Parser<'a> {
             "mathsf" => self.parse_styled_group(MathRunStyle::SansSerif),
             "mathfrak" => self.parse_styled_group(MathRunStyle::Fraktur),
             "mathtt" => self.parse_styled_group(MathRunStyle::Monospace),
-            "boxed" => Ok(Expr::BorderBox {
-                inner: Box::new(self.parse_group()?),
-            }),
-            "prescript" => {
-                let sup = self.parse_group()?;
-                let sub = self.parse_group()?;
-                let base = self.parse_group()?;
-                Ok(Expr::PreScript {
-                    sub: Box::new(sub),
-                    sup: Box::new(sup),
-                    base: Box::new(base),
-                })
-            }
+            "boxed" => self.parse_boxed_cmd(),
+            "prescript" => self.parse_prescript_cmd(),
             "substack" => self.parse_substack_cmd(),
-            "mathbb" => {
-                let txt = self.read_brace_text()?;
-                Ok(Expr::Run {
-                    text: map_blackboard_bold(&txt),
-                    style: MathRunStyle::Plain,
-                })
-            }
-            "mathcal" => {
-                let txt = self.read_brace_text()?;
-                Ok(Expr::Run {
-                    text: map_calligraphic(&txt),
-                    style: MathRunStyle::Italic,
-                })
-            }
-            "bar" | "overline" => Ok(Expr::Bar {
-                pos: "top",
-                inner: Box::new(self.parse_group()?),
-            }),
-            "underline" => Ok(Expr::Bar {
-                pos: "bot",
-                inner: Box::new(self.parse_group()?),
-            }),
-            "hat" | "widehat" => Ok(Expr::Acc {
-                chr: "\u{0302}",
-                inner: Box::new(self.parse_group()?),
-            }),
-            "vec" => Ok(Expr::Acc {
-                chr: "\u{20D7}",
-                inner: Box::new(self.parse_group()?),
-            }),
-            "tilde" | "widetilde" => Ok(Expr::Acc {
-                chr: "\u{0303}",
-                inner: Box::new(self.parse_group()?),
-            }),
-            "dot" => Ok(Expr::Acc {
-                chr: "\u{0307}",
-                inner: Box::new(self.parse_group()?),
-            }),
-            "ddot" => Ok(Expr::Acc {
-                chr: "\u{0308}",
-                inner: Box::new(self.parse_group()?),
-            }),
-            "underset" => {
-                let lim = self.parse_group()?;
-                let base = self.parse_group()?;
-                Ok(Expr::LimLow {
-                    base: Box::new(base),
-                    lim: Box::new(lim),
-                })
-            }
-            "overset" => {
-                let lim = self.parse_group()?;
-                let base = self.parse_group()?;
-                Ok(Expr::LimUpp {
-                    base: Box::new(base),
-                    lim: Box::new(lim),
-                })
-            }
+            "mathbb" => self.parse_mapped_font_cmd(map_blackboard_bold, MathRunStyle::Plain),
+            "mathcal" => self.parse_mapped_font_cmd(map_calligraphic, MathRunStyle::Italic),
+            "bar" | "overline" => self.parse_bar_cmd("top"),
+            "underline" => self.parse_bar_cmd("bot"),
+            "hat" | "widehat" => self.parse_acc_cmd("\u{0302}"),
+            "vec" => self.parse_acc_cmd("\u{20D7}"),
+            "tilde" | "widetilde" => self.parse_acc_cmd("\u{0303}"),
+            "dot" => self.parse_acc_cmd("\u{0307}"),
+            "ddot" => self.parse_acc_cmd("\u{0308}"),
+            "underset" => self.parse_lim_cmd(false),
+            "overset" => self.parse_lim_cmd(true),
             "overbrace" => self.parse_over_under_brace("⏞", "top"),
             "underbrace" => self.parse_over_under_brace("⏟", "bot"),
             "xrightarrow" | "xleftarrow" => self.parse_xarrow_cmd(cmd),
@@ -1179,25 +1194,21 @@ fn apply_run_style(expr: Expr, new_style: MathRunStyle) -> Expr {
             sub: Box::new(apply_run_style(*sub, new_style)),
             sup: Box::new(apply_run_style(*sup, new_style)),
         },
-        Expr::PreScript { sub, sup, base } => Expr::PreScript {
-            sub: Box::new(apply_run_style(*sub, new_style)),
-            sup: Box::new(apply_run_style(*sup, new_style)),
-            base: Box::new(apply_run_style(*base, new_style)),
-        },
-        Expr::Delim {
-            beg,
-            sep,
-            end,
-            parts,
-        } => Expr::Delim {
-            beg,
-            sep,
-            end,
-            parts: parts
+        Expr::PreScript(p) => Expr::PreScript(Box::new(PreScriptExpr {
+            sub: apply_run_style(p.sub, new_style),
+            sup: apply_run_style(p.sup, new_style),
+            base: apply_run_style(p.base, new_style),
+        })),
+        Expr::Delim(d) => Expr::Delim(Box::new(DelimExpr {
+            beg: d.beg,
+            sep: d.sep,
+            end: d.end,
+            parts: d
+                .parts
                 .into_iter()
                 .map(|p| apply_run_style(p, new_style))
                 .collect(),
-        },
+        })),
         Expr::BorderBox { inner } => Expr::BorderBox {
             inner: Box::new(apply_run_style(*inner, new_style)),
         },
@@ -1218,19 +1229,13 @@ fn apply_run_style(expr: Expr, new_style: MathRunStyle) -> Expr {
             pos,
             inner: Box::new(apply_run_style(*inner, new_style)),
         },
-        Expr::Nary {
-            chr,
-            lim_loc,
-            sub,
-            sup,
-            body,
-        } => Expr::Nary {
-            chr,
-            lim_loc,
-            sub: sub.map(|s| Box::new(apply_run_style(*s, new_style))),
-            sup: sup.map(|p| Box::new(apply_run_style(*p, new_style))),
-            body: Box::new(apply_run_style(*body, new_style)),
-        },
+        Expr::Nary(n) => Expr::Nary(Box::new(NaryExpr {
+            chr: n.chr,
+            lim_loc: n.lim_loc,
+            sub: n.sub.map(|s| apply_run_style(s, new_style)),
+            sup: n.sup.map(|p| apply_run_style(p, new_style)),
+            body: apply_run_style(n.body, new_style),
+        })),
         Expr::LimLow { base, lim } => Expr::LimLow {
             base: Box::new(apply_run_style(*base, new_style)),
             lim: Box::new(apply_run_style(*lim, new_style)),
@@ -1239,12 +1244,9 @@ fn apply_run_style(expr: Expr, new_style: MathRunStyle) -> Expr {
             base: Box::new(apply_run_style(*base, new_style)),
             lim: Box::new(apply_run_style(*lim, new_style)),
         },
-        Expr::Matrix {
-            rows,
-            default_align,
-            col_aligns,
-        } => Expr::Matrix {
-            rows: rows
+        Expr::Matrix(m) => Expr::Matrix(Box::new(MatrixExpr {
+            rows: m
+                .rows
                 .into_iter()
                 .map(|r| {
                     r.into_iter()
@@ -1252,9 +1254,9 @@ fn apply_run_style(expr: Expr, new_style: MathRunStyle) -> Expr {
                         .collect()
                 })
                 .collect(),
-            default_align,
-            col_aligns,
-        },
+            default_align: m.default_align,
+            col_aligns: m.col_aligns,
+        })),
         Expr::EqArr { lines } => Expr::EqArr {
             lines: lines
                 .into_iter()
@@ -1537,13 +1539,7 @@ fn emit_frac_into(num: &Expr, den: &Expr, no_bar: bool, out: &mut String) {
 }
 
 #[inline(never)]
-fn emit_delim_into(
-    beg: &str,
-    sep: Option<&str>,
-    end: &str,
-    parts: &[Expr],
-    out: &mut String,
-) {
+fn emit_delim_into(beg: &str, sep: Option<&str>, end: &str, parts: &[Expr], out: &mut String) {
     out.push_str(r#"<m:d><m:dPr><m:begChr m:val=""#);
     out.push_str(&escape_xml_attr(beg));
     if let Some(s) = sep {
@@ -1721,23 +1717,18 @@ fn emit_into(expr: &Expr, out: &mut String) {
             emit_into(sup, out);
             out.push_str("</m:sup></m:sSubSup>");
         }
-        Expr::PreScript { sub, sup, base } => {
+        Expr::PreScript(p) => {
             out.push_str("<m:sPre><m:sPrePr>");
             out.push_str(CTRL_PR);
             out.push_str("</m:sPrePr><m:sub>");
-            emit_into(sub, out);
+            emit_into(&p.sub, out);
             out.push_str("</m:sub><m:sup>");
-            emit_into(sup, out);
+            emit_into(&p.sup, out);
             out.push_str("</m:sup><m:e>");
-            emit_into(base, out);
+            emit_into(&p.base, out);
             out.push_str("</m:e></m:sPre>");
         }
-        Expr::Delim {
-            beg,
-            sep,
-            end,
-            parts,
-        } => emit_delim_into(beg, sep.as_deref(), end, parts, out),
+        Expr::Delim(d) => emit_delim_into(&d.beg, d.sep.as_deref(), &d.end, &d.parts, out),
         Expr::BorderBox { inner } => {
             out.push_str("<m:borderBox><m:borderBoxPr>");
             out.push_str(CTRL_PR);
@@ -1775,13 +1766,14 @@ fn emit_into(expr: &Expr, out: &mut String) {
             emit_into(inner, out);
             out.push_str("</m:e></m:groupChr>");
         }
-        Expr::Nary {
-            chr,
-            lim_loc,
-            sub,
-            sup,
-            body,
-        } => emit_nary_into(chr, *lim_loc, sub.as_deref(), sup.as_deref(), body, out),
+        Expr::Nary(n) => emit_nary_into(
+            n.chr,
+            n.lim_loc,
+            n.sub.as_ref(),
+            n.sup.as_ref(),
+            &n.body,
+            out,
+        ),
         Expr::LimLow { base, lim } => {
             out.push_str("<m:limLow><m:limLowPr>");
             out.push_str(CTRL_PR);
@@ -1800,11 +1792,7 @@ fn emit_into(expr: &Expr, out: &mut String) {
             emit_into(lim, out);
             out.push_str("</m:lim></m:limUpp>");
         }
-        Expr::Matrix {
-            rows,
-            default_align,
-            col_aligns,
-        } => emit_matrix_into(rows, default_align, col_aligns, out),
+        Expr::Matrix(m) => emit_matrix_into(&m.rows, m.default_align, &m.col_aligns, out),
         Expr::EqArr { lines } => {
             out.push_str("<m:eqArr><m:eqArrPr>");
             out.push_str(CTRL_PR);
@@ -2107,6 +2095,7 @@ mod tests {
 
     #[test]
     fn enforces_max_omml_depth_on_nested_latex() {
+        assert!(std::mem::size_of::<Expr>() <= 40);
         let mut at_limit = String::from("x");
         for _ in 0..MAX_OMML_DEPTH {
             at_limit = format!("{{{at_limit}}}");
@@ -2149,8 +2138,8 @@ mod tests {
 
     #[test]
     fn compiles_substack_boxed_middle_prescript_and_math_scripts_passing_lint() {
-        let sub = compile_latex_to_omml(r"\sum_{\substack{i=1 \\ i\neq j}}^{n} a_{ij}", false)
-            .unwrap();
+        let sub =
+            compile_latex_to_omml(r"\sum_{\substack{i=1 \\ i\neq j}}^{n} a_{ij}", false).unwrap();
         assert!(sub.contains(r#"<m:type m:val="noBar"/>"#));
         assert!(crate::lint::lint_omml(&sub).is_empty());
 
@@ -2163,9 +2152,11 @@ mod tests {
         assert!(boxed.contains("<m:borderBoxPr>"));
         assert!(crate::lint::lint_omml(&boxed).is_empty());
 
-        let braket =
-            compile_latex_to_omml(r"\left\langle \psi \middle| H \middle| \phi \right\rangle", false)
-                .unwrap();
+        let braket = compile_latex_to_omml(
+            r"\left\langle \psi \middle| H \middle| \phi \right\rangle",
+            false,
+        )
+        .unwrap();
         assert!(braket.contains(r#"<m:begChr m:val="⟨"/>"#));
         assert!(braket.contains(r#"<m:sepChr m:val="|"/>"#));
         assert!(braket.contains(r#"<m:endChr m:val="⟩"/>"#));

@@ -109,8 +109,14 @@ fn cli_math_render_and_read_roundtrip_extended_omml_constructs() {
     let md = String::from_utf8(read_out.stdout).unwrap();
     assert!(md.contains(r"\left⟨ψ|φ\right⟩"), "missing braket in: {md}");
     assert!(md.contains(r"\boxed{E=mc^2}"), "missing boxed in: {md}");
-    assert!(md.contains(r"\prescript{238}{92}{U}"), "missing sPre in: {md}");
-    assert!(md.contains(r"\substack{i=1 \\ i≠j}"), "missing substack in: {md}");
+    assert!(
+        md.contains(r"\prescript{238}{92}{U}"),
+        "missing sPre in: {md}"
+    );
+    assert!(
+        md.contains(r"\substack{i=1 \\ i≠j}"),
+        "missing substack in: {md}"
+    );
     assert!(
         md.contains(r"\mathsf{T}+\mathfrak{g}+\mathtt{id}"),
         "missing script styles in: {md}"

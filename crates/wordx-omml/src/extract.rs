@@ -271,9 +271,9 @@ fn render_matrix_rows_into(matrix_node: &Node, out: &mut String) {
 fn normalize_func_name(raw: &str) -> String {
     let t = raw.trim();
     match t {
-        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan"
-        | "sinh" | "cosh" | "tanh" | "log" | "ln" | "exp" | "det" | "dim" | "ker" | "tr"
-        | "lim" | "max" | "min" | "sup" | "inf" => format!(r"\{t}"),
+        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan" | "sinh"
+        | "cosh" | "tanh" | "log" | "ln" | "exp" | "det" | "dim" | "ker" | "tr" | "lim" | "max"
+        | "min" | "sup" | "inf" => format!(r"\{t}"),
         "lim sup" => r"\limsup".to_string(),
         "lim inf" => r"\liminf".to_string(),
         "arg max" => r"\argmax".to_string(),
@@ -661,9 +661,7 @@ fn render_into(node: &Node, out: &mut String) {
                 let sub = find_child(node, "m:sub")
                     .map(render_node)
                     .unwrap_or_default();
-                let base = find_child(node, "m:e")
-                    .map(render_node)
-                    .unwrap_or_default();
+                let base = find_child(node, "m:e").map(render_node).unwrap_or_default();
                 out.push_str(r"\prescript{");
                 out.push_str(&sup);
                 out.push_str("}{");
@@ -676,9 +674,7 @@ fn render_into(node: &Node, out: &mut String) {
                 let fname_raw = find_child(node, "m:fName")
                     .map(render_node)
                     .unwrap_or_default();
-                let arg = find_child(node, "m:e")
-                    .map(render_node)
-                    .unwrap_or_default();
+                let arg = find_child(node, "m:e").map(render_node).unwrap_or_default();
                 let fname = normalize_func_name(&fname_raw);
                 out.push_str(&fname);
                 if !arg.is_empty() {
@@ -977,8 +973,7 @@ mod tests {
 
         // Round-trip newly compiled expressions back through extract_readable_math
         let compiled_braket =
-            compile_latex_to_omml(r"\left\langle \psi \middle| \phi \right\rangle", false)
-                .unwrap();
+            compile_latex_to_omml(r"\left\langle \psi \middle| \phi \right\rangle", false).unwrap();
         assert_eq!(extract_readable_math(&compiled_braket), r"\left⟨ψ|φ\right⟩");
 
         let compiled_box = compile_latex_to_omml(r"\boxed{x^2 + y^2}", false).unwrap();
