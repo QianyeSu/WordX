@@ -1804,4 +1804,58 @@ mod tests {
             old_zh
         );
     }
+
+    #[test]
+    fn edit_replace_text_preserves_comment_range_markers_and_refuses_straddling() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Alpha </w:t></w:r>"#,
+            r#"<w:commentRangeStart w:id="7"/>"#,
+            r#"<w:r><w:t>target phrase</w:t></w:r>"#,
+            r#"<w:commentRangeEnd w:id="7"/>"#,
+            r#"<w:r><w:commentReference w:id="7"/></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> omega.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let opts = EditOptions {
+            track_changes: true,
+            date_iso: Some("2026-12-01T00:00:00Z".to_string()),
+            ..EditOptions::default()
+        };
+
+        // Replacing strictly inside the commented cluster preserves commentRangeStart/End/Reference verbatim.
+        let (updated, rep) = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "target phrase",
+            "updated phrase",
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements, 1);
+        assert!(updated.contains(r#"<w:commentRangeStart w:id="7"/>"#));
+        assert!(updated.contains(r#"<w:commentRangeEnd w:id="7"/>"#));
+        assert!(updated.contains(r#"<w:commentReference w:id="7"/>"#));
+
+        // Straddling across <w:commentRangeStart/> must be refused cleanly rather than wiping comment markers.
+        let err = edit_replace_text(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Alpha target",
+            "Beta target",
+            false,
+            &opts,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("protected") || msg.contains("barrier") || msg.contains("boundary") || msg.contains("not found") || msg.contains("span"),
+            "unexpected straddle error: {msg}"
+        );
+    }
 }

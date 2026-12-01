@@ -253,6 +253,15 @@ pub fn extract_editable_clusters_with_opts(
                             r.has_barrier = true;
                         }
                     }
+                    b"w:commentRangeStart" | b"w:commentRangeEnd"
+                        if p_depth == 1 && ppr_depth == 0 =>
+                    {
+                        if let Some(r) = active_run.as_mut() {
+                            r.has_barrier = true;
+                        } else {
+                            flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -306,6 +315,7 @@ pub fn extract_editable_clusters_with_opts(
                             }
                         }
                         b"w:tab" | b"w:br" | b"w:cr" | b"w:commentReference"
+                        | b"w:commentRangeStart" | b"w:commentRangeEnd"
                         | b"w:footnoteReference" | b"w:endnoteReference" => {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
@@ -487,5 +497,37 @@ mod tests {
         assert_eq!(sdt_clusters.len(), 2);
         assert_eq!(sdt_clusters[0].combined_text, "Author: ");
         assert_eq!(sdt_clusters[1].combined_text, "Jane Doe");
+    }
+
+    #[test]
+    fn comment_range_markers_create_cluster_barriers_across_start_empty_and_del() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Alpha </w:t></w:r><w:commentRangeStart w:id="1"/><w:r><w:t>Beta</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:t xml:space="preserve"> Gamma</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Left</w:t></w:r><w:commentRangeStart w:id="2"></w:commentRangeStart><w:r><w:t>Mid</w:t></w:r><w:commentRangeEnd w:id="2"></w:commentRangeEnd><w:r><w:t>Right</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Before</w:t></w:r><w:commentRangeStart w:id="3"/><w:commentRangeEnd w:id="3"/><w:del w:id="4" w:author="A"><w:r><w:delText>old</w:delText></w:r></w:del><w:r><w:t>After</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        for include_sdt in [false, true] {
+            let c0 = extract_editable_clusters_with_opts(doc, idx.paragraphs[0].span, include_sdt)
+                .unwrap();
+            let t0: Vec<&str> = c0.iter().map(|c| c.combined_text.as_str()).collect();
+            assert_eq!(t0, vec!["Alpha ", "Beta", " Gamma"]);
+
+            let c1 = extract_editable_clusters_with_opts(doc, idx.paragraphs[1].span, include_sdt)
+                .unwrap();
+            let t1: Vec<&str> = c1.iter().map(|c| c.combined_text.as_str()).collect();
+            assert_eq!(t1, vec!["Left", "Mid", "Right"]);
+
+            let c2 = extract_editable_clusters_with_opts(doc, idx.paragraphs[2].span, include_sdt)
+                .unwrap();
+            let t2: Vec<&str> = c2.iter().map(|c| c.combined_text.as_str()).collect();
+            assert_eq!(t2, vec!["Before", "After"]);
+        }
+
+        let default_c0 = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
+        assert_eq!(default_c0.len(), 3);
     }
 }
