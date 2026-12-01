@@ -199,6 +199,7 @@ pub fn cmd_format_para(
     kinsoku: Option<bool>,
     overflow_punct: Option<bool>,
     bidi: Option<bool>,
+    suppress_line_numbers: Option<bool>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -228,6 +229,7 @@ pub fn cmd_format_para(
         kinsoku,
         overflow_punct,
         bidi,
+        suppress_line_numbers,
     };
 
     let (updated, rep) = format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;

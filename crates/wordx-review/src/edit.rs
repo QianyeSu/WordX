@@ -59,6 +59,20 @@ impl ParaSelector {
             )),
         }
     }
+
+    /// Parses either an explicit selector (`pN`, `N`, `id:HEX`, `bm:NAME`) or anchor text.
+    pub fn from_flexible(raw: &str) -> Result<Self, ReviewError> {
+        let t = raw.trim();
+        let is_para = t.starts_with("id:")
+            || t.starts_with("bm:")
+            || (t.starts_with('p') && t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit()))
+            || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+        if is_para {
+            Self::from_args(Some(t), None)
+        } else {
+            Self::from_args(None, Some(t))
+        }
+    }
 }
 
 /// Options governing surgical edits.

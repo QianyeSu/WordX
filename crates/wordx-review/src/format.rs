@@ -396,6 +396,7 @@ pub struct ParaFormatSpec {
     pub kinsoku: Option<bool>,
     pub overflow_punct: Option<bool>,
     pub bidi: Option<bool>,
+    pub suppress_line_numbers: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -473,6 +474,8 @@ pub struct ParaFormatSummary {
     pub kinsoku: Option<bool>,
     pub overflow_punct: Option<bool>,
     pub bidi: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppress_line_numbers: Option<bool>,
     pub fonts: Vec<String>,
     pub sizes_pt: Vec<f32>,
     pub colors: Vec<String>,
@@ -655,9 +658,11 @@ fn ppr_rank(name: &str) -> u8 {
         "w:framePr" => 5,
         "w:widowControl" => 6,
         "w:numPr" => 9,
+        "w:suppressLineNumbers" => 10,
         "w:pBdr" => 11,
         "w:shd" => 12,
         "w:tabs" => 13,
+        "w:suppressAutoHyphens" => 14,
         "w:kinsoku" => 15,
         "w:wordWrap" => 16,
         "w:overflowPunct" => 17,
@@ -786,6 +791,7 @@ pub fn inspect_formatting(
                 kinsoku: info.kinsoku,
                 overflow_punct: info.overflow_punct,
                 bidi: info.bidi,
+                suppress_line_numbers: info.suppress_line_numbers,
                 fonts: info.unique_fonts,
                 sizes_pt: info.unique_sizes_pt,
                 colors: info.unique_colors,
@@ -816,6 +822,7 @@ struct ScannedParaFmt {
     kinsoku: Option<bool>,
     overflow_punct: Option<bool>,
     bidi: Option<bool>,
+    suppress_line_numbers: Option<bool>,
     unique_fonts: Vec<String>,
     unique_sizes_pt: Vec<f32>,
     unique_colors: Vec<String>,
@@ -857,6 +864,7 @@ fn scan_para_formatting(
         kinsoku: None,
         overflow_punct: None,
         bidi: None,
+        suppress_line_numbers: None,
         unique_fonts: Vec::new(),
         unique_sizes_pt: Vec::new(),
         unique_colors: Vec::new(),
@@ -912,6 +920,9 @@ fn scan_para_formatting(
                         b"w:kinsoku" => out.kinsoku = Some(parse_on_off(e)),
                         b"w:overflowPunct" => out.overflow_punct = Some(parse_on_off(e)),
                         b"w:bidi" => out.bidi = Some(parse_on_off(e)),
+                        b"w:suppressLineNumbers" => {
+                            out.suppress_line_numbers = Some(parse_on_off(e))
+                        }
                         b"w:spacing" => {
                             for a in e.attributes().flatten() {
                                 match a.key.as_ref() {
@@ -1542,6 +1553,9 @@ fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, Re
     }
     if let Some(bd) = spec.bidi {
         set_on_off(&mut children, "w:bidi", bd);
+    }
+    if let Some(sln) = spec.suppress_line_numbers {
+        set_on_off(&mut children, "w:suppressLineNumbers", sln);
     }
 
     if spec.line_spacing.is_some() || spec.space_before_pt.is_some() || spec.space_after_pt.is_some()
@@ -2243,5 +2257,49 @@ mod tests {
         assert_eq!(pg2.columns, Some(1));
         assert_eq!(pg2.col_space_twips, Some(425));
         assert_eq!(pg2.col_sep, None);
+    }
+
+    #[test]
+    fn suppress_line_numbers_respects_ct_ppr_order_and_inspect() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/></w:numPr><w:pBdr><w:bottom w:val="single" w:sz="4"/></w:pBdr><w:kinsoku w:val="1"/></w:pPr><w:r><w:t>Eq line</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (updated, rep) = format_para(
+            doc,
+            &idx,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                suppress_line_numbers: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.items_updated, 1);
+
+        let ppr = &updated[updated.find("<w:pPr>").unwrap()..updated.find("</w:pPr>").unwrap()];
+        let pos = |tag: &str| ppr.find(tag).unwrap();
+        assert!(pos("<w:numPr") < pos("<w:suppressLineNumbers"));
+        assert!(pos("<w:suppressLineNumbers") < pos("<w:pBdr"));
+        assert!(pos("<w:pBdr") < pos("<w:kinsoku"));
+        assert!(ppr.contains(r#"<w:suppressLineNumbers w:val="1"/>"#));
+
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        let insp = inspect_formatting(&updated, &idx2, None).unwrap();
+        assert_eq!(insp.paragraphs[0].suppress_line_numbers, Some(true));
+
+        let (off_doc, _) = format_para(
+            &updated,
+            &idx2,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                suppress_line_numbers: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(off_doc.contains(r#"<w:suppressLineNumbers w:val="0"/>"#));
     }
 }

@@ -12,25 +12,27 @@ use wordx_review::{
     ConvertNotesResult, DeleteBookmarkResult, ExportMarkdownOptions, ListItemInput, ListKind,
     MarkdownView, MediaAuditReport, MergePackageRead, MergePackageWrite, MetaGetReport,
     MetaSetResult, MetaSetSpec, MetadataReport, NoteKind, NoteNumberFormat, NotePropsSpec,
-    NoteRestart, ParaSelector, RestartListResult, ReviewError, SanitizeReport, SdtSelector,
-    SdtSetReport, SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions,
-    SplitPackageWrite, SplitReport, StyleImportOptions, StyleImportReport, add_bookmark,
-    add_hyperlink, add_list_items_with_opts, add_note, anonymize_authors_in_xml, apply_meta_set,
+    NoteRestart, NumberedEqLayout, NumberedEqOptions, NumberedEqReport, ParaSelector,
+    RestartListResult, ReviewError, SanitizeReport, SdtSelector, SdtSetReport,
+    SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions, SplitPackageWrite,
+    SplitReport, StyleImportOptions, StyleImportReport, add_bookmark, add_hyperlink,
+    add_list_items_with_opts, add_note, anonymize_authors_in_xml, apply_meta_set,
     audit_media_references, audit_package_security, convert_note, delete_bookmark,
     delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
     ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
     ensure_theme_in_rels, export_markdown, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
-    inspect_full_metadata, inspect_metadata, is_macro_or_activex_part, list_bookmarks,
-    list_hyperlinks, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
-    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
-    sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, set_note_props,
-    source_part_for_rels, split_package, strip_external_template_in_settings,
-    strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
-    strip_security_rels_in_xml,
+    insert_numbered_equation, inspect_full_metadata, inspect_metadata, is_macro_or_activex_part,
+    list_bookmarks, list_hyperlinks, list_notes, list_numbered_paragraphs,
+    normalize_macro_enabled_content_types, prune_content_type_overrides_for_parts,
+    prune_unused_media_rels_in_xml, restart_list_range, sanitize_app_xml, sanitize_core_xml,
+    sdt_get, sdt_list, sdt_set, set_note_props, source_part_for_rels, split_package,
+    strip_external_template_in_settings, strip_hidden_text_in_xml, strip_rsids_in_xml,
+    strip_security_refs_in_xml, strip_security_rels_in_xml,
 };
 use wordx_span::{DocumentIndex, PatchSet};
 
 use crate::commands::{CommitOptions, PkgReadStore, commit_package, parse_range};
+use crate::figure_cmds::enable_update_fields_in_settings;
 
 pub fn cmd_footnote_list(path: &Path, endnote: bool, json_out: bool) -> Result<(), String> {
     let kind = if endnote {
@@ -2754,6 +2756,109 @@ pub fn cmd_split(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MathInsertNumberedCliReport {
+    #[serde(flatten)]
+    pub report: NumberedEqReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_math_insert_numbered(
+    pkg: &mut DocxPackage,
+    after: Option<&str>,
+    before: Option<&str>,
+    latex: &str,
+    label: Option<&str>,
+    layout_raw: Option<&str>,
+    seq: bool,
+) -> Result<NumberedEqReport, String> {
+    let (selector_raw, is_before) = match (after, before) {
+        (Some(a), None) => (a, false),
+        (None, Some(b)) => (b, true),
+        (Some(_), Some(_)) => {
+            return Err("specify either --after or --before, not both".to_string());
+        }
+        (None, None) => {
+            return Err("either --after <P> or --before <P> is required".to_string());
+        }
+    };
+    let selector = ParaSelector::from_flexible(selector_raw).map_err(|e| e.to_string())?;
+    let layout = layout_raw
+        .map(NumberedEqLayout::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = insert_numbered_equation(
+        &doc_xml,
+        &selector,
+        is_before,
+        latex,
+        &NumberedEqOptions {
+            layout,
+            label: label.map(str::to_string),
+            seq,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    if seq {
+        enable_update_fields_in_settings(pkg)?;
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_math_insert_numbered(
+    input: &Path,
+    output: Option<&Path>,
+    after: Option<&str>,
+    before: Option<&str>,
+    latex: &str,
+    label: Option<&str>,
+    layout_raw: Option<&str>,
+    seq: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_math_insert_numbered(&mut pkg, after, before, latex, label, layout_raw, seq)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let out = MathInsertNumberedCliReport {
+        report: rep,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let tail = out
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!(
+            "{tag} Inserted numbered equation {} (layout={}, seq={}, width={} dxa, p{}){tail}",
+            out.report.label,
+            out.report.layout,
+            out.report.seq,
+            out.report.printable_width_dxa,
+            out.report.para_idx,
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3179,6 +3284,91 @@ mod tests {
         .unwrap();
         assert_eq!(rep_sec.report.chunks_created, 2);
         assert!(crate::commands::build_validate_report(Path::new(&rep_sec.output_files[0])).unwrap().ok);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn math_insert_numbered_and_suppress_line_numbers_roundtrip_passes_validate() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_math_num_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("eq.docx");
+        crate::commands::apply_new(&path, "nature", "a4", Some("Eq"), Some("Author"), false).unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let r1 = apply_math_insert_numbered(
+            &mut pkg,
+            Some("p0"),
+            None,
+            r"u'v'",
+            Some("1"),
+            Some("tabs"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(r1.label, "(1)");
+        let r2 = apply_math_insert_numbered(
+            &mut pkg,
+            Some("p1"),
+            None,
+            r"\psi^{\mathrm{KE}}",
+            None,
+            Some("table"),
+            true,
+        )
+        .unwrap();
+        assert!(r2.seq);
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        crate::format_cmds::cmd_format_para(
+            &path,
+            None,
+            false,
+            false,
+            None,
+            Some("p1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let val = crate::commands::build_validate_report(&path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+        let after = DocxPackage::open(&path).unwrap();
+        assert!(
+            after
+                .read_part_string("word/settings.xml")
+                .unwrap()
+                .contains(r#"<w:updateFields w:val="true"/>"#)
+        );
+        let doc_xml = after.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains(r#"<w:suppressLineNumbers w:val="1"/>"#));
 
         let _ = fs::remove_dir_all(&dir);
     }

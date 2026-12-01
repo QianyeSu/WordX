@@ -185,6 +185,8 @@ pub enum BatchOp {
         first_line: Option<String>,
         #[serde(default)]
         set_style: Option<String>,
+        #[serde(default)]
+        suppress_line_numbers: Option<bool>,
     },
     FormatPage {
         #[serde(default)]
@@ -969,6 +971,7 @@ pub fn execute_batch_script(
                 space_after,
                 first_line,
                 set_style,
+                suppress_line_numbers,
             } => {
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let scope = build_para_scope(
@@ -1000,6 +1003,7 @@ pub fn execute_batch_script(
                         .transpose()
                         .map_err(|e| format!("op[{step_idx}] format_para: {e}"))?,
                     set_style,
+                    suppress_line_numbers,
                     ..Default::default()
                 };
                 let (updated, rep) = format_para(doc_xml, idx, &scope, &spec)

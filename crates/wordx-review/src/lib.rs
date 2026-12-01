@@ -119,14 +119,15 @@ pub use styles::{
 pub use xref::{
     DanglingRef, EquationBlock, EquationKind, EquationSyncReport, FigureBlock, FigureReorderReport,
     FigureScope, FigureSyncReport, LabelKey, LinkEquationXrefReport, LinkTableXrefReport,
-    LinkXrefReport, NumberingMode, OrphanCaption, RenumberEdit, TableBlock, TableReorderReport,
-    TableScope, TableSyncReport, XrefEntry, XrefOptions, XrefSyncReport, detect_equation_blocks,
+    LinkXrefReport, NumberedEqLayout, NumberedEqOptions, NumberedEqReport, NumberingMode,
+    OrphanCaption, RenumberEdit, TableBlock, TableReorderReport, TableScope, TableSyncReport,
+    XrefEntry, XrefOptions, XrefSyncReport, detect_equation_blocks,
     detect_equation_blocks_with_opts, detect_figure_blocks, detect_figure_blocks_with_opts,
     detect_table_blocks, detect_table_blocks_with_opts, find_orphan_captions,
-    link_equation_xrefs, link_equation_xrefs_with_opts, link_figure_xrefs,
-    link_figure_xrefs_with_opts, link_table_xrefs, link_table_xrefs_with_opts, list_xrefs,
-    reorder_figures, reorder_figures_by_label, reorder_tables, reorder_tables_by_label,
-    sync_equations_auto, sync_equations_auto_with_opts, sync_figures_auto,
+    insert_numbered_equation, link_equation_xrefs, link_equation_xrefs_with_opts,
+    link_figure_xrefs, link_figure_xrefs_with_opts, link_table_xrefs, link_table_xrefs_with_opts,
+    list_xrefs, reorder_figures, reorder_figures_by_label, reorder_tables,
+    reorder_tables_by_label, sync_equations_auto, sync_equations_auto_with_opts, sync_figures_auto,
     sync_figures_auto_with_opts, sync_native_xrefs, sync_tables_auto, sync_tables_auto_with_opts,
 };
 pub use format::{
