@@ -54,5 +54,5 @@ Raw machine-readable data: [`results.json`](results.json).
 export TMPDIR=/path/to/external-scratch/tmp
 export WORDX_BENCH_DIR=/path/to/external-scratch/bench
 export PYTHONDONTWRITEBYTECODE=1
-python3 -B benchmarks/2026-12-01/generate_fixture.py
+python3 -B benchmarks/generate_fixture.py
 ```
