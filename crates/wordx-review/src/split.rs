@@ -1044,14 +1044,14 @@ fn collect_unpaired_spans(
     for (id, spans) in starts {
         if !ends.contains_key(id) {
             for &s in spans {
-                patches.delete(s.start, s.end);
+                patches.delete(s);
             }
         }
     }
     for (id, spans) in ends {
         if !starts.contains_key(id) {
             for &s in spans {
-                patches.delete(s.start, s.end);
+                patches.delete(s);
             }
         }
     }
@@ -1399,7 +1399,10 @@ fn filter_notes_xml(
             Event::Empty(ref e) if e.name().as_ref() == note_tag && depth == 0 => {
                 let (is_reserved, is_referenced) = classify_note_attrs(e, referenced_ids);
                 if !is_reserved && !is_referenced {
-                    patches.delete(ev_start, ev_end);
+                    patches.delete(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
                 } else if !is_reserved {
                     kept_user_notes += 1;
                 }
@@ -1407,7 +1410,10 @@ fn filter_notes_xml(
             Event::End(_) if depth > 0 => {
                 depth -= 1;
                 if depth == 0 && !keep_cur {
-                    patches.delete(cur_start, ev_end);
+                    patches.delete(ByteSpan {
+                        start: cur_start,
+                        end: ev_end,
+                    });
                 }
             }
             _ => {}
@@ -1488,13 +1494,19 @@ fn filter_comments_xml(
                 if id.as_deref().is_some_and(|i| referenced_ids.contains(i)) {
                     kept += 1;
                 } else {
-                    patches.delete(ev_start, ev_end);
+                    patches.delete(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
                 }
             }
             Event::End(_) if depth > 0 => {
                 depth -= 1;
                 if depth == 0 && !keep_cur {
-                    patches.delete(cur_start, ev_end);
+                    patches.delete(ByteSpan {
+                        start: cur_start,
+                        end: ev_end,
+                    });
                 }
             }
             _ => {}
