@@ -2347,10 +2347,10 @@ mod tests {
     fn sym001_catches_duplicate_plain_and_omml_symbols_and_ignores_units_panels() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
-            r#"<w:p><w:r><w:t>The spectral damping ratio (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) and residual error norm (ERNx) measure solver stability.</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Later, the damping ratio </w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t> and error norm ERNx change smoothly at 500 (hPa), 100 (km), 10 (yr), 5 (m s−1), f(ψ), panel (a), panel (b), and eq (1).</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Fig. 1 The damping ratio (ψ) and error norm (ERNx) across panels (a)–(h).</w:t></w:r></w:p>"#,
-            r#"<w:p><w:r><w:t>Repeating damping ratio (ψ) and error norm (</w:t></w:r><m:oMath><m:sSub><m:e><m:r><m:t>ERN</m:t></m:r></m:e><m:sub><m:r><m:t>x</m:t></m:r></m:sub></m:sSub></m:oMath><w:r><w:t>) at 850 (hPa) and panel (c).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>The spectral damping (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) and residual norm (ERNx) measure solver stability.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Later, the damping </w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t> and error norm ERNx change smoothly at 500 (hPa), 100 (km), 10 (yr), 5 (m s−1), f(ψ), panel (a), panel (b), and eq (1).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Fig. 1 The damping (ψ) and norm (ERNx) across panels (a)–(h).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Repeating damping (ψ) and norm (</w:t></w:r><m:oMath><m:sSub><m:e><m:r><m:t>ERN</m:t></m:r></m:e><m:sub><m:r><m:t>x</m:t></m:r></m:sub></m:sSub></m:oMath><w:r><w:t>) at 850 (hPa) and panel (c).</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#,
         );
         let idx = DocumentIndex::parse(doc).unwrap();
@@ -2360,8 +2360,8 @@ mod tests {
         let sym001: Vec<_> = nature_issues.iter().filter(|i| i.code == "SYM001").collect();
         assert_eq!(sym001.len(), 2, "{sym001:?}");
         assert!(sym001.iter().all(|i| i.para_idx == Some(3)));
-        assert!(sym001.iter().any(|i| i.message.contains("damping ratio (ψ)")));
-        assert!(sym001.iter().any(|i| i.message.contains("error norm (ERNx)")));
+        assert!(sym001.iter().any(|i| i.message.contains("damping (ψ)")));
+        assert!(sym001.iter().any(|i| i.message.contains("norm (ERNx)")));
     }
 
     #[test]

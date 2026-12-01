@@ -3486,7 +3486,7 @@ mod tests {
         );
         assert_eq!(
             audit_rep.duplicate_bibliography_works[0].item_keys,
-            vec!["CHEM2022", "CHEM2022_B"]
+            vec!["SMITH2022", "SMITH2022_B"]
         );
 
         let merge_rep = apply_cite_merge(&mut pkg, &[], true, Some("nature")).unwrap();
