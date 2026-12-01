@@ -14,8 +14,8 @@ use wordx_cite::{
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{
-    DocxPackage, NewDocOptions, NewDocPreset, PaperPreset, SaveOptions, SaveReport, create_new_docx,
-    resolve_rel_target_checked,
+    DocxPackage, DotxInstantiateOpts, NewDocOptions, NewDocPreset, PaperPreset, SaveOptions,
+    SaveReport, create_new_docx, instantiate_from_dotx, resolve_rel_target_checked,
 };
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
@@ -25,11 +25,11 @@ use wordx_review::{
     TextboxReplaceReport, TextboxSelector, audit_media_references, audit_package_security, compute_document_stats,
     extract_inline_outline_lvl, fill_templates_in_parts, find_duplicate_docpr_ids,
     infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
-    lint_document_with_styles, lint_submission_package_parts, list_textboxes, merge_packages,
-    parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
-    replace_textbox_text, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml, sync_app_xml_stats,
-    validate_bookmarks, validate_hyperlinks,
+    lint_document_with_styles, lint_font_table_parts, lint_submission_package_parts,
+    list_textboxes, merge_packages, parse_comments, parse_comments_full,
+    parse_styles_heading_levels, read_textbox, replace_textbox_text,
+    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
+    strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, scan_paragraphs_streaming,
@@ -2063,13 +2063,20 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
         &[
             "word/document.xml",
             "word/styles.xml",
+            "word/fontTable.xml",
+            "word/_rels/fontTable.xml.rels",
             "docProps/core.xml",
             "docProps/app.xml",
             "word/comments.xml",
             "word/commentsExtended.xml",
         ]
     } else {
-        &["word/document.xml", "word/styles.xml"]
+        &[
+            "word/document.xml",
+            "word/styles.xml",
+            "word/fontTable.xml",
+            "word/_rels/fontTable.xml.rels",
+        ]
     };
     let batch = pkg
         .read_parts_batch_strings(part_names)
@@ -2084,6 +2091,15 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
         &idx,
         profile,
     );
+    let pkg_parts = pkg.part_names();
+    issues.extend(lint_font_table_parts(
+        batch.get("word/fontTable.xml").map(String::as_str),
+        batch.get("word/_rels/fontTable.xml.rels").map(String::as_str),
+        doc_xml,
+        batch.get("word/styles.xml").map(String::as_str),
+        &pkg_parts,
+        profile,
+    ));
 
     if profile == LintProfile::Submission {
         issues.extend(lint_submission_package_parts(
@@ -2944,16 +2960,55 @@ pub fn apply_new(
     })
 }
 
-pub fn cmd_new(
+pub fn apply_new_from_dotx(
+    dest: &Path,
+    dotx_path: &Path,
+    clear_body: bool,
+    title: Option<&str>,
+    author: Option<&str>,
+    force: bool,
+) -> Result<NewCliReport, String> {
+    if dest.exists() && !force {
+        return Err(format!(
+            "destination '{}' already exists (pass --force to overwrite)",
+            dest.display()
+        ));
+    }
+    let rep = instantiate_from_dotx(
+        dotx_path,
+        dest,
+        &DotxInstantiateOpts {
+            clear_body,
+            title: title.map(str::to_string),
+            author: author.map(str::to_string),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(NewCliReport {
+        path: rep.path.display().to_string(),
+        preset: rep.preset,
+        paper: rep.paper,
+        bytes_written: rep.bytes_written,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_new_with_opts(
     file: &Path,
     preset_raw: &str,
+    from_dotx: Option<&Path>,
+    clear_body: bool,
     paper_raw: &str,
     title: Option<&str>,
     author: Option<&str>,
     force: bool,
     json_out: bool,
 ) -> Result<(), String> {
-    let rep = apply_new(file, preset_raw, paper_raw, title, author, force)?;
+    let rep = if let Some(dotx_path) = from_dotx {
+        apply_new_from_dotx(file, dotx_path, clear_body, title, author, force)?
+    } else {
+        apply_new(file, preset_raw, paper_raw, title, author, force)?
+    };
     if json_out {
         println!(
             "{}",

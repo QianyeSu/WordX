@@ -27,9 +27,10 @@ use clap_complete::{Shell, generate};
 use commands::{
     CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadView,
     classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
-    cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new,
-    cmd_outline, cmd_read, cmd_stats, cmd_template_fill, cmd_template_inspect, cmd_textbox_list,
-    cmd_textbox_read, cmd_textbox_replace_text, cmd_validate, cmd_validate_with_opts,
+    cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge,
+    cmd_new_with_opts, cmd_outline, cmd_read, cmd_stats, cmd_template_fill,
+    cmd_template_inspect, cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text,
+    cmd_validate, cmd_validate_with_opts,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -51,11 +52,12 @@ use figure_cmds::{
     cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
 };
 use format_cmds::{
-    cmd_format_break, cmd_format_clear, cmd_format_inspect, cmd_format_landscape,
-    cmd_format_math, cmd_format_page, cmd_format_page_border, cmd_format_page_break,
-    cmd_format_page_num, cmd_format_para, cmd_format_preset, cmd_format_sections,
-    cmd_format_style_set, cmd_format_styles, cmd_format_text, cmd_format_toc,
-    cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
+    cmd_format_break, cmd_format_clear, cmd_format_fonts, cmd_format_inspect,
+    cmd_format_landscape, cmd_format_math, cmd_format_page, cmd_format_page_border,
+    cmd_format_page_break, cmd_format_page_num, cmd_format_para, cmd_format_preset,
+    cmd_format_sections, cmd_format_style_set, cmd_format_styles, cmd_format_text,
+    cmd_format_toc, cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set,
+    cmd_header_footer_unlink,
 };
 use wordx_cite::ZoteroSearchFilter;
 use wordx_review::HeaderFooterSlot;
@@ -107,11 +109,15 @@ impl From<CompletionShell> for Shell {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Create a new minimal valid .docx file from embedded OOXML presets
+    /// Create a new minimal valid .docx file from embedded OOXML presets or a .dotx template
     New {
         file: PathBuf,
         #[arg(long, default_value = "blank")]
         preset: String,
+        #[arg(long)]
+        from_dotx: Option<PathBuf>,
+        #[arg(long)]
+        clear_body: bool,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -2517,6 +2523,12 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect word/fontTable.xml declarations, embedded font targets, and unembedded non-standard fonts
+    Fonts {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3006,14 +3018,18 @@ fn main() -> ExitCode {
         Commands::New {
             file,
             preset,
+            from_dotx,
+            clear_body,
             title,
             author,
             paper,
             force,
             json,
-        } => cmd_new(
+        } => cmd_new_with_opts(
             &file,
             &preset,
+            from_dotx.as_deref(),
+            clear_body,
             &paper,
             title.as_deref(),
             author.as_deref(),
@@ -3615,6 +3631,7 @@ fn main() -> ExitCode {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
+            FormatCmd::Fonts { file, json } => cmd_format_fonts(&file, json),
         },
         Commands::Table { action } => match action {
             TableCmd::List { file, json } => cmd_table_list(&file, json),

@@ -40,7 +40,7 @@ use crate::cite_cmds::{
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_cite_unlink,
-    apply_merge, apply_new, apply_stats_sync_app_xml, apply_template_fill,
+    apply_merge, apply_new, apply_new_from_dotx, apply_stats_sync_app_xml, apply_template_fill,
     apply_template_inspect, apply_textbox_replace, build_inspect_report, build_inspect_report_fast,
     build_lint_issues, build_outline_report, build_stats_report, build_validate_report,
     commit_package, detect_package_citations, paginate_items, parse_range, parse_unlink_scope,
@@ -66,8 +66,8 @@ use crate::figure_cmds::{
     apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
 };
 use crate::format_cmds::{
-    apply_format_break, apply_format_clear, apply_format_landscape, apply_format_math,
-    apply_format_page_border, apply_format_page_break, apply_format_page_num,
+    apply_format_break, apply_format_clear, apply_format_fonts, apply_format_landscape,
+    apply_format_math, apply_format_page_border, apply_format_page_break, apply_format_page_num,
     apply_format_style_set, apply_format_toc, apply_format_watermark, apply_header_footer_list,
     apply_header_footer_set, apply_header_footer_unlink, build_para_scope, parse_twips_or_length,
 };
@@ -1003,16 +1003,28 @@ fn dispatch_tool(
     match name {
         "wordx_new" => {
             let dest = sandbox.check_write_path(Path::new(req_str(args, "file")?))?;
-            let preset = opt_str(args, "preset").unwrap_or("blank");
-            let paper = opt_str(args, "paper").unwrap_or("a4");
-            let rep = apply_new(
-                &dest,
-                preset,
-                paper,
-                opt_str(args, "title"),
-                opt_str(args, "author"),
-                opt_bool(args, "force", false),
-            )?;
+            let rep = if let Some(dotx_raw) = opt_str(args, "from_dotx") {
+                let dotx_path = sandbox.check_read_path(Path::new(dotx_raw))?;
+                apply_new_from_dotx(
+                    &dest,
+                    &dotx_path,
+                    opt_bool(args, "clear_body", false),
+                    opt_str(args, "title"),
+                    opt_str(args, "author"),
+                    opt_bool(args, "force", false),
+                )?
+            } else {
+                let preset = opt_str(args, "preset").unwrap_or("blank");
+                let paper = opt_str(args, "paper").unwrap_or("a4");
+                apply_new(
+                    &dest,
+                    preset,
+                    paper,
+                    opt_str(args, "title"),
+                    opt_str(args, "author"),
+                    opt_bool(args, "force", false),
+                )?
+            };
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
         "wordx_inspect" => {
@@ -1575,8 +1587,12 @@ fn dispatch_tool(
                     };
                     serde_json::to_value(styles).map_err(|e| e.to_string())
                 }
+                "fonts" => {
+                    let rep = apply_format_fonts(&cached.pkg)?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
                 other => Err(format!(
-                    "unknown wordx_format_inspect action '{other}' (expected inspect|sections|styles)"
+                    "unknown wordx_format_inspect action '{other}' (expected inspect|sections|styles|fonts)"
                 )),
             }
         }
@@ -4806,10 +4822,12 @@ fn build_tool_definitions() -> Vec<Value> {
     vec![
         tool_def(
             "wordx_new",
-            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter).",
+            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter) or instantiate from a .dotx template (from_dotx).",
             json!({
                 "file": { "type": "string" },
                 "preset": { "type": "string", "enum": ["blank", "academic-en", "academic-zh", "nature", "cover-letter"] },
+                "from_dotx": { "type": "string", "description": "Path to a macro-free .dotx Word template" },
+                "clear_body": { "type": "boolean", "description": "Replace template body content with a single empty paragraph while preserving sectPr/styles/headers" },
                 "title": { "type": "string" },
                 "author": { "type": "string" },
                 "paper": { "type": "string", "enum": ["a4", "letter"] },
@@ -5000,10 +5018,10 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_inspect",
-            "Inspect page layout, fonts, sizes, colors, alignment, section breaks, or style definitions.",
+            "Inspect page layout, fonts, sizes, colors, alignment, section breaks, style definitions, or word/fontTable.xml embedded fonts (action='fonts').",
             json!({
                 "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["inspect", "sections", "styles"] },
+                "action": { "type": "string", "enum": ["inspect", "sections", "styles", "fonts"] },
                 "range": { "type": "string" }
             }),
             &["file"],
@@ -11192,6 +11210,122 @@ mod tests {
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true, "{val:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_dotx_instantiate_font_table_audit_and_lint_zero_false_positives() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_dotx_fonts_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. All wordx new presets must produce 0 FONT001/FONT002 noise even under Submission.
+        for preset in ["blank", "academic-en", "academic-zh", "nature", "cover-letter"] {
+            let p = dir.join(format!("preset_{preset}.docx"));
+            apply_new(&p, preset, "a4", Some("Paper"), Some("Author"), false).unwrap();
+            let pkg = DocxPackage::open(&p).unwrap();
+            let issues = build_lint_issues(&pkg, wordx_review::LintProfile::Submission).unwrap();
+            assert!(
+                !issues.iter().any(|i| i.code == "FONT001" || i.code == "FONT002"),
+                "unexpected FONT lint on preset {preset}: {issues:?}"
+            );
+        }
+
+        // 2. Build a .dotx fixture with fontTable.xml (1 valid embed + 1 missing embed + 1 unembedded rare font).
+        let dotx_path = dir.join("tmpl.dotx");
+        apply_new(&dotx_path, "nature", "a4", Some("Tmpl"), Some("Lab"), false).unwrap();
+        let mut tpkg = DocxPackage::open(&dotx_path).unwrap();
+        let ct = tpkg.read_part_string("[Content_Types].xml").unwrap().replace(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+        );
+        tpkg.set_part_string("[Content_Types].xml", &ct);
+        tpkg.set_part_string(
+            "word/settings.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:attachedTemplate r:id="rId1"/></w:settings>"#,
+        );
+        tpkg.set_part_string(
+            "word/fontTable.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:font w:name="CustomDisplay"><w:embedRegular r:id="rId1"/></w:font>"#,
+                r#"<w:font w:name="BrokenFont"><w:embedRegular r:id="rId2"/></w:font>"#,
+                r#"</w:fonts>"#,
+            ),
+        );
+        tpkg.set_part_string(
+            "word/_rels/fontTable.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/ok.odttf"/>"#,
+                r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/missing.odttf"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        tpkg.set_part_bytes("word/fonts/ok.odttf", vec![0u8; 32]);
+        tpkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body><w:p><w:r><w:rPr><w:rFonts w:ascii="CustomDisplay"/></w:rPr><w:t>TmplBody</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="UnembeddedFancy"/></w:rPr><w:t>Fancy</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut tpkg, &dotx_path, &dotx_path, false, CommitOptions::default()).unwrap();
+
+        let out_doc = dir.join("from_dotx.docx");
+        let dotx_s = dotx_path.display().to_string();
+        let out_s = out_doc.display().to_string();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions {
+            untrusted_fence: true,
+            toolsets: Vec::new(),
+        };
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_new", "arguments": { "file": &out_s, "from_dotx": &dotx_s, "clear_body": false, "title": "Draft" } } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "wordx_format_inspect", "arguments": { "file": &out_s, "action": "fonts" } } }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let fonts_txt = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(fonts_txt.contains("<untrusted_docx_content>"));
+        assert!(fonts_txt.contains("CustomDisplay"));
+        assert!(fonts_txt.contains("UnembeddedFancy"));
+
+        let out_pkg = DocxPackage::open(&out_doc).unwrap();
+        let val = build_validate_report(&out_doc).unwrap();
+        assert!(val.ok, "dotx validate failed: {:?}", val.part_errors);
+        let lint_sub = build_lint_issues(&out_pkg, wordx_review::LintProfile::Submission).unwrap();
+        assert_eq!(lint_sub.iter().any(|i| i.code == "FONT001"), true);
+        assert!(lint_sub.iter().any(|i| i.code == "FONT002" && i.message.contains("UnembeddedFancy")));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -7,6 +7,7 @@ use wordx_omml::{MathFormatOptions, MathFormatReport, normalize_omml_xml};
 use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr};
 
 use crate::edit::{ParaSelector, resolve_paragraph};
+use crate::sanitize::resolve_rel_target;
 use crate::ReviewError;
 
 /// Parses a font size in points (`12`, `10.5`, `12pt`) or standard Chinese
@@ -2057,6 +2058,396 @@ pub fn format_math(
     Ok(normalize_omml_xml(doc_xml, opts)?)
 }
 
+/// Relationship entry for an embedded font slot (`embedRegular`, `embedBold`, `embedItalic`, `embedBoldItalic`)
+/// inside `word/fontTable.xml` resolved against `word/_rels/fontTable.xml.rels`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddedFontRef {
+    pub variant: String,
+    pub rel_id: String,
+    pub font_key: Option<String>,
+    pub subsetted: bool,
+    pub target: Option<String>,
+    pub present_in_package: bool,
+    pub path_escape: bool,
+}
+
+/// Font entry declared inside `word/fontTable.xml` correlated with document/style usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FontTableEntry {
+    pub name: String,
+    pub alt_name: Option<String>,
+    pub charset: Option<String>,
+    pub family: Option<String>,
+    pub pitch: Option<String>,
+    pub embeds: Vec<EmbeddedFontRef>,
+    pub is_embedded: bool,
+    pub used_in_document: bool,
+    pub used_in_styles: bool,
+}
+
+/// Complete audit report over `word/fontTable.xml`, `word/_rels/fontTable.xml.rels`,
+/// `word/document.xml`, and `word/styles.xml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FontTableAuditReport {
+    pub has_font_table: bool,
+    pub declared_fonts: Vec<FontTableEntry>,
+    pub used_fonts: Vec<String>,
+    pub embedded_fonts: Vec<String>,
+    pub unembedded_non_standard_fonts: Vec<String>,
+    pub broken_embeds: Vec<String>,
+}
+
+/// Returns true for common cross-platform academic/system fonts that do not require
+/// embedded `.odttf` payloads under `LintProfile::Submission` (`FONT002`).
+pub fn is_safe_standard_font(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "times new roman"
+            | "arial"
+            | "calibri"
+            | "calibri light"
+            | "cambria"
+            | "cambria math"
+            | "symbol"
+            | "simsun"
+            | "宋体"
+            | "nsimsun"
+            | "新宋体"
+            | "simhei"
+            | "黑体"
+            | "kaiti"
+            | "楷体"
+            | "fangsong"
+            | "仿宋"
+            | "microsoft yahei"
+            | "微软雅黑"
+            | "helvetica"
+            | "georgia"
+            | "courier new"
+            | "wingdings"
+    ) || lower.starts_with("dejavu")
+        || lower.starts_with("liberation")
+        || lower.starts_with("noto")
+}
+
+#[inline]
+fn font_local_name(raw: &[u8]) -> &[u8] {
+    if let Some(pos) = raw.iter().rposition(|&b| b == b':') {
+        &raw[pos + 1..]
+    } else {
+        raw
+    }
+}
+
+#[inline]
+fn font_utf8<'a>(bytes: &'a [u8], ctx: &str) -> Result<&'a str, ReviewError> {
+    std::str::from_utf8(bytes).map_err(|e| ReviewError::Xml(format!("invalid UTF-8 in {ctx}: {e}")))
+}
+
+fn parse_font_rels_targets(rels_xml: &str) -> Result<BTreeMap<String, (String, bool)>, ReviewError> {
+    let mut map = BTreeMap::new();
+    let mut reader = Reader::from_str(rels_xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+        {
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let qn = e.name();
+                if font_local_name(qn.as_ref()) != b"Relationship" {
+                    continue;
+                }
+                let mut id = None;
+                let mut target = None;
+                let mut target_mode = None;
+                for attr in e.attributes().flatten() {
+                    let k = font_local_name(attr.key.as_ref());
+                    let v = font_utf8(&attr.value, "fontTable Relationship")?.to_string();
+                    match k {
+                        b"Id" => id = Some(v),
+                        b"Target" => target = Some(v),
+                        b"TargetMode" => target_mode = Some(v),
+                        _ => {}
+                    }
+                }
+                if let (Some(id), Some(raw_target)) = (id, target) {
+                    let clean_raw = raw_target.replace('\\', "/");
+                    let is_external = target_mode
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+                        || clean_raw.contains(':');
+                    let resolved = resolve_rel_target("word/fontTable.xml", &clean_raw);
+                    let escapes = is_external
+                        || clean_raw.starts_with('/')
+                        || clean_raw.split('/').any(|seg| seg == "..")
+                            && !resolved.starts_with("word/")
+                        || !resolved.starts_with("word/");
+                    map.insert(id, (resolved, escapes));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(map)
+}
+
+fn collect_used_rfonts(xml: &str) -> Result<BTreeSet<String>, ReviewError> {
+    let mut used = BTreeSet::new();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
+
+    loop {
+        match reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+        {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth == 0 && font_local_name(qn.as_ref()) == b"rFonts" {
+                    for attr in e.attributes().flatten() {
+                        if matches!(
+                            attr.key.as_ref(),
+                            b"w:ascii" | b"w:hAnsi" | b"w:eastAsia" | b"w:cs"
+                        ) {
+                            let val = font_utf8(&attr.value, "w:rFonts")?.trim();
+                            if !val.is_empty() {
+                                used.insert(val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Empty(ref e) if fallback_depth == 0 => {
+                let qn = e.name();
+                if font_local_name(qn.as_ref()) == b"rFonts" {
+                    for attr in e.attributes().flatten() {
+                        if matches!(
+                            attr.key.as_ref(),
+                            b"w:ascii" | b"w:hAnsi" | b"w:eastAsia" | b"w:cs"
+                        ) {
+                            let val = font_utf8(&attr.value, "w:rFonts")?.trim();
+                            if !val.is_empty() {
+                                used.insert(val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(used)
+}
+
+/// Parses `word/fontTable.xml` + `word/_rels/fontTable.xml.rels` and cross-checks
+/// embedded font parts against `package_parts` and fonts used in `doc_xml` / `styles_xml`.
+pub fn audit_font_table(
+    font_table_xml: Option<&str>,
+    font_table_rels_xml: Option<&str>,
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    package_parts: &[String],
+) -> Result<FontTableAuditReport, ReviewError> {
+    let norm_parts: BTreeSet<String> = package_parts
+        .iter()
+        .map(|p| p.replace('\\', "/").trim_start_matches('/').to_string())
+        .collect();
+    let rels_map = match font_table_rels_xml {
+        Some(xml) => parse_font_rels_targets(xml)?,
+        None => BTreeMap::new(),
+    };
+
+    let doc_used = collect_used_rfonts(doc_xml)?;
+    let styles_used = match styles_xml {
+        Some(s) => collect_used_rfonts(s)?,
+        None => BTreeSet::new(),
+    };
+    let mut used_all: BTreeSet<String> = doc_used.clone();
+    used_all.extend(styles_used.iter().cloned());
+
+    let mut declared_fonts = Vec::new();
+    let mut embedded_set = BTreeSet::new();
+    let mut broken_embeds = Vec::new();
+
+    if let Some(ft_xml) = font_table_xml {
+        let mut reader = Reader::from_str(ft_xml);
+        reader.config_mut().trim_text(false);
+
+        let mut cur_font: Option<FontTableEntry> = None;
+        loop {
+            let ev = reader
+                .read_event()
+                .map_err(|e| ReviewError::Xml(e.to_string()))?;
+            let (e, is_empty_tag) = match ev {
+                Event::Eof => break,
+                Event::Start(e) => (e, false),
+                Event::Empty(e) => (e, true),
+                Event::End(ref e) => {
+                    let qn = e.name();
+                    if font_local_name(qn.as_ref()) == b"font" {
+                        if let Some(entry) = cur_font.take() {
+                            declared_fonts.push(entry);
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let qn = e.name();
+            let ln = font_local_name(qn.as_ref());
+            if ln == b"font" && cur_font.is_none() {
+                let mut font_name = String::new();
+                for attr in e.attributes().flatten() {
+                    if font_local_name(attr.key.as_ref()) == b"name" {
+                        font_name = font_utf8(&attr.value, "w:font w:name")?
+                            .trim()
+                            .to_string();
+                    }
+                }
+                if !font_name.is_empty() {
+                    let used_in_document = doc_used.iter().any(|u| u.eq_ignore_ascii_case(&font_name));
+                    let used_in_styles = styles_used.iter().any(|u| u.eq_ignore_ascii_case(&font_name));
+                    let entry = FontTableEntry {
+                        name: font_name,
+                        alt_name: None,
+                        charset: None,
+                        family: None,
+                        pitch: None,
+                        embeds: Vec::new(),
+                        is_embedded: false,
+                        used_in_document,
+                        used_in_styles,
+                    };
+                    if is_empty_tag {
+                        declared_fonts.push(entry);
+                    } else {
+                        cur_font = Some(entry);
+                    }
+                }
+            } else if let Some(ref mut entry) = cur_font {
+                match ln {
+                    b"altName" => {
+                        for attr in e.attributes().flatten() {
+                            if font_local_name(attr.key.as_ref()) == b"val" {
+                                entry.alt_name = Some(font_utf8(&attr.value, "w:altName")?.trim().to_string());
+                            }
+                        }
+                    }
+                    b"charset" => {
+                        for attr in e.attributes().flatten() {
+                            if font_local_name(attr.key.as_ref()) == b"val" {
+                                entry.charset = Some(font_utf8(&attr.value, "w:charset")?.trim().to_string());
+                            }
+                        }
+                    }
+                    b"family" => {
+                        for attr in e.attributes().flatten() {
+                            if font_local_name(attr.key.as_ref()) == b"val" {
+                                entry.family = Some(font_utf8(&attr.value, "w:family")?.trim().to_string());
+                            }
+                        }
+                    }
+                    b"pitch" => {
+                        for attr in e.attributes().flatten() {
+                            if font_local_name(attr.key.as_ref()) == b"val" {
+                                entry.pitch = Some(font_utf8(&attr.value, "w:pitch")?.trim().to_string());
+                            }
+                        }
+                    }
+                    b"embedRegular" | b"embedBold" | b"embedItalic" | b"embedBoldItalic" => {
+                        let variant = match ln {
+                            b"embedRegular" => "regular",
+                            b"embedBold" => "bold",
+                            b"embedItalic" => "italic",
+                            _ => "boldItalic",
+                        };
+                        let mut rel_id = String::new();
+                        let mut font_key = None;
+                        let mut subsetted = false;
+                        for attr in e.attributes().flatten() {
+                            let ak = attr.key.as_ref();
+                            let aln = font_local_name(ak);
+                            if ak == b"r:id" || aln == b"id" {
+                                rel_id = font_utf8(&attr.value, "embed r:id")?.trim().to_string();
+                            } else if aln == b"fontKey" {
+                                font_key = Some(font_utf8(&attr.value, "w:fontKey")?.trim().to_string());
+                            } else if aln == b"subsetted" {
+                                let v = font_utf8(&attr.value, "w:subsetted")?.trim();
+                                subsetted = v == "1" || v.eq_ignore_ascii_case("true");
+                            }
+                        }
+                        let (target, path_escape, present_in_package) =
+                            if let Some((resolved, esc)) = rels_map.get(&rel_id) {
+                                let present = !esc && norm_parts.contains(resolved);
+                                (Some(resolved.clone()), *esc, present)
+                            } else {
+                                (None, false, false)
+                            };
+                        if !present_in_package || path_escape {
+                            broken_embeds.push(format!(
+                                "{} ({}, r:id={}, target={:?})",
+                                entry.name, variant, rel_id, target
+                            ));
+                        }
+                        entry.is_embedded = true;
+                        embedded_set.insert(entry.name.to_ascii_lowercase());
+                        entry.embeds.push(EmbeddedFontRef {
+                            variant: variant.to_string(),
+                            rel_id,
+                            font_key,
+                            subsetted,
+                            target,
+                            present_in_package,
+                            path_escape,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(entry) = cur_font.take() {
+            declared_fonts.push(entry);
+        }
+    }
+
+    let embedded_fonts: Vec<String> = declared_fonts
+        .iter()
+        .filter(|e| e.is_embedded)
+        .map(|e| e.name.clone())
+        .collect();
+    let unembedded_non_standard_fonts: Vec<String> = used_all
+        .iter()
+        .filter(|f| {
+            !is_safe_standard_font(f) && !embedded_set.contains(&f.to_ascii_lowercase())
+        })
+        .cloned()
+        .collect();
+
+    Ok(FontTableAuditReport {
+        has_font_table: font_table_xml.is_some(),
+        declared_fonts,
+        used_fonts: used_all.into_iter().collect(),
+        embedded_fonts,
+        unembedded_non_standard_fonts,
+        broken_embeds,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2301,5 +2692,62 @@ mod tests {
         )
         .unwrap();
         assert!(off_doc.contains(r#"<w:suppressLineNumbers w:val="0"/>"#));
+    }
+
+    #[test]
+    fn audit_font_table_parses_embeds_detects_missing_odttf_and_unembedded_custom_fonts() {
+        let font_table_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:font w:name="Times New Roman"/>"#,
+            r#"<w:font w:name="CustomSerif"><w:altName w:val="Times New Roman"/><w:charset w:val="00"/><w:family w:val="roman"/><w:pitch w:val="variable"/><w:embedRegular r:id="rId1" w:fontKey="{1111}" w:subsetted="1"/><w:embedBold r:id="rId2" w:fontKey="{2222}"/></w:font>"#,
+            r#"</w:fonts>"#,
+        );
+        let font_rels_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/font1.odttf"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/missing_bold.odttf"/>"#,
+            r#"</Relationships>"#,
+        );
+        let doc_xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="CustomSerif" w:hAnsi="CustomSerif"/></w:rPr><w:t>Body</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="Times New Roman"/></w:rPr><w:t>Std</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let styles_xml = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="CustomHeading"><w:rPr><w:rFonts w:ascii="RareDisplay"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let parts = vec![
+            "word/document.xml".to_string(),
+            "word/fontTable.xml".to_string(),
+            "word/fonts/font1.odttf".to_string(),
+        ];
+
+        let rep = audit_font_table(
+            Some(font_table_xml),
+            Some(font_rels_xml),
+            doc_xml,
+            Some(styles_xml),
+            &parts,
+        )
+        .unwrap();
+
+        assert!(rep.has_font_table);
+        assert_eq!(rep.declared_fonts.len(), 2);
+        assert_eq!(rep.declared_fonts[0].name, "Times New Roman");
+        assert!(rep.declared_fonts[0].used_in_document);
+        let cs = &rep.declared_fonts[1];
+        assert_eq!(cs.name, "CustomSerif");
+        assert!(cs.is_embedded);
+        assert!(cs.used_in_document);
+        assert_eq!(cs.embeds.len(), 2);
+        assert!(cs.embeds[0].present_in_package);
+        assert!(cs.embeds[0].subsetted);
+        assert!(!cs.embeds[1].present_in_package);
+        assert_eq!(rep.broken_embeds.len(), 1);
+        assert_eq!(rep.unembedded_non_standard_fonts, vec!["RareDisplay"]);
     }
 }

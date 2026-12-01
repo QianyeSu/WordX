@@ -98,6 +98,14 @@ pub struct NewDocOptions {
     pub force: bool,
 }
 
+/// Options controlling `instantiate_from_dotx`.
+#[derive(Debug, Clone, Default)]
+pub struct DotxInstantiateOpts {
+    pub clear_body: bool,
+    pub title: Option<String>,
+    pub author: Option<String>,
+}
+
 /// Summary returned after scaffolding a new `.docx` package.
 #[derive(Debug, Clone)]
 pub struct NewDocReport {
@@ -344,6 +352,441 @@ pub fn create_new_docx(dest: &Path, opts: &NewDocOptions) -> Result<NewDocReport
     })
 }
 
+fn find_tag_close(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_attr_value(tag_slice: &str, attr_name: &str) -> Option<String> {
+    let pos = tag_slice.find(attr_name)?;
+    let rest = &tag_slice[pos + attr_name.len()..];
+    let after_eq = rest.trim_start().strip_prefix('=')?.trim_start();
+    let quote = after_eq.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &after_eq[1..];
+    let end = inner.find(quote)?;
+    Some(inner[..end].to_string())
+}
+
+fn strip_element_by_name(xml: &str, tag_name: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(xml.len());
+    let mut rids = Vec::new();
+    let open_prefix = format!("<{tag_name}");
+    let close_tag = format!("</{tag_name}>");
+    let mut cursor = 0usize;
+
+    while let Some(rel) = xml[cursor..].find(&open_prefix) {
+        let start = cursor + rel;
+        let after_name = start + open_prefix.len();
+        let next_b = xml.as_bytes().get(after_name).copied();
+        if !matches!(next_b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            out.push_str(&xml[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+        let Some(tag_end) = find_tag_close(xml.as_bytes(), start) else {
+            break;
+        };
+        out.push_str(&xml[cursor..start]);
+        let open_slice = &xml[start..tag_end];
+        if let Some(rid) = extract_attr_value(open_slice, "r:id") {
+            rids.push(rid);
+        }
+        if open_slice.trim_end().ends_with("/>") {
+            cursor = tag_end;
+        } else if let Some(rel_close) = xml[tag_end..].find(&close_tag) {
+            cursor = tag_end + rel_close + close_tag.len();
+        } else {
+            cursor = tag_end;
+        }
+    }
+    out.push_str(&xml[cursor..]);
+    (out, rids)
+}
+
+fn strip_attached_template_rels(rels_xml: &str, removed_rids: &[String]) -> String {
+    let mut out = String::with_capacity(rels_xml.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = rels_xml[cursor..].find("<Relationship") {
+        let start = cursor + rel;
+        let after_name = start + "<Relationship".len();
+        let next_b = rels_xml.as_bytes().get(after_name).copied();
+        if !matches!(next_b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            out.push_str(&rels_xml[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+        let Some(tag_end) = find_tag_close(rels_xml.as_bytes(), start) else {
+            break;
+        };
+        let end = if rels_xml[start..tag_end].trim_end().ends_with("/>") {
+            tag_end
+        } else if let Some(rel_close) = rels_xml[tag_end..].find("</Relationship>") {
+            tag_end + rel_close + "</Relationship>".len()
+        } else {
+            tag_end
+        };
+        let tag_slice = &rels_xml[start..tag_end];
+        let is_attached_type = extract_attr_value(tag_slice, "Type")
+            .is_some_and(|t| t.ends_with("/attachedTemplate"));
+        let is_removed_id = extract_attr_value(tag_slice, "Id")
+            .is_some_and(|id| removed_rids.iter().any(|r| r == &id));
+        out.push_str(&rels_xml[cursor..start]);
+        if !is_attached_type && !is_removed_id {
+            out.push_str(&rels_xml[start..end]);
+        }
+        cursor = end;
+    }
+    out.push_str(&rels_xml[cursor..]);
+    out
+}
+
+fn clear_body_preserving_root_and_sectpr(doc_xml: &str) -> Result<String, PkgError> {
+    let bytes = doc_xml.as_bytes();
+    let mut search_from = 0usize;
+    let mut body_open_end = None;
+    while let Some(rel) = doc_xml[search_from..].find("<w:body") {
+        let pos = search_from + rel;
+        let next_b = bytes.get(pos + "<w:body".len()).copied();
+        if matches!(next_b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            let end = find_tag_close(bytes, pos).ok_or_else(|| {
+                PkgError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "malformed <w:body> opening tag in template word/document.xml",
+                ))
+            })?;
+            if doc_xml[pos..end].trim_end().ends_with("/>") {
+                return Ok(doc_xml.replacen(&doc_xml[pos..end], "<w:body><w:p/></w:body>", 1));
+            }
+            body_open_end = Some(end);
+            break;
+        }
+        search_from = pos + 7;
+    }
+    let body_start = body_open_end.ok_or_else(|| {
+        PkgError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "template word/document.xml is missing <w:body>",
+        ))
+    })?;
+    let body_end = doc_xml.rfind("</w:body>").ok_or_else(|| {
+        PkgError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "template word/document.xml is missing </w:body>",
+        ))
+    })?;
+    if body_end < body_start {
+        return Err(PkgError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "template word/document.xml has inverted <w:body> bounds",
+        )));
+    }
+
+    let inner = &doc_xml[body_start..body_end];
+    let ibytes = inner.as_bytes();
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut last_sect_start: Option<usize> = None;
+    let mut last_sect_pr: Option<&str> = None;
+
+    while pos < ibytes.len() {
+        let Some(rel_lt) = inner[pos..].find('<') else {
+            break;
+        };
+        let tag_start = pos + rel_lt;
+        let rest = &inner[tag_start..];
+        if rest.starts_with("<!--") {
+            if let Some(end_c) = rest.find("-->") {
+                pos = tag_start + end_c + 3;
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<![CDATA[") {
+            if let Some(end_cd) = rest.find("]]>") {
+                pos = tag_start + end_cd + 3;
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<?") {
+            if let Some(end_pi) = rest.find("?>") {
+                pos = tag_start + end_pi + 2;
+                continue;
+            }
+            break;
+        }
+        let Some(tag_end) = find_tag_close(ibytes, tag_start) else {
+            break;
+        };
+        let tag = &inner[tag_start..tag_end];
+        if tag.starts_with("</") {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                if let Some(sect_s) = last_sect_start.take() {
+                    if tag == "</w:sectPr>" {
+                        last_sect_pr = Some(&inner[sect_s..tag_end]);
+                    }
+                }
+            }
+        } else if tag.trim_end().ends_with("/>") {
+            if depth == 0
+                && tag.starts_with("<w:sectPr")
+                && matches!(
+                    tag.as_bytes().get("<w:sectPr".len()).copied(),
+                    Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+                )
+            {
+                last_sect_pr = Some(tag);
+            }
+        } else {
+            if depth == 0
+                && tag.starts_with("<w:sectPr")
+                && matches!(
+                    tag.as_bytes().get("<w:sectPr".len()).copied(),
+                    Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+                )
+            {
+                last_sect_start = Some(tag_start);
+            }
+            depth += 1;
+        }
+        pos = tag_end;
+    }
+
+    let mut out = String::with_capacity(doc_xml.len());
+    out.push_str(&doc_xml[..body_start]);
+    out.push_str("<w:p/>");
+    if let Some(sect) = last_sect_pr {
+        out.push_str(sect);
+    }
+    out.push_str(&doc_xml[body_end..]);
+    Ok(out)
+}
+
+fn upsert_core_elem(core_xml: &str, tag: &str, value: &str) -> String {
+    let escaped = escape_xml(value.trim());
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    if let Some(start) = core_xml.find(&open) {
+        let next_b = core_xml.as_bytes().get(start + open.len()).copied();
+        if matches!(next_b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            if let Some(tag_end) = find_tag_close(core_xml.as_bytes(), start) {
+                if core_xml[start..tag_end].trim_end().ends_with("/>") {
+                    let mut out = String::with_capacity(core_xml.len() + escaped.len());
+                    out.push_str(&core_xml[..start]);
+                    out.push_str(&format!("<{tag}>{escaped}</{tag}>"));
+                    out.push_str(&core_xml[tag_end..]);
+                    return out;
+                }
+                if let Some(rel_close) = core_xml[tag_end..].find(&close) {
+                    let close_end = tag_end + rel_close + close.len();
+                    let mut out = String::with_capacity(core_xml.len() + escaped.len());
+                    out.push_str(&core_xml[..start]);
+                    out.push_str(&format!("<{tag}>{escaped}</{tag}>"));
+                    out.push_str(&core_xml[close_end..]);
+                    return out;
+                }
+            }
+        }
+    }
+    if let Some(close_root) = core_xml.rfind("</cp:coreProperties>") {
+        let mut out = String::with_capacity(core_xml.len() + escaped.len() + 32);
+        out.push_str(&core_xml[..close_root]);
+        out.push_str(&format!("  <{tag}>{escaped}</{tag}>\n"));
+        out.push_str(&core_xml[close_root..]);
+        return out;
+    }
+    core_xml.to_string()
+}
+
+fn detect_paper_from_doc_xml(doc_xml: &str) -> String {
+    if let Some(pos) = doc_xml.find("<w:pgSz") {
+        if let Some(end) = find_tag_close(doc_xml.as_bytes(), pos) {
+            if let Some(w) = extract_attr_value(&doc_xml[pos..end], "w:w") {
+                if w == "12240" {
+                    return "letter".to_string();
+                }
+                if w == "11906" {
+                    return "a4".to_string();
+                }
+            }
+        }
+    }
+    "template".to_string()
+}
+
+/// Instantiates a standalone `.docx` document from a `.dotx` Word template.
+///
+/// Rewrites `[Content_Types].xml` template content types (`template.main+xml` -> `document.main+xml`),
+/// strips `<w:attachedTemplate>` from `word/settings.xml` and `word/_rels/settings.xml.rels`,
+/// optionally clears body blocks while keeping `<w:sectPr>` and styles/themes/headers intact,
+/// and rejects macro-enabled `.dotm` / `vbaProject.bin` templates.
+pub fn instantiate_from_dotx(
+    dotx_path: &Path,
+    out_path: &Path,
+    opts: &DotxInstantiateOpts,
+) -> Result<NewDocReport, PkgError> {
+    if dotx_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dotm"))
+    {
+        return Err(PkgError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "macro-enabled .dotm template '{}' is not supported; save as macro-free .dotx first",
+                dotx_path.display()
+            ),
+        )));
+    }
+
+    let mut pkg = crate::DocxPackage::open(dotx_path)?;
+    for part in pkg.part_names() {
+        let lower = part.to_ascii_lowercase();
+        if lower.contains("vbaproject") || lower.contains("/activex") || lower.contains("vbadata") {
+            return Err(PkgError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "template '{}' contains macro/ActiveX part '{part}'; convert to macro-free .dotx first",
+                    dotx_path.display()
+                ),
+            )));
+        }
+    }
+
+    if !pkg.has_part("word/document.xml") {
+        return Err(PkgError::MissingPart("word/document.xml".to_string()));
+    }
+
+    if pkg.has_part("[Content_Types].xml") {
+        let ct = pkg.read_part_string("[Content_Types].xml")?;
+        let mut updated_ct = ct
+            .replace(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            )
+            .replace(
+                "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            )
+            .replace(
+                "application/vnd.ms-word.document.macroEnabled.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            )
+            .replace(
+                "application/vnd.ms-word.template.macroEnabled.12",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            );
+        if (opts.title.is_some() || opts.author.is_some())
+            && !pkg.has_part("docProps/core.xml")
+            && !updated_ct.contains("/docProps/core.xml")
+        {
+            updated_ct = updated_ct.replace(
+                "</Types>",
+                r#"  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"#,
+            );
+        }
+        if updated_ct != ct {
+            pkg.set_part_string("[Content_Types].xml", &updated_ct);
+        }
+    }
+
+    if pkg.has_part("word/settings.xml") {
+        let settings_xml = pkg.read_part_string("word/settings.xml")?;
+        let (cleaned_settings, removed_rids) =
+            strip_element_by_name(&settings_xml, "w:attachedTemplate");
+        if cleaned_settings != settings_xml {
+            pkg.set_part_string("word/settings.xml", &cleaned_settings);
+        }
+        if pkg.has_part("word/_rels/settings.xml.rels") {
+            let s_rels = pkg.read_part_string("word/_rels/settings.xml.rels")?;
+            let cleaned_rels = strip_attached_template_rels(&s_rels, &removed_rids);
+            if cleaned_rels != s_rels {
+                pkg.set_part_string("word/_rels/settings.xml.rels", &cleaned_rels);
+            }
+        }
+    }
+
+    let doc_xml = pkg.read_part_string("word/document.xml")?;
+    let paper = detect_paper_from_doc_xml(&doc_xml);
+    if opts.clear_body {
+        let cleared_doc = clear_body_preserving_root_and_sectpr(&doc_xml)?;
+        pkg.set_part_string("word/document.xml", &cleared_doc);
+    }
+
+    if opts.title.is_some() || opts.author.is_some() {
+        if pkg.has_part("docProps/core.xml") {
+            let mut core_xml = pkg.read_part_string("docProps/core.xml")?;
+            if let Some(ref title) = opts.title {
+                core_xml = upsert_core_elem(&core_xml, "dc:title", title);
+            }
+            if let Some(ref author) = opts.author {
+                core_xml = upsert_core_elem(&core_xml, "dc:creator", author);
+                core_xml = upsert_core_elem(&core_xml, "cp:lastModifiedBy", author);
+            }
+            pkg.set_part_string("docProps/core.xml", &core_xml);
+        } else {
+            let title_esc = opts
+                .title
+                .as_deref()
+                .map(|s| escape_xml(s.trim()))
+                .unwrap_or_default();
+            let author_esc = opts
+                .author
+                .as_deref()
+                .map(|s| escape_xml(s.trim()))
+                .unwrap_or_default();
+            let core_xml = CORE_TMPL
+                .replace("__TITLE__", &title_esc)
+                .replace("__AUTHOR__", &author_esc);
+            pkg.set_part_string("docProps/core.xml", &core_xml);
+            if pkg.has_part("_rels/.rels") {
+                let rels = pkg.read_part_string("_rels/.rels")?;
+                if !rels.contains("docProps/core.xml") {
+                    let updated_rels = rels.replace(
+                        "</Relationships>",
+                        r#"  <Relationship Id="rIdCore" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#,
+                    );
+                    pkg.set_part_string("_rels/.rels", &updated_rels);
+                }
+            }
+        }
+    }
+
+    let save_rep = pkg.save_atomic(
+        out_path,
+        crate::SaveOptions {
+            session_backup: false,
+            strip_quarantine: true,
+            expected_sha256: None,
+        },
+    )?;
+
+    Ok(NewDocReport {
+        path: out_path.to_path_buf(),
+        preset: "dotx".to_string(),
+        paper,
+        bytes_written: save_rep.bytes_written,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +893,118 @@ mod tests {
                 "unexpected clutter file: {name}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instantiates_dotx_rewrites_content_type_strips_attached_template_clears_body_and_rejects_macros() {
+        let dir = std::env::temp_dir().join(format!("wordx_dotx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dotx_path = dir.join("journal.dotx");
+        let base_bytes = build_scaffold_bytes(&NewDocOptions {
+            preset: NewDocPreset::Nature,
+            paper: PaperPreset::Letter,
+            title: Some("Template Title".to_string()),
+            author: Some("Template Author".to_string()),
+            force: true,
+        })
+        .unwrap();
+        let mut tpkg = crate::DocxPackage::from_bytes(base_bytes).unwrap();
+        let ct = tpkg.read_part_string("[Content_Types].xml").unwrap().replace(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+        );
+        tpkg.set_part_string("[Content_Types].xml", &ct);
+        tpkg.set_part_string(
+            "word/settings.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:attachedTemplate r:id="rId9"/><w:defaultTabStop w:val="720"/></w:settings>"#,
+        );
+        tpkg.set_part_string(
+            "word/_rels/settings.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="file:///tmpl.dotx" TargetMode="External"/><Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/></Relationships>"#,
+        );
+        tpkg.set_part_string(
+            "word/header1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Journal Header</w:t></w:r></w:p></w:hdr>"#,
+        );
+        tpkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>Placeholder Template Paragraph</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr><w:headerReference w:type="default" r:id="rId5"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        tpkg.save_atomic(&dotx_path, crate::SaveOptions::default()).unwrap();
+
+        // 1. Keep body (clear_body=false)
+        let keep_out = dir.join("from_template_keep.docx");
+        let keep_rep = instantiate_from_dotx(
+            &dotx_path,
+            &keep_out,
+            &DotxInstantiateOpts {
+                clear_body: false,
+                title: Some("My Paper".to_string()),
+                author: Some("Alice".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(keep_rep.preset, "dotx");
+        assert_eq!(keep_rep.paper, "letter");
+
+        let keep_pkg = crate::DocxPackage::open(&keep_out).unwrap();
+        let keep_ct = keep_pkg.read_part_string("[Content_Types].xml").unwrap();
+        assert!(!keep_ct.contains("template.main+xml"));
+        assert!(keep_ct.contains("document.main+xml"));
+        assert!(!keep_pkg.read_part_string("word/settings.xml").unwrap().contains("attachedTemplate"));
+        assert!(keep_pkg.read_part_string("word/settings.xml").unwrap().contains("defaultTabStop"));
+        let keep_srels = keep_pkg.read_part_string("word/_rels/settings.xml.rels").unwrap();
+        assert!(!keep_srels.contains("attachedTemplate"));
+        assert!(keep_srels.contains("rId10"));
+        assert!(keep_pkg.read_part_string("word/document.xml").unwrap().contains("Placeholder Template Paragraph"));
+        assert!(keep_pkg.read_part_string("docProps/core.xml").unwrap().contains("My Paper"));
+        assert!(keep_pkg.read_part_string("docProps/core.xml").unwrap().contains("Alice"));
+        assert!(keep_pkg.has_part("word/header1.xml"));
+
+        // 2. Clear body (clear_body=true) while preserving <w:sectPr> and header/styles
+        let cleared_out = dir.join("from_template_cleared.docx");
+        instantiate_from_dotx(
+            &dotx_path,
+            &cleared_out,
+            &DotxInstantiateOpts {
+                clear_body: true,
+                title: None,
+                author: None,
+            },
+        )
+        .unwrap();
+        let cleared_pkg = crate::DocxPackage::open(&cleared_out).unwrap();
+        let cleared_doc = cleared_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(!cleared_doc.contains("Placeholder Template Paragraph"));
+        assert!(!cleared_doc.contains("<w:tbl>"));
+        assert!(cleared_doc.contains("<w:p/><w:sectPr><w:headerReference w:type=\"default\" r:id=\"rId5\"/><w:pgSz w:w=\"12240\" w:h=\"15840\"/></w:sectPr>"));
+        assert!(cleared_pkg.has_part("word/styles.xml"));
+        assert!(cleared_pkg.has_part("word/header1.xml"));
+
+        // 3. Reject .dotm and embedded vbaProject.bin
+        let dotm_path = dir.join("macro.dotm");
+        fs::copy(&dotx_path, &dotm_path).unwrap();
+        let err_dotm = instantiate_from_dotx(&dotm_path, &dir.join("bad1.docx"), &DotxInstantiateOpts::default()).unwrap_err();
+        assert!(err_dotm.to_string().contains(".dotm"));
+
+        let mut vba_pkg = crate::DocxPackage::open(&dotx_path).unwrap();
+        vba_pkg.set_part_bytes("word/vbaProject.bin", vec![1, 2, 3]);
+        let vba_dotx = dir.join("with_vba.dotx");
+        vba_pkg.save_atomic(&vba_dotx, crate::SaveOptions::default()).unwrap();
+        let err_vba = instantiate_from_dotx(&vba_dotx, &dir.join("bad2.docx"), &DotxInstantiateOpts::default()).unwrap_err();
+        assert!(err_vba.to_string().contains("vbaProject"));
 
         let _ = fs::remove_dir_all(&dir);
     }

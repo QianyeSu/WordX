@@ -723,6 +723,62 @@ pub fn lint_document_with_styles(
     issues
 }
 
+/// Checks `word/fontTable.xml` embedded font integrity (`FONT001`) across all profiles
+/// and unembedded non-standard font usage (`FONT002`) under `LintProfile::Submission`.
+pub fn lint_font_table_parts(
+    font_table_xml: Option<&str>,
+    font_table_rels_xml: Option<&str>,
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    package_parts: &[String],
+    profile: LintProfile,
+) -> Vec<LintIssue> {
+    let mut issues = Vec::new();
+    let Ok(rep) = crate::format::audit_font_table(
+        font_table_xml,
+        font_table_rels_xml,
+        doc_xml,
+        styles_xml,
+        package_parts,
+    ) else {
+        return issues;
+    };
+
+    for entry in &rep.declared_fonts {
+        for emb in &entry.embeds {
+            if emb.path_escape || !emb.present_in_package {
+                let target_desc = emb.target.as_deref().unwrap_or("(unresolved r:id)");
+                issues.push(LintIssue {
+                    code: "FONT001".to_string(),
+                    severity: LintSeverity::Error,
+                    para_idx: None,
+                    message: format!(
+                        "word/fontTable.xml declares embedded font '{}' ({}) via r:id='{}' whose target '{}' is missing from the archive or escapes word/",
+                        entry.name, emb.variant, emb.rel_id, target_desc
+                    ),
+                    snippet: format!(r#"w:font w:name="{}" r:id="{}""#, entry.name, emb.rel_id),
+                });
+            }
+        }
+    }
+
+    if profile == LintProfile::Submission {
+        for font in &rep.unembedded_non_standard_fonts {
+            issues.push(LintIssue {
+                code: "FONT002".to_string(),
+                severity: LintSeverity::Warning,
+                para_idx: None,
+                message: format!(
+                    "non-standard font '{font}' is used in document/styles without embedded payload in word/fontTable.xml"
+                ),
+                snippet: font.clone(),
+            });
+        }
+    }
+
+    issues
+}
+
 /// Inspects package-level parts (`docProps/core.xml`, `docProps/app.xml`, `word/comments.xml`,
 /// `word/commentsExtended.xml`) for pre-submission privacy and review leak hazards (`SUB003`, `SUB004`).
 pub fn lint_submission_package_parts(
@@ -784,6 +840,62 @@ pub fn lint_submission_package_parts(
                     pii_fields.join(", ")
                 ),
                 snippet: pii_fields.join("; ").chars().take(100).collect(),
+            });
+        }
+    }
+
+    issues
+}
+
+/// Checks `word/fontTable.xml` embedded font integrity (`FONT001`) across all profiles
+/// and unembedded non-standard font usage (`FONT002`) under `LintProfile::Submission`.
+pub fn lint_font_table_parts(
+    font_table_xml: Option<&str>,
+    font_table_rels_xml: Option<&str>,
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    package_parts: &[String],
+    profile: LintProfile,
+) -> Vec<LintIssue> {
+    let mut issues = Vec::new();
+    let Ok(rep) = crate::format::audit_font_table(
+        font_table_xml,
+        font_table_rels_xml,
+        doc_xml,
+        styles_xml,
+        package_parts,
+    ) else {
+        return issues;
+    };
+
+    for entry in &rep.declared_fonts {
+        for emb in &entry.embeds {
+            if emb.path_escape || !emb.present_in_package {
+                let target_desc = emb.target.as_deref().unwrap_or("(unresolved r:id)");
+                issues.push(LintIssue {
+                    code: "FONT001".to_string(),
+                    severity: LintSeverity::Error,
+                    para_idx: None,
+                    message: format!(
+                        "word/fontTable.xml declares embedded font '{}' ({}) via r:id='{}' whose target '{}' is missing from the archive or escapes word/",
+                        entry.name, emb.variant, emb.rel_id, target_desc
+                    ),
+                    snippet: format!(r#"w:font w:name="{}" r:id="{}""#, entry.name, emb.rel_id),
+                });
+            }
+        }
+    }
+
+    if profile == LintProfile::Submission {
+        for font in &rep.unembedded_non_standard_fonts {
+            issues.push(LintIssue {
+                code: "FONT002".to_string(),
+                severity: LintSeverity::Warning,
+                para_idx: None,
+                message: format!(
+                    "non-standard font '{font}' is used in document/styles without embedded payload in word/fontTable.xml"
+                ),
+                snippet: font.clone(),
             });
         }
     }
@@ -1327,5 +1439,49 @@ mod tests {
         let idx_good = DocumentIndex::parse(good_doc).unwrap();
         let issues_good = lint_document(good_doc, &idx_good, LintProfile::Academic);
         assert!(!issues_good.iter().any(|i| i.code == "XREF001" || i.code == "XREF002"), "{issues_good:?}");
+    }
+
+    #[test]
+    fn lint_font_table_emits_font001_broken_embed_and_font002_submission_only() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体"/></w:rPr><w:t>Safe</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="CustomDisplay"/></w:rPr><w:t>Custom</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let ft_xml = concat!(
+            r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:font w:name="BrokenFont"><w:embedRegular r:id="rId1"/></w:font>"#,
+            r#"</w:fonts>"#,
+        );
+        let ft_rels = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/gone.odttf"/>"#,
+            r#"</Relationships>"#,
+        );
+        let parts = vec!["word/document.xml".to_string(), "word/fontTable.xml".to_string()];
+
+        let gen = lint_font_table_parts(
+            Some(ft_xml),
+            Some(ft_rels),
+            doc,
+            None,
+            &parts,
+            LintProfile::General,
+        );
+        assert!(gen.iter().any(|i| i.code == "FONT001" && i.severity == LintSeverity::Error));
+        assert!(!gen.iter().any(|i| i.code == "FONT002"));
+
+        let sub = lint_font_table_parts(
+            Some(ft_xml),
+            Some(ft_rels),
+            doc,
+            None,
+            &parts,
+            LintProfile::Submission,
+        );
+        assert!(sub.iter().any(|i| i.code == "FONT001"));
+        assert!(sub.iter().any(|i| i.code == "FONT002" && i.message.contains("CustomDisplay")));
+        assert!(!sub.iter().any(|i| i.code == "FONT002" && i.message.contains("Times New Roman")));
     }
 }

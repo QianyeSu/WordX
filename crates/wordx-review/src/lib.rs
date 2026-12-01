@@ -138,15 +138,18 @@ pub use xref::{
     sync_figures_auto_with_opts, sync_native_xrefs, sync_tables_auto, sync_tables_auto_with_opts,
 };
 pub use format::{
-    AlignKind, DocGridKind, FormatInspectReport, FormatPreset, FormatReport, IndentSpec,
-    LineNumberMode, LineSpacingSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
-    ParaScope, TextFormatSpec, format_math, format_page, format_para, format_preset, format_text,
-    inspect_formatting, normalize_color, parse_font_size_pt, parse_length_twips,
+    AlignKind, DocGridKind, EmbeddedFontRef, FontTableAuditReport, FontTableEntry,
+    FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode, LineSpacingSpec,
+    OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, TextFormatSpec,
+    audit_font_table, format_math, format_page, format_para, format_preset, format_text,
+    inspect_formatting, is_safe_standard_font, normalize_color, parse_font_size_pt,
+    parse_length_twips,
 };
 pub use wordx_omml::{MathFormatOptions, MathFormatReport};
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
-    lint_document, lint_document_with_styles, lint_submission_package_parts,
+    lint_document, lint_document_with_styles, lint_font_table_parts,
+    lint_submission_package_parts,
 };
 pub use markdown::{
     AppendMarkdownOptions, AppendMarkdownReport, ExportMarkdownOptions, ExportMarkdownResult,
