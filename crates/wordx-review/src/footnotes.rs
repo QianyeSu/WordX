@@ -184,25 +184,23 @@ pub fn list_notes(
                 let qn = e.name();
                 if qn.as_ref() == note_tag {
                     let mut id_val: Option<i64> = None;
-                    let mut note_type: Option<String> = None;
+                    let mut is_separator = false;
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
                             b"w:id" => {
-                                id_val = String::from_utf8_lossy(&attr.value).parse::<i64>().ok();
+                                id_val = std::str::from_utf8(&attr.value)
+                                    .ok()
+                                    .and_then(|s| s.parse::<i64>().ok());
                             }
                             b"w:type" => {
-                                note_type =
-                                    Some(String::from_utf8_lossy(&attr.value).into_owned());
+                                is_separator = matches!(
+                                    attr.value.as_ref(),
+                                    b"separator" | b"continuationSeparator" | b"continuationNotice"
+                                );
                             }
                             _ => {}
                         }
                     }
-                    let is_separator = note_type.as_deref().is_some_and(|t| {
-                        matches!(
-                            t,
-                            "separator" | "continuationSeparator" | "continuationNotice"
-                        )
-                    });
                     if is_separator || id_val.is_none_or(|v| v <= 0) {
                         skip_note = true;
                         current_id = None;
@@ -863,7 +861,7 @@ pub fn ensure_notes_in_content_types(
                 if e.local_name().as_ref() == b"Override" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"PartName"
-                            && String::from_utf8_lossy(&attr.value) == target_part
+                            && attr.value.as_ref() == target_part.as_bytes()
                         {
                             return Ok((ct_xml.to_string(), false));
                         }
@@ -908,7 +906,7 @@ pub fn ensure_notes_in_rels(
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.local_name().as_ref() == b"Relationship" {
                     for attr in e.attributes().flatten() {
-                        let val = String::from_utf8_lossy(&attr.value);
+                        let val = crate::bytes_to_cow_str(&attr.value);
                         match attr.key.as_ref() {
                             b"Id" => {
                                 if let Some(num) =
@@ -920,8 +918,11 @@ pub fn ensure_notes_in_rels(
                             b"Type" if val.as_ref() == rel_type => exists = true,
                             b"Target"
                                 if val.as_ref() == target
-                                    || val.as_ref() == format!("/word/{target}")
-                                    || val.ends_with(&format!("/{target}")) =>
+                                    || val.strip_prefix("/word/") == Some(target)
+                                    || val
+                                        .rsplit('/')
+                                        .next()
+                                        .is_some_and(|tail| tail == target) =>
                             {
                                 exists = true;
                             }
@@ -1286,7 +1287,7 @@ fn delete_note_refs_in_doc(
 fn attr_u64(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<u64> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
-            if let Ok(v) = String::from_utf8_lossy(&attr.value).parse::<i64>() {
+            if let Ok(v) = std::str::from_utf8(&attr.value).unwrap_or("").parse::<i64>() {
                 if v > 0 {
                     return Some(v as u64);
                 }
@@ -1299,7 +1300,7 @@ fn attr_u64(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<u64> {
 fn attr_matches(e: &quick_xml::events::BytesStart<'_>, key: &[u8], expected: &str) -> bool {
     e.attributes()
         .flatten()
-        .any(|a| a.key.as_ref() == key && String::from_utf8_lossy(&a.value) == expected)
+        .any(|a| a.key.as_ref() == key && a.value.as_ref() == expected.as_bytes())
 }
 
 fn insert_before_closing_or_expand(

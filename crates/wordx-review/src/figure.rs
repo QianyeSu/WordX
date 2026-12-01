@@ -135,11 +135,17 @@ fn parse_svg_info(bytes: &[u8]) -> Result<Option<ImageInfo>, ReviewError> {
                     let mut height_px = None;
                     let mut viewbox = None;
                     for attr in e.attributes().flatten() {
-                        let v = String::from_utf8_lossy(&attr.value);
                         match attr.key.local_name().as_ref() {
-                            b"width" => width_px = parse_svg_length_px(&v),
-                            b"height" => height_px = parse_svg_length_px(&v),
-                            b"viewBox" | b"viewbox" => viewbox = parse_svg_viewbox(&v),
+                            b"width" => {
+                                width_px = parse_svg_length_px(&crate::bytes_to_cow_str(&attr.value))
+                            }
+                            b"height" => {
+                                height_px =
+                                    parse_svg_length_px(&crate::bytes_to_cow_str(&attr.value))
+                            }
+                            b"viewBox" | b"viewbox" => {
+                                viewbox = parse_svg_viewbox(&crate::bytes_to_cow_str(&attr.value))
+                            }
                             _ => {}
                         }
                     }
@@ -451,10 +457,8 @@ pub fn parse_image_rels(rels_xml: &str) -> HashMap<String, String> {
                     let mut target = None;
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            b"Id" => id = Some(String::from_utf8_lossy(&attr.value).into_owned()),
-                            b"Target" => {
-                                target = Some(String::from_utf8_lossy(&attr.value).into_owned())
-                            }
+                            b"Id" => id = Some(crate::bytes_to_string(&attr.value)),
+                            b"Target" => target = Some(crate::bytes_to_string(&attr.value)),
                             _ => {}
                         }
                     }
@@ -574,14 +578,14 @@ pub fn list_figures(
                 }
                 Event::Start(ref e) | Event::Empty(ref e) if drawing_depth > 0 => {
                     let is_empty = matches!(ev, Event::Empty(_));
-                    let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let qname_bytes = e.name();
                     let local = e.local_name();
                     if local.as_ref() == b"anchor" {
                         is_floating = true;
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"behindDoc" {
-                                let v = String::from_utf8_lossy(&attr.value);
-                                anchor_behind_doc = matches!(v.trim(), "1" | "true");
+                                let t = crate::trim_ascii_bytes(&attr.value);
+                                anchor_behind_doc = t == b"1" || t == b"true";
                             }
                         }
                     } else if local.as_ref() == b"inline" && !is_floating && wrap_mode.is_none() {
@@ -614,19 +618,17 @@ pub fn list_figures(
                         }
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"r:embed" || attr.key.as_ref() == b"embed" {
-                                blip_rid = Some(String::from_utf8_lossy(&attr.value).into_owned());
+                                blip_rid = Some(crate::bytes_to_string(&attr.value));
                             }
                         }
                     } else if local.as_ref() == b"docPr" && doc_pr_name.is_none() {
                         for attr in e.attributes().flatten() {
                             match attr.key.as_ref() {
                                 b"name" => {
-                                    doc_pr_name =
-                                        Some(String::from_utf8_lossy(&attr.value).into_owned());
+                                    doc_pr_name = Some(crate::bytes_to_string(&attr.value));
                                 }
                                 b"descr" => {
-                                    doc_pr_descr =
-                                        Some(String::from_utf8_lossy(&attr.value).into_owned());
+                                    doc_pr_descr = Some(crate::bytes_to_string(&attr.value));
                                 }
                                 _ => {}
                             }
@@ -637,10 +639,14 @@ pub fn list_figures(
                         for attr in e.attributes().flatten() {
                             match attr.key.as_ref() {
                                 b"cx" => {
-                                    cx = String::from_utf8_lossy(&attr.value).parse::<u64>().ok();
+                                    cx = std::str::from_utf8(&attr.value)
+                                        .ok()
+                                        .and_then(|s| s.parse::<u64>().ok());
                                 }
                                 b"cy" => {
-                                    cy = String::from_utf8_lossy(&attr.value).parse::<u64>().ok();
+                                    cy = std::str::from_utf8(&attr.value)
+                                        .ok()
+                                        .and_then(|s| s.parse::<u64>().ok());
                                 }
                                 _ => {}
                             }
@@ -650,7 +656,7 @@ pub fn list_figures(
                                 primary_cx = Some(w);
                                 primary_cy = Some(h);
                             }
-                            if matches!(qname.as_str(), "wp:extent" | "a:ext") {
+                            if matches!(qname_bytes.as_ref(), b"wp:extent" | b"a:ext") {
                                 extents.push(ExtentSpan {
                                     span: ByteSpan {
                                         start: para.span.start + ev_start,
@@ -690,8 +696,7 @@ pub fn ensure_image_content_type(
                 if e.local_name().as_ref() == b"Default" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"Extension" {
-                            let val = String::from_utf8_lossy(&attr.value);
-                            if val.eq_ignore_ascii_case(ext) {
+                            if attr.value.as_ref().eq_ignore_ascii_case(ext.as_bytes()) {
                                 return Ok((ct_xml.to_string(), false));
                             }
                         }
@@ -734,10 +739,11 @@ pub fn append_image_relationship(
                 if e.local_name().as_ref() == b"Relationship" {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"Id" {
-                            let val = String::from_utf8_lossy(&attr.value);
-                            if let Some(num) = val.strip_prefix("rId").and_then(|s| s.parse().ok())
-                            {
-                                max_id = max_id.max(num);
+                            if let Ok(val) = std::str::from_utf8(&attr.value) {
+                                if let Some(num) = val.strip_prefix("rId").and_then(|s| s.parse().ok())
+                                {
+                                    max_id = max_id.max(num);
+                                }
                             }
                         }
                     }
@@ -796,7 +802,8 @@ pub fn next_doc_pr_id_across_parts(xml_parts: &[&str]) -> u64 {
                     if e.local_name().as_ref() == b"docPr" {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"id" {
-                                if let Ok(id) = String::from_utf8_lossy(&attr.value).parse::<u64>()
+                                if let Ok(id) =
+                                    std::str::from_utf8(&attr.value).unwrap_or("").parse::<u64>()
                                 {
                                     max_id = max_id.max(id);
                                 }

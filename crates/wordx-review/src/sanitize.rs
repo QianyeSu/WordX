@@ -226,8 +226,7 @@ fn collect_element_texts(xml: &str) -> Result<Vec<(String, String)>, ReviewError
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                stack.push((name, String::new()));
+                stack.push((crate::bytes_to_string(e.name().as_ref()), String::new()));
             }
             Ok(Event::Text(ref e)) => {
                 if let Some((_, buf)) = stack.last_mut() {
@@ -334,10 +333,14 @@ fn clear_xml_elements_by_local_name(
             Event::Eof => break,
             Event::Start(ref e) => {
                 depth += 1;
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
-                if active_target.is_none() && target_locals.contains(&local.as_str()) {
-                    active_target = Some((local, depth, ev_end));
+                if active_target.is_none() {
+                    let local_bytes = e.local_name();
+                    if let Some(&matched) = target_locals
+                        .iter()
+                        .find(|t| t.as_bytes() == local_bytes.as_ref())
+                    {
+                        active_target = Some((matched.to_string(), depth, ev_end));
+                    }
                 }
             }
             Event::End(_) => {
@@ -519,8 +522,7 @@ fn is_vanish_tag(local: &[u8]) -> bool {
 fn is_on_off_tag_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == b"val" {
-            let v = String::from_utf8_lossy(&attr.value);
-            return !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
+            return !crate::is_bytes_disabled_on_off(&attr.value);
         }
     }
     true
@@ -786,8 +788,8 @@ where
                     .flatten()
                     .map(|a| {
                         (
-                            String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                            String::from_utf8_lossy(&a.value).into_owned(),
+                            crate::bytes_to_string(a.key.as_ref()),
+                            crate::bytes_to_string(&a.value),
                         )
                     })
                     .collect();
@@ -805,8 +807,8 @@ where
                     .flatten()
                     .map(|a| {
                         (
-                            String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                            String::from_utf8_lossy(&a.value).into_owned(),
+                            crate::bytes_to_string(a.key.as_ref()),
+                            crate::bytes_to_string(&a.value),
                         )
                     })
                     .collect();
@@ -853,7 +855,7 @@ pub fn find_duplicate_docpr_ids(parts: &[(&str, &str)]) -> Result<Vec<DocPrDupli
                     if fallback_depth == 0 && e.local_name().as_ref() == b"docPr" {
                         for attr in e.attributes().flatten() {
                             if attr.key.local_name().as_ref() == b"id" {
-                                let id = String::from_utf8_lossy(&attr.value).trim().to_string();
+                                let id = crate::bytes_to_cow_str(&attr.value).trim().to_string();
                                 if !id.is_empty() {
                                     occurrences
                                         .entry(id)
@@ -868,7 +870,7 @@ pub fn find_duplicate_docpr_ids(parts: &[(&str, &str)]) -> Result<Vec<DocPrDupli
                     if fallback_depth == 0 && e.local_name().as_ref() == b"docPr" {
                         for attr in e.attributes().flatten() {
                             if attr.key.local_name().as_ref() == b"id" {
-                                let id = String::from_utf8_lossy(&attr.value).trim().to_string();
+                                let id = crate::bytes_to_cow_str(&attr.value).trim().to_string();
                                 if !id.is_empty() {
                                     occurrences
                                         .entry(id)
@@ -925,7 +927,7 @@ pub fn fix_duplicate_docpr_ids_in_parts(
                 Event::Start(ref e) | Event::Empty(ref e) if e.local_name().as_ref() == b"docPr" => {
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == b"id" {
-                            let id = String::from_utf8_lossy(&attr.value).trim().to_string();
+                            let id = crate::bytes_to_cow_str(&attr.value).trim().to_string();
                             if !id.is_empty() {
                                 if let Ok(n) = id.parse::<u64>() {
                                     max_numeric_id = max_numeric_id.max(n);
@@ -1087,11 +1089,12 @@ pub fn collect_part_rel_ids(xml: &str) -> Result<BTreeSet<String>, ReviewError> 
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
                 for attr in e.attributes().flatten() {
-                    let key = String::from_utf8_lossy(attr.key.as_ref());
-                    if key.starts_with("r:") || key == "o:relid" {
-                        let val = String::from_utf8_lossy(&attr.value).trim().to_string();
-                        if !val.is_empty() {
-                            ids.insert(val);
+                    let key = attr.key.as_ref();
+                    if key.starts_with(b"r:") || key == b"o:relid" {
+                        let cow = crate::bytes_to_cow_str(&attr.value);
+                        let trimmed = cow.trim();
+                        if !trimmed.is_empty() {
+                            ids.insert(trimmed.to_string());
                         }
                     }
                 }
@@ -1148,16 +1151,15 @@ pub fn audit_media_references(
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
                             b"Id" => {
-                                id = Some(String::from_utf8_lossy(&attr.value).trim().to_string());
+                                id = Some(crate::bytes_to_cow_str(&attr.value).trim().to_string());
                             }
                             b"Target" => {
                                 target =
-                                    Some(String::from_utf8_lossy(&attr.value).trim().to_string());
+                                    Some(crate::bytes_to_cow_str(&attr.value).trim().to_string());
                             }
                             b"TargetMode" => {
-                                is_external = String::from_utf8_lossy(&attr.value)
-                                    .trim()
-                                    .eq_ignore_ascii_case("External");
+                                is_external = crate::trim_ascii_bytes(&attr.value)
+                                    .eq_ignore_ascii_case(b"External");
                             }
                             _ => {}
                         }
@@ -1312,13 +1314,12 @@ fn extract_rel_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
     let mut is_external = false;
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
-            b"Id" => id = String::from_utf8_lossy(&attr.value).trim().to_string(),
-            b"Type" => rel_type = String::from_utf8_lossy(&attr.value).trim().to_string(),
-            b"Target" => target = String::from_utf8_lossy(&attr.value).trim().to_string(),
+            b"Id" => id = crate::bytes_to_cow_str(&attr.value).trim().to_string(),
+            b"Type" => rel_type = crate::bytes_to_cow_str(&attr.value).trim().to_string(),
+            b"Target" => target = crate::bytes_to_cow_str(&attr.value).trim().to_string(),
             b"TargetMode" => {
-                is_external = String::from_utf8_lossy(&attr.value)
-                    .trim()
-                    .eq_ignore_ascii_case("External");
+                is_external =
+                    crate::trim_ascii_bytes(&attr.value).eq_ignore_ascii_case(b"External");
             }
             _ => {}
         }
@@ -1462,7 +1463,7 @@ pub fn audit_package_security(
                     if norm == "[Content_Types].xml" {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"ContentType" {
-                                let ct = String::from_utf8_lossy(&attr.value);
+                                let ct = crate::bytes_to_cow_str(&attr.value);
                                 let lower = ct.to_ascii_lowercase();
                                 if lower.contains("vbaproject")
                                     || lower.contains("activex")
@@ -1482,7 +1483,7 @@ pub fn audit_package_security(
                     } else if norm == "word/settings.xml" && lname.as_ref() == b"attachedTemplate" {
                         let r_id = e.attributes().flatten().find_map(|a| {
                             (a.key.as_ref() == b"r:id")
-                                .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                                .then(|| crate::bytes_to_cow_str(&a.value).trim().to_string())
                         });
                         if let Some(ref id) = r_id {
                             saw_settings_template_rids.insert(id.clone());
@@ -1499,28 +1500,38 @@ pub fn audit_package_security(
                     } else if matches!(lname.as_ref(), b"blip" | b"imagedata") {
                         let ext_rels = external_rel_by_owner.get(&norm);
                         for attr in e.attributes().flatten() {
-                            let key = String::from_utf8_lossy(attr.key.as_ref());
-                            let val = String::from_utf8_lossy(&attr.value).trim().to_string();
+                            let key_bytes = attr.key.as_ref();
+                            let is_rlink = key_bytes == b"r:link";
+                            if !is_rlink
+                                && !matches!(key_bytes, b"r:embed" | b"r:id" | b"o:relid")
+                            {
+                                continue;
+                            }
+                            let val_cow = crate::bytes_to_cow_str(&attr.value);
+                            let val = val_cow.trim();
                             if val.is_empty() {
                                 continue;
                             }
-                            let is_rlink = key == "r:link";
-                            let is_ext_img = ext_rels.is_some_and(|m| m.contains_key(&val));
-                            if (is_rlink || (is_ext_img && matches!(key.as_ref(), "r:embed" | "r:id" | "o:relid")))
-                                && !flagged_tracking_rels.contains(&(norm.clone(), val.clone()))
+                            let is_ext_img = ext_rels.is_some_and(|m| m.contains_key(val));
+                            if (is_rlink || is_ext_img)
+                                && !flagged_tracking_rels
+                                    .iter()
+                                    .any(|(p, r)| p == &norm && r == val)
                             {
-                                flagged_tracking_rels.insert((norm.clone(), val.clone()));
+                                let key = std::str::from_utf8(key_bytes).unwrap_or("");
+                                let val_owned = val.to_string();
+                                flagged_tracking_rels.insert((norm.clone(), val_owned.clone()));
                                 let target = ext_rels
-                                    .and_then(|m| m.get(&val))
+                                    .and_then(|m| m.get(val_owned.as_str()))
                                     .map(|(_, tgt)| tgt.clone());
                                 findings.push(SecurityFinding {
                                     kind: SecurityThreatKind::ExternalTrackingLink,
                                     part: norm.clone(),
-                                    rel_id: Some(val),
+                                    rel_id: Some(val_owned),
                                     target,
                                     detail: format!(
                                         "external image/tracking-pixel attribute '{key}' in <{}>",
-                                        String::from_utf8_lossy(e.name().as_ref())
+                                        crate::bytes_to_cow_str(e.name().as_ref())
                                     ),
                                 });
                             }
@@ -1711,13 +1722,13 @@ pub fn strip_security_refs_in_xml(
             Event::Start(ref e) => {
                 let lname = e.local_name();
                 if lname.as_ref() == b"hyperlink" {
-                    let r_id = e.attributes().flatten().find_map(|a| {
-                        (a.key.as_ref() == b"r:id")
-                            .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                    let unwrap = e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == b"r:id"
+                            && std::str::from_utf8(&a.value)
+                                .ok()
+                                .map(str::trim)
+                                .is_some_and(|id| dangerous_hyperlink_rids.contains(id))
                     });
-                    let unwrap = r_id
-                        .as_deref()
-                        .is_some_and(|id| dangerous_hyperlink_rids.contains(id));
                     if unwrap {
                         patches.delete(ByteSpan {
                             start: ev_start,
@@ -1727,11 +1738,14 @@ pub fn strip_security_refs_in_xml(
                     }
                     hyperlink_unwrap_stack.push(unwrap);
                 } else if lname.as_ref() == b"control" && !control_rids.is_empty() {
-                    let r_id = e.attributes().flatten().find_map(|a| {
-                        (a.key.as_ref() == b"r:id")
-                            .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                    let matches_control = e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == b"r:id"
+                            && std::str::from_utf8(&a.value)
+                                .ok()
+                                .map(str::trim)
+                                .is_some_and(|id| control_rids.contains(id))
                     });
-                    if r_id.as_deref().is_some_and(|id| control_rids.contains(id)) {
+                    if matches_control {
                         pending_control_start = Some(ev_start);
                     }
                 } else if matches!(lname.as_ref(), b"blip" | b"imagedata") {
@@ -1754,14 +1768,14 @@ pub fn strip_security_refs_in_xml(
             Event::Empty(ref e) => {
                 let lname = e.local_name();
                 if lname.as_ref() == b"hyperlink" {
-                    let r_id = e.attributes().flatten().find_map(|a| {
-                        (a.key.as_ref() == b"r:id")
-                            .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                    let matches_bad = e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == b"r:id"
+                            && std::str::from_utf8(&a.value)
+                                .ok()
+                                .map(str::trim)
+                                .is_some_and(|id| dangerous_hyperlink_rids.contains(id))
                     });
-                    if r_id
-                        .as_deref()
-                        .is_some_and(|id| dangerous_hyperlink_rids.contains(id))
-                    {
+                    if matches_bad {
                         patches.delete(ByteSpan {
                             start: ev_start,
                             end: ev_end,
@@ -1769,11 +1783,14 @@ pub fn strip_security_refs_in_xml(
                         other_refs_stripped += 1;
                     }
                 } else if lname.as_ref() == b"control" && !control_rids.is_empty() {
-                    let r_id = e.attributes().flatten().find_map(|a| {
-                        (a.key.as_ref() == b"r:id")
-                            .then(|| String::from_utf8_lossy(&a.value).trim().to_string())
+                    let matches_control = e.attributes().flatten().any(|a| {
+                        a.key.as_ref() == b"r:id"
+                            && std::str::from_utf8(&a.value)
+                                .ok()
+                                .map(str::trim)
+                                .is_some_and(|id| control_rids.contains(id))
                     });
-                    if r_id.as_deref().is_some_and(|id| control_rids.contains(id)) {
+                    if matches_control {
                         patches.delete(ByteSpan {
                             start: ev_start,
                             end: ev_end,

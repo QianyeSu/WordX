@@ -517,21 +517,20 @@ fn parse_direct_children(container_xml: &str, outer_tag: &str) -> Result<Vec<Xml
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if depth == 0 && qn == outer_tag {
+                if depth == 0 && e.name().as_ref() == outer_tag.as_bytes() {
                     depth = 1;
                     continue;
                 }
                 if depth == 1 {
                     cur_start = ev_start;
-                    cur_name = qn;
+                    cur_name = crate::bytes_to_string(e.name().as_ref());
                     cur_attrs = e
                         .attributes()
                         .flatten()
                         .map(|a| {
                             (
-                                String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                                String::from_utf8_lossy(&a.value).into_owned(),
+                                crate::bytes_to_string(a.key.as_ref()),
+                                crate::bytes_to_string(&a.value),
                             )
                         })
                         .collect();
@@ -540,14 +539,14 @@ fn parse_direct_children(container_xml: &str, outer_tag: &str) -> Result<Vec<Xml
             }
             Event::Empty(ref e) => {
                 if depth == 1 {
-                    let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let qn = crate::bytes_to_string(e.name().as_ref());
                     let attrs = e
                         .attributes()
                         .flatten()
                         .map(|a| {
                             (
-                                String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                                String::from_utf8_lossy(&a.value).into_owned(),
+                                crate::bytes_to_string(a.key.as_ref()),
+                                crate::bytes_to_string(&a.value),
                             )
                         })
                         .collect();
@@ -831,8 +830,7 @@ fn push_uniq<T: PartialEq>(v: &mut Vec<T>, item: T) {
 fn parse_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for a in e.attributes().flatten() {
         if a.key.as_ref() == b"w:val" {
-            let v = String::from_utf8_lossy(&a.value).trim().to_ascii_lowercase();
-            return !matches!(v.as_str(), "0" | "false" | "off");
+            return !crate::is_bytes_disabled_on_off(&a.value);
         }
     }
     true
@@ -902,7 +900,7 @@ fn scan_para_formatting(
                         b"w:jc" => {
                             for a in e.attributes().flatten() {
                                 if a.key.as_ref() == b"w:val" {
-                                    out.align = Some(String::from_utf8_lossy(&a.value).into_owned());
+                                    out.align = Some(crate::bytes_to_string(&a.value));
                                 }
                             }
                         }
@@ -917,12 +915,9 @@ fn scan_para_formatting(
                         b"w:spacing" => {
                             for a in e.attributes().flatten() {
                                 match a.key.as_ref() {
-                                    b"w:line" => {
-                                        out.line = Some(String::from_utf8_lossy(&a.value).into_owned())
-                                    }
+                                    b"w:line" => out.line = Some(crate::bytes_to_string(&a.value)),
                                     b"w:lineRule" => {
-                                        out.line_rule =
-                                            Some(String::from_utf8_lossy(&a.value).into_owned())
+                                        out.line_rule = Some(crate::bytes_to_string(&a.value))
                                     }
                                     _ => {}
                                 }
@@ -930,11 +925,13 @@ fn scan_para_formatting(
                         }
                         b"w:ind" => {
                             for a in e.attributes().flatten() {
-                                if matches!(a.key.as_ref(), b"w:firstLine" | b"w:firstLineChars") {
-                                    let k = String::from_utf8_lossy(a.key.as_ref());
-                                    let v = String::from_utf8_lossy(&a.value);
-                                    out.first_line = Some(format!("{k}={v}"));
-                                }
+                                let k = match a.key.as_ref() {
+                                    b"w:firstLine" => "w:firstLine",
+                                    b"w:firstLineChars" => "w:firstLineChars",
+                                    _ => continue,
+                                };
+                                let v = crate::bytes_to_cow_str(&a.value);
+                                out.first_line = Some(format!("{k}={v}"));
                             }
                         }
                         _ => {}
@@ -944,14 +941,16 @@ fn scan_para_formatting(
                         b"w:rFonts" => {
                             for a in e.attributes().flatten() {
                                 if matches!(a.key.as_ref(), b"w:ascii" | b"w:hAnsi") {
-                                    run_font = Some(String::from_utf8_lossy(&a.value).into_owned());
+                                    run_font = Some(crate::bytes_to_string(&a.value));
                                 }
                             }
                         }
                         b"w:sz" => {
                             for a in e.attributes().flatten() {
                                 if a.key.as_ref() == b"w:val" {
-                                    if let Ok(hp) = String::from_utf8_lossy(&a.value).parse::<f32>() {
+                                    if let Ok(hp) =
+                                        std::str::from_utf8(&a.value).unwrap_or("").parse::<f32>()
+                                    {
                                         run_sz = Some(hp / 2.0);
                                     }
                                 }
@@ -960,7 +959,7 @@ fn scan_para_formatting(
                         b"w:color" => {
                             for a in e.attributes().flatten() {
                                 if a.key.as_ref() == b"w:val" {
-                                    run_color = Some(String::from_utf8_lossy(&a.value).into_owned());
+                                    run_color = Some(crate::bytes_to_string(&a.value));
                                 }
                             }
                         }
