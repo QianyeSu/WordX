@@ -2807,7 +2807,20 @@ pub fn apply_math_insert_numbered(
     .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     if seq {
-        enable_update_fields_in_settings(pkg)?;
+        if pkg.has_part("word/settings.xml") {
+            enable_update_fields_in_settings(pkg)?;
+        } else {
+            pkg.set_part_string(
+                "word/settings.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                    r#"<w:updateFields w:val="true"/>"#,
+                    r#"</w:settings>"#,
+                ),
+            );
+            ensure_settings_part_registered(pkg)?;
+        }
     }
     Ok(rep)
 }
