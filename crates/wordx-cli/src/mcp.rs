@@ -10301,7 +10301,7 @@ mod tests {
             untrusted_fence: true,
         };
         let query_reqs = format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n",
             json!({
                 "jsonrpc": "2.0", "id": 10, "method": "tools/call",
                 "params": { "name": "wordx_comments_list", "arguments": { "file": &p, "action": "export", "format": "md", "include_resolved": false } }
@@ -10312,6 +10312,10 @@ mod tests {
             }),
             json!({
                 "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_comments_list", "arguments": { "file": &p, "action": "export", "format": "json" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
                 "params": { "name": "wordx_review_list", "arguments": { "file": &p, "summary": true, "format": "md" } }
             }),
         );
@@ -10330,7 +10334,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps.len(), 3);
+        assert_eq!(resps.len(), 4);
 
         let unwrap_fenced = |resp: &Value| -> Value {
             assert_eq!(resp["result"]["isError"], false, "{resp}");
@@ -10363,7 +10367,13 @@ mod tests {
                 .starts_with("thread_id,location,para_idx,reviewer,")
         );
 
-        let rev_sum = unwrap_fenced(&resps[2]);
+        let json_exp = unwrap_fenced(&resps[2]);
+        let parsed_threads: Vec<wordx_review::CommentThread> =
+            serde_json::from_str(json_exp["rendered"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_threads.len(), 2);
+        assert_eq!(parsed_threads[0].replies.len(), 1);
+
+        let rev_sum = unwrap_fenced(&resps[3]);
         assert_eq!(rev_sum["insertions"], 1);
         assert_eq!(rev_sum["deletions"], 1);
         assert_eq!(rev_sum["added_words"], 2);

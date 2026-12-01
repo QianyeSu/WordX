@@ -438,6 +438,92 @@ fn render_comment_threads_csv(threads: &[CommentThread]) -> String {
     lines.join("\n")
 }
 
+fn push_json_escaped(out: &mut String, raw: &str) {
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            '\x08' => out.push_str(r#"\b"#),
+            '\x0c' => out.push_str(r#"\f"#),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!(r#"\u{:04x}"#, c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_json_kv_str(out: &mut String, indent: &str, key: &str, val: &str, comma: bool) {
+    out.push_str(indent);
+    push_json_escaped(out, key);
+    out.push_str(": ");
+    push_json_escaped(out, val);
+    if comma {
+        out.push(',');
+    }
+    out.push('\n');
+}
+
+fn render_comment_threads_json(threads: &[CommentThread]) -> String {
+    if threads.is_empty() {
+        return "[]".to_string();
+    }
+    let mut out = String::from("[\n");
+    for (ti, t) in threads.iter().enumerate() {
+        out.push_str("  {\n");
+        push_json_kv_str(&mut out, "    ", "id", &t.id, true);
+        if let Some(p) = t.para_idx {
+            out.push_str(&format!("    \"para_idx\": {p},\n"));
+        }
+        push_json_kv_str(&mut out, "    ", "location", &t.location, true);
+        push_json_kv_str(&mut out, "    ", "author", &t.author, true);
+        push_json_kv_str(&mut out, "    ", "date", &t.date, true);
+        push_json_kv_str(&mut out, "    ", "initials", &t.initials, true);
+        push_json_kv_str(&mut out, "    ", "anchored_text", &t.anchored_text, true);
+        push_json_kv_str(&mut out, "    ", "text", &t.text, true);
+        if let Some(ref pid) = t.para_id {
+            push_json_kv_str(&mut out, "    ", "para_id", pid, true);
+        }
+        out.push_str(&format!("    \"resolved\": {},\n", t.resolved));
+        if t.replies.is_empty() {
+            out.push_str("    \"replies\": []\n");
+        } else {
+            out.push_str("    \"replies\": [\n");
+            for (ri, r) in t.replies.iter().enumerate() {
+                out.push_str("      {\n");
+                push_json_kv_str(&mut out, "        ", "id", &r.id, true);
+                push_json_kv_str(&mut out, "        ", "author", &r.author, true);
+                push_json_kv_str(&mut out, "        ", "date", &r.date, true);
+                push_json_kv_str(&mut out, "        ", "initials", &r.initials, true);
+                push_json_kv_str(&mut out, "        ", "text", &r.text, true);
+                if let Some(ref rpid) = r.para_id {
+                    push_json_kv_str(&mut out, "        ", "para_id", rpid, true);
+                }
+                out.push_str(&format!("        \"resolved\": {},\n", r.resolved));
+                push_json_kv_str(&mut out, "        ", "parent_id", &r.parent_id, false);
+                out.push_str("      }");
+                if ri + 1 < t.replies.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("    ]\n");
+        }
+        out.push_str("  }");
+        if ti + 1 < threads.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push(']');
+    out
+}
+
 /// Groups reviewer comments and nested replies into root threads with anchored body text,
 /// applies optional `include_resolved` and `author` filters, and renders Markdown/CSV/JSON
 /// for Response-to-Reviewers workflows.
@@ -550,8 +636,7 @@ pub fn export_comments_threads(
     let rendered = match opts.format {
         CommentExportFormat::Md => render_comment_threads_markdown(&threads),
         CommentExportFormat::Csv => render_comment_threads_csv(&threads),
-        CommentExportFormat::Json => serde_json::to_string_pretty(&threads)
-            .map_err(|e| ReviewError::Edit(e.to_string()))?,
+        CommentExportFormat::Json => render_comment_threads_json(&threads),
     };
 
     Ok(CommentExportReport {
@@ -2322,8 +2407,10 @@ mod tests {
         .unwrap();
         assert_eq!(open_only.total_threads, 1);
         assert_eq!(open_only.threads[0].id, "1");
-        let json_threads: Vec<CommentThread> = serde_json::from_str(&open_only.rendered).unwrap();
-        assert_eq!(json_threads.len(), 1);
-        assert_eq!(json_threads[0].replies.len(), 1);
+        assert!(open_only.rendered.starts_with('['));
+        assert!(open_only.rendered.ends_with(']'));
+        assert!(open_only.rendered.contains(r#""location": "p0""#));
+        assert!(open_only.rendered.contains(r#""parent_id": "1""#));
+        assert!(open_only.rendered.contains(r#""text": "Updated in Revision 1.""#));
     }
 }
