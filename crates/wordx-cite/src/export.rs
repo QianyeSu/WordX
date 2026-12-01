@@ -1,13 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
-use quick_xml::Reader;
-use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use wordx_span::DocumentIndex;
 
 use crate::CiteError;
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
+use crate::endnote::{extract_4digit_year, parse_endnote_en_cite_xml, strip_doi_prefix};
 
 /// Output bibliography serialization format for `export_embedded_citations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,14 +314,6 @@ fn derive_zotero_explicit_key(data: &Map<String, Value>, source_uri: Option<&str
     None
 }
 
-fn decode_basic_xml_entities(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
-}
-
 fn extract_endnote_field(
     part_name: &str,
     field_index: usize,
@@ -330,354 +321,29 @@ fn extract_endnote_field(
     out: &mut Vec<ExtractedEntry>,
     warnings: &mut Vec<String>,
 ) {
-    let trimmed = instr_text.trim();
-    let Some(after_prefix) = trimmed.strip_prefix("ADDIN EN.CITE").map(str::trim) else {
-        return;
-    };
-    if after_prefix.is_empty() {
-        return;
-    }
-    let xml_body = if !after_prefix.contains('<') && after_prefix.contains("&lt;") {
-        decode_basic_xml_entities(after_prefix)
-    } else {
-        after_prefix.to_string()
-    };
-
-    #[derive(Default)]
-    struct CiteCapture {
-        cite_author: String,
-        cite_year: String,
-        cite_recnum: String,
-        has_record: bool,
-        rec_number: String,
-        ref_type_attr: String,
-        ref_type_num: String,
-        authors: Vec<String>,
-        cur_author: String,
-        title: String,
-        secondary_title: String,
-        short_title: String,
-        full_title: String,
-        pages: String,
-        volume: String,
-        number: String,
-        year: String,
-        publisher: String,
-        doi: String,
-        url: String,
-    }
-
-    let mut reader = Reader::from_str(&xml_body);
-    let mut stack: Vec<String> = Vec::new();
-    let mut in_cite = false;
-    let mut cite = CiteCapture::default();
-    let mut parsed_any = false;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if name == "Cite" {
-                    in_cite = true;
-                    cite = CiteCapture::default();
-                } else if in_cite {
-                    if name == "record" {
-                        cite.has_record = true;
-                    } else if name == "author"
-                        && stack.iter().any(|s| s == "authors")
-                    {
-                        cite.cur_author.clear();
-                    } else if name == "ref-type" {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"name" {
-                                cite.ref_type_attr =
-                                    String::from_utf8_lossy(&attr.value).trim().to_string();
-                            }
-                        }
-                    }
-                }
-                stack.push(name);
-            }
-            Ok(Event::Empty(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if in_cite && name == "ref-type" {
-                    for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"name" {
-                            cite.ref_type_attr =
-                                String::from_utf8_lossy(&attr.value).trim().to_string();
-                        }
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if in_cite
-                    && name == "author"
-                    && stack.iter().any(|s| s == "authors")
-                {
-                    let a = cite.cur_author.trim().to_string();
-                    if !a.is_empty() {
-                        cite.authors.push(a);
-                    }
-                    cite.cur_author.clear();
-                }
-                if stack.last().is_some_and(|top| top == &name) {
-                    stack.pop();
-                }
-                if name == "Cite" && in_cite {
-                    in_cite = false;
-                    if let Some(entry) = finalize_endnote_cite(&cite) {
-                        out.push(entry);
-                        parsed_any = true;
-                    }
-                }
-            }
-            Ok(Event::Text(ref e)) if in_cite => {
-                let Ok(txt) = e.unescape() else {
-                    continue;
-                };
-                if txt.is_empty() {
-                    continue;
-                }
-                let in_record = stack.iter().any(|s| s == "record");
-                if in_record {
-                    if stack.iter().any(|s| s == "author")
-                        && stack.iter().any(|s| s == "authors")
-                    {
-                        cite.cur_author.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "rec-number") {
-                        cite.rec_number.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "ref-type") {
-                        cite.ref_type_num.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "title") {
-                        cite.title.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "secondary-title") {
-                        cite.secondary_title.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "short-title") {
-                        cite.short_title.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "full-title") {
-                        cite.full_title.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "pages") {
-                        cite.pages.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "volume") {
-                        cite.volume.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "number") {
-                        cite.number.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "year")
-                        && stack.iter().any(|s| s == "dates")
-                    {
-                        cite.year.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "publisher") {
-                        cite.publisher.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "electronic-resource-num") {
-                        cite.doi.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "url") {
-                        cite.url.push_str(&txt);
-                    }
-                } else {
-                    match stack.last().map(String::as_str) {
-                        Some("Author") => cite.cite_author.push_str(&txt),
-                        Some("Year") => cite.cite_year.push_str(&txt),
-                        Some("RecNum") => cite.cite_recnum.push_str(&txt),
-                        _ => {}
-                    }
-                }
-            }
-            Ok(Event::CData(ref e)) if in_cite => {
-                let txt = String::from_utf8_lossy(e.as_ref()).into_owned();
-                if stack.iter().any(|s| s == "author") && stack.iter().any(|s| s == "authors") {
-                    cite.cur_author.push_str(&txt);
-                } else if stack.iter().any(|s| s == "title") {
-                    cite.title.push_str(&txt);
-                }
-            }
-            Err(err) => {
+    match parse_endnote_en_cite_xml(instr_text) {
+        Ok(parsed) => {
+            if parsed.cites.is_empty() && instr_text.contains("<EndNote") {
                 warnings.push(format!(
-                    "{part_name} field #{field_index}: corrupted EndNote XML ({err})"
+                    "{part_name} field #{field_index}: EndNote field contained no extractable <Cite> metadata"
                 ));
                 return;
             }
-            _ => {}
-        }
-    }
-
-    if !parsed_any && xml_body.contains("<EndNote") {
-        warnings.push(format!(
-            "{part_name} field #{field_index}: EndNote field contained no extractable <Cite> metadata"
-        ));
-    }
-
-    fn finalize_endnote_cite(cite: &CiteCapture) -> Option<ExtractedEntry> {
-        let mut raw_authors = cite.authors.clone();
-        if raw_authors.is_empty() && !cite.cite_author.trim().is_empty() {
-            raw_authors.push(cite.cite_author.trim().to_string());
-        }
-        let title = cite.title.trim().to_string();
-        let rec_num = if !cite.rec_number.trim().is_empty() {
-            cite.rec_number.trim().to_string()
-        } else {
-            cite.cite_recnum.trim().to_string()
-        };
-        if !cite.has_record && raw_authors.is_empty() && title.is_empty() {
-            return None;
-        }
-
-        let mut csl = Map::new();
-        csl.insert(
-            "type".to_string(),
-            json!(endnote_ref_type_to_csl(&cite.ref_type_num, &cite.ref_type_attr)),
-        );
-        if !title.is_empty() {
-            csl.insert("title".to_string(), json!(title));
-        }
-
-        let container = if !cite.secondary_title.trim().is_empty() {
-            cite.secondary_title.trim()
-        } else {
-            cite.full_title.trim()
-        };
-        if !container.is_empty() {
-            csl.insert("container-title".to_string(), json!(container));
-        }
-        if !cite.short_title.trim().is_empty() {
-            csl.insert("title-short".to_string(), json!(cite.short_title.trim()));
-        }
-        if !cite.volume.trim().is_empty() {
-            csl.insert("volume".to_string(), json!(cite.volume.trim()));
-        }
-        if !cite.number.trim().is_empty() {
-            csl.insert("issue".to_string(), json!(cite.number.trim()));
-        }
-        if !cite.pages.trim().is_empty() {
-            csl.insert("page".to_string(), json!(cite.pages.trim()));
-        }
-        if !cite.publisher.trim().is_empty() {
-            csl.insert("publisher".to_string(), json!(cite.publisher.trim()));
-        }
-        if !cite.doi.trim().is_empty() {
-            csl.insert("DOI".to_string(), json!(strip_doi_prefix(cite.doi.trim())));
-        }
-        if !cite.url.trim().is_empty() {
-            csl.insert("URL".to_string(), json!(cite.url.trim()));
-        }
-
-        if !raw_authors.is_empty() {
-            let csl_authors: Vec<Value> = raw_authors
-                .iter()
-                .map(|raw| {
-                    let (fam, giv) = split_person_name_for_csl(raw);
-                    if giv.is_empty() {
-                        json!({ "literal": fam })
-                    } else {
-                        json!({ "family": fam, "given": giv })
-                    }
-                })
-                .collect();
-            csl.insert("author".to_string(), Value::Array(csl_authors));
-        }
-
-        let year_str = if !cite.year.trim().is_empty() {
-            cite.year.trim()
-        } else {
-            cite.cite_year.trim()
-        };
-        if let Some(y) = extract_4digit_year(year_str) {
-            if let Ok(yn) = y.parse::<i64>() {
-                csl.insert("issued".to_string(), json!({ "date-parts": [[yn]] }));
-            }
-        }
-
-        let source_uri = if !rec_num.is_empty() {
-            Some(format!("urn:wordx:endnote:{rec_num}"))
-        } else {
-            None
-        };
-
-        Some(ExtractedEntry {
-            source: EntrySource::EndNote,
-            csl,
-            source_uri,
-            explicit_key: None,
-        })
-    }
-}
-
-fn endnote_ref_type_to_csl(code: &str, name: &str) -> &'static str {
-    let lower = name.trim().to_ascii_lowercase();
-    match code.trim() {
-        "17" => return "article-journal",
-        "6" => return "book",
-        "5" => return "chapter",
-        "10" | "47" => return "paper-conference",
-        "32" => return "thesis",
-        "27" => return "report",
-        "12" => return "webpage",
-        _ => {}
-    }
-    if lower.contains("book section") || lower.contains("chapter") {
-        "chapter"
-    } else if lower.contains("book") {
-        "book"
-    } else if lower.contains("conference") || lower.contains("proceedings") {
-        "paper-conference"
-    } else if lower.contains("thesis") || lower.contains("dissertation") {
-        "thesis"
-    } else if lower.contains("report") {
-        "report"
-    } else if lower.contains("web") || lower.contains("electronic") {
-        "webpage"
-    } else {
-        "article-journal"
-    }
-}
-
-fn split_person_name_for_csl(name: &str) -> (String, String) {
-    if let Some((fam, giv)) = name.split_once(',') {
-        (fam.trim().to_string(), giv.trim().to_string())
-    } else {
-        let tokens: Vec<&str> = name.split_whitespace().collect();
-        if tokens.len() >= 2 {
-            let fam = tokens.last().unwrap().to_string();
-            let giv = tokens[..tokens.len() - 1].join(" ");
-            (fam, giv)
-        } else {
-            (name.trim().to_string(), String::new())
-        }
-    }
-}
-
-fn extract_4digit_year(raw: &str) -> Option<String> {
-    for win in raw.as_bytes().windows(4) {
-        if win.iter().all(|b| b.is_ascii_digit()) {
-            if let Ok(s) = std::str::from_utf8(win) {
-                if let Ok(y) = s.parse::<u16>() {
-                    if (1800..=2100).contains(&y) {
-                        return Some(s.to_string());
-                    }
+            for cite in parsed.cites {
+                if let Some((csl, source_uri)) = cite.to_csl_map() {
+                    out.push(ExtractedEntry {
+                        source: EntrySource::EndNote,
+                        csl,
+                        source_uri,
+                        explicit_key: None,
+                    });
                 }
             }
         }
-    }
-    None
-}
-
-fn strip_doi_prefix(raw: &str) -> String {
-    let trimmed = raw.trim();
-    for prefix in [
-        "https://doi.org/",
-        "http://doi.org/",
-        "https://dx.doi.org/",
-        "http://dx.doi.org/",
-    ] {
-        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            return trimmed[prefix.len()..].trim().to_string();
+        Err(err) => {
+            warnings.push(format!("{part_name} field #{field_index}: {err}"));
         }
     }
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("doi:") {
-        return trimmed[4..].trim().to_string();
-    }
-    trimmed.to_string()
 }
 
 fn extract_norm_doi(csl: &Map<String, Value>) -> Option<String> {

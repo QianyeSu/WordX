@@ -16,7 +16,8 @@ use std::process::ExitCode;
 use cite_cmds::{
     cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_export_bib,
     cmd_cite_inject_with_bbt, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair,
-    cmd_cite_search, cmd_cite_search_with_bbt, cmd_cite_sync_preview, parse_citation_mode,
+    cmd_cite_search, cmd_cite_search_with_bbt, cmd_cite_sync_preview, cmd_cite_unformat_endnote,
+    cmd_cite_upgrade_temp, parse_citation_mode,
 };
 use clap::{Parser, Subcommand};
 use commands::{
@@ -1394,6 +1395,40 @@ enum CiteCmd {
         output: Option<PathBuf>,
         #[arg(long)]
         format: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Convert temporary {Author, Year} or [@key] markers into live Zotero CSL fields
+    UpgradeTemp {
+        file: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        bib: Option<PathBuf>,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        superscript: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Convert EndNote ADDIN EN.CITE fields into {Author, Year #RecNum} temporary markers
+    UnformatEndnote {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -3982,6 +4017,39 @@ fn main() -> ExitCode {
                 format,
                 json,
             } => cmd_cite_export_bib(&file, output.as_deref(), format.as_deref(), json),
+            CiteCmd::UpgradeTemp {
+                file,
+                db,
+                bib,
+                superscript,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_upgrade_temp(
+                &file,
+                output.as_deref(),
+                db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                bib.as_deref(),
+                superscript,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            CiteCmd::UnformatEndnote {
+                file,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_unformat_endnote(
+                &file,
+                output.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
             CiteCmd::Prefs { action } => match action {
                 CitePrefsCmd::Get { file, json } => cmd_cite_prefs_get(&file, json),
                 CitePrefsCmd::Set {

@@ -275,6 +275,16 @@ struct ActiveField {
 }
 
 #[derive(Debug)]
+struct ActiveSimpleField {
+    index: usize,
+    open_span: ByteSpan,
+    para_idx: Option<usize>,
+    instr_text: String,
+    display_text: String,
+    in_revision: bool,
+}
+
+#[derive(Debug)]
 struct ActiveMath {
     index: usize,
     start: usize,
@@ -722,6 +732,19 @@ fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
     String::from_utf8_lossy(&attr.value).into_owned()
 }
 
+fn extract_fld_simple_instr(e: &quick_xml::events::BytesStart<'_>) -> String {
+    for attr in e.attributes().flatten() {
+        let k = attr.key.as_ref();
+        if k == b"w:instr" || k == b"instr" {
+            return attr
+                .unescape_value()
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| attr_str(&attr));
+        }
+    }
+    String::new()
+}
+
 fn push_unique(vec: &mut Vec<String>, val: String) {
     if !val.is_empty() && !vec.iter().any(|existing| existing == &val) {
         vec.push(val);
@@ -808,6 +831,7 @@ impl DocumentIndex {
         let mut p_stack: Vec<ActivePara> = Vec::new();
         let mut tbl_stack: Vec<ActiveTable> = Vec::new();
         let mut field_stack: Vec<ActiveField> = Vec::new();
+        let mut simple_field_stack: Vec<ActiveSimpleField> = Vec::new();
         let mut math_stack: Vec<ActiveMath> = Vec::new();
         let mut sdt_stack: Vec<ActiveSdt> = Vec::new();
         let mut ac_stack: Vec<ActiveAlternateContent> = Vec::new();
@@ -1207,6 +1231,19 @@ impl DocumentIndex {
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_citations = true;
                             }
+                            let idx = next_field_idx;
+                            next_field_idx += 1;
+                            simple_field_stack.push(ActiveSimpleField {
+                                index: idx,
+                                open_span: ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                para_idx: p_stack.last().map(|p| p.index),
+                                instr_text: extract_fld_simple_instr(e),
+                                display_text: String::new(),
+                                in_revision: ins_depth > 0 || del_depth > 0,
+                            });
                         }
                         b"w:sdt" => {
                             sdt_stack.push(ActiveSdt {
@@ -1676,6 +1713,31 @@ impl DocumentIndex {
                                 }
                             }
                         }
+                        b"w:fldSimple" => {
+                            simple_fields_count += 1;
+                            if let Some(p) = p_stack.last_mut() {
+                                p.has_citations = true;
+                            }
+                            let idx = next_field_idx;
+                            next_field_idx += 1;
+                            let span = ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            };
+                            fields.push(FieldSpan {
+                                index: idx,
+                                begin_run_span: span,
+                                separate_run_span: None,
+                                end_run_span: Some(span),
+                                full_span: span,
+                                para_idx: p_stack.last().map(|p| p.index),
+                                end_para_idx: p_stack.last().map(|p| p.index),
+                                instr_text: extract_fld_simple_instr(e),
+                                display_text: String::new(),
+                                balanced: true,
+                                in_revision: ins_depth > 0 || del_depth > 0,
+                            });
+                        }
                         _ => {}
                     }
                 }
@@ -1711,6 +1773,11 @@ impl DocumentIndex {
                         if let Some(active_f) = field_stack.last_mut() {
                             if active_f.separate_run_span.is_some() {
                                 active_f.display_text.push_str(txt);
+                            }
+                        }
+                        if del_depth == 0 {
+                            if let Some(active_sf) = simple_field_stack.last_mut() {
+                                active_sf.display_text.push_str(txt);
                             }
                         }
                     } else if in_math_text {
@@ -1910,6 +1977,30 @@ impl DocumentIndex {
                                         });
                                     }
                                 }
+                            }
+                        }
+                        b"w:fldSimple" => {
+                            if let Some(sf) = simple_field_stack.pop() {
+                                let close_span = ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                };
+                                fields.push(FieldSpan {
+                                    index: sf.index,
+                                    begin_run_span: sf.open_span,
+                                    separate_run_span: Some(sf.open_span),
+                                    end_run_span: Some(close_span),
+                                    full_span: ByteSpan {
+                                        start: sf.open_span.start,
+                                        end: ev_end,
+                                    },
+                                    para_idx: sf.para_idx,
+                                    end_para_idx: p_stack.last().map(|p| p.index),
+                                    instr_text: sf.instr_text,
+                                    display_text: sf.display_text,
+                                    balanced: true,
+                                    in_revision: sf.in_revision,
+                                });
                             }
                         }
                         b"w:ins" | b"w:moveTo" => {
@@ -2238,5 +2329,26 @@ mod tests {
         assert!(!idx.paragraphs[2].has_hidden_text);
         assert!(!idx.paragraphs[3].has_hidden_text);
         assert!(!idx.paragraphs[4].has_hidden_text);
+    }
+
+    #[test]
+    fn indexes_fldsimple_fields_with_instr_and_display_text() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:fldSimple w:instr=" CITATION Chemke2020 \l 1033 "><w:r><w:t>(Chemke, 2020)</w:t></w:r></w:fldSimple>"#,
+            r#"<w:fldSimple w:instr=" BIBLIOGRAPHY "/></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.simple_fields_count, 2);
+        assert_eq!(idx.fields.len(), 2);
+        assert_eq!(idx.fields[0].instr_text, " CITATION Chemke2020 \\l 1033 ");
+        assert_eq!(idx.fields[0].display_text, "(Chemke, 2020)");
+        assert!(idx.fields[0].balanced);
+        assert!(idx.fields[0].separate_run_span.is_some());
+        assert_eq!(idx.fields[1].instr_text, " BIBLIOGRAPHY ");
+        assert_eq!(idx.fields[1].display_text, "");
+        assert!(idx.fields[1].balanced);
+        assert!(idx.fields[1].separate_run_span.is_none());
     }
 }
