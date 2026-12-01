@@ -497,7 +497,7 @@ fn upsert_custom_xml(
     Ok((updated, updated_names, zotero_prefs_preserved))
 }
 
-fn ensure_override_in_ct(
+pub(crate) fn ensure_override_in_ct(
     ct_xml: &str,
     part_name: &str,
     content_type: &str,
@@ -537,7 +537,7 @@ fn ensure_override_in_ct(
     Ok((out, true))
 }
 
-fn ensure_rel_in_rels(
+pub(crate) fn ensure_rel_in_rels(
     rels_xml: &str,
     rel_type: &str,
     target: &str,
