@@ -1503,20 +1503,20 @@ mod tests {
         assert!(updated.contains("<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"));
 
         let idx_wd = DocumentIndex::parse(&updated).unwrap();
-        assert_eq!(idx_wd.paragraphs[0].original_text, "Here we analyze weak trendsx");
-        assert_eq!(idx_wd.paragraphs[0].final_text, "Here we quantify weak trendsx");
+        assert_eq!(idx_wd.paragraphs[0].original_text, "Here we analyze weak trends");
+        assert_eq!(idx_wd.paragraphs[0].final_text, "Here we quantify weak trends");
         assert_eq!(idx_wd.math_spans.len(), 1);
         assert!(!idx_wd.math_spans[0].wrapped_in_revision);
 
         let (accepted, _) = crate::accept::accept_all_revisions(&updated, &idx_wd).unwrap();
         assert_eq!(
             DocumentIndex::parse(&accepted).unwrap().paragraphs[0].final_text,
-            "Here we quantify weak trendsx"
+            "Here we quantify weak trends"
         );
         let (rejected, _) = crate::accept::reject_all_revisions(&updated, &idx_wd).unwrap();
         assert_eq!(
             DocumentIndex::parse(&rejected).unwrap().paragraphs[0].final_text,
-            "Here we analyze weak trendsx"
+            "Here we analyze weak trends"
         );
 
         // Fallback when word_diff == false emits whole-span <w:del> + <w:ins>.
