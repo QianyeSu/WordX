@@ -274,11 +274,17 @@ pub fn parse_comments_full(
     comments_ext_xml: Option<&str>,
 ) -> Result<Vec<CommentItem>, ReviewError> {
     let mut items = parse_comments(comments_xml)?;
-    let anchors = extract_comment_anchors(doc_xml)?;
+    let anchors = scan_comment_anchors(doc_xml)?;
     for item in &mut items {
-        if let Some((para_idx, txt)) = anchors.get(&item.id) {
+        if let Some((para_idx, txt)) = anchors.ranges.get(&item.id) {
             item.para_idx = Some(*para_idx);
             item.anchored_text = Some(txt.clone());
+        } else if let Some(para_idx) = anchors
+            .ref_paras
+            .get(&item.id)
+            .or_else(|| anchors.unclosed_range_paras.get(&item.id))
+        {
+            item.para_idx = Some(*para_idx);
         }
     }
 
@@ -695,11 +701,29 @@ fn parse_comments_ext_map(
     Ok(map)
 }
 
-fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, String)>, ReviewError> {
+struct CommentAnchorsScan {
+    ranges: HashMap<String, (usize, String)>,
+    ref_paras: HashMap<String, usize>,
+    unclosed_range_paras: HashMap<String, usize>,
+}
+
+fn read_wid_attr(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == b"w:id" {
+            if let Ok(s) = std::str::from_utf8(&attr.value) {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn scan_comment_anchors(doc_xml: &str) -> Result<CommentAnchorsScan, ReviewError> {
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
 
-    let mut result: HashMap<String, (usize, String)> = HashMap::new();
+    let mut ranges: HashMap<String, (usize, String)> = HashMap::new();
+    let mut ref_paras: HashMap<String, usize> = HashMap::new();
     let mut active_ranges: Vec<(String, usize, String)> = Vec::new();
     let mut next_para_idx = 0usize;
     let mut para_stack: Vec<usize> = Vec::new();
@@ -729,23 +753,24 @@ fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, Stri
                     b"w:del" => del_depth += 1,
                     b"w:t" => in_text = true,
                     b"w:commentRangeStart" => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:id" {
-                                let id = String::from_utf8_lossy(&attr.value).into_owned();
-                                let p_idx = para_stack.last().copied().unwrap_or(0);
-                                active_ranges.push((id, p_idx, String::new()));
-                            }
+                        if let Some(id) = read_wid_attr(e) {
+                            let p_idx = para_stack.last().copied().unwrap_or(0);
+                            active_ranges.push((id, p_idx, String::new()));
                         }
                     }
                     b"w:commentRangeEnd" => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:id" {
-                                let id = String::from_utf8_lossy(&attr.value).into_owned();
-                                if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
-                                    let (_, p_idx, txt) = active_ranges.remove(pos);
-                                    result.insert(id, (p_idx, txt));
-                                }
+                        if let Some(id) = read_wid_attr(e) {
+                            if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
+                                let (_, p_idx, txt) = active_ranges.remove(pos);
+                                ranges.insert(id, (p_idx, txt));
                             }
+                        }
+                    }
+                    b"w:commentReference" => {
+                        if let Some(id) = read_wid_attr(e)
+                            && let Some(&p_idx) = para_stack.last()
+                        {
+                            ref_paras.entry(id).or_insert(p_idx);
                         }
                     }
                     _ => {}
@@ -758,23 +783,24 @@ fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, Stri
                 match e.name().as_ref() {
                     b"w:p" => next_para_idx += 1,
                     b"w:commentRangeStart" => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:id" {
-                                let id = String::from_utf8_lossy(&attr.value).into_owned();
-                                let p_idx = para_stack.last().copied().unwrap_or(0);
-                                active_ranges.push((id, p_idx, String::new()));
-                            }
+                        if let Some(id) = read_wid_attr(e) {
+                            let p_idx = para_stack.last().copied().unwrap_or(0);
+                            active_ranges.push((id, p_idx, String::new()));
                         }
                     }
                     b"w:commentRangeEnd" => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:id" {
-                                let id = String::from_utf8_lossy(&attr.value).into_owned();
-                                if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
-                                    let (_, p_idx, txt) = active_ranges.remove(pos);
-                                    result.insert(id, (p_idx, txt));
-                                }
+                        if let Some(id) = read_wid_attr(e) {
+                            if let Some(pos) = active_ranges.iter().position(|r| r.0 == id) {
+                                let (_, p_idx, txt) = active_ranges.remove(pos);
+                                ranges.insert(id, (p_idx, txt));
                             }
+                        }
+                    }
+                    b"w:commentReference" => {
+                        if let Some(id) = read_wid_attr(e)
+                            && let Some(&p_idx) = para_stack.last()
+                        {
+                            ref_paras.entry(id).or_insert(p_idx);
                         }
                     }
                     _ => {}
@@ -813,7 +839,20 @@ fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, Stri
         }
     }
 
-    Ok(result)
+    let mut unclosed_range_paras = HashMap::new();
+    for (id, p_idx, _) in active_ranges {
+        unclosed_range_paras.entry(id).or_insert(p_idx);
+    }
+
+    Ok(CommentAnchorsScan {
+        ranges,
+        ref_paras,
+        unclosed_range_paras,
+    })
+}
+
+fn extract_comment_anchors(doc_xml: &str) -> Result<HashMap<String, (usize, String)>, ReviewError> {
+    Ok(scan_comment_anchors(doc_xml)?.ranges)
 }
 
 /// Inserts a reviewer comment (or reply) anchored to `selector` (and optionally a specific
@@ -2412,5 +2451,38 @@ mod tests {
         assert!(open_only.rendered.contains(r#""location": "p0""#));
         assert!(open_only.rendered.contains(r#""parent_id": "1""#));
         assert!(open_only.rendered.contains(r#""text": "Updated in Revision 1.""#));
+    }
+
+    #[test]
+    fn parse_comments_full_falls_back_to_comment_reference_for_para_idx() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>"#,
+            r#"<w:p><mc:AlternateContent><mc:Choice Requires="w14"><w:commentRangeStart w:id="1"/><w:r><w:t>Paired span</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></mc:Choice><mc:Fallback><w:r><w:commentReference w:id="2"/></w:r></mc:Fallback></mc:AlternateContent></w:p>"#,
+            r#"<w:p><w:r><w:t>Paragraph-level ref only</w:t></w:r><w:r><w:commentReference w:id="2"/></w:r></w:p>"#,
+            r#"<w:p><w:commentRangeStart w:id="3"/><w:r><w:t>Unclosed range only</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let comments_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:comment w:id="1" w:author="R1" w:date="2026-12-01T10:00:00Z"><w:p><w:r><w:t>Paired</w:t></w:r></w:p></w:comment>"#,
+            r#"<w:comment w:id="2" w:author="R2" w:date="2026-12-01T10:01:00Z"><w:p><w:r><w:t>Ref only</w:t></w:r></w:p></w:comment>"#,
+            r#"<w:comment w:id="3" w:author="R3" w:date="2026-12-01T10:02:00Z"><w:p><w:r><w:t>Unclosed</w:t></w:r></w:p></w:comment>"#,
+            r#"</w:comments>"#,
+        );
+
+        let parsed = parse_comments_full(comments_xml, doc, None).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].para_idx, Some(0));
+        assert_eq!(parsed[0].anchored_text.as_deref(), Some("Paired span"));
+        assert_eq!(parsed[1].para_idx, Some(1));
+        assert_eq!(parsed[1].anchored_text, None);
+        assert_eq!(parsed[2].para_idx, Some(2));
+        assert_eq!(parsed[2].anchored_text, None);
+
+        let rep = export_comments_threads(doc, Some(comments_xml), None, &CommentExportOptions::default())
+            .unwrap();
+        assert_eq!(rep.threads[1].para_idx, Some(1));
+        assert_eq!(rep.threads[1].location, "p1");
     }
 }
