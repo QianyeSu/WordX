@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+clap_complete = "4"
 quick-xml.workspace = true
 regex.workspace = true
 serde.workspace = true

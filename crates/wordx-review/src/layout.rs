@@ -2347,6 +2347,583 @@ pub fn set_note_props(
     }
 }
 
+// ---------------------------------------------------------------------------
+// VML Header Watermarks & Page Borders (<w:pgBorders>)
+// ---------------------------------------------------------------------------
+
+/// Specification for setting or clearing a VML header watermark across sections.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatermarkSpec {
+    pub text: String,
+    pub color: String,
+    pub angle: i32,
+    pub font: String,
+    pub size_pt: u16,
+    pub clear: bool,
+    pub section: Option<usize>,
+}
+
+/// Result returned by `apply_watermark`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatermarkResult {
+    pub cleared: bool,
+    pub sections_updated: Vec<usize>,
+    pub updated_header_parts: Vec<String>,
+    pub created_header_parts: Vec<String>,
+    #[serde(skip)]
+    pub updated_doc_xml: Option<String>,
+    #[serde(skip)]
+    pub updated_parts: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub updated_content_types_xml: Option<String>,
+    #[serde(skip)]
+    pub updated_rels_xml: Option<String>,
+}
+
+/// Supported OOXML `<w:pgBorders>` line styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageBorderStyle {
+    Single,
+    Double,
+    Thick,
+    Dotted,
+    Dashed,
+    Triple,
+}
+
+impl PageBorderStyle {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "single" => Ok(Self::Single),
+            "double" => Ok(Self::Double),
+            "thick" => Ok(Self::Thick),
+            "dotted" => Ok(Self::Dotted),
+            "dashed" => Ok(Self::Dashed),
+            "triple" => Ok(Self::Triple),
+            other => Err(ReviewError::Edit(format!(
+                "unsupported page border style '{other}' (expected single|double|thick|dotted|dashed|triple)"
+            ))),
+        }
+    }
+
+    pub fn as_w_val(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Double => "double",
+            Self::Thick => "thick",
+            Self::Dotted => "dotted",
+            Self::Dashed => "dashed",
+            Self::Triple => "triple",
+        }
+    }
+}
+
+/// Specification for setting or clearing `<w:pgBorders>` on document sections.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageBorderSpec {
+    pub style: PageBorderStyle,
+    pub color: String,
+    pub sz: u32,
+    pub space: u32,
+    pub offset_from: Option<String>,
+    pub clear: bool,
+    pub section: Option<usize>,
+}
+
+/// Result returned by `set_page_border`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageBorderResult {
+    pub cleared: bool,
+    pub sections_updated: Vec<usize>,
+    #[serde(skip)]
+    pub updated_doc_xml: String,
+}
+
+fn build_watermark_paragraph_xml(spec: &WatermarkSpec, norm_color: &str) -> String {
+    let font = if spec.font.trim().is_empty() {
+        "Times New Roman"
+    } else {
+        spec.font.trim()
+    };
+    let font_size_css = if spec.size_pt == 0 {
+        "1pt".to_string()
+    } else {
+        format!("{}pt", spec.size_pt)
+    };
+    let esc_font = escape_xml_attr(font);
+    let esc_text = escape_xml_attr(&spec.text);
+    let angle = spec.angle;
+
+    format!(
+        concat!(
+            r##"<w:p><w:pPr><w:pStyle w:val="Header"/></w:pPr><w:r><w:rPr><w:noProof/></w:rPr><w:pict>"##,
+            r##"<v:shapetype id="_x0000_t136" coordsize="21600,21600" o:spt="136" adj="10800" path="m@7,l@8,m@5,21600l@6,21600e">"##,
+            r##"<v:formulas>"##,
+            r##"<v:f eqn="sum #0 0 10800"/><v:f eqn="prod #0 2 1"/><v:f eqn="sum 21600 0 @1"/>"##,
+            r##"<v:f eqn="sum 0 0 @2"/><v:f eqn="sum 21600 0 @3"/><v:f eqn="if @0 @3 0"/>"##,
+            r##"<v:f eqn="if @0 21600 @1"/><v:f eqn="if @0 0 @2"/><v:f eqn="if @0 @4 21600"/>"##,
+            r##"<v:f eqn="mid @5 @6"/><v:f eqn="mid @8 @5"/><v:f eqn="mid @7 @8"/>"##,
+            r##"<v:f eqn="mid @6 @7"/><v:f eqn="sum @6 0 @5"/>"##,
+            r##"</v:formulas>"##,
+            r##"<v:path textpathok="t" o:connecttype="custom" o:connectlocs="@9,0;@10,10800;@11,21600;@12,10800" o:connectangles="270,180,90,0"/>"##,
+            r##"<v:textpath on="t" fitshape="t"/>"##,
+            r##"<v:handles><v:h position="#0,bottomRight" xrange="6629,14971"/></v:handles>"##,
+            r##"<o:lock v:ext="edit" text="t" shapetype="t"/>"##,
+            r##"</v:shapetype>"##,
+            r##"<v:shape id="PowerPlusWaterMarkObject1" o:spid="_x0000_s2049" type="#_x0000_t136" "##,
+            r##"style="position:absolute;margin-left:0;margin-top:0;width:468pt;height:117pt;rotation:{angle};z-index:-251657216;"##,
+            r##"mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin" "##,
+            r##"o:allowincell="f" fillcolor="#{color}" stroked="f">"##,
+            r##"<v:fill opacity=".5"/>"##,
+            r##"<v:textpath style="font-family:&quot;{font}&quot;;font-size:{font_size}" string="{text}"/>"##,
+            r##"</v:shape></w:pict></w:r></w:p>"##,
+        ),
+        angle = angle,
+        color = norm_color,
+        font = esc_font,
+        font_size = font_size_css,
+        text = esc_text,
+    )
+}
+
+fn wrap_new_watermark_header_xml(watermark_para_xml: &str) -> Result<String, ReviewError> {
+    let xml = format!(
+        concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+            r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" "#,
+            r#"xmlns:v="urn:schemas-microsoft-com:vml" "#,
+            r#"xmlns:o="urn:schemas-microsoft-com:office:office" "#,
+            r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" "#,
+            r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+            r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+            r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" "#,
+            r#"mc:Ignorable="w14">{watermark_para_xml}</w:hdr>"#,
+        ),
+        watermark_para_xml = watermark_para_xml,
+    );
+    verify_well_formed_xml(&xml)?;
+    Ok(xml)
+}
+
+fn find_watermark_para_spans(hdr_xml: &str) -> Result<(Option<ByteSpan>, Option<ByteSpan>, Vec<ByteSpan>, bool), ReviewError> {
+    let mut reader = Reader::from_str(hdr_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut root_open: Option<ByteSpan> = None;
+    let mut root_empty: Option<ByteSpan> = None;
+    let mut cur_p_start: Option<usize> = None;
+    let mut wm_spans: Vec<ByteSpan> = Vec::new();
+    let mut total_blocks = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if depth == 0 && e.name().as_ref() == b"w:hdr" {
+                    root_open = Some(ByteSpan { start: ev_start, end: ev_end });
+                } else if depth == 1 {
+                    let nb = e.name();
+                    if nb.as_ref() == b"w:p" {
+                        cur_p_start = Some(ev_start);
+                        total_blocks += 1;
+                    } else if nb.as_ref() == b"w:tbl" {
+                        total_blocks += 1;
+                    }
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 0 && e.name().as_ref() == b"w:hdr" {
+                    root_empty = Some(ByteSpan { start: ev_start, end: ev_end });
+                    break;
+                } else if depth == 1 && (e.name().as_ref() == b"w:p" || e.name().as_ref() == b"w:tbl") {
+                    total_blocks += 1;
+                }
+            }
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 && e.name().as_ref() == b"w:p" {
+                    if let Some(ps) = cur_p_start.take() {
+                        let slice = &hdr_xml[ps..ev_end];
+                        if slice.contains("PowerPlusWaterMarkObject") || slice.contains("WaterMarkObject") {
+                            wm_spans.push(ByteSpan { start: ps, end: ev_end });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let has_other_blocks = total_blocks > wm_spans.len();
+    Ok((root_open, root_empty, wm_spans, has_other_blocks))
+}
+
+fn upsert_watermark_in_header_xml(
+    hdr_xml: &str,
+    watermark_para_xml: Option<&str>,
+) -> Result<Option<String>, ReviewError> {
+    let (root_open, root_empty, wm_spans, has_other_blocks) = find_watermark_para_spans(hdr_xml)?;
+
+    if watermark_para_xml.is_none() && wm_spans.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(sp) = root_empty {
+        let Some(wm) = watermark_para_xml else {
+            return Ok(None);
+        };
+        let mut open = sp.slice(hdr_xml).trim_end_matches("/>").trim_end().to_string();
+        if !open.contains("xmlns:v=") {
+            open.push_str(r#" xmlns:v="urn:schemas-microsoft-com:vml""#);
+        }
+        if !open.contains("xmlns:o=") {
+            open.push_str(r#" xmlns:o="urn:schemas-microsoft-com:office:office""#);
+        }
+        let out = format!(
+            "{}{open}>{wm}</w:hdr>{}",
+            &hdr_xml[..sp.start],
+            &hdr_xml[sp.end..]
+        );
+        verify_well_formed_xml(&out)?;
+        return Ok(Some(out));
+    }
+
+    let Some(open_sp) = root_open else {
+        return Err(ReviewError::Xml("missing <w:hdr> root element".to_string()));
+    };
+
+    let mut patches = PatchSet::new();
+    for sp in &wm_spans {
+        patches.delete(*sp);
+    }
+
+    if let Some(wm) = watermark_para_xml {
+        patches.insert_at(open_sp.end, wm);
+    } else if !has_other_blocks {
+        patches.insert_at(open_sp.end, "<w:p/>");
+    }
+
+    let mut out = if patches.is_empty() {
+        hdr_xml.to_string()
+    } else {
+        patches.apply(hdr_xml)?
+    };
+
+    if watermark_para_xml.is_some() {
+        let open_raw = &out[open_sp.start..open_sp.end];
+        let mut ns_extra = String::new();
+        if !open_raw.contains("xmlns:v=") {
+            ns_extra.push_str(r#" xmlns:v="urn:schemas-microsoft-com:vml""#);
+        }
+        if !open_raw.contains("xmlns:o=") {
+            ns_extra.push_str(r#" xmlns:o="urn:schemas-microsoft-com:office:office""#);
+        }
+        if !ns_extra.is_empty() {
+            if let Some(rel_gt) = open_raw.rfind('>') {
+                let pos = open_sp.start + rel_gt;
+                out = format!("{}{ns_extra}{}", &out[..pos], &out[pos..]);
+            }
+        }
+    }
+
+    verify_well_formed_xml(&out)?;
+    Ok(Some(out))
+}
+
+/// Creates, updates, or clears VML `PowerPlusWaterMarkObject1` watermarks in section headers,
+/// registering `word/headerN.xml`, `word/_rels/document.xml.rels`, `[Content_Types].xml`, and
+/// `<w:headerReference>` in strict `CT_SectPr` rank order when needed.
+pub fn apply_watermark(
+    doc_xml: &str,
+    rels_xml: &str,
+    content_types_xml: &str,
+    existing_part_names: &[String],
+    part_contents: &BTreeMap<String, String>,
+    spec: &WatermarkSpec,
+) -> Result<WatermarkResult, ReviewError> {
+    if !spec.clear && spec.text.trim().is_empty() {
+        return Err(ReviewError::Edit(
+            "watermark --text must be non-empty unless --clear is set".to_string(),
+        ));
+    }
+    let norm_color = if spec.clear {
+        "C0C0C0".to_string()
+    } else {
+        crate::format::normalize_color(&spec.color)?
+    };
+
+    let slots = find_body_section_slots(doc_xml)?;
+    let target_indices: Vec<usize> = match spec.section {
+        Some(idx) => {
+            if idx >= slots.len() {
+                return Err(ReviewError::Edit(format!(
+                    "section index {idx} out of range (0..{})",
+                    slots.len()
+                )));
+            }
+            vec![idx]
+        }
+        None => (0..slots.len()).collect(),
+    };
+
+    let wm_para_xml = (!spec.clear).then(|| build_watermark_paragraph_xml(spec, &norm_color));
+
+    let mut cur_rels_xml = rels_xml.to_string();
+    let mut rels_changed = false;
+    let mut cur_ct_xml = content_types_xml.to_string();
+    let mut ct_changed = false;
+    let mut all_parts = existing_part_names.to_vec();
+    let (mut rels_map, _) = parse_doc_rels_map(&cur_rels_xml)?;
+
+    let mut doc_patches = PatchSet::new();
+    let mut updated_parts: BTreeMap<String, String> = BTreeMap::new();
+    let mut updated_header_parts: Vec<String> = Vec::new();
+    let mut created_header_parts: Vec<String> = Vec::new();
+    let mut sections_updated: Vec<usize> = Vec::new();
+
+    for &sec_idx in &target_indices {
+        let sect_slot = &slots[sec_idx];
+        let existing_sect = sect_slot.span.slice(doc_xml);
+        let (open_tag, mut children) = parse_sect_children(existing_sect)?;
+
+        if spec.clear {
+            let rids: Vec<String> = children
+                .iter()
+                .filter(|c| c.name == "w:headerReference")
+                .filter_map(|c| attr_str(&c.attrs, "r:id").map(str::to_string))
+                .collect();
+            let mut sec_touched = false;
+            for rid in rids {
+                let Some(target) = rels_map.get(&rid) else {
+                    continue;
+                };
+                let part_path = resolve_word_part_path(target);
+                let src = updated_parts
+                    .get(&part_path)
+                    .or_else(|| part_contents.get(&part_path))
+                    .cloned();
+                if let Some(prev_xml) = src {
+                    if let Some(cleaned) = upsert_watermark_in_header_xml(&prev_xml, None)? {
+                        updated_parts.insert(part_path.clone(), cleaned);
+                        if !updated_header_parts.contains(&part_path) {
+                            updated_header_parts.push(part_path);
+                        }
+                        sec_touched = true;
+                    }
+                }
+            }
+            if sec_touched {
+                sections_updated.push(sec_idx);
+            }
+            continue;
+        }
+
+        let existing_default_rid = children
+            .iter()
+            .find(|c| c.name == "w:headerReference" && attr_str(&c.attrs, "w:type") == Some("default"))
+            .and_then(|c| attr_str(&c.attrs, "r:id").map(str::to_string));
+
+        let wm = wm_para_xml.as_deref().expect("checked non-clear");
+        if let Some(ref rid) = existing_default_rid {
+            let part_path = rels_map
+                .get(rid)
+                .map(|t| resolve_word_part_path(t))
+                .ok_or_else(|| {
+                    ReviewError::Edit(format!(
+                        "section {sec_idx} references missing relationship '{rid}'"
+                    ))
+                })?;
+            if !updated_parts.contains_key(&part_path) {
+                let next_xml = if let Some(prev_xml) = part_contents.get(&part_path) {
+                    upsert_watermark_in_header_xml(prev_xml, Some(wm))?
+                        .unwrap_or_else(|| prev_xml.clone())
+                } else {
+                    wrap_new_watermark_header_xml(wm)?
+                };
+                updated_parts.insert(part_path.clone(), next_xml);
+                updated_header_parts.push(part_path.clone());
+            }
+            let (new_ct, changed) = ensure_hf_in_content_types(
+                &cur_ct_xml,
+                &part_path,
+                HeaderFooterSlot::Header.content_type(),
+            )?;
+            if changed {
+                cur_ct_xml = new_ct;
+                ct_changed = true;
+            }
+            sections_updated.push(sec_idx);
+        } else {
+            let (rel_target, full_path) =
+                allocate_next_hf_part_name(HeaderFooterSlot::Header, &all_parts, &rels_map);
+            let (next_rels, new_rid) = append_hf_relationship(
+                &cur_rels_xml,
+                HeaderFooterSlot::Header.rel_type(),
+                &rel_target,
+            )?;
+            cur_rels_xml = next_rels;
+            rels_changed = true;
+            rels_map.insert(new_rid.clone(), rel_target);
+            all_parts.push(full_path.clone());
+
+            let (new_ct, changed) = ensure_hf_in_content_types(
+                &cur_ct_xml,
+                &full_path,
+                HeaderFooterSlot::Header.content_type(),
+            )?;
+            if changed {
+                cur_ct_xml = new_ct;
+                ct_changed = true;
+            }
+
+            let new_hdr_xml = wrap_new_watermark_header_xml(wm)?;
+            updated_parts.insert(full_path.clone(), new_hdr_xml);
+            updated_header_parts.push(full_path.clone());
+            created_header_parts.push(full_path);
+
+            upsert_sect_hf_ref(
+                &mut children,
+                HeaderFooterSlot::Header,
+                HeaderFooterKind::Default,
+                &new_rid,
+            );
+            let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+            doc_patches.replace(sect_slot.span, format!("{open_tag}{inner}</w:sectPr>"));
+            sections_updated.push(sec_idx);
+        }
+    }
+
+    let updated_doc_xml = if doc_patches.is_empty() {
+        None
+    } else {
+        let out = doc_patches.apply(doc_xml)?;
+        verify_well_formed_xml(&out)?;
+        Some(out)
+    };
+
+    Ok(WatermarkResult {
+        cleared: spec.clear,
+        sections_updated,
+        updated_header_parts,
+        created_header_parts,
+        updated_doc_xml,
+        updated_parts,
+        updated_content_types_xml: ct_changed.then_some(cur_ct_xml),
+        updated_rels_xml: rels_changed.then_some(cur_rels_xml),
+    })
+}
+
+/// Sets or clears `<w:pgBorders>` on target section(s) in strict ECMA-376 `CT_SectPr` rank order.
+pub fn set_page_border(doc_xml: &str, spec: &PageBorderSpec) -> Result<PageBorderResult, ReviewError> {
+    if !spec.clear {
+        if spec.sz == 0 || spec.sz > 96 {
+            return Err(ReviewError::Edit(format!(
+                "page border --sz must be 1..=96 (eighth-points), got {}",
+                spec.sz
+            )));
+        }
+        if spec.space > 31 {
+            return Err(ReviewError::Edit(format!(
+                "page border --space must be 0..=31 pt per OOXML spec, got {}",
+                spec.space
+            )));
+        }
+    }
+
+    let norm_color = if spec.clear {
+        "000000".to_string()
+    } else if spec.color.trim().eq_ignore_ascii_case("auto") {
+        "auto".to_string()
+    } else {
+        crate::format::normalize_color(&spec.color)?
+    };
+    let offset_from = match spec.offset_from.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("page") => "page",
+        Some("text") => "text",
+        Some(other) => {
+            return Err(ReviewError::Edit(format!(
+                "unsupported page border offsetFrom '{other}' (expected page|text)"
+            )));
+        }
+    };
+
+    let slots = find_body_section_slots(doc_xml)?;
+    let target_indices: Vec<usize> = match spec.section {
+        Some(idx) => {
+            if idx >= slots.len() {
+                return Err(ReviewError::Edit(format!(
+                    "section index {idx} out of range (0..{})",
+                    slots.len()
+                )));
+            }
+            vec![idx]
+        }
+        None => (0..slots.len()).collect(),
+    };
+
+    let style_val = spec.style.as_w_val();
+    let borders_xml = format!(
+        concat!(
+            r#"<w:pgBorders w:offsetFrom="{offset}">"#,
+            r#"<w:top w:val="{val}" w:sz="{sz}" w:space="{sp}" w:color="{col}"/>"#,
+            r#"<w:left w:val="{val}" w:sz="{sz}" w:space="{sp}" w:color="{col}"/>"#,
+            r#"<w:bottom w:val="{val}" w:sz="{sz}" w:space="{sp}" w:color="{col}"/>"#,
+            r#"<w:right w:val="{val}" w:sz="{sz}" w:space="{sp}" w:color="{col}"/>"#,
+            r#"</w:pgBorders>"#,
+        ),
+        offset = offset_from,
+        val = style_val,
+        sz = spec.sz,
+        sp = spec.space,
+        col = norm_color,
+    );
+
+    let mut patches = PatchSet::new();
+    let mut sections_updated = Vec::new();
+    for &sec_idx in &target_indices {
+        let slot = &slots[sec_idx];
+        let existing_sect = slot.span.slice(doc_xml);
+        let (open_tag, mut children) = parse_sect_children(existing_sect)?;
+        if spec.clear {
+            let prev_len = children.len();
+            children.retain(|c| c.name != "w:pgBorders");
+            if children.len() == prev_len {
+                continue;
+            }
+        } else {
+            children.retain(|c| c.name != "w:pgBorders");
+            children.push(SectChild {
+                name: "w:pgBorders".to_string(),
+                attrs: vec![("w:offsetFrom".to_string(), offset_from.to_string())],
+                raw_xml: borders_xml.clone(),
+            });
+            children.sort_by_key(|c| sect_child_rank(&c.name));
+        }
+        let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
+        patches.replace(slot.span, format!("{open_tag}{inner}</w:sectPr>"));
+        sections_updated.push(sec_idx);
+    }
+
+    let updated_doc_xml = if patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        patches.apply(doc_xml)?
+    };
+    verify_well_formed_xml(&updated_doc_xml)?;
+    DocumentIndex::parse(&updated_doc_xml)?;
+
+    Ok(PageBorderResult {
+        cleared: spec.clear,
+        sections_updated,
+        updated_doc_xml,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2778,5 +3355,134 @@ mod tests {
         let s3 = created.updated_settings_xml.as_deref().unwrap();
         assert!(s3.contains(r#"<w:numFmt w:val="chicago"/>"#));
         assert!(s3.contains(r#"<w:numRestart w:val="continuous"/>"#));
+    }
+
+    #[test]
+    fn watermark_and_page_border_maintain_ecma376_order_and_clear_cleanly() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:r><w:t>Main paragraph.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+        let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+
+        // 1. Set VML watermark -> creates word/header1.xml + rels + Content_Types + headerReference
+        let wm1 = apply_watermark(
+            doc,
+            rels,
+            ct,
+            &["word/document.xml".to_string()],
+            &BTreeMap::new(),
+            &WatermarkSpec {
+                text: "CONFIDENTIAL".to_string(),
+                color: "C0C0C0".to_string(),
+                angle: -45,
+                font: "Times New Roman".to_string(),
+                size_pt: 0,
+                clear: false,
+                section: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(wm1.created_header_parts, vec!["word/header1.xml"]);
+        let doc1 = wm1.updated_doc_xml.as_deref().unwrap();
+        let hdr1 = wm1.updated_parts.get("word/header1.xml").unwrap();
+        assert!(hdr1.contains("PowerPlusWaterMarkObject1"));
+        assert!(hdr1.contains(r#"string="CONFIDENTIAL""#));
+        assert!(hdr1.contains(r#"rotation:-45"#));
+        assert!(hdr1.contains(r##"fillcolor="#C0C0C0""##));
+        assert!(hdr1.contains(r#"xmlns:v="urn:schemas-microsoft-com:vml""#));
+        assert!(hdr1.contains(r#"xmlns:o="urn:schemas-microsoft-com:office:office""#));
+        assert!(doc1.find("<w:headerReference").unwrap() < doc1.find("<w:pgSz").unwrap());
+        assert!(wm1.updated_rels_xml.as_deref().unwrap().contains("header1.xml"));
+        assert!(wm1.updated_content_types_xml.as_deref().unwrap().contains("/word/header1.xml"));
+
+        // 2. Existing header text is preserved when updating watermark, then cleared cleanly
+        let existing_hdr = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Running Title</w:t></w:r></w:p></w:hdr>"#,
+        );
+        let mut parts2 = BTreeMap::new();
+        parts2.insert("word/header1.xml".to_string(), existing_hdr.to_string());
+        let wm2 = apply_watermark(
+            doc1,
+            wm1.updated_rels_xml.as_deref().unwrap(),
+            wm1.updated_content_types_xml.as_deref().unwrap(),
+            &["word/document.xml".to_string(), "word/header1.xml".to_string()],
+            &parts2,
+            &WatermarkSpec {
+                text: "DRAFT v2".to_string(),
+                color: "#808080".to_string(),
+                angle: 0,
+                font: "Georgia".to_string(),
+                size_pt: 54,
+                clear: false,
+                section: None,
+            },
+        )
+        .unwrap();
+        let hdr2 = wm2.updated_parts.get("word/header1.xml").unwrap();
+        assert!(hdr2.contains("Running Title"));
+        assert!(hdr2.contains(r#"string="DRAFT v2""#));
+        assert!(hdr2.contains("font-size:54pt"));
+
+        let wm_clear = apply_watermark(
+            doc1,
+            wm1.updated_rels_xml.as_deref().unwrap(),
+            wm1.updated_content_types_xml.as_deref().unwrap(),
+            &["word/document.xml".to_string(), "word/header1.xml".to_string()],
+            &wm2.updated_parts,
+            &WatermarkSpec {
+                text: String::new(),
+                color: String::new(),
+                angle: -45,
+                font: String::new(),
+                size_pt: 0,
+                clear: true,
+                section: None,
+            },
+        )
+        .unwrap();
+        let hdr_cleared = wm_clear.updated_parts.get("word/header1.xml").unwrap();
+        assert!(!hdr_cleared.contains("PowerPlusWaterMarkObject"));
+        assert!(hdr_cleared.contains("Running Title"));
+
+        // 3. Set and clear <w:pgBorders> in strict CT_SectPr order: headerReference < pgSz < pgMar < pgBorders < docGrid
+        let pb_set = set_page_border(
+            doc1,
+            &PageBorderSpec {
+                style: PageBorderStyle::Double,
+                color: "1B365D".to_string(),
+                sz: 12,
+                space: 24,
+                offset_from: Some("page".to_string()),
+                clear: false,
+                section: Some(0),
+            },
+        )
+        .unwrap();
+        let d_pb = &pb_set.updated_doc_xml;
+        assert!(d_pb.contains(r#"<w:pgBorders w:offsetFrom="page">"#));
+        assert!(d_pb.contains(r#"<w:top w:val="double" w:sz="12" w:space="24" w:color="1B365D"/>"#));
+        assert!(d_pb.find("<w:pgMar").unwrap() < d_pb.find("<w:pgBorders").unwrap());
+        assert!(d_pb.find("<w:pgBorders").unwrap() < d_pb.find("<w:docGrid").unwrap());
+
+        let pb_clear = set_page_border(
+            d_pb,
+            &PageBorderSpec {
+                style: PageBorderStyle::Single,
+                color: "000000".to_string(),
+                sz: 4,
+                space: 24,
+                offset_from: None,
+                clear: true,
+                section: None,
+            },
+        )
+        .unwrap();
+        assert!(!pb_clear.updated_doc_xml.contains("<w:pgBorders"));
     }
 }
