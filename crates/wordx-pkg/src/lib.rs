@@ -32,6 +32,8 @@ pub enum PkgError {
         #[source]
         source: std::string::FromUtf8Error,
     },
+    #[error("text decode error in part '{part}': {detail}")]
+    Encoding { part: String, detail: String },
     #[error("missing required OOXML part: {0}")]
     MissingPart(String),
     #[error("target file is locked by another process (close it in Word first): {0}")]
@@ -97,6 +99,61 @@ pub struct SaveReport {
     pub bytes_written: usize,
     pub raw_copied_entries: usize,
     pub rewritten_entries: usize,
+}
+
+/// Decodes XML/text bytes from a `.docx` part into a UTF-8 `String`, cleanly
+/// stripping UTF-8 BOMs and transcoding UTF-16LE / UTF-16BE BOM parts without mojibake.
+pub fn decode_xml_bytes_to_string(part: &str, bytes: Vec<u8>) -> Result<String, PkgError> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let rest = bytes[3..].to_vec();
+        return String::from_utf8(rest).map_err(|source| PkgError::Utf8 {
+            part: part.to_string(),
+            source,
+        });
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let is_le = bytes[0] == 0xFF;
+        let payload = &bytes[2..];
+        if payload.len() % 2 != 0 {
+            return Err(PkgError::Encoding {
+                part: part.to_string(),
+                detail: format!(
+                    "truncated UTF-16{} payload ({} odd byte(s) after BOM)",
+                    if is_le { "LE" } else { "BE" },
+                    payload.len()
+                ),
+            });
+        }
+        let units = payload.chunks_exact(2).map(|chunk| {
+            let pair = [chunk[0], chunk[1]];
+            if is_le {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            }
+        });
+        let mut out = String::with_capacity(payload.len() / 2);
+        for decoded in char::decode_utf16(units) {
+            match decoded {
+                Ok(ch) => out.push(ch),
+                Err(e) => {
+                    return Err(PkgError::Encoding {
+                        part: part.to_string(),
+                        detail: format!(
+                            "invalid UTF-16{} surrogate code unit 0x{:04X}",
+                            if is_le { "LE" } else { "BE" },
+                            e.unpaired_surrogate()
+                        ),
+                    });
+                }
+            }
+        }
+        return Ok(out);
+    }
+    String::from_utf8(bytes).map_err(|source| PkgError::Utf8 {
+        part: part.to_string(),
+        source,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -603,11 +660,11 @@ impl DocxPackage {
         }
     }
 
-    /// Reads UTF-8 XML/text content for `name`.
+    /// Reads UTF-8 / BOM-encoded XML/text content for `name`.
     pub fn read_part_string(&self, name: &str) -> Result<String, PkgError> {
         let norm = validate_part_name(name)?;
         let bytes = self.read_part_bytes(&norm)?;
-        String::from_utf8(bytes).map_err(|source| PkgError::Utf8 { part: norm, source })
+        decode_xml_bytes_to_string(&norm, bytes)
     }
 
     /// Reads raw bytes for multiple parts under a single underlying `ZipArchive` open,
@@ -665,10 +722,7 @@ impl DocxPackage {
         let raw = self.read_parts_batch(names)?;
         let mut out = BTreeMap::new();
         for (part, bytes) in raw {
-            let text = String::from_utf8(bytes).map_err(|source| PkgError::Utf8 {
-                part: part.clone(),
-                source,
-            })?;
+            let text = decode_xml_bytes_to_string(&part, bytes)?;
             out.insert(part, text);
         }
         Ok(out)
@@ -1716,5 +1770,68 @@ mod tests {
         assert!(!mem_batch.contains_key("word/missing.xml"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_utf8_bom_and_utf16_le_be_xml_parts_cleanly() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>哈德莱环流 α±1℃</w:t></w:r></w:p></w:body></w:document>"#;
+
+        // 1. Plain UTF-8 fast path.
+        assert_eq!(
+            decode_xml_bytes_to_string("word/document.xml", xml.as_bytes().to_vec()).unwrap(),
+            xml
+        );
+
+        // 2. UTF-8 with BOM stripped cleanly.
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(xml.as_bytes());
+        assert_eq!(
+            decode_xml_bytes_to_string("word/document.xml", utf8_bom.clone()).unwrap(),
+            xml
+        );
+
+        // 3. UTF-16LE with BOM.
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            decode_xml_bytes_to_string("word/document.xml", utf16_le.clone()).unwrap(),
+            xml
+        );
+
+        // 4. UTF-16BE with BOM.
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in xml.encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(
+            decode_xml_bytes_to_string("word/document.xml", utf16_be.clone()).unwrap(),
+            xml
+        );
+
+        // 5. Wire into DocxPackage::read_part_string and read_parts_batch_strings.
+        let base = build_scaffold_bytes(&NewDocOptions::default()).unwrap();
+        let mut pkg = DocxPackage::from_bytes(base).unwrap();
+        pkg.try_set_part_bytes("word/document.xml", utf16_le).unwrap();
+        pkg.try_set_part_bytes("word/styles.xml", utf8_bom).unwrap();
+        pkg.try_set_part_bytes("word/settings.xml", utf16_be).unwrap();
+
+        assert_eq!(pkg.read_part_string("word/document.xml").unwrap(), xml);
+        let batch = pkg
+            .read_parts_batch_strings(&["word/document.xml", "word/styles.xml", "word/settings.xml"])
+            .unwrap();
+        assert_eq!(batch.get("word/document.xml").unwrap(), xml);
+        assert_eq!(batch.get("word/styles.xml").unwrap(), xml);
+        assert_eq!(batch.get("word/settings.xml").unwrap(), xml);
+
+        // 6. Odd byte tail and unpaired surrogate fail cleanly with PkgError::Encoding.
+        let err_odd = decode_xml_bytes_to_string("word/bad.xml", vec![0xFF, 0xFE, 0x41, 0x00, 0x42])
+            .unwrap_err();
+        assert!(matches!(err_odd, PkgError::Encoding { .. }));
+
+        let err_surr =
+            decode_xml_bytes_to_string("word/bad.xml", vec![0xFF, 0xFE, 0x00, 0xD8]).unwrap_err();
+        assert!(matches!(err_surr, PkgError::Encoding { .. }));
     }
 }
