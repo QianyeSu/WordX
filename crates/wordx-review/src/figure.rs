@@ -662,7 +662,11 @@ pub fn list_figures(
                                         start: para.span.start + ev_start,
                                         end: para.span.start + ev_end,
                                     },
-                                    tag_name: qname,
+                                    tag_name: if qname_bytes.as_ref() == b"wp:extent" {
+                                        "wp:extent".to_string()
+                                    } else {
+                                        "a:ext".to_string()
+                                    },
                                     cx: w,
                                     cy: h,
                                 });
