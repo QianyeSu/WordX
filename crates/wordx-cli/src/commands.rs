@@ -28,9 +28,7 @@ use wordx_review::{
     find_duplicate_docpr_ids, infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
     lint_font_table_parts, lint_submission_package_parts, list_textboxes, merge_packages,
     parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
-    replace_textbox_text, strip_comment_entries_from_content_types,
-    strip_comment_entries_from_rels, strip_comments_from_document_xml, sync_app_xml_stats,
-    validate_bookmarks, validate_hyperlinks,
+    replace_textbox_text, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, index::decode_w_sym_elem,
@@ -244,42 +242,10 @@ pub fn commit_package(
     Ok(Some(rep))
 }
 
-/// Strips comment anchors/references from `word/document.xml` and removes
+/// Strips comment anchors/references from all reviewable parts and removes
 /// comment parts/relationships/overrides from `pkg`.
 pub fn strip_comments_from_package(pkg: &mut DocxPackage) -> Result<usize, String> {
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let (updated_doc, stripped) =
-        strip_comments_from_document_xml(&doc_xml).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated_doc);
-
-    let comment_parts: Vec<String> = pkg
-        .part_names()
-        .into_iter()
-        .filter(|p| p.starts_with("word/comments") && p.ends_with(".xml"))
-        .collect();
-    for p in comment_parts {
-        pkg.remove_part(&p);
-    }
-
-    if pkg.has_part("word/_rels/document.xml.rels") {
-        let rels = pkg
-            .read_part_string("word/_rels/document.xml.rels")
-            .map_err(|e| e.to_string())?;
-        let new_rels = strip_comment_entries_from_rels(&rels).map_err(|e| e.to_string())?;
-        pkg.set_part_string("word/_rels/document.xml.rels", &new_rels);
-    }
-
-    if pkg.has_part("[Content_Types].xml") {
-        let ct = pkg
-            .read_part_string("[Content_Types].xml")
-            .map_err(|e| e.to_string())?;
-        let new_ct = strip_comment_entries_from_content_types(&ct).map_err(|e| e.to_string())?;
-        pkg.set_part_string("[Content_Types].xml", &new_ct);
-    }
-
-    Ok(stripped)
+    crate::review_cmds::strip_comments_in_package_parts(pkg, None)
 }
 
 #[derive(Debug, Serialize)]

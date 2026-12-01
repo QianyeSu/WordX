@@ -43,8 +43,9 @@ use doc_cmds::{
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md, cmd_edit_delete,
-    cmd_edit_insert, cmd_edit_replace, cmd_review_accept_all, cmd_review_stats, cmd_search,
-    cmd_table_append_row, cmd_table_checkbox, cmd_table_list, cmd_table_read, cmd_table_set_cell,
+    cmd_edit_insert, cmd_edit_replace, cmd_review_accept_all, cmd_review_accept_all_with_part,
+    cmd_review_stats, cmd_search, cmd_table_append_row, cmd_table_checkbox, cmd_table_list,
+    cmd_table_read, cmd_table_set_cell,
 };
 use figure_cmds::{
     cmd_figure_audit, cmd_figure_insert, cmd_figure_link, cmd_figure_list, cmd_figure_renumber,
@@ -59,8 +60,9 @@ use format_cmds::{
 };
 use review_cmds::{
     cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept,
-    cmd_review_export_clean, cmd_review_list, cmd_review_merge_feedback, cmd_review_reject,
-    cmd_review_reject_all, cmd_review_summary,
+    cmd_review_accept_with_part, cmd_review_export_clean, cmd_review_list,
+    cmd_review_list_with_part, cmd_review_merge_feedback, cmd_review_reject, cmd_review_reject_all,
+    cmd_review_reject_with_part, cmd_review_summary, cmd_review_summary_with_part,
 };
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_convert_to_text, cmd_table_delete_row_tracked,
@@ -1110,6 +1112,8 @@ enum ReviewCmd {
     List {
         file: PathBuf,
         #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Selectively accept revisions by --id or --author
@@ -1119,6 +1123,8 @@ enum ReviewCmd {
         ids: Vec<String>,
         #[arg(long)]
         author: Option<String>,
+        #[arg(long)]
+        part: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1139,6 +1145,8 @@ enum ReviewCmd {
         author: Option<String>,
         #[arg(long)]
         all: bool,
+        #[arg(long)]
+        part: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1158,6 +1166,8 @@ enum ReviewCmd {
         #[arg(long)]
         strip_comments: bool,
         #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
@@ -1171,6 +1181,8 @@ enum ReviewCmd {
         file: PathBuf,
         #[arg(short, long)]
         output: Option<PathBuf>,
+        #[arg(long)]
+        part: Option<String>,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -1187,6 +1199,8 @@ enum ReviewCmd {
         author: Option<String>,
         #[arg(long)]
         format: Option<String>,
+        #[arg(long)]
+        part: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -4214,77 +4228,133 @@ fn run_main() -> ExitCode {
         ),
         Commands::Review { action } => match action {
             ReviewCmd::Stats { file, json } => cmd_review_stats(&file, json),
-            ReviewCmd::List { file, json } => cmd_review_list(&file, json),
+            ReviewCmd::List { file, part, json } => match part.as_deref() {
+                Some(p) => cmd_review_list_with_part(&file, Some(p), json),
+                None => cmd_review_list(&file, json),
+            },
             ReviewCmd::Accept {
                 file,
                 ids,
                 author,
+                part,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_review_accept(
-                &file,
-                output.as_deref(),
-                ids,
-                author,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            } => {
+                let commit = make_commit(dry_run, word_sync, &cfg, if_match);
+                match part.as_deref() {
+                    Some(p) => cmd_review_accept_with_part(
+                        &file,
+                        output.as_deref(),
+                        ids,
+                        author,
+                        Some(p),
+                        commit,
+                        json,
+                    ),
+                    None => cmd_review_accept(&file, output.as_deref(), ids, author, commit, json),
+                }
+            }
             ReviewCmd::Reject {
                 file,
                 ids,
                 author,
                 all,
+                part,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_review_reject(
-                &file,
-                output.as_deref(),
-                ids,
-                author,
-                all,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            } => {
+                let commit = make_commit(dry_run, word_sync, &cfg, if_match);
+                match part.as_deref() {
+                    Some(p) => cmd_review_reject_with_part(
+                        &file,
+                        output.as_deref(),
+                        ids,
+                        author,
+                        all,
+                        Some(p),
+                        commit,
+                        json,
+                    ),
+                    None => {
+                        cmd_review_reject(&file, output.as_deref(), ids, author, all, commit, json)
+                    }
+                }
+            }
             ReviewCmd::AcceptAll {
                 file,
                 output,
                 strip_comments,
+                part,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_review_accept_all(
-                &file,
-                output.as_deref(),
-                strip_comments,
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            } => {
+                let commit = make_commit(dry_run, word_sync, &cfg, if_match);
+                match part.as_deref() {
+                    Some(p) => cmd_review_accept_all_with_part(
+                        &file,
+                        output.as_deref(),
+                        strip_comments,
+                        Some(p),
+                        commit,
+                        json,
+                    ),
+                    None => cmd_review_accept_all(
+                        &file,
+                        output.as_deref(),
+                        strip_comments,
+                        commit,
+                        json,
+                    ),
+                }
+            }
             ReviewCmd::RejectAll {
                 file,
                 output,
+                part,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_review_reject_all(
-                &file,
-                output.as_deref(),
-                make_commit(dry_run, word_sync, &cfg, if_match),
-                json,
-            ),
+            } => {
+                let commit = make_commit(dry_run, word_sync, &cfg, if_match);
+                match part.as_deref() {
+                    Some(p) => cmd_review_reject_with_part(
+                        &file,
+                        output.as_deref(),
+                        Vec::new(),
+                        None,
+                        true,
+                        Some(p),
+                        commit,
+                        json,
+                    ),
+                    None => cmd_review_reject_all(&file, output.as_deref(), commit, json),
+                }
+            }
             ReviewCmd::Summary {
                 file,
                 author,
                 format,
+                part,
                 json,
-            } => cmd_review_summary(&file, author.as_deref(), format.as_deref(), json),
+            } => match part.as_deref() {
+                Some(p) => cmd_review_summary_with_part(
+                    &file,
+                    author.as_deref(),
+                    format.as_deref(),
+                    Some(p),
+                    json,
+                ),
+                None => cmd_review_summary(&file, author.as_deref(), format.as_deref(), json),
+            },
             ReviewCmd::MergeFeedback {
                 base,
                 into,

@@ -18,12 +18,16 @@ pub struct AcceptHazard {
 }
 
 /// Summary returned by `accept_all_revisions` and `accept_revisions`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcceptReport {
     pub ins_unwrapped: usize,
     pub del_removed: usize,
     pub prop_changes_removed: usize,
     pub comments_stripped: usize,
+    #[serde(default)]
+    pub para_breaks_merged: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts_updated: Vec<String>,
     pub hazards: Vec<AcceptHazard>,
 }
 
@@ -33,10 +37,12 @@ pub struct RejectReport {
     pub ins_removed: usize,
     pub del_restored: usize,
     pub prop_changes_removed: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts_updated: Vec<String>,
     pub hazards: Vec<AcceptHazard>,
 }
 
-/// Metadata for a single Track Changes entry (`<w:ins>`, `<w:del>`, or `*PrChange`) in `word/document.xml`.
+/// Metadata for a single Track Changes entry (`<w:ins>`, `<w:del>`, or `*PrChange`) in an OOXML part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevisionEntry {
     pub id: String,
@@ -47,6 +53,8 @@ pub struct RevisionEntry {
     pub text: String,
     #[serde(default)]
     pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
 }
 
 /// Filter selecting Track Changes revisions by `w:id` and/or `w:author`.
@@ -91,6 +99,8 @@ pub struct AuthorRevisionSummary {
 pub struct RevisionHotspot {
     pub para_idx: usize,
     pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     pub total_revisions: usize,
     pub insertions: usize,
     pub deletions: usize,
@@ -117,6 +127,8 @@ pub struct RevisionSummaryReport {
     pub added_words: usize,
     pub deleted_words: usize,
     pub net_words: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts_scanned: Vec<String>,
     pub by_author: Vec<AuthorRevisionSummary>,
     pub hotspots: Vec<RevisionHotspot>,
 }
@@ -153,6 +165,30 @@ pub fn summarize_revisions(
     index: &DocumentIndex,
     author_filter: Option<&str>,
 ) -> RevisionSummaryReport {
+    let entries = list_revisions(doc_xml, index);
+    summarize_revision_entries(&entries, author_filter, None)
+}
+
+/// Summarizes Track Changes revisions across multiple OOXML parts (`word/document.xml`,
+/// `word/footnotes.xml`, `word/endnotes.xml`, `word/header*.xml`, `word/footer*.xml`).
+pub fn summarize_revisions_in_parts(
+    parts: &[(&str, &str)],
+    author_filter: Option<&str>,
+) -> Result<RevisionSummaryReport, ReviewError> {
+    let entries = list_revisions_in_parts(parts)?;
+    let scanned: Vec<String> = parts.iter().map(|(name, _)| (*name).to_string()).collect();
+    Ok(summarize_revision_entries(
+        &entries,
+        author_filter,
+        Some(scanned),
+    ))
+}
+
+fn summarize_revision_entries(
+    entries: &[RevisionEntry],
+    author_filter: Option<&str>,
+    parts_scanned: Option<Vec<String>>,
+) -> RevisionSummaryReport {
     #[derive(Default)]
     struct Bucket {
         insertions: usize,
@@ -165,14 +201,13 @@ pub fn summarize_revisions(
         authors: HashSet<String>,
     }
 
-    let entries = list_revisions(doc_xml, index);
     let clean_filter = author_filter
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
     let mut author_buckets: BTreeMap<String, Bucket> = BTreeMap::new();
-    let mut para_buckets: BTreeMap<usize, Bucket> = BTreeMap::new();
+    let mut para_buckets: BTreeMap<(Option<String>, usize), Bucket> = BTreeMap::new();
 
     let mut total_ins = 0usize;
     let mut total_del = 0usize;
@@ -182,7 +217,7 @@ pub fn summarize_revisions(
     let mut total_added_words = 0usize;
     let mut total_deleted_words = 0usize;
 
-    for e in &entries {
+    for e in entries {
         if let Some(ref af) = clean_filter {
             if !e.author.trim().eq_ignore_ascii_case(af) {
                 continue;
@@ -231,7 +266,7 @@ pub fn summarize_revisions(
         ab.deleted_words += del_w;
 
         if let Some(p_idx) = e.para_idx {
-            let pb = para_buckets.entry(p_idx).or_default();
+            let pb = para_buckets.entry((e.part.clone(), p_idx)).or_default();
             pb.insertions += ins;
             pb.deletions += del;
             pb.moves_from += mf;
@@ -269,13 +304,18 @@ pub fn summarize_revisions(
 
     let mut hotspots: Vec<RevisionHotspot> = para_buckets
         .into_iter()
-        .map(|(para_idx, b)| {
+        .map(|((part, para_idx), b)| {
             let total = b.insertions + b.deletions + b.moves_from + b.moves_to + b.format_changes;
             let mut authors: Vec<String> = b.authors.into_iter().collect();
             authors.sort();
+            let location = match part.as_deref() {
+                None | Some("word/document.xml") => format!("p{para_idx}"),
+                Some(p) => format!("{p}:p{para_idx}"),
+            };
             RevisionHotspot {
                 para_idx,
-                location: format!("p{para_idx}"),
+                location,
+                part,
                 total_revisions: total,
                 insertions: b.insertions,
                 deletions: b.deletions,
@@ -292,6 +332,7 @@ pub fn summarize_revisions(
     hotspots.sort_by(|a, b| {
         b.total_revisions
             .cmp(&a.total_revisions)
+            .then_with(|| a.part.cmp(&b.part))
             .then_with(|| a.para_idx.cmp(&b.para_idx))
     });
     hotspots.truncate(15);
@@ -308,6 +349,7 @@ pub fn summarize_revisions(
         added_words: total_added_words,
         deleted_words: total_deleted_words,
         net_words: total_added_words as i64 - total_deleted_words as i64,
+        parts_scanned: parts_scanned.unwrap_or_default(),
         by_author,
         hotspots,
     }
@@ -538,6 +580,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                         para_idx: p_stack.last().copied(),
                         text: String::new(),
                         parent_id,
+                        part: None,
                     }));
                     rev_stack.push(ListFrame {
                         slot,
@@ -572,6 +615,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             para_idx: p_stack.last().copied(),
                             text: String::new(),
                             parent_id,
+                            part: None,
                         }));
                         rev_stack.push(ListFrame {
                             slot,
@@ -597,6 +641,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             para_idx: p_stack.last().copied(),
                             text: String::new(),
                             parent_id,
+                            part: None,
                         }));
                     }
                     "w:t" => in_wt = true,
@@ -622,6 +667,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                         para_idx: p_stack.last().copied(),
                         text: String::new(),
                         parent_id,
+                        part: None,
                     }));
                     continue;
                 }
@@ -655,6 +701,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             para_idx: p_stack.last().copied(),
                             text: String::new(),
                             parent_id,
+                            part: None,
                         }));
                     }
                     _ => {}
@@ -737,6 +784,597 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
     slots.into_iter().flatten().collect()
 }
 
+/// Returns `true` for OOXML body/note/header/footer XML parts supported by multi-part review operations.
+pub fn is_review_xml_part(part_name: &str) -> bool {
+    part_name == "word/document.xml"
+        || part_name == "word/footnotes.xml"
+        || part_name == "word/endnotes.xml"
+        || ((part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
+            && part_name.ends_with(".xml"))
+}
+
+/// Lists Track Changes revisions across multiple OOXML parts (`word/document.xml`,
+/// `word/footnotes.xml`, `word/endnotes.xml`, `word/header*.xml`, `word/footer*.xml`),
+/// populating `entry.part` on every returned entry.
+pub fn list_revisions_in_parts(parts: &[(&str, &str)]) -> Result<Vec<RevisionEntry>, ReviewError> {
+    let mut all = Vec::new();
+    for (part_name, xml) in parts {
+        let idx = DocumentIndex::parse(xml)?;
+        let mut entries = list_revisions(xml, &idx);
+        for e in &mut entries {
+            e.part = Some((*part_name).to_string());
+        }
+        all.extend(entries);
+    }
+    Ok(all)
+}
+
+/// Accepts matching Track Changes across multiple OOXML parts (`document.xml`, `footnotes.xml`,
+/// `endnotes.xml`, `header*.xml`, `footer*.xml`), returning `(updated_parts, aggregated_report)`.
+pub fn accept_revisions_in_parts(
+    parts: &[(&str, &str)],
+    filter: &RevisionFilter,
+) -> Result<(Vec<(String, String)>, AcceptReport), ReviewError> {
+    let mut updated_parts = Vec::new();
+    let mut total = AcceptReport::default();
+
+    for (part_name, xml) in parts {
+        let idx = DocumentIndex::parse(xml)?;
+        let (updated, rep) = accept_revisions(xml, &idx, filter)?;
+        let changed = updated != *xml
+            || rep.ins_unwrapped > 0
+            || rep.del_removed > 0
+            || rep.prop_changes_removed > 0
+            || rep.para_breaks_merged > 0;
+        if changed {
+            updated_parts.push(((*part_name).to_string(), updated));
+            total.parts_updated.push((*part_name).to_string());
+        }
+        total.ins_unwrapped += rep.ins_unwrapped;
+        total.del_removed += rep.del_removed;
+        total.prop_changes_removed += rep.prop_changes_removed;
+        total.comments_stripped += rep.comments_stripped;
+        total.para_breaks_merged += rep.para_breaks_merged;
+        total.hazards.extend(rep.hazards);
+    }
+
+    Ok((updated_parts, total))
+}
+
+/// Rejects matching Track Changes across multiple OOXML parts (`document.xml`, `footnotes.xml`,
+/// `endnotes.xml`, `header*.xml`, `footer*.xml`), returning `(updated_parts, aggregated_report)`.
+pub fn reject_revisions_in_parts(
+    parts: &[(&str, &str)],
+    filter: &RevisionFilter,
+    reject_all: bool,
+) -> Result<(Vec<(String, String)>, RejectReport), ReviewError> {
+    if !reject_all && filter.is_empty() {
+        return Err(ReviewError::Edit(
+            "must specify revision ids, author, or reject_all=true".to_string(),
+        ));
+    }
+
+    let mut updated_parts = Vec::new();
+    let mut total = RejectReport::default();
+
+    for (part_name, xml) in parts {
+        let idx = DocumentIndex::parse(xml)?;
+        let (updated, rep) = reject_revisions(xml, &idx, filter, reject_all)?;
+        let changed = updated != *xml
+            || rep.ins_removed > 0
+            || rep.del_restored > 0
+            || rep.prop_changes_removed > 0;
+        if changed {
+            updated_parts.push(((*part_name).to_string(), updated));
+            total.parts_updated.push((*part_name).to_string());
+        }
+        total.ins_removed += rep.ins_removed;
+        total.del_restored += rep.del_restored;
+        total.prop_changes_removed += rep.prop_changes_removed;
+        total.hazards.extend(rep.hazards);
+    }
+
+    Ok((updated_parts, total))
+}
+
+/// Strips `<w:commentRangeStart/>`, `<w:commentRangeEnd/>`, and `<w:commentReference/>`
+/// markers across multiple OOXML parts, returning `(updated_parts, total_comments_stripped)`.
+pub fn strip_comments_in_parts(
+    parts: &[(&str, &str)],
+) -> Result<(Vec<(String, String)>, usize), ReviewError> {
+    let mut updated_parts = Vec::new();
+    let mut total_stripped = 0usize;
+
+    for (part_name, xml) in parts {
+        let (updated, stripped) = strip_comments_from_document_xml(xml)?;
+        if stripped > 0 || updated != *xml {
+            updated_parts.push(((*part_name).to_string(), updated));
+            total_stripped += stripped;
+        }
+    }
+
+    Ok((updated_parts, total_stripped))
+}
+
+fn merge_deleted_para_breaks_for_accept(
+    xml: &str,
+    filter: Option<&RevisionFilter>,
+) -> Result<(String, usize), ReviewError> {
+    #[derive(Clone)]
+    struct ParaInfo {
+        span: ByteSpan,
+        is_empty: bool,
+        open_end: usize,
+        close_start: usize,
+        ppr_span: Option<ByteSpan>,
+        ppr_close_start: Option<usize>,
+        ppr_has_sect_pr: bool,
+        ppr_sect_pr_xml: Option<String>,
+        rpr_in_ppr_span: Option<ByteSpan>,
+        rpr_in_ppr_other_children: bool,
+        matched_para_del: Option<ByteSpan>,
+        unmatched_para_del_xml: Option<String>,
+    }
+
+    enum ContainerItem {
+        Para(ParaInfo),
+        Other,
+    }
+
+    struct ActivePara {
+        start: usize,
+        para_depth: usize,
+        open_end: usize,
+        ppr_depth: Option<usize>,
+        ppr_start: Option<usize>,
+        ppr_span: Option<ByteSpan>,
+        ppr_close_start: Option<usize>,
+        ppr_has_sect_pr: bool,
+        ppr_sect_pr_xml: Option<String>,
+        sect_pr_depth: Option<usize>,
+        sect_pr_start: Option<usize>,
+        rpr_depth: Option<usize>,
+        rpr_start: Option<usize>,
+        rpr_span: Option<ByteSpan>,
+        rpr_other_children: bool,
+        matched_del: Option<ByteSpan>,
+        unmatched_del_xml: Option<String>,
+        del_depth: Option<usize>,
+        del_start: Option<usize>,
+        del_matched: bool,
+    }
+
+    struct ContainerFrame {
+        container_depth: usize,
+        items: Vec<ContainerItem>,
+        active_para: Option<ActivePara>,
+    }
+
+    let is_container = |tag: &str| {
+        matches!(
+            tag,
+            "w:body"
+                | "w:tc"
+                | "w:hdr"
+                | "w:ftr"
+                | "w:footnote"
+                | "w:endnote"
+                | "w:txbxContent"
+                | "w:sdtContent"
+        )
+    };
+
+    let matches_filter = |e: &quick_xml::events::BytesStart<'_>| -> bool {
+        let (id, author, _) = extract_rev_attrs(e);
+        match filter {
+            None => true,
+            Some(f) => f.matches(&id, &author),
+        }
+    };
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut prop_snapshot_depth = 0usize;
+    let mut container_stack: Vec<ContainerFrame> = Vec::new();
+    let mut completed_containers: Vec<Vec<ContainerItem>> = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                depth += 1;
+                let qn = e.name();
+                let tag = qn.as_ref();
+                if tag == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if prop_snapshot_depth > 0 {
+                    if PROP_CHANGE_TAGS.contains(&tag) {
+                        prop_snapshot_depth += 1;
+                    }
+                    continue;
+                }
+                if PROP_CHANGE_TAGS.contains(&tag) {
+                    prop_snapshot_depth = 1;
+                    continue;
+                }
+
+                if is_container(tag) {
+                    container_stack.push(ContainerFrame {
+                        container_depth: depth,
+                        items: Vec::new(),
+                        active_para: None,
+                    });
+                    continue;
+                }
+
+                if let Some(frame) = container_stack.last_mut() {
+                    if depth == frame.container_depth + 1 {
+                        if tag == "w:p" {
+                            frame.active_para = Some(ActivePara {
+                                start: ev_start,
+                                para_depth: depth,
+                                open_end: ev_end,
+                                ppr_depth: None,
+                                ppr_start: None,
+                                ppr_span: None,
+                                ppr_close_start: None,
+                                ppr_has_sect_pr: false,
+                                ppr_sect_pr_xml: None,
+                                sect_pr_depth: None,
+                                sect_pr_start: None,
+                                rpr_depth: None,
+                                rpr_start: None,
+                                rpr_span: None,
+                                rpr_other_children: false,
+                                matched_del: None,
+                                unmatched_del_xml: None,
+                                del_depth: None,
+                                del_start: None,
+                                del_matched: false,
+                            });
+                        } else {
+                            frame.items.push(ContainerItem::Other);
+                        }
+                        continue;
+                    }
+
+                    if let Some(ref mut ap) = frame.active_para {
+                        if ap.ppr_depth.is_none()
+                            && ap.ppr_span.is_none()
+                            && depth == ap.para_depth + 1
+                            && tag == "w:pPr"
+                        {
+                            ap.ppr_depth = Some(depth);
+                            ap.ppr_start = Some(ev_start);
+                        } else if let Some(ppr_d) = ap.ppr_depth {
+                            if depth == ppr_d + 1 {
+                                if tag == "w:rPr" && ap.rpr_span.is_none() {
+                                    ap.rpr_depth = Some(depth);
+                                    ap.rpr_start = Some(ev_start);
+                                } else if tag == "w:sectPr" {
+                                    ap.ppr_has_sect_pr = true;
+                                    ap.sect_pr_depth = Some(depth);
+                                    ap.sect_pr_start = Some(ev_start);
+                                }
+                            } else if let Some(rpr_d) = ap.rpr_depth {
+                                if depth == rpr_d + 1 {
+                                    if tag == "w:del"
+                                        && ap.matched_del.is_none()
+                                        && ap.unmatched_del_xml.is_none()
+                                    {
+                                        ap.del_depth = Some(depth);
+                                        ap.del_start = Some(ev_start);
+                                        ap.del_matched = matches_filter(e);
+                                        if !ap.del_matched {
+                                            ap.rpr_other_children = true;
+                                        }
+                                    } else {
+                                        ap.rpr_other_children = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 || prop_snapshot_depth > 0 {
+                    continue;
+                }
+                let qn = e.name();
+                let tag = qn.as_ref();
+                let empty_depth = depth + 1;
+                if is_container(tag) {
+                    continue;
+                }
+                if let Some(frame) = container_stack.last_mut() {
+                    if empty_depth == frame.container_depth + 1 {
+                        if tag == "w:p" {
+                            frame.items.push(ContainerItem::Para(ParaInfo {
+                                span: ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                is_empty: true,
+                                open_end: ev_end,
+                                close_start: ev_end,
+                                ppr_span: None,
+                                ppr_close_start: None,
+                                ppr_has_sect_pr: false,
+                                ppr_sect_pr_xml: None,
+                                rpr_in_ppr_span: None,
+                                rpr_in_ppr_other_children: false,
+                                matched_para_del: None,
+                                unmatched_para_del_xml: None,
+                            }));
+                        } else {
+                            frame.items.push(ContainerItem::Other);
+                        }
+                        continue;
+                    }
+                    if let Some(ref mut ap) = frame.active_para {
+                        if ap.ppr_depth.is_none()
+                            && ap.ppr_span.is_none()
+                            && empty_depth == ap.para_depth + 1
+                            && tag == "w:pPr"
+                        {
+                            ap.ppr_span = Some(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                        } else if let Some(ppr_d) = ap.ppr_depth {
+                            if empty_depth == ppr_d + 1 && tag == "w:sectPr" {
+                                ap.ppr_has_sect_pr = true;
+                                ap.ppr_sect_pr_xml = Some(xml[ev_start..ev_end].to_string());
+                            } else if let Some(rpr_d) = ap.rpr_depth {
+                                if empty_depth == rpr_d + 1 {
+                                    if tag == "w:del"
+                                        && ap.matched_del.is_none()
+                                        && ap.unmatched_del_xml.is_none()
+                                    {
+                                        if matches_filter(e) {
+                                            ap.matched_del = Some(ByteSpan {
+                                                start: ev_start,
+                                                end: ev_end,
+                                            });
+                                        } else {
+                                            ap.rpr_other_children = true;
+                                            ap.unmatched_del_xml =
+                                                Some(xml[ev_start..ev_end].to_string());
+                                        }
+                                    } else {
+                                        ap.rpr_other_children = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let closing_depth = depth;
+                depth = depth.saturating_sub(1);
+                let qn = e.name();
+                let tag = qn.as_ref();
+                if tag == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if prop_snapshot_depth > 0 {
+                    if PROP_CHANGE_TAGS.contains(&tag) {
+                        prop_snapshot_depth -= 1;
+                    }
+                    continue;
+                }
+
+                if let Some(frame) = container_stack.last_mut() {
+                    if frame.container_depth == closing_depth && is_container(tag) {
+                        let done = container_stack.pop().unwrap();
+                        completed_containers.push(done.items);
+                        continue;
+                    }
+                    if let Some(ref mut ap) = frame.active_para {
+                        if ap.del_depth == Some(closing_depth) && tag == "w:del" {
+                            ap.del_depth = None;
+                            if let Some(ds) = ap.del_start.take() {
+                                if ap.del_matched {
+                                    ap.matched_del = Some(ByteSpan {
+                                        start: ds,
+                                        end: ev_end,
+                                    });
+                                } else {
+                                    ap.unmatched_del_xml = Some(xml[ds..ev_end].to_string());
+                                }
+                            }
+                            continue;
+                        }
+                        if ap.rpr_depth == Some(closing_depth) && tag == "w:rPr" {
+                            ap.rpr_depth = None;
+                            if let Some(rs) = ap.rpr_start.take() {
+                                ap.rpr_span = Some(ByteSpan {
+                                    start: rs,
+                                    end: ev_end,
+                                });
+                            }
+                            continue;
+                        }
+                        if ap.sect_pr_depth == Some(closing_depth) && tag == "w:sectPr" {
+                            ap.sect_pr_depth = None;
+                            if let Some(ss) = ap.sect_pr_start.take() {
+                                ap.ppr_sect_pr_xml = Some(xml[ss..ev_end].to_string());
+                            }
+                            continue;
+                        }
+                        if ap.ppr_depth == Some(closing_depth) && tag == "w:pPr" {
+                            ap.ppr_depth = None;
+                            ap.ppr_close_start = Some(ev_start);
+                            if let Some(ps) = ap.ppr_start.take() {
+                                ap.ppr_span = Some(ByteSpan {
+                                    start: ps,
+                                    end: ev_end,
+                                });
+                            }
+                            continue;
+                        }
+                        if ap.para_depth == closing_depth && tag == "w:p" {
+                            let done_p = frame.active_para.take().unwrap();
+                            frame.items.push(ContainerItem::Para(ParaInfo {
+                                span: ByteSpan {
+                                    start: done_p.start,
+                                    end: ev_end,
+                                },
+                                is_empty: false,
+                                open_end: done_p.open_end,
+                                close_start: ev_start,
+                                ppr_span: done_p.ppr_span,
+                                ppr_close_start: done_p.ppr_close_start,
+                                ppr_has_sect_pr: done_p.ppr_has_sect_pr,
+                                ppr_sect_pr_xml: done_p.ppr_sect_pr_xml,
+                                rpr_in_ppr_span: done_p.rpr_span,
+                                rpr_in_ppr_other_children: done_p.rpr_other_children,
+                                matched_para_del: done_p.matched_del,
+                                unmatched_para_del_xml: done_p.unmatched_del_xml,
+                            }));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    let mut merged_count = 0usize;
+
+    for items in completed_containers {
+        let mut idx = 0usize;
+        while idx < items.len() {
+            let Some(first) = (match &items[idx] {
+                ContainerItem::Para(p) if p.matched_para_del.is_some() => Some(p),
+                _ => None,
+            }) else {
+                idx += 1;
+                continue;
+            };
+            let mut end_idx = idx;
+            while end_idx + 1 < items.len() {
+                match &items[end_idx + 1] {
+                    ContainerItem::Para(next_p) => {
+                        end_idx += 1;
+                        if next_p.matched_para_del.is_none() {
+                            break;
+                        }
+                    }
+                    ContainerItem::Other => break,
+                }
+            }
+            if end_idx == idx {
+                // No immediately following sibling <w:p> to merge; leave <w:del/> for normal cleanup.
+                idx += 1;
+                continue;
+            }
+
+            let del_span = if !first.rpr_in_ppr_other_children {
+                first.rpr_in_ppr_span.or(first.matched_para_del).unwrap()
+            } else {
+                first.matched_para_del.unwrap()
+            };
+
+            let mut tail_ppr_extra = String::new();
+            if let ContainerItem::Para(last_p) = &items[end_idx] {
+                if let Some(ref unmatched) = last_p.unmatched_para_del_xml {
+                    tail_ppr_extra.push_str("<w:rPr>");
+                    tail_ppr_extra.push_str(unmatched);
+                    tail_ppr_extra.push_str("</w:rPr>");
+                }
+            }
+            if !first.ppr_has_sect_pr {
+                let mut carried_sect: Option<&str> = None;
+                for item in &items[idx + 1..=end_idx] {
+                    if let ContainerItem::Para(p) = item {
+                        if let Some(ref sxml) = p.ppr_sect_pr_xml {
+                            carried_sect = Some(sxml.as_str());
+                        }
+                    }
+                }
+                if let Some(sxml) = carried_sect {
+                    tail_ppr_extra.push_str(sxml);
+                }
+            }
+
+            if tail_ppr_extra.is_empty() {
+                patches.delete(del_span);
+            } else if let Some(ppr_close) = first.ppr_close_start {
+                if del_span.end == ppr_close {
+                    patches.replace(del_span, tail_ppr_extra);
+                } else {
+                    patches.delete(del_span);
+                    patches.insert_at(ppr_close, tail_ppr_extra);
+                }
+            } else {
+                patches.delete(del_span);
+            }
+
+            for k in idx + 1..=end_idx {
+                let ContainerItem::Para(prev) = &items[k - 1] else {
+                    unreachable!();
+                };
+                let ContainerItem::Para(curr) = &items[k] else {
+                    unreachable!();
+                };
+                if curr.is_empty {
+                    if k == end_idx {
+                        patches.replace(
+                            ByteSpan {
+                                start: prev.close_start,
+                                end: curr.span.end,
+                            },
+                            "</w:p>".to_string(),
+                        );
+                    } else {
+                        patches.delete(ByteSpan {
+                            start: prev.close_start,
+                            end: curr.span.end,
+                        });
+                    }
+                } else {
+                    let curr_content_start = curr.ppr_span.map_or(curr.open_end, |sp| sp.end);
+                    patches.delete(ByteSpan {
+                        start: prev.close_start,
+                        end: curr_content_start,
+                    });
+                }
+                merged_count += 1;
+            }
+
+            idx = end_idx + 1;
+        }
+    }
+
+    if patches.is_empty() {
+        return Ok((xml.to_string(), 0));
+    }
+    let updated = patches.apply(xml)?;
+    Ok((updated, merged_count))
+}
+
 /// Accepts all Track Changes (`<w:ins>`, `<w:del>`, property change tags) in
 /// `word/document.xml` using surgical byte-span patches while preserving all
 /// namespaces, citations, equations, and media, and diagnosing orphan math or spacing hazards.
@@ -793,7 +1431,11 @@ fn accept_revisions_impl(
     index: &DocumentIndex,
     filter: Option<&RevisionFilter>,
 ) -> Result<(String, AcceptReport), ReviewError> {
-    let mut reader = Reader::from_str(doc_xml);
+    let (merged_doc_cow, para_breaks_merged) =
+        merge_deleted_para_breaks_for_accept(doc_xml, filter)?;
+    let working_xml = merged_doc_cow.as_str();
+
+    let mut reader = Reader::from_str(working_xml);
     reader.config_mut().trim_text(false);
 
     let mut pending_deletes: Vec<ByteSpan> = Vec::new();
@@ -801,7 +1443,7 @@ fn accept_revisions_impl(
     let mut tr_stack: Vec<TrFrame> = Vec::new();
     let mut depth = 0usize;
     let mut ins_unwrapped = 0usize;
-    let mut del_removed = 0usize;
+    let mut del_removed = para_breaks_merged;
     let mut prop_changes_removed = 0usize;
 
     let mut fallback_depth = 0usize;
@@ -1186,8 +1828,8 @@ fn accept_revisions_impl(
         patches.delete(sp);
     }
 
-    let had_mutations = !patches.is_empty();
-    let updated = patches.apply(doc_xml)?;
+    let had_mutations = !patches.is_empty() || para_breaks_merged > 0;
+    let updated = patches.apply(working_xml)?;
     let hazards = audit_post_revision_hazards(index, &updated, had_mutations, false)?;
 
     Ok((
@@ -1197,6 +1839,8 @@ fn accept_revisions_impl(
             del_removed,
             prop_changes_removed,
             comments_stripped: 0,
+            para_breaks_merged,
+            parts_updated: Vec::new(),
             hazards,
         },
     ))
@@ -1810,6 +2454,7 @@ pub fn reject_revisions(
             ins_removed,
             del_restored,
             prop_changes_removed,
+            parts_updated: Vec::new(),
             hazards,
         },
     ))
@@ -2013,9 +2658,8 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
 
     let mut run_start = 0usize;
     let mut in_run = false;
-    let mut run_has_comment_ref = false;
     let mut run_has_other_content = false;
-    let mut comment_ref_span: Option<ByteSpan> = None;
+    let mut comment_ref_spans: Vec<ByteSpan> = Vec::new();
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -2030,12 +2674,24 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
                 "w:r" => {
                     in_run = true;
                     run_start = ev_start;
-                    run_has_comment_ref = false;
                     run_has_other_content = false;
-                    comment_ref_span = None;
+                    comment_ref_spans.clear();
                 }
-                "w:t" | "w:delText" | "w:instrText" | "w:fldChar" | "w:drawing" | "w:sym"
-                | "w:tab" | "w:br"
+                "w:t"
+                | "w:delText"
+                | "w:instrText"
+                | "w:fldChar"
+                | "w:drawing"
+                | "w:sym"
+                | "w:tab"
+                | "w:br"
+                | "w:cr"
+                | "w:noBreakHyphen"
+                | "w:softHyphen"
+                | "w:footnoteReference"
+                | "w:endnoteReference"
+                | "w:pict"
+                | "w:object"
                     if in_run =>
                 {
                     run_has_other_content = true;
@@ -2052,8 +2708,7 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
                 }
                 "w:commentReference" => {
                     if in_run {
-                        run_has_comment_ref = true;
-                        comment_ref_span = Some(ByteSpan {
+                        comment_ref_spans.push(ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         });
@@ -2065,20 +2720,38 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
                     }
                     stripped += 1;
                 }
-                "w:t" | "w:fldChar" | "w:drawing" | "w:sym" | "w:tab" | "w:br" if in_run => {
+                "w:t"
+                | "w:delText"
+                | "w:instrText"
+                | "w:fldChar"
+                | "w:drawing"
+                | "w:sym"
+                | "w:tab"
+                | "w:br"
+                | "w:cr"
+                | "w:noBreakHyphen"
+                | "w:softHyphen"
+                | "w:footnoteReference"
+                | "w:endnoteReference"
+                | "w:pict"
+                | "w:object"
+                    if in_run =>
+                {
                     run_has_other_content = true;
                 }
                 _ => {}
             },
             Event::End(ref e) if e.name().as_ref() == "w:r" => {
-                if in_run && run_has_comment_ref {
+                if in_run && !comment_ref_spans.is_empty() {
                     if !run_has_other_content {
                         patches.delete(ByteSpan {
                             start: run_start,
                             end: ev_end,
                         });
-                    } else if let Some(sp) = comment_ref_span {
-                        patches.delete(sp);
+                    } else {
+                        for sp in comment_ref_spans.drain(..) {
+                            patches.delete(sp);
+                        }
                     }
                 }
                 in_run = false;
@@ -2865,5 +3538,153 @@ mod tests {
         assert!(!rej_bob.contains(r#"w:id="12""#));
         assert!(rej_bob.contains("<w:t>DeletedRow</w:t>"));
         verify_well_formed_xml(&rej_bob).unwrap();
+    }
+
+    #[test]
+    fn deleted_paragraph_break_merges_on_accept_preserving_sect_pr_and_splits_on_reject() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:rPr><w:del w:id="10" w:author="Alice" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">First </w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/><w:rPr><w:del w:id="11" w:author="Bob" w:date="2026-01-02T00:00:00Z"/></w:rPr></w:pPr><w:r><w:t xml:space="preserve">Second </w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr><w:r><w:t>Third</w:t></w:r><w:ins w:id="12" w:author="Bob" w:date="2026-01-02T00:00:00Z"><w:r><w:t>!</w:t></w:r></w:ins></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.paragraphs.len(), 3);
+
+        // 1. Accept all: merges all 3 paragraphs into 1, keeps Normal style and carries <w:sectPr> safely.
+        let (acc_all, rep_all) = accept_all_revisions(doc, &idx).unwrap();
+        verify_well_formed_xml(&acc_all).unwrap();
+        assert_eq!(rep_all.para_breaks_merged, 2);
+        assert_eq!(rep_all.del_removed, 2);
+        assert_eq!(rep_all.ins_unwrapped, 1);
+        let acc_idx = DocumentIndex::parse(&acc_all).unwrap();
+        assert_eq!(acc_idx.paragraphs.len(), 1);
+        assert_eq!(acc_idx.paragraphs[0].final_text, "First Second Third!");
+        assert!(acc_all.contains(r#"<w:pStyle w:val="Normal"/>"#));
+        assert!(acc_all.contains(r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#));
+        assert!(!acc_all.contains("<w:del"));
+        assert!(!acc_all.contains("<w:ins"));
+
+        // 2. Selective accept (Alice only): merges p0+p1 while keeping Bob's <w:del id="11"/> for p1->p2 break.
+        let (acc_alice, rep_alice) = accept_revisions(
+            doc,
+            &idx,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Alice".to_string()),
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&acc_alice).unwrap();
+        assert_eq!(rep_alice.para_breaks_merged, 1);
+        let alice_idx = DocumentIndex::parse(&acc_alice).unwrap();
+        assert_eq!(alice_idx.paragraphs.len(), 2);
+        assert!(acc_alice.contains(r#"w:id="11""#));
+        assert!(!acc_alice.contains(r#"w:id="10""#));
+
+        // 3. Reject all: strips <w:del/> tags cleanly and keeps paragraphs separate (removes <w:ins id="12">).
+        let (rej_all, rep_rej) = reject_all_revisions(doc, &idx).unwrap();
+        verify_well_formed_xml(&rej_all).unwrap();
+        assert_eq!(rep_rej.del_restored, 2);
+        assert_eq!(rep_rej.ins_removed, 1);
+        let rej_idx = DocumentIndex::parse(&rej_all).unwrap();
+        assert_eq!(rej_idx.paragraphs.len(), 3);
+        assert!(!rej_all.contains("<w:del"));
+        assert!(!rej_all.contains("!"));
+    }
+
+    #[test]
+    fn multipart_review_and_mixed_run_comment_stripping() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:commentRangeStart w:id="0"/><w:commentRangeStart w:id="1"/>"#,
+            r#"<w:r><w:t>Body text</w:t><w:commentReference w:id="0"/><w:commentReference w:id="1"/></w:r>"#,
+            r#"<w:commentRangeEnd w:id="0"/><w:commentRangeEnd w:id="1"/>"#,
+            r#"<w:ins w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"><w:r><w:t> added</w:t></w:r></w:ins>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+        let footnotes = concat!(
+            r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:footnote w:id="1"><w:p><w:del w:id="2" w:author="Bob" w:date="2026-01-02T00:00:00Z"><w:r><w:delText>old note</w:delText></w:r></w:del></w:p></w:footnote>"#,
+            r#"</w:footnotes>"#,
+        );
+        let endnotes = concat!(
+            r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:endnote w:id="1"><w:p><w:ins w:id="3" w:author="Alice" w:date="2026-01-02T00:00:00Z"><w:r><w:t>new endnote</w:t></w:r></w:ins></w:p></w:endnote>"#,
+            r#"</w:endnotes>"#,
+        );
+        let header1 = concat!(
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:p><w:commentRangeStart w:id="9"/><w:del w:id="4" w:author="Bob" w:date="2026-01-03T00:00:00Z"><w:r><w:delText>Old Header</w:delText></w:r></w:del><w:commentRangeEnd w:id="9"/><w:r><w:commentReference w:id="9"/></w:r></w:p>"#,
+            r#"</w:hdr>"#,
+        );
+        let footer1 = concat!(
+            r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:p><w:ins w:id="5" w:author="Alice" w:date="2026-01-03T00:00:00Z"><w:r><w:t>Footer rev</w:t></w:r></w:ins></w:p>"#,
+            r#"</w:ftr>"#,
+        );
+
+        let parts = vec![
+            ("word/document.xml", doc),
+            ("word/footnotes.xml", footnotes),
+            ("word/endnotes.xml", endnotes),
+            ("word/header1.xml", header1),
+            ("word/footer1.xml", footer1),
+        ];
+
+        // 1. List and summarize across all 5 parts.
+        let listed = list_revisions_in_parts(&parts).unwrap();
+        assert_eq!(listed.len(), 5);
+        assert_eq!(listed[0].part.as_deref(), Some("word/document.xml"));
+        assert_eq!(listed[1].part.as_deref(), Some("word/footnotes.xml"));
+        assert_eq!(listed[2].part.as_deref(), Some("word/endnotes.xml"));
+        assert_eq!(listed[3].part.as_deref(), Some("word/header1.xml"));
+        assert_eq!(listed[4].part.as_deref(), Some("word/footer1.xml"));
+
+        let summary = summarize_revisions_in_parts(&parts, None).unwrap();
+        assert_eq!(summary.total_revisions, 5);
+        assert_eq!(summary.insertions, 3);
+        assert_eq!(summary.deletions, 2);
+        assert_eq!(summary.parts_scanned.len(), 5);
+        assert!(
+            summary
+                .hotspots
+                .iter()
+                .any(|h| h.location == "word/header1.xml:p0")
+        );
+
+        // 2. Accept Bob across parts updates ONLY footnotes.xml & header1.xml.
+        let (acc_bob_parts, acc_bob_rep) = accept_revisions_in_parts(
+            &parts,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Bob".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(acc_bob_parts.len(), 2);
+        assert_eq!(acc_bob_rep.del_removed, 2);
+        assert_eq!(
+            acc_bob_rep.parts_updated,
+            vec!["word/footnotes.xml", "word/header1.xml"]
+        );
+
+        // 3. Reject all across parts updates all 5 parts.
+        let (rej_parts, rej_rep) =
+            reject_revisions_in_parts(&parts, &RevisionFilter::default(), true).unwrap();
+        assert_eq!(rej_parts.len(), 5);
+        assert_eq!(rej_rep.ins_removed, 3);
+        assert_eq!(rej_rep.del_restored, 2);
+
+        // 4. Strip comments handles TWO <w:commentReference/> inside one mixed <w:r> AND header1.xml.
+        let (stripped_parts, c_cnt) = strip_comments_in_parts(&parts).unwrap();
+        assert_eq!(c_cnt, 9); // doc: 2 start + 2 end + 2 ref = 6; header1: 1 start + 1 end + 1 ref = 3
+        assert_eq!(stripped_parts.len(), 2);
+        let doc_stripped = &stripped_parts[0].1;
+        assert!(doc_stripped.contains("<w:t>Body text</w:t>"));
+        assert!(!doc_stripped.contains("commentReference"));
+        assert!(!doc_stripped.contains("commentRange"));
+        verify_well_formed_xml(doc_stripped).unwrap();
     }
 }

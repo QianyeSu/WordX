@@ -2,28 +2,130 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use wordx_pkg::{DocxPackage, sha256_file_hex};
+use wordx_review::accept::{
+    accept_revisions_in_parts, is_review_xml_part, list_revisions_in_parts,
+    reject_revisions_in_parts, strip_comments_in_parts, summarize_revisions_in_parts,
+};
 use wordx_review::{
     AcceptReport, CommentExportFormat, CommentExportOptions, CommentExportReport, DiffReport,
     ExportCleanOptions, ExportCleanReport, MergeFeedbackOptions, MergeFeedbackReport, RejectReport,
-    RevisionFilter, RevisionSummaryReport, accept_all_revisions, accept_revisions, diff_documents,
-    export_comments_threads, format_revision_summary_markdown, list_revisions,
-    merge_coauthor_feedback, parse_comment_export_format, reject_all_revisions, reject_revisions,
-    resolve_comment, scan_and_clean_review_colors, strip_comments_from_document_xml,
-    strip_hidden_text_in_xml, summarize_revisions,
+    RevisionEntry, RevisionFilter, RevisionSummaryReport, accept_all_revisions, diff_documents,
+    export_comments_threads, format_revision_summary_markdown, merge_coauthor_feedback,
+    parse_comment_export_format, resolve_comment, scan_and_clean_review_colors,
+    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
+    strip_hidden_text_in_xml,
 };
 use wordx_span::DocumentIndex;
 
-use crate::commands::{
-    CommitOptions, PkgReadStore, PkgWriteStore, commit_package, strip_comments_from_package,
-};
+use crate::commands::{CommitOptions, PkgReadStore, PkgWriteStore, commit_package};
+
+fn normalize_review_part_arg(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.starts_with("word/") {
+        return trimmed.to_string();
+    }
+    let with_ext = if trimmed.ends_with(".xml") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.xml")
+    };
+    format!("word/{with_ext}")
+}
+
+/// Discovers reviewable XML parts (`word/document.xml`, `word/footnotes.xml`, `word/endnotes.xml`,
+/// `word/header*.xml`, `word/footer*.xml`) present in `pkg`, optionally narrowed by `part_filter`.
+pub fn collect_review_part_names(
+    pkg: &DocxPackage,
+    part_filter: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut parts = Vec::new();
+    for fixed in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
+        if pkg.has_part(fixed) {
+            parts.push(fixed.to_string());
+        }
+    }
+    let mut hf_parts: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|p| {
+            (p.starts_with("word/header") || p.starts_with("word/footer")) && p.ends_with(".xml")
+        })
+        .collect();
+    hf_parts.sort();
+    parts.extend(hf_parts);
+
+    if let Some(raw) = part_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("all") || raw == "*" {
+            return Ok(parts);
+        }
+        let target = normalize_review_part_arg(raw);
+        if !is_review_xml_part(&target) {
+            return Err(format!(
+                "unsupported review part '{raw}' (expected document.xml, footnotes.xml, endnotes.xml, header*.xml, or footer*.xml)"
+            ));
+        }
+        if !parts.iter().any(|p| p == &target) {
+            return Err(format!(
+                "review part '{target}' not found in package (available: {})",
+                parts.join(", ")
+            ));
+        }
+        return Ok(vec![target]);
+    }
+
+    if parts.is_empty() {
+        return Err("missing required OOXML part: word/document.xml".to_string());
+    }
+    Ok(parts)
+}
+
+fn read_review_parts_owned(
+    pkg: &DocxPackage,
+    part_filter: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let part_names = collect_review_part_names(pkg, part_filter)?;
+    let refs: Vec<&str> = part_names.iter().map(String::as_str).collect();
+    let batch = pkg
+        .read_parts_batch_strings(&refs)
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(part_names.len());
+    for name in part_names {
+        let xml = batch
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| format!("missing OOXML part: {name}"))?;
+        out.push((name, xml));
+    }
+    Ok(out)
+}
+
+pub fn apply_review_list_with_part(
+    pkg: &DocxPackage,
+    part: Option<&str>,
+) -> Result<Vec<RevisionEntry>, String> {
+    let owned = read_review_parts_owned(pkg, part)?;
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    list_revisions_in_parts(&refs).map_err(|e| e.to_string())
+}
 
 pub fn cmd_review_list(path: &Path, json_out: bool) -> Result<(), String> {
+    cmd_review_list_with_part(path, None, json_out)
+}
+
+pub fn cmd_review_list_with_part(
+    path: &Path,
+    part: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let items = list_revisions(&doc_xml, &idx);
+    let items = apply_review_list_with_part(&pkg, part)?;
 
     if json_out {
         println!(
@@ -35,10 +137,14 @@ pub fn cmd_review_list(path: &Path, json_out: bool) -> Result<(), String> {
     } else {
         println!("Found {} revision(s):", items.len());
         for item in &items {
-            let loc = item
+            let p_loc = item
                 .para_idx
                 .map(|p| format!("p{p}"))
                 .unwrap_or_else(|| "doc".to_string());
+            let loc = match item.part.as_deref() {
+                None | Some("word/document.xml") => p_loc,
+                Some(part_name) => format!("{part_name}:{p_loc}"),
+            };
             let parent = item
                 .parent_id
                 .as_deref()
@@ -58,6 +164,15 @@ pub fn apply_review_accept(
     ids: Vec<String>,
     author: Option<String>,
 ) -> Result<AcceptReport, String> {
+    apply_review_accept_with_part(pkg, ids, author, None)
+}
+
+pub fn apply_review_accept_with_part(
+    pkg: &mut DocxPackage,
+    ids: Vec<String>,
+    author: Option<String>,
+    part: Option<&str>,
+) -> Result<AcceptReport, String> {
     let filter = RevisionFilter { ids, author };
     if filter.is_empty() {
         return Err(
@@ -65,12 +180,16 @@ pub fn apply_review_accept(
                 .to_string(),
         );
     }
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let (updated, rep) = accept_revisions(&doc_xml, &idx, &filter).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
+    let owned = read_review_parts_owned(pkg, part)?;
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    let (changed_parts, rep) =
+        accept_revisions_in_parts(&refs, &filter).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in changed_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
     Ok(rep)
 }
 
@@ -82,9 +201,22 @@ pub fn cmd_review_accept(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_review_accept_with_part(input, output, ids, author, None, commit, json_out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_review_accept_with_part(
+    input: &Path,
+    output: Option<&Path>,
+    ids: Vec<String>,
+    author: Option<String>,
+    part: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_review_accept(&mut pkg, ids, author)?;
+    let rep = apply_review_accept_with_part(&mut pkg, ids, author, part)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
@@ -98,11 +230,17 @@ pub fn cmd_review_accept(
         } else {
             "[DRY-RUN]"
         };
+        let parts_note = if rep.parts_updated.is_empty() {
+            String::new()
+        } else {
+            format!(" across [{}]", rep.parts_updated.join(", "))
+        };
         println!(
-            "{prefix} Accepted {} <w:ins>, removed {} <w:del>, {} prop changes; hazards={}",
+            "{prefix} Accepted {} <w:ins>, removed {} <w:del>, {} prop changes (merged {} para breaks){parts_note}; hazards={}",
             rep.ins_unwrapped,
             rep.del_removed,
             rep.prop_changes_removed,
+            rep.para_breaks_merged,
             rep.hazards.len()
         );
         for h in &rep.hazards {
@@ -125,21 +263,30 @@ pub fn apply_review_reject(
     author: Option<String>,
     reject_all: bool,
 ) -> Result<RejectReport, String> {
+    apply_review_reject_with_part(pkg, ids, author, reject_all, None)
+}
+
+pub fn apply_review_reject_with_part(
+    pkg: &mut DocxPackage,
+    ids: Vec<String>,
+    author: Option<String>,
+    reject_all: bool,
+    part: Option<&str>,
+) -> Result<RejectReport, String> {
     let filter = RevisionFilter { ids, author };
     if !reject_all && filter.is_empty() {
         return Err("specify --id <ID>, --author <AUTHOR>, or --all".to_string());
     }
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let (updated, rep) = if reject_all && filter.is_empty() {
-        reject_all_revisions(&doc_xml, &idx)
-    } else {
-        reject_revisions(&doc_xml, &idx, &filter, reject_all)
+    let owned = read_review_parts_owned(pkg, part)?;
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    let (changed_parts, rep) =
+        reject_revisions_in_parts(&refs, &filter, reject_all).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in changed_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
     }
-    .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
     Ok(rep)
 }
 
@@ -162,9 +309,25 @@ pub fn cmd_review_reject(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_review_reject_with_part(
+        input, output, ids, author, reject_all, None, commit, json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_review_reject_with_part(
+    input: &Path,
+    output: Option<&Path>,
+    ids: Vec<String>,
+    author: Option<String>,
+    reject_all: bool,
+    part: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_review_reject(&mut pkg, ids, author, reject_all)?;
+    let rep = apply_review_reject_with_part(&mut pkg, ids, author, reject_all, part)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
@@ -178,8 +341,13 @@ pub fn cmd_review_reject(
         } else {
             "[DRY-RUN]"
         };
+        let parts_note = if rep.parts_updated.is_empty() {
+            String::new()
+        } else {
+            format!(" across [{}]", rep.parts_updated.join(", "))
+        };
         println!(
-            "{prefix} Rejected {} <w:ins> (removed), restored {} <w:del>, {} prop changes; hazards={}",
+            "{prefix} Rejected {} <w:ins> (removed), restored {} <w:del>, {} prop changes{parts_note}; hazards={}",
             rep.ins_removed,
             rep.del_restored,
             rep.prop_changes_removed,
@@ -197,6 +365,79 @@ pub fn cmd_review_reject(
         }
     }
     Ok(())
+}
+
+/// Strips comment markers/references across all reviewable parts (or a specific `--part`),
+/// and removes `word/comments*.xml` parts, relationships, and `[Content_Types].xml` overrides
+/// when stripping across the entire package.
+pub fn strip_comments_in_package_parts(
+    pkg: &mut DocxPackage,
+    part: Option<&str>,
+) -> Result<usize, String> {
+    let owned = read_review_parts_owned(pkg, part)?;
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    let (changed_parts, stripped) = strip_comments_in_parts(&refs).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in changed_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
+
+    let full_strip = part
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|s| s.eq_ignore_ascii_case("all") || s == "*");
+    if full_strip {
+        let comment_parts: Vec<String> = pkg
+            .part_names()
+            .into_iter()
+            .filter(|p| p.starts_with("word/comments") && p.ends_with(".xml"))
+            .collect();
+        for p in comment_parts {
+            pkg.remove_part(&p);
+        }
+        if pkg.has_part("word/_rels/document.xml.rels") {
+            let rels = pkg
+                .read_part_string("word/_rels/document.xml.rels")
+                .map_err(|e| e.to_string())?;
+            let new_rels = strip_comment_entries_from_rels(&rels).map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/_rels/document.xml.rels", &new_rels);
+        }
+        if pkg.has_part("[Content_Types].xml") {
+            let ct = pkg
+                .read_part_string("[Content_Types].xml")
+                .map_err(|e| e.to_string())?;
+            let new_ct =
+                strip_comment_entries_from_content_types(&ct).map_err(|e| e.to_string())?;
+            pkg.set_part_string("[Content_Types].xml", &new_ct);
+        }
+    }
+
+    Ok(stripped)
+}
+
+/// Accepts all Track Changes across all reviewable parts (or a specific `--part`),
+/// optionally stripping comments across all parts as well.
+pub fn apply_review_accept_all_with_part(
+    pkg: &mut DocxPackage,
+    strip_comments: bool,
+    part: Option<&str>,
+) -> Result<AcceptReport, String> {
+    let owned = read_review_parts_owned(pkg, part)?;
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    let (changed_parts, mut rep) =
+        accept_revisions_in_parts(&refs, &RevisionFilter::default()).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in changed_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
+    if strip_comments {
+        rep.comments_stripped = strip_comments_in_package_parts(pkg, part)?;
+    }
+    Ok(rep)
 }
 
 pub fn apply_diff(
@@ -417,17 +658,36 @@ pub fn apply_review_summary(
     pkg: &DocxPackage,
     author: Option<&str>,
 ) -> Result<RevisionSummaryReport, String> {
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    Ok(summarize_revisions(&doc_xml, &idx, author))
+    apply_review_summary_with_part(pkg, author, None)
+}
+
+pub fn apply_review_summary_with_part(
+    pkg: &DocxPackage,
+    author: Option<&str>,
+    part: Option<&str>,
+) -> Result<RevisionSummaryReport, String> {
+    let owned = read_review_parts_owned(pkg, part)?;
+    let refs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    summarize_revisions_in_parts(&refs, author).map_err(|e| e.to_string())
 }
 
 pub fn cmd_review_summary(
     path: &Path,
     author: Option<&str>,
     format_raw: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    cmd_review_summary_with_part(path, author, format_raw, None, json_out)
+}
+
+pub fn cmd_review_summary_with_part(
+    path: &Path,
+    author: Option<&str>,
+    format_raw: Option<&str>,
+    part: Option<&str>,
     json_out: bool,
 ) -> Result<(), String> {
     let fmt = format_raw
@@ -445,7 +705,7 @@ pub fn cmd_review_summary(
         ));
     }
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let rep = apply_review_summary(&pkg, author)?;
+    let rep = apply_review_summary_with_part(&pkg, author, part)?;
     if json_out || fmt == "json" {
         println!(
             "{}",
@@ -646,18 +906,52 @@ pub fn apply_review_export_clean(
         ..Default::default()
     };
 
-    let doc_comments_stripped = if opts.strip_comments {
-        let n = strip_comments_from_package(&mut pkg)?;
-        report.comments_stripped += n;
-        n
+    let comment_changed_parts = if opts.strip_comments {
+        let owned = read_review_parts_owned(&pkg, None)?;
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(n, x)| (n.as_str(), x.as_str()))
+            .collect();
+        let (changed_parts, stripped) =
+            strip_comments_in_parts(&refs).map_err(|e| e.to_string())?;
+        let mut modified_set = std::collections::BTreeSet::new();
+        for (p, updated_xml) in changed_parts {
+            pkg.set_part_string(&p, &updated_xml);
+            modified_set.insert(p);
+        }
+        let comment_parts: Vec<String> = pkg
+            .part_names()
+            .into_iter()
+            .filter(|p| p.starts_with("word/comments") && p.ends_with(".xml"))
+            .collect();
+        for p in comment_parts {
+            pkg.remove_part(&p);
+        }
+        if pkg.has_part("word/_rels/document.xml.rels") {
+            let rels = pkg
+                .read_part_string("word/_rels/document.xml.rels")
+                .map_err(|e| e.to_string())?;
+            let new_rels = strip_comment_entries_from_rels(&rels).map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/_rels/document.xml.rels", &new_rels);
+        }
+        if pkg.has_part("[Content_Types].xml") {
+            let ct = pkg
+                .read_part_string("[Content_Types].xml")
+                .map_err(|e| e.to_string())?;
+            let new_ct =
+                strip_comment_entries_from_content_types(&ct).map_err(|e| e.to_string())?;
+            pkg.set_part_string("[Content_Types].xml", &new_ct);
+        }
+        report.comments_stripped += stripped;
+        modified_set
     } else {
-        0
+        std::collections::BTreeSet::new()
     };
 
     for part in &parts {
         let original = pkg.read_part_string(part).map_err(|e| e.to_string())?;
         let mut current = original;
-        let mut part_modified = part == "word/document.xml" && doc_comments_stripped > 0;
+        let mut part_modified = comment_changed_parts.contains(part);
 
         let idx = DocumentIndex::parse(&current).map_err(|e| format!("{part}: {e}"))?;
         let (accepted, acc_rep) =
@@ -669,16 +963,6 @@ pub fn apply_review_export_clean(
         }
         report.revisions_accepted += acc_count;
         report.hazards.extend(acc_rep.hazards);
-
-        if opts.strip_comments && part != "word/document.xml" {
-            let (no_comments, c_cnt) =
-                strip_comments_from_document_xml(&current).map_err(|e| format!("{part}: {e}"))?;
-            if c_cnt > 0 || no_comments != current {
-                current = no_comments;
-                report.comments_stripped += c_cnt;
-                part_modified = true;
-            }
-        }
 
         if opts.strip_hidden {
             let (no_hidden, h_cnt) =
@@ -964,6 +1248,136 @@ mod tests {
         assert!(styles_out.contains(r#"w:styleId="LineNumber""#));
         assert!(styles_out.contains(r#"w:sz w:val="18""#));
         assert!(styles_out.contains(r#"w:color w:val="666666""#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multipart_review_cmds_list_summary_accept_reject_and_strip_comments_across_notes_headers_footers()
+     {
+        let dir =
+            std::env::temp_dir().join(format!("wordx_multipart_review_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("multi_rev.docx");
+        apply_new(&src, "nature", "a4", Some("Draft"), Some("Reviewer"), false).unwrap();
+
+        let mut pkg = DocxPackage::open(&src).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:rPr><w:del w:id="1" w:author="Alice" w:date="2026-01-01T00:00:00Z"/></w:rPr></w:pPr>"#,
+                r#"<w:commentRangeStart w:id="0"/><w:commentRangeStart w:id="1"/>"#,
+                r#"<w:r><w:t xml:space="preserve">First </w:t><w:commentReference w:id="0"/><w:commentReference w:id="1"/></w:r>"#,
+                r#"<w:commentRangeEnd w:id="0"/><w:commentRangeEnd w:id="1"/></w:p>"#,
+                r#"<w:p><w:r><w:t>Second</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:footnote w:id="1"><w:p><w:commentRangeStart w:id="2"/><w:ins w:id="2" w:author="Bob" w:date="2026-01-02T00:00:00Z"><w:r><w:t>Footnote rev</w:t></w:r></w:ins><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r></w:p></w:footnote>"#,
+                r#"</w:footnotes>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/endnotes.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:endnote w:id="1"><w:p><w:del w:id="3" w:author="Bob" w:date="2026-01-02T00:00:00Z"><w:r><w:delText>Endnote del</w:delText></w:r></w:del></w:p></w:endnote>"#,
+                r#"</w:endnotes>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:p><w:ins w:id="4" w:author="Alice" w:date="2026-01-03T00:00:00Z"><w:r><w:t>Header rev</w:t></w:r></w:ins></w:p>"#,
+                r#"</w:hdr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/footer1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:p><w:commentRangeStart w:id="3"/><w:del w:id="5" w:author="Bob" w:date="2026-01-03T00:00:00Z"><w:r><w:delText>Footer del</w:delText></w:r></w:del><w:commentRangeEnd w:id="3"/><w:r><w:commentReference w:id="3"/></w:r></w:p>"#,
+                r#"</w:ftr>"#,
+            ),
+        );
+
+        let all_listed = apply_review_list_with_part(&pkg, None).unwrap();
+        assert_eq!(all_listed.len(), 5);
+        let fn_only = apply_review_list_with_part(&pkg, Some("footnotes.xml")).unwrap();
+        assert_eq!(fn_only.len(), 1);
+        assert_eq!(fn_only[0].part.as_deref(), Some("word/footnotes.xml"));
+        assert!(apply_review_list_with_part(&pkg, Some("word/missing.xml")).is_err());
+
+        let summary = apply_review_summary_with_part(&pkg, None, None).unwrap();
+        assert_eq!(summary.total_revisions, 5);
+        assert_eq!(summary.parts_scanned.len(), 5);
+
+        let mut pkg_acc = pkg.clone();
+        let acc_alice = apply_review_accept_with_part(
+            &mut pkg_acc,
+            Vec::new(),
+            Some("Alice".to_string()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(acc_alice.para_breaks_merged, 1);
+        assert_eq!(acc_alice.ins_unwrapped, 1);
+        assert_eq!(
+            acc_alice.parts_updated,
+            vec!["word/document.xml", "word/header1.xml"]
+        );
+        let doc_after = pkg_acc.read_part_string("word/document.xml").unwrap();
+        assert_eq!(
+            DocumentIndex::parse(&doc_after).unwrap().paragraphs.len(),
+            1
+        );
+        assert!(doc_after.contains("<w:sectPr/>"));
+
+        let mut pkg_rej = pkg.clone();
+        let rej_bob = apply_review_reject_with_part(
+            &mut pkg_rej,
+            Vec::new(),
+            Some("Bob".to_string()),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rej_bob.ins_removed, 1);
+        assert_eq!(rej_bob.del_restored, 2);
+        assert_eq!(
+            rej_bob.parts_updated,
+            vec![
+                "word/footnotes.xml",
+                "word/endnotes.xml",
+                "word/footer1.xml"
+            ]
+        );
+
+        let mut pkg_strip = pkg;
+        let stripped = strip_comments_in_package_parts(&mut pkg_strip, None).unwrap();
+        assert_eq!(stripped, 12); // doc: 6, footnotes: 3, footer1: 3
+        for p in [
+            "word/document.xml",
+            "word/footnotes.xml",
+            "word/footer1.xml",
+        ] {
+            let xml = pkg_strip.read_part_string(p).unwrap();
+            assert!(!xml.contains("commentReference"), "{p} still has ref");
+            assert!(!xml.contains("commentRange"), "{p} still has range");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
