@@ -1,13 +1,13 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    CellMarginsSpec, CellVAlign, EditOptions, EditReport, EquationSyncReport,
-    LinkEquationXrefReport, LinkTableXrefReport, RichMode, TableExportFormat, TableExportReport,
-    TableFormulaReport, TableFromCsvOptions, TableFromCsvReport, TableHAlign, TablePreset,
-    TablePropsSpec, TableReorderReport, TableScope, TableSyncReport,
+    CellMarginsSpec, CellVAlign, CrossDocRenumberOptions, EditOptions, EditReport,
+    EquationSyncReport, LinkEquationXrefReport, LinkTableXrefReport, RichMode, TableExportFormat,
+    TableExportReport, TableFormulaReport, TableFromCsvOptions, TableFromCsvReport, TableHAlign,
+    TablePreset, TablePropsSpec, TableReorderReport, TableScope, TableSyncReport,
     link_equation_xrefs_with_opts, link_table_xrefs_with_opts, reorder_tables_by_label,
     sync_equations_auto_with_opts, sync_tables_auto_with_opts, table_delete_row_with_opts,
     table_export, table_from_csv, table_insert_row, table_merge_cells, table_set_col_widths,
@@ -16,7 +16,18 @@ use wordx_review::{
 use wordx_span::PatchSet;
 
 use crate::commands::{CommitOptions, commit_package};
-use crate::figure_cmds::{build_xref_opts, enable_update_fields_in_settings, parse_label_list};
+use crate::figure_cmds::{
+    CrossDocUpdateOutcome, apply_cross_docs_renumber, build_xref_opts,
+    enable_update_fields_in_settings, parse_label_list,
+};
+
+#[derive(Debug, Serialize)]
+struct TableWithCrossDocsReport<'a, T: Serialize> {
+    #[serde(flatten)]
+    primary: &'a T,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cross_docs: &'a [CrossDocUpdateOutcome],
+}
 
 pub fn apply_table_sync(
     pkg: &mut DocxPackage,
@@ -57,6 +68,7 @@ pub fn cmd_table_sync(
     numbering: Option<&str>,
     chapter: Option<&str>,
     custom_label: Option<&str>,
+    cross_docs: &[PathBuf],
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -66,12 +78,44 @@ pub fn cmd_table_sync(
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_table_sync(&mut pkg, scope, numbering, chapter, custom_label, track, author)?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let cross_reports = if cross_docs.is_empty() {
+        Vec::new()
+    } else {
+        let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
+        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+        apply_cross_docs_renumber(
+            cross_docs,
+            "table",
+            &rep.number_mapping,
+            &CrossDocRenumberOptions {
+                table_scope: Some(parsed_scope),
+                numbering: xref_opts.numbering,
+                chapter: xref_opts.chapter,
+                custom_label: xref_opts.custom_label,
+                track_changes: track,
+                author: author.to_string(),
+                ..Default::default()
+            },
+            &commit,
+        )?
+    };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        if cross_reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&TableWithCrossDocsReport {
+                    primary: &rep,
+                    cross_docs: &cross_reports,
+                })
+                .map_err(|e| e.to_string())?
+            );
+        }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -97,6 +141,12 @@ pub fn cmd_table_sync(
             println!(
                 "  [DANGLING] p{}: ref '{}' ({})",
                 d.para_index, d.text, d.reason
+            );
+        }
+        for cd in &cross_reports {
+            println!(
+                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
+                cd.file, cd.report.replacements, cd.report.paragraphs_modified
             );
         }
     }
@@ -166,6 +216,7 @@ pub fn cmd_table_reorder(
     numbering: Option<&str>,
     chapter: Option<&str>,
     custom_label: Option<&str>,
+    cross_docs: &[PathBuf],
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -185,12 +236,45 @@ pub fn cmd_table_reorder(
         author,
     )?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let cross_reports = if cross_docs.is_empty() {
+        Vec::new()
+    } else {
+        let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
+        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+        apply_cross_docs_renumber(
+            cross_docs,
+            "table",
+            &rep.sync.number_mapping,
+            &CrossDocRenumberOptions {
+                deleted_numbers: rep.deleted.clone(),
+                table_scope: Some(parsed_scope),
+                numbering: xref_opts.numbering,
+                chapter: xref_opts.chapter,
+                custom_label: xref_opts.custom_label,
+                track_changes: track,
+                author: author.to_string(),
+                ..Default::default()
+            },
+            &commit,
+        )?
+    };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        if cross_reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&TableWithCrossDocsReport {
+                    primary: &rep,
+                    cross_docs: &cross_reports,
+                })
+                .map_err(|e| e.to_string())?
+            );
+        }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -204,6 +288,12 @@ pub fn cmd_table_reorder(
             println!(
                 "  [DANGLING] p{}: ref '{}' ({})",
                 d.para_index, d.text, d.reason
+            );
+        }
+        for cd in &cross_reports {
+            println!(
+                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
+                cd.file, cd.report.replacements, cd.report.paragraphs_modified
             );
         }
     }
