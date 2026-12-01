@@ -4222,6 +4222,63 @@ mod tests {
     }
 
     #[test]
+    fn presets_have_zero_acronym_or_symbol_lint_and_cli_catches_acr_sym() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cli_acr_sym_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for preset in ["nature", "academic-en", "academic-zh"] {
+            let p = dir.join(format!("{preset}.docx"));
+            apply_new(&p, preset, "a4", Some("Preset Title"), Some("Author"), false).unwrap();
+            let pkg = DocxPackage::open(&p).unwrap();
+            for profile in [
+                LintProfile::Academic,
+                LintProfile::Nature,
+                LintProfile::Submission,
+            ] {
+                let issues = build_lint_issues(&pkg, profile).unwrap();
+                assert!(
+                    issues
+                        .iter()
+                        .all(|i| !matches!(i.code.as_str(), "ACR001" | "ACR002" | "SYM001")),
+                    "unexpected ACR/SYM false positive on preset {preset} ({profile:?}): {issues:?}"
+                );
+            }
+        }
+
+        let target = dir.join("nature.docx");
+        let mut pkg = DocxPackage::open(&target).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><w:r><w:t>Greenhouse gas (GHG) forcing drives changes in streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) across model(s).</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>These greenhouse gases also alter streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>).</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &target, &target, false, CommitOptions::default()).unwrap();
+
+        let reopened = DocxPackage::open(&target).unwrap();
+        for profile in [
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            let issues = build_lint_issues(&reopened, profile).unwrap();
+            assert!(issues.iter().any(|i| i.code == "ACR001"), "{profile:?}: {issues:?}");
+            assert!(issues.iter().any(|i| i.code == "ACR002"), "{profile:?}: {issues:?}");
+            assert!(issues.iter().any(|i| i.code == "SYM001"), "{profile:?}: {issues:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn semantic_exit_code_classification_and_check_dir_work() {
         assert_eq!(classify_error_exit_code("I/O error: not found"), EXIT_RUNTIME_ERROR);
         assert_eq!(classify_error_exit_code("document validation failed"), EXIT_VALIDATION_OR_LINT_FAIL);

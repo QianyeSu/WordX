@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use quick_xml::Reader;
@@ -427,6 +428,36 @@ fn upper_p_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\bP\s*[<=]\s*0\.\d+").unwrap())
 }
 
+fn paren_acronym_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\(([A-Z][A-Z0-9-]{1,10})s?\)").unwrap())
+}
+
+fn bureaucratic_plural_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b([A-Za-z]{3,})\((?:e?s)\)").unwrap())
+}
+
+fn paren_symbol_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\(([^()\r\n]{1,24})\)").unwrap())
+}
+
+fn caption_prefix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*\d+|^(?:附?[图表])\s*\d+",
+        )
+        .unwrap()
+    })
+}
+
+fn section_num_prefix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.)\s+\S+").unwrap())
+}
+
 /// Runs deterministic structural, citation, math, spacing, cross-platform font drift
 /// (including optional `word/styles.xml`), and academic typography checks across
 /// `word/document.xml` without re-scanning `xml`.
@@ -698,6 +729,10 @@ pub fn lint_document_with_styles(
                 snippet: finding.snippet,
             });
         }
+
+        // ACR001 / ACR002 / SYM001: acronym bounce-back, bureaucratic parenthetical plurals,
+        // and duplicate parenthetical symbol re-definitions.
+        check_academic_nomenclature_rules(xml, styles_xml, index, &mut issues);
     }
 
     // Cross-platform font drift check (using accumulated document + styles fonts).
@@ -1160,6 +1195,780 @@ fn check_pagination_rules(
     }
 }
 
+struct DeclaredAcronym {
+    acr: String,
+    phrase: String,
+    words_lower: Vec<String>,
+    para_idx: usize,
+}
+
+fn check_academic_nomenclature_rules(
+    xml: &str,
+    styles_xml: Option<&str>,
+    index: &DocumentIndex,
+    issues: &mut Vec<LintIssue>,
+) {
+    let styles_info = styles_xml
+        .map(parse_styles_pagination_info)
+        .unwrap_or_default();
+
+    let mut declared_acronyms: Vec<DeclaredAcronym> = Vec::new();
+    let mut seen_acrs: BTreeSet<String> = BTreeSet::new();
+    let mut acr_by_first_word: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut declared_symbols: HashMap<(String, String), usize> = HashMap::new();
+
+    for p in &index.paragraphs {
+        // ACR002: bureaucratic parenthetical plurals `(s)` / `(es)` in prose (math excluded via final_text).
+        let raw_prose = p.final_text.trim();
+        if !raw_prose.is_empty() {
+            for cap in bureaucratic_plural_regex().captures_iter(raw_prose) {
+                let Some(full) = cap.get(0) else {
+                    continue;
+                };
+                let Some(stem) = cap.get(1) else {
+                    continue;
+                };
+                if is_math_fn_stem(stem.as_str()) {
+                    continue;
+                }
+                issues.push(LintIssue {
+                    code: "ACR002".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: Some(p.index),
+                    message: format!(
+                        "bureaucratic parenthetical plural '{}'; avoid '(s)'/'(es)' in academic prose and choose singular or plural",
+                        full.as_str()
+                    ),
+                    snippet: raw_prose.chars().take(100).collect(),
+                });
+            }
+        }
+
+        let p_xml = p.span.slice(xml);
+        let text_cow: Cow<'_, str> = if p.has_math {
+            Cow::Owned(extract_para_text_with_math(p_xml))
+        } else {
+            Cow::Borrowed(p.final_text.as_str())
+        };
+        let text = text_cow.trim();
+        if text.is_empty() || is_heading_or_caption_para(p, p_xml, text, &styles_info) {
+            continue;
+        }
+
+        // ACR001: check bounce-backs against acronyms declared in strictly earlier paragraphs.
+        if !declared_acronyms.is_empty() {
+            let tokens = tokenize_alpha_words(text);
+            let mut flagged_acr_in_para: BTreeSet<usize> = BTreeSet::new();
+            for idx in 0..tokens.len() {
+                let Some(candidates) = acr_by_first_word.get(tokens[idx].as_str()) else {
+                    continue;
+                };
+                for &decl_idx in candidates {
+                    if flagged_acr_in_para.contains(&decl_idx) {
+                        continue;
+                    }
+                    let decl = &declared_acronyms[decl_idx];
+                    let n = decl.words_lower.len();
+                    if idx + n > tokens.len() {
+                        continue;
+                    }
+                    let non_final_ok = (0..n - 1).all(|k| tokens[idx + k] == decl.words_lower[k]);
+                    if non_final_ok
+                        && word_matches_singular_or_plural(
+                            &tokens[idx + n - 1],
+                            &decl.words_lower[n - 1],
+                        )
+                    {
+                        flagged_acr_in_para.insert(decl_idx);
+                        issues.push(LintIssue {
+                            code: "ACR001".to_string(),
+                            severity: LintSeverity::Warning,
+                            para_idx: Some(p.index),
+                            message: format!(
+                                "acronym bounce-back: '{}' repeats declared phrase '{}' after '{}' was introduced in paragraph {}; use '{}'",
+                                tokens[idx..idx + n].join(" "),
+                                decl.phrase,
+                                decl.acr,
+                                decl.para_idx + 1,
+                                decl.acr
+                            ),
+                            snippet: text.chars().take(100).collect(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Record new acronym declarations in this body paragraph.
+        for cap in paren_acronym_regex().captures_iter(text) {
+            let Some(full_m) = cap.get(0) else {
+                continue;
+            };
+            let Some(acr_m) = cap.get(1) else {
+                continue;
+            };
+            let acr = acr_m.as_str();
+            if is_roman_numeral(acr) || seen_acrs.contains(acr) {
+                continue;
+            }
+            let before = &text[..full_m.start()];
+            if let Some((phrase, words_lower)) = extract_acronym_full_phrase(before, acr) {
+                let decl_idx = declared_acronyms.len();
+                if let Some(first_word) = words_lower.first().cloned() {
+                    acr_by_first_word
+                        .entry(first_word)
+                        .or_default()
+                        .push(decl_idx);
+                    seen_acrs.insert(acr.to_string());
+                    declared_acronyms.push(DeclaredAcronym {
+                        acr: acr.to_string(),
+                        phrase,
+                        words_lower,
+                        para_idx: p.index,
+                    });
+                }
+            }
+        }
+
+        // SYM001: detect duplicate parenthetical symbol re-definitions `<term> (<symbol>)`.
+        let mut flagged_sym_in_para: BTreeSet<(String, String)> = BTreeSet::new();
+        for cap in paren_symbol_regex().captures_iter(text) {
+            let Some(full_m) = cap.get(0) else {
+                continue;
+            };
+            let Some(sym_m) = cap.get(1) else {
+                continue;
+            };
+            let before = &text[..full_m.start()];
+            if !before.ends_with(char::is_whitespace) {
+                continue;
+            }
+            let sym = sym_m.as_str().trim();
+            if !is_math_or_physics_symbol(sym) {
+                continue;
+            }
+            let Some((term_display, term_key)) = extract_preceding_symbol_term(before) else {
+                continue;
+            };
+            let key = (term_key, sym.to_string());
+            if let Some(&prev_para) = declared_symbols.get(&key) {
+                if p.index > prev_para && flagged_sym_in_para.insert(key) {
+                    issues.push(LintIssue {
+                        code: "SYM001".to_string(),
+                        severity: LintSeverity::Warning,
+                        para_idx: Some(p.index),
+                        message: format!(
+                            "duplicate parenthetical symbol definition '{} ({})' (already introduced in paragraph {}); refer directly to '{} {}' without parentheses",
+                            term_display,
+                            sym,
+                            prev_para + 1,
+                            term_display,
+                            sym
+                        ),
+                        snippet: text.chars().take(100).collect(),
+                    });
+                }
+            } else {
+                declared_symbols.insert(key, p.index);
+            }
+        }
+    }
+}
+
+fn extract_para_text_with_math(para_xml: &str) -> String {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut out = String::new();
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut rpr_depth = 0usize;
+    let mut instr_depth = 0usize;
+    let mut in_text_elem = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"mc:Fallback" => fallback_depth += 1,
+                b"w:del" => del_depth += 1,
+                b"w:pPr" => ppr_depth += 1,
+                b"w:rPr" | b"m:rPr" => rpr_depth += 1,
+                b"w:instrText" | b"w:delInstrText" => instr_depth += 1,
+                b"w:t" | b"m:t"
+                    if fallback_depth == 0
+                        && del_depth == 0
+                        && ppr_depth == 0
+                        && rpr_depth == 0
+                        && instr_depth == 0 =>
+                {
+                    in_text_elem = true;
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e))
+                if fallback_depth == 0
+                    && del_depth == 0
+                    && ppr_depth == 0
+                    && rpr_depth == 0
+                    && instr_depth == 0 =>
+            {
+                if matches!(e.name().as_ref(), b"w:tab" | b"w:br" | b"w:cr") {
+                    out.push(' ');
+                }
+            }
+            Ok(Event::Text(ref e)) if in_text_elem => {
+                if let Ok(t) = e.unescape() {
+                    out.push_str(t.as_ref());
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                b"mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                b"w:del" => del_depth = del_depth.saturating_sub(1),
+                b"w:pPr" => ppr_depth = ppr_depth.saturating_sub(1),
+                b"w:rPr" | b"m:rPr" => rpr_depth = rpr_depth.saturating_sub(1),
+                b"w:instrText" | b"w:delInstrText" => instr_depth = instr_depth.saturating_sub(1),
+                b"w:t" | b"m:t" => in_text_elem = false,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    out
+}
+
+fn is_heading_or_caption_para(
+    p: &wordx_span::ParagraphSpan,
+    p_xml: &str,
+    trimmed_text: &str,
+    styles_info: &StylesPaginationInfo,
+) -> bool {
+    let inline = if p_xml.contains("<w:pPr") {
+        scan_inline_para_pagination(p_xml)
+    } else {
+        InlineParaPagination::default()
+    };
+    let (is_heading_pag, _, _) =
+        styles_info.resolve_para_pagination(p.style.as_deref(), &inline);
+    if is_heading_pag {
+        return true;
+    }
+
+    if let Some(mut cur) = p.style.as_deref() {
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        for _ in 0..32 {
+            if !visited.insert(cur) {
+                break;
+            }
+            if is_heading_or_caption_style_name(cur) {
+                return true;
+            }
+            let Some(node) = styles_info.styles.get(cur) else {
+                break;
+            };
+            if node
+                .name
+                .as_deref()
+                .is_some_and(is_heading_or_caption_style_name)
+            {
+                return true;
+            }
+            match node.based_on.as_deref() {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+    }
+
+    caption_prefix_regex().is_match(trimmed_text) || is_standalone_section_header(trimmed_text)
+}
+
+fn is_heading_or_caption_style_name(raw: &str) -> bool {
+    if crate::stats::infer_heading_level_from_name(raw).is_some() {
+        return true;
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("heading")
+        || lower.contains("caption")
+        || lower == "title"
+        || lower == "subtitle"
+        || lower == "abstract"
+        || lower.starts_with("title ")
+        || lower.starts_with("标题")
+        || lower.contains("图题")
+        || lower.contains("表题")
+}
+
+fn is_standalone_section_header(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.contains('(')
+        || trimmed.contains('（')
+        || trimmed.ends_with(['.', '!', '?', ';', ',', ':', '。', '！', '？', '；', '，', '：'])
+    {
+        return false;
+    }
+    if trimmed.split_whitespace().count() > 10 {
+        return false;
+    }
+    if section_num_prefix_regex().is_match(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "abstract"
+            | "introduction"
+            | "background"
+            | "methods"
+            | "materials and methods"
+            | "data"
+            | "data and methods"
+            | "results"
+            | "discussion"
+            | "results and discussion"
+            | "conclusion"
+            | "conclusions"
+            | "acknowledgements"
+            | "acknowledgments"
+            | "references"
+            | "data availability"
+            | "code availability"
+            | "author contributions"
+            | "competing interests"
+            | "extended data"
+            | "supplementary information"
+            | "摘要"
+            | "引言"
+            | "方法"
+            | "数据与方法"
+            | "结果"
+            | "讨论"
+            | "结果与讨论"
+            | "结论"
+            | "参考文献"
+    )
+}
+
+fn tokenize_alpha_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if cur_start.is_none() {
+                cur_start = Some(idx);
+            }
+        } else if let Some(s) = cur_start.take() {
+            words.push(text[s..idx].to_lowercase());
+        }
+    }
+    if let Some(s) = cur_start {
+        words.push(text[s..].to_lowercase());
+    }
+    words
+}
+
+fn is_phrase_stopword(w: &str) -> bool {
+    matches!(
+        w,
+        "of" | "the"
+            | "and"
+            | "or"
+            | "for"
+            | "in"
+            | "on"
+            | "at"
+            | "to"
+            | "by"
+            | "with"
+            | "from"
+            | "as"
+            | "a"
+            | "an"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "our"
+            | "their"
+            | "its"
+            | "such"
+    )
+}
+
+fn is_symbol_term_stopword(w: &str) -> bool {
+    is_phrase_stopword(w)
+        || matches!(
+            w,
+            "be" | "being"
+                | "been"
+                | "which"
+                | "where"
+                | "when"
+                | "while"
+                | "whereas"
+                | "equals"
+                | "denotes"
+                | "represents"
+                | "denoted"
+                | "written"
+                | "defined"
+                | "here"
+                | "then"
+                | "thus"
+                | "also"
+                | "both"
+                | "each"
+                | "all"
+                | "any"
+                | "has"
+                | "have"
+                | "had"
+                | "can"
+                | "may"
+                | "will"
+                | "would"
+                | "could"
+                | "should"
+                | "into"
+                | "onto"
+                | "over"
+                | "under"
+                | "above"
+                | "below"
+                | "between"
+                | "among"
+        )
+}
+
+fn is_math_fn_stem(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cos" | "sin"
+            | "tan"
+            | "sec"
+            | "csc"
+            | "cot"
+            | "exp"
+            | "log"
+            | "abs"
+            | "max"
+            | "min"
+            | "std"
+            | "var"
+            | "avg"
+            | "sum"
+            | "arg"
+            | "det"
+            | "dim"
+            | "mod"
+            | "sgn"
+            | "sup"
+            | "inf"
+            | "vec"
+            | "mat"
+            | "len"
+            | "int"
+            | "lim"
+            | "erf"
+            | "deg"
+            | "rad"
+    )
+}
+
+fn is_roman_numeral(acr: &str) -> bool {
+    matches!(
+        acr,
+        "II" | "III" | "IV" | "VI" | "VII" | "VIII" | "IX" | "XI" | "XII" | "XIII" | "XIV" | "XV"
+    )
+}
+
+fn match_acronym_rec(words: &[&str], w_idx: usize, acr: &[char], a_idx: usize) -> bool {
+    if w_idx == words.len() {
+        return a_idx == acr.len();
+    }
+    if a_idx >= acr.len() {
+        return false;
+    }
+    let w = words[w_idx];
+    let is_edge = w_idx == 0 || w_idx + 1 == words.len();
+    if !is_edge && is_phrase_stopword(w) && match_acronym_rec(words, w_idx + 1, acr, a_idx) {
+        return true;
+    }
+    let mut chars = w.chars();
+    if chars.next() != Some(acr[a_idx]) {
+        return false;
+    }
+    if match_acronym_rec(words, w_idx + 1, acr, a_idx + 1) {
+        return true;
+    }
+    let mut cur_a = a_idx + 1;
+    for ch in chars {
+        if cur_a < acr.len() && ch == acr[cur_a] {
+            cur_a += 1;
+            if match_acronym_rec(words, w_idx + 1, acr, cur_a) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_acronym_full_phrase(before_paren: &str, acr: &str) -> Option<(String, Vec<String>)> {
+    if !before_paren.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let acr_letters: Vec<char> = acr
+        .chars()
+        .filter(|c| c.is_ascii_uppercase())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if acr_letters.len() < 2 {
+        return None;
+    }
+
+    let trimmed = before_paren.trim_end();
+    if trimmed.is_empty()
+        || trimmed.ends_with([
+            '.', ',', ';', ':', '(', ')', '[', ']', '{', '}', '—', '"', '“', '”', '?',
+        ])
+    {
+        return None;
+    }
+
+    let clause_start = trimmed
+        .rfind([
+            '.', ',', ';', ':', '(', ')', '[', ']', '{', '}', '—', '\n', '\r', '"', '“', '”',
+        ])
+        .map(|idx| idx + trimmed[idx..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let clause = trimmed[clause_start..].trim_start();
+    if clause.is_empty() {
+        return None;
+    }
+
+    let mut words: Vec<(usize, String)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    for (idx, ch) in clause.char_indices() {
+        if ch.is_alphanumeric() {
+            if cur_start.is_none() {
+                cur_start = Some(idx);
+            }
+        } else if let Some(s) = cur_start.take() {
+            words.push((s, clause[s..idx].to_lowercase()));
+        }
+    }
+    if let Some(s) = cur_start {
+        words.push((s, clause[s..].to_lowercase()));
+    }
+
+    if words.len() < 2 {
+        return None;
+    }
+
+    let word_strs: Vec<&str> = words.iter().map(|(_, w)| w.as_str()).collect();
+    let min_start = words.len().saturating_sub(acr_letters.len() + 3);
+    for start in (0..=words.len() - 2).rev() {
+        if start < min_start {
+            break;
+        }
+        let slice = &word_strs[start..];
+        let first = slice[0];
+        let last = slice[slice.len() - 1];
+        if is_phrase_stopword(first) || is_phrase_stopword(last) {
+            continue;
+        }
+        if first.chars().next() != Some(acr_letters[0]) {
+            continue;
+        }
+        if match_acronym_rec(slice, 0, &acr_letters, 0) {
+            let byte_start = words[start].0;
+            let phrase = clause[byte_start..].trim().to_string();
+            let words_lower = words[start..].iter().map(|(_, w)| w.clone()).collect();
+            return Some((phrase, words_lower));
+        }
+    }
+
+    None
+}
+
+fn is_ascii_plural_of(plural: &str, singular: &str) -> bool {
+    if plural.len() <= singular.len() {
+        return false;
+    }
+    if plural.strip_suffix('s') == Some(singular) {
+        return true;
+    }
+    if (singular.ends_with('s')
+        || singular.ends_with('x')
+        || singular.ends_with('z')
+        || singular.ends_with("ch")
+        || singular.ends_with("sh"))
+        && plural.strip_suffix("es") == Some(singular)
+    {
+        return true;
+    }
+    if let Some(stem) = singular.strip_suffix('y')
+        && let Some(last) = stem.as_bytes().last()
+        && !matches!(last, b'a' | b'e' | b'i' | b'o' | b'u')
+        && plural.strip_suffix("ies") == Some(stem)
+        && plural.len() == stem.len() + 3
+    {
+        return true;
+    }
+    false
+}
+
+fn word_matches_singular_or_plural(found: &str, decl: &str) -> bool {
+    found == decl
+        || is_ascii_plural_of(found, decl)
+        || is_ascii_plural_of(decl, found)
+        || (found == "index" && decl == "indices")
+        || (found == "indices" && decl == "index")
+}
+
+fn is_math_or_physics_symbol(sym: &str) -> bool {
+    let char_count = sym.chars().count();
+    if char_count == 0 || char_count > 16 {
+        return false;
+    }
+    if sym
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '?' | '!' | '/'))
+    {
+        return false;
+    }
+    if sym
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '–' | '−'))
+    {
+        return false;
+    }
+    if matches!(
+        sym,
+        "hPa"
+            | "kPa"
+            | "MPa"
+            | "GPa"
+            | "Pa"
+            | "eV"
+            | "keV"
+            | "MeV"
+            | "GeV"
+            | "TeV"
+            | "kHz"
+            | "MHz"
+            | "GHz"
+            | "Hz"
+            | "kW"
+            | "MW"
+            | "GW"
+            | "TW"
+            | "PW"
+            | "mW"
+            | "mK"
+            | "pH"
+            | "mA"
+            | "mV"
+            | "uV"
+            | "nM"
+            | "uM"
+            | "mM"
+            | "km"
+            | "cm"
+            | "mm"
+            | "kg"
+            | "mg"
+            | "yr"
+            | "Sv"
+            | "Dr"
+            | "Mr"
+            | "Ms"
+            | "Vs"
+            | "No"
+            | "Id"
+            | "Ok"
+            | "St"
+            | "Eq"
+            | "Pt"
+            | "Ch"
+            | "Wb"
+            | "Gy"
+            | "Bq"
+            | "lm"
+            | "lx"
+            | "sr"
+            | "cd"
+            | "ppm"
+            | "ppb"
+            | "mol"
+    ) {
+        return false;
+    }
+
+    // Unicode Greek letters, Mathematical Alphanumeric Symbols, Increment/Nabla/Partial.
+    let has_greek_or_math_glyph = sym.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x0370..=0x03FF | 0x1F00..=0x1FFF | 0x1D400..=0x1D7FF | 0x2202 | 0x2206 | 0x2207
+        )
+    });
+    if has_greek_or_math_glyph {
+        return true;
+    }
+
+    if !sym.is_ascii() || !sym.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    if sym.chars().any(|c| matches!(c, '_' | '^' | '\'' | '′')) {
+        return true;
+    }
+    let bytes = sym.as_bytes();
+    // Short subscript-like symbol such as `S2` or `R2`.
+    if bytes.len() == 2 && bytes[0].is_ascii_uppercase() && bytes[1].is_ascii_digit() {
+        return true;
+    }
+    // Mixed-case short physics symbol starting with 2+ uppercase and ending in lowercase (e.g. `PSLy`),
+    // excluding acronym plurals ending in `s` (`GHGs`, `SSTs`).
+    if (3..=10).contains(&bytes.len())
+        && bytes[0].is_ascii_uppercase()
+        && bytes[1].is_ascii_uppercase()
+        && bytes.iter().any(|b| b.is_ascii_lowercase())
+        && !sym.ends_with('s')
+    {
+        return true;
+    }
+    // 2-char uppercase+lowercase variable like `Ts` or `Qs` (units/abbreviations excluded above).
+    bytes.len() == 2 && bytes[0].is_ascii_uppercase() && bytes[1].is_ascii_lowercase()
+}
+
+fn extract_preceding_symbol_term(before: &str) -> Option<(String, String)> {
+    let trimmed = before.trim_end();
+    if trimmed.is_empty()
+        || trimmed.ends_with([
+            '.', ',', ';', ':', '(', ')', '[', ']', '{', '}', '—', '"', '“', '”',
+        ])
+    {
+        return None;
+    }
+    let last_token = trimmed.split_whitespace().last()?;
+    let clean = last_token.trim_matches(|c: char| !c.is_alphanumeric());
+    if clean.chars().count() < 3 || !clean.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if is_symbol_term_stopword(&lower) {
+        return None;
+    }
+    Some((clean.to_string(), lower))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1480,5 +2289,102 @@ mod tests {
         let sub_issues = lint_document(doc, &idx, LintProfile::Submission);
         assert!(sub_issues.iter().any(|i| i.code == "CITE_NAKED_SUPERSCRIPT"));
         assert!(sub_issues.iter().any(|i| i.code == "FMT_SUPERSCRIPT_LEAK"));
+    }
+
+    #[test]
+    fn acr001_catches_bounce_backs_and_exempts_headings_and_captions() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Greenhouse gas forcing in climate models</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Anthropogenic greenhouse gas (GHG) emissions drive effective radiative forcing (ERF), weakening the Hadley circulation (HC) and shifting the intertropical convergence zone (ITCZ) (IPCC, 2021) (Fig. 1) (II).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Under GHG forcing, HC weakens while ITCZ shifts poleward (2020).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Effective radiative forcing and greenhouse gas response</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>1. Greenhouse gas response</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Fig. 1 Observed greenhouse gases and effective radiative forcing changes.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Extended Data Fig. 2 Changes in Hadley circulation and intertropical convergence zone.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Table 1 Summary of greenhouse gas experiments.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Caption"/></w:pPr><w:r><w:t>图1 Greenhouse gas sensitivity.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>These greenhouse gases increase effective radiative forcing across the intertropical convergence zone.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        let gen_issues = lint_document(doc, &idx, LintProfile::General);
+        assert!(gen_issues.iter().all(|i| i.code != "ACR001"));
+
+        for prof in [LintProfile::Academic, LintProfile::Nature, LintProfile::Submission] {
+            let issues = lint_document(doc, &idx, prof);
+            let acr001: Vec<_> = issues.iter().filter(|i| i.code == "ACR001").collect();
+            assert_eq!(acr001.len(), 3, "expected 3 ACR001 bounce-backs in final body para only: {acr001:?}");
+            assert!(acr001.iter().all(|i| i.para_idx == Some(9)));
+            assert!(acr001.iter().any(|i| i.message.contains("GHG")));
+            assert!(acr001.iter().any(|i| i.message.contains("ERF")));
+            assert!(acr001.iter().any(|i| i.message.contains("ITCZ")));
+        }
+    }
+
+    #[test]
+    fn acr002_catches_bureaucratic_plurals_and_ignores_math_and_trig() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>We analyze greenhouse gas(es), CMIP6 model(s), and forcing trend(s), plus cos(s) and max(s).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Inside math: </w:t></w:r><m:oMath><m:r><m:t>model(s) + cos(s)</m:t></m:r></m:oMath><w:r><w:t>.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert!(lint_document(doc, &idx, LintProfile::General).iter().all(|i| i.code != "ACR002"));
+
+        let nature_issues = lint_document(doc, &idx, LintProfile::Nature);
+        let acr002: Vec<_> = nature_issues.iter().filter(|i| i.code == "ACR002").collect();
+        assert_eq!(acr002.len(), 3, "{acr002:?}");
+        assert!(acr002.iter().all(|i| i.para_idx == Some(0)));
+        assert!(acr002.iter().any(|i| i.message.contains("gas(es)")));
+        assert!(acr002.iter().any(|i| i.message.contains("model(s)")));
+        assert!(acr002.iter().any(|i| i.message.contains("trend(s)")));
+    }
+
+    #[test]
+    fn sym001_catches_duplicate_plain_and_omml_symbols_and_ignores_units_panels() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>The meridional overturning streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) and sea-level pressure gradient (PSLy) measure circulation strength.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Later, the streamfunction </w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t> and pressure gradient PSLy change smoothly at 500 (hPa), 100 (km), 10 (yr), 5 (m s−1), f(ψ), panel (a), panel (b), and eq (1).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Fig. 1 The streamfunction (ψ) and gradient (PSLy) across panels (a)–(h).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Repeating streamfunction (ψ) and gradient (</w:t></w:r><m:oMath><m:sSub><m:e><m:r><m:t>PSL</m:t></m:r></m:e><m:sub><m:r><m:t>y</m:t></m:r></m:sub></m:sSub></m:oMath><w:r><w:t>) at 850 (hPa) and panel (c).</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert!(lint_document(doc, &idx, LintProfile::General).iter().all(|i| i.code != "SYM001"));
+
+        let nature_issues = lint_document(doc, &idx, LintProfile::Nature);
+        let sym001: Vec<_> = nature_issues.iter().filter(|i| i.code == "SYM001").collect();
+        assert_eq!(sym001.len(), 2, "{sym001:?}");
+        assert!(sym001.iter().all(|i| i.para_idx == Some(3)));
+        assert!(sym001.iter().any(|i| i.message.contains("streamfunction (ψ)")));
+        assert!(sym001.iter().any(|i| i.message.contains("gradient (PSLy)")));
+    }
+
+    #[test]
+    fn academic_nomenclature_1500_paragraphs_stays_clean() {
+        let mut doc = String::from(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+        );
+        doc.push_str(
+            r#"<w:p><w:r><w:t>Effective radiative forcing (ERF) and streamfunction (</w:t></w:r><m:oMath><m:r><m:t>ψ</m:t></m:r></m:oMath><w:r><w:t>) are diagnosed.</w:t></w:r></w:p>"#,
+        );
+        for i in 1..1500 {
+            doc.push_str(&format!(
+                r#"<w:p><w:r><w:t>In simulation {i}, ERF drives changes in streamfunction ψ without bounce-backs.</w:t></w:r></w:p>"#
+            ));
+        }
+        doc.push_str("</w:body></w:document>");
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let issues = lint_document(&doc, &idx, LintProfile::Nature);
+        assert!(
+            issues
+                .iter()
+                .all(|i| !matches!(i.code.as_str(), "ACR001" | "ACR002" | "SYM001")),
+            "{issues:?}"
+        );
     }
 }
