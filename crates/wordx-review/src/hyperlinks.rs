@@ -119,7 +119,7 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -127,12 +127,12 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
                         para_stack.push(idx);
                     }
-                    b"w:hyperlink" => {
+                    "w:hyperlink" => {
                         let (r_id, anchor) = extract_hyperlink_attrs(e);
                         active = Some(ActiveLink {
                             index: items.len(),
@@ -142,7 +142,7 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                             text: String::new(),
                         });
                     }
-                    b"w:t" if active.is_some() => {
+                    "w:t" if active.is_some() => {
                         in_t = true;
                     }
                     _ => {}
@@ -153,8 +153,8 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:p" => next_para_idx += 1,
-                    b"w:hyperlink" => {
+                    "w:p" => next_para_idx += 1,
+                    "w:hyperlink" => {
                         let (r_id, anchor) = extract_hyperlink_attrs(e);
                         finalize(
                             ActiveLink {
@@ -172,14 +172,19 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
             }
             Ok(Event::Text(ref e)) if in_t => {
                 if let Some(ref mut link) = active {
-                    if let Ok(t) = e.unescape() {
+                    link.text.push_str(&e.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) if in_t => {
+                if let Some(ref mut link) = active {
+                    if let Ok(t) = wordx_span::decode_general_ref(e) {
                         link.text.push_str(&t);
                     }
                 }
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -187,11 +192,11 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         para_stack.pop();
                     }
-                    b"w:t" => in_t = false,
-                    b"w:hyperlink" => {
+                    "w:t" => in_t = false,
+                    "w:hyperlink" => {
                         if let Some(link) = active.take() {
                             finalize(link, &mut items);
                         }
@@ -387,19 +392,19 @@ fn parse_rels_map(rels_xml: &str) -> Result<HashMap<String, RelEntry>, ReviewErr
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"Relationship" {
+                if e.local_name().as_ref() == "Relationship" {
                     let mut id = None;
                     let mut target = None;
                     let mut target_mode = None;
                     for attr in e.attributes().flatten() {
                         let val = attr
-                            .unescape_value()
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                            .unwrap_or_else(|_| attr.value.to_string());
                         match attr.key.as_ref() {
-                            b"Id" => id = Some(val),
-                            b"Target" => target = Some(val),
-                            b"TargetMode" => target_mode = Some(val),
+                            "Id" => id = Some(val),
+                            "Target" => target = Some(val),
+                            "TargetMode" => target_mode = Some(val),
                             _ => {}
                         }
                     }
@@ -443,10 +448,10 @@ fn append_external_hyperlink_rel(
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"Relationship" {
+                if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"Id" {
-                            let val = String::from_utf8_lossy(&attr.value);
+                        if attr.key.as_ref() == "Id" {
+                            let val = attr.value.as_ref();
                             if let Some(num) = val.strip_prefix("rId").and_then(|s| s.parse().ok())
                             {
                                 max_id = max_id.max(num);
@@ -496,12 +501,12 @@ fn extract_hyperlink_attrs(
     let mut anchor = None;
     for attr in e.attributes().flatten() {
         let val = attr
-            .unescape_value()
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
             .map(|c| c.into_owned())
-            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+            .unwrap_or_else(|_| attr.value.to_string());
         match attr.key.as_ref() {
-            b"r:id" => r_id = Some(val),
-            b"w:anchor" => anchor = Some(val),
+            "r:id" => r_id = Some(val),
+            "w:anchor" => anchor = Some(val),
             _ => {}
         }
     }
@@ -529,16 +534,16 @@ fn collect_hyperlink_spans(
 
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == b"w:hyperlink" => {
+            Event::Start(ref e) if e.name().as_ref() == "w:hyperlink" => {
                 start_stack.push(base + ev_start);
             }
-            Event::Empty(ref e) if e.name().as_ref() == b"w:hyperlink" => {
+            Event::Empty(ref e) if e.name().as_ref() == "w:hyperlink" => {
                 spans.push(ByteSpan {
                     start: base + ev_start,
                     end: base + ev_end,
                 });
             }
-            Event::End(ref e) if e.name().as_ref() == b"w:hyperlink" => {
+            Event::End(ref e) if e.name().as_ref() == "w:hyperlink" => {
                 if let Some(start) = start_stack.pop() {
                     spans.push(ByteSpan {
                         start,
@@ -572,7 +577,7 @@ fn inject_hyperlink_style(rpr_xml: Option<&str>) -> String {
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Empty(ref e) if e.name().as_ref() == b"w:rStyle" => {
+            Event::Empty(ref e) if e.name().as_ref() == "w:rStyle" => {
                 let mut ps = PatchSet::new();
                 ps.replace(
                     ByteSpan {
@@ -586,14 +591,14 @@ fn inject_hyperlink_style(rpr_xml: Option<&str>) -> String {
                 }
                 break;
             }
-            Event::Start(ref e) if e.name().as_ref() == b"w:rStyle" => {
+            Event::Start(ref e) if e.name().as_ref() == "w:rStyle" => {
                 // Consume until matching </w:rStyle>
                 let mut end_pos = ev_end;
                 while let Ok(inner) = reader.read_event() {
                     end_pos = reader.buffer_position() as usize;
                     match inner {
                         Event::Eof => break,
-                        Event::End(ref end_e) if end_e.name().as_ref() == b"w:rStyle" => break,
+                        Event::End(ref end_e) if end_e.name().as_ref() == "w:rStyle" => break,
                         _ => {}
                     }
                 }

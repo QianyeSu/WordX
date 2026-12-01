@@ -142,23 +142,15 @@ fn parse_svg_info(bytes: &[u8]) -> Result<Option<ImageInfo>, ReviewError> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"svg" {
+                if e.local_name().as_ref() == "svg" {
                     let mut width_px = None;
                     let mut height_px = None;
                     let mut viewbox = None;
                     for attr in e.attributes().flatten() {
                         match attr.key.local_name().as_ref() {
-                            b"width" => {
-                                width_px =
-                                    parse_svg_length_px(&crate::bytes_to_cow_str(&attr.value))
-                            }
-                            b"height" => {
-                                height_px =
-                                    parse_svg_length_px(&crate::bytes_to_cow_str(&attr.value))
-                            }
-                            b"viewBox" | b"viewbox" => {
-                                viewbox = parse_svg_viewbox(&crate::bytes_to_cow_str(&attr.value))
-                            }
+                            "width" => width_px = parse_svg_length_px(&attr.value),
+                            "height" => height_px = parse_svg_length_px(&attr.value),
+                            "viewBox" | "viewbox" => viewbox = parse_svg_viewbox(&attr.value),
                             _ => {}
                         }
                     }
@@ -929,13 +921,13 @@ pub fn parse_image_rels(rels_xml: &str) -> HashMap<String, String> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"Relationship" {
+                if e.local_name().as_ref() == "Relationship" {
                     let mut id = None;
                     let mut target = None;
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            b"Id" => id = Some(crate::bytes_to_string(&attr.value)),
-                            b"Target" => target = Some(crate::bytes_to_string(&attr.value)),
+                            "Id" => id = Some(attr.value.to_string()),
+                            "Target" => target = Some(attr.value.to_string()),
                             _ => {}
                         }
                     }
@@ -997,7 +989,7 @@ pub fn list_figures(
 
             match ev {
                 Event::Eof => break,
-                Event::Start(ref e) if e.name().as_ref() == b"w:drawing" => {
+                Event::Start(ref e) if e.name().as_ref() == "w:drawing" => {
                     if drawing_depth == 0 {
                         drawing_start = ev_start;
                         blip_rid = None;
@@ -1015,7 +1007,7 @@ pub fn list_figures(
                     }
                     drawing_depth += 1;
                 }
-                Event::End(ref e) if e.name().as_ref() == b"w:drawing" && drawing_depth > 0 => {
+                Event::End(ref e) if e.name().as_ref() == "w:drawing" && drawing_depth > 0 => {
                     drawing_depth -= 1;
                     if drawing_depth == 0 {
                         let media_target = blip_rid.as_ref().and_then(|r| rels_map.get(r).cloned());
@@ -1041,9 +1033,7 @@ pub fn list_figures(
                     }
                 }
                 Event::End(ref e)
-                    if drawing_depth > 0
-                        && e.local_name().as_ref() == b"blip"
-                        && blip_depth > 0 =>
+                    if drawing_depth > 0 && e.local_name().as_ref() == "blip" && blip_depth > 0 =>
                 {
                     blip_depth -= 1;
                     if blip_depth == 0 && blip_span.is_none() {
@@ -1057,29 +1047,29 @@ pub fn list_figures(
                     let is_empty = matches!(ev, Event::Empty(_));
                     let qname_bytes = e.name();
                     let local = e.local_name();
-                    if local.as_ref() == b"anchor" {
+                    if local.as_ref() == "anchor" {
                         is_floating = true;
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"behindDoc" {
-                                let t = crate::trim_ascii_bytes(&attr.value);
-                                anchor_behind_doc = t == b"1" || t == b"true";
+                            if attr.key.as_ref() == "behindDoc" {
+                                let t = attr.value.trim();
+                                anchor_behind_doc = t == "1" || t == "true";
                             }
                         }
-                    } else if local.as_ref() == b"inline" && !is_floating && wrap_mode.is_none() {
+                    } else if local.as_ref() == "inline" && !is_floating && wrap_mode.is_none() {
                         wrap_mode = Some("inline".to_string());
-                    } else if local.as_ref() == b"wrapNone" && wrap_mode.is_none() {
+                    } else if local.as_ref() == "wrapNone" && wrap_mode.is_none() {
                         wrap_mode = Some(if anchor_behind_doc {
                             "behind".to_string()
                         } else {
                             "in-front".to_string()
                         });
-                    } else if local.as_ref() == b"wrapSquare" && wrap_mode.is_none() {
+                    } else if local.as_ref() == "wrapSquare" && wrap_mode.is_none() {
                         wrap_mode = Some("square".to_string());
-                    } else if local.as_ref() == b"wrapTight" && wrap_mode.is_none() {
+                    } else if local.as_ref() == "wrapTight" && wrap_mode.is_none() {
                         wrap_mode = Some("tight".to_string());
-                    } else if local.as_ref() == b"wrapTopAndBottom" && wrap_mode.is_none() {
+                    } else if local.as_ref() == "wrapTopAndBottom" && wrap_mode.is_none() {
                         wrap_mode = Some("top-bottom".to_string());
-                    } else if local.as_ref() == b"blip" {
+                    } else if local.as_ref() == "blip" {
                         if is_empty {
                             if blip_span.is_none() {
                                 blip_span = Some(ByteSpan {
@@ -1094,36 +1084,32 @@ pub fn list_figures(
                             blip_depth += 1;
                         }
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"r:embed" || attr.key.as_ref() == b"embed" {
-                                blip_rid = Some(crate::bytes_to_string(&attr.value));
+                            if attr.key.as_ref() == "r:embed" || attr.key.as_ref() == "embed" {
+                                blip_rid = Some(attr.value.to_string());
                             }
                         }
-                    } else if local.as_ref() == b"docPr" && doc_pr_name.is_none() {
+                    } else if local.as_ref() == "docPr" && doc_pr_name.is_none() {
                         for attr in e.attributes().flatten() {
                             match attr.key.as_ref() {
-                                b"name" => {
-                                    doc_pr_name = Some(crate::bytes_to_string(&attr.value));
+                                "name" => {
+                                    doc_pr_name = Some(attr.value.to_string());
                                 }
-                                b"descr" => {
-                                    doc_pr_descr = Some(crate::bytes_to_string(&attr.value));
+                                "descr" => {
+                                    doc_pr_descr = Some(attr.value.to_string());
                                 }
                                 _ => {}
                             }
                         }
-                    } else if local.as_ref() == b"extent" || local.as_ref() == b"ext" {
+                    } else if local.as_ref() == "extent" || local.as_ref() == "ext" {
                         let mut cx = None;
                         let mut cy = None;
                         for attr in e.attributes().flatten() {
                             match attr.key.as_ref() {
-                                b"cx" => {
-                                    cx = std::str::from_utf8(&attr.value)
-                                        .ok()
-                                        .and_then(|s| s.parse::<u64>().ok());
+                                "cx" => {
+                                    cx = attr.value.parse::<u64>().ok();
                                 }
-                                b"cy" => {
-                                    cy = std::str::from_utf8(&attr.value)
-                                        .ok()
-                                        .and_then(|s| s.parse::<u64>().ok());
+                                "cy" => {
+                                    cy = attr.value.parse::<u64>().ok();
                                 }
                                 _ => {}
                             }
@@ -1133,13 +1119,13 @@ pub fn list_figures(
                                 primary_cx = Some(w);
                                 primary_cy = Some(h);
                             }
-                            if matches!(qname_bytes.as_ref(), b"wp:extent" | b"a:ext") {
+                            if matches!(qname_bytes.as_ref(), "wp:extent" | "a:ext") {
                                 extents.push(ExtentSpan {
                                     span: ByteSpan {
                                         start: para.span.start + ev_start,
                                         end: para.span.start + ev_end,
                                     },
-                                    tag_name: if qname_bytes.as_ref() == b"wp:extent" {
+                                    tag_name: if qname_bytes.as_ref() == "wp:extent" {
                                         "wp:extent".to_string()
                                     } else {
                                         "a:ext".to_string()
@@ -1174,10 +1160,10 @@ pub fn ensure_image_content_type(
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"Default" {
+                if e.local_name().as_ref() == "Default" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"Extension" {
-                            if attr.value.as_ref().eq_ignore_ascii_case(ext.as_bytes()) {
+                        if attr.key.as_ref() == "Extension" {
+                            if attr.value.eq_ignore_ascii_case(ext) {
                                 return Ok((ct_xml.to_string(), false));
                             }
                         }
@@ -1217,15 +1203,13 @@ pub fn append_image_relationship(
     loop {
         match reader.read_event() {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"Relationship" {
+                if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"Id" {
-                            if let Ok(val) = std::str::from_utf8(&attr.value) {
-                                if let Some(num) =
-                                    val.strip_prefix("rId").and_then(|s| s.parse().ok())
-                                {
-                                    max_id = max_id.max(num);
-                                }
+                        if attr.key.as_ref() == "Id" {
+                            if let Some(num) =
+                                attr.value.strip_prefix("rId").and_then(|s| s.parse().ok())
+                            {
+                                max_id = max_id.max(num);
                             }
                         }
                     }
@@ -1281,13 +1265,10 @@ pub fn next_doc_pr_id_across_parts(xml_parts: &[&str]) -> u64 {
         loop {
             match reader.read_event() {
                 Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                    if e.local_name().as_ref() == b"docPr" {
+                    if e.local_name().as_ref() == "docPr" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"id" {
-                                if let Ok(id) = std::str::from_utf8(&attr.value)
-                                    .unwrap_or("")
-                                    .parse::<u64>()
-                                {
+                            if attr.key.as_ref() == "id" {
+                                if let Ok(id) = attr.value.parse::<u64>() {
                                     max_id = max_id.max(id);
                                 }
                             }

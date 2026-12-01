@@ -29,6 +29,28 @@ pub use style::{
 };
 pub use table::{TableCellSpan, TableRowSpan, parse_table_structure};
 
+/// Resolves an XML `Event::GeneralRef` (`&amp;`, `&#x2013;`, etc.) into decoded text.
+pub fn decode_general_ref(
+    e: &quick_xml::events::BytesRef<'_>,
+) -> Result<std::borrow::Cow<'static, str>, quick_xml::errors::Error> {
+    if let Some(ch) = e.resolve_char_ref()? {
+        return Ok(std::borrow::Cow::Owned(ch.to_string()));
+    }
+    if let Some(pre) = quick_xml::escape::resolve_predefined_entity(e.as_ref()) {
+        return Ok(std::borrow::Cow::Borrowed(pre));
+    }
+    Err(quick_xml::errors::Error::Escape(
+        quick_xml::escape::EscapeError::UnrecognizedEntity(0..e.len(), e.as_ref().to_string()),
+    ))
+}
+
+/// Normalizes and unescapes an XML attribute value using XML 1.0 rules.
+pub fn decode_attr_value<'a>(
+    attr: &quick_xml::events::attributes::Attribute<'a>,
+) -> Result<std::borrow::Cow<'a, str>, quick_xml::errors::Error> {
+    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+}
+
 #[derive(Debug, Error)]
 pub enum SpanError {
     #[error("XML parse error at byte offset {offset}: {detail}")]

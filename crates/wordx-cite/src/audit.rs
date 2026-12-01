@@ -1003,7 +1003,7 @@ pub fn scan_superscript_findings_in_part(
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -1011,60 +1011,54 @@ pub fn scan_superscript_findings_in_part(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         let p_idx = next_para_idx;
                         next_para_idx += 1;
                         let mut p_id = None;
                         for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == b"paraId" {
-                                if let Ok(v) = std::str::from_utf8(&attr.value) {
-                                    let t = v.trim();
-                                    if !t.is_empty() {
-                                        p_id = Some(t.to_string());
-                                    }
+                            if attr.key.local_name().as_ref() == "paraId" {
+                                let t = attr.value.trim();
+                                if !t.is_empty() {
+                                    p_id = Some(t.to_string());
                                 }
                             }
                         }
                         para_stack.push((p_idx, p_id, Vec::new()));
                     }
-                    b"w:pPr" if !para_stack.is_empty() => ppr_depth += 1,
-                    b"m:oMath" | b"m:oMathPara" => math_depth += 1,
-                    b"w:del" if ppr_depth == 0 => del_depth += 1,
-                    b"w:fldSimple" => fld_simple_depth += 1,
-                    b"w:r" if ppr_depth == 0 && del_depth == 0 => {
+                    "w:pPr" if !para_stack.is_empty() => ppr_depth += 1,
+                    "m:oMath" | "m:oMathPara" => math_depth += 1,
+                    "w:del" if ppr_depth == 0 => del_depth += 1,
+                    "w:fldSimple" => fld_simple_depth += 1,
+                    "w:r" if ppr_depth == 0 && del_depth == 0 => {
                         in_run = true;
                         run_is_sup = false;
                         run_has_note_ref = false;
                         run_text.clear();
                     }
-                    b"w:vertAlign" if in_run && math_depth == 0 => {
+                    "w:vertAlign" if in_run && math_depth == 0 => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:val" {
-                                if let Ok(v) = std::str::from_utf8(&attr.value) {
-                                    if v.trim().eq_ignore_ascii_case("superscript") {
-                                        run_is_sup = true;
-                                    }
+                            if attr.key.as_ref() == "w:val" {
+                                if attr.value.trim().eq_ignore_ascii_case("superscript") {
+                                    run_is_sup = true;
                                 }
                             }
                         }
                     }
-                    b"w:footnoteReference" | b"w:endnoteReference" if in_run => {
+                    "w:footnoteReference" | "w:endnoteReference" if in_run => {
                         run_has_note_ref = true;
                     }
-                    b"w:fldChar" if in_run => {
+                    "w:fldChar" if in_run => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:fldCharType" {
-                                if let Ok(v) = std::str::from_utf8(&attr.value) {
-                                    match v.trim() {
-                                        "begin" => fld_char_depth += 1,
-                                        "end" => fld_char_depth = fld_char_depth.saturating_sub(1),
-                                        _ => {}
-                                    }
+                            if attr.key.as_ref() == "w:fldCharType" {
+                                match attr.value.trim() {
+                                    "begin" => fld_char_depth += 1,
+                                    "end" => fld_char_depth = fld_char_depth.saturating_sub(1),
+                                    _ => {}
                                 }
                             }
                         }
                     }
-                    b"w:t" if in_run && ppr_depth == 0 && del_depth == 0 => {
+                    "w:t" if in_run && ppr_depth == 0 && del_depth == 0 => {
                         in_wt = true;
                     }
                     _ => {}
@@ -1075,32 +1069,28 @@ pub fn scan_superscript_findings_in_part(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         next_para_idx += 1;
                     }
-                    b"w:vertAlign" if in_run && math_depth == 0 => {
+                    "w:vertAlign" if in_run && math_depth == 0 => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:val" {
-                                if let Ok(v) = std::str::from_utf8(&attr.value) {
-                                    if v.trim().eq_ignore_ascii_case("superscript") {
-                                        run_is_sup = true;
-                                    }
+                            if attr.key.as_ref() == "w:val" {
+                                if attr.value.trim().eq_ignore_ascii_case("superscript") {
+                                    run_is_sup = true;
                                 }
                             }
                         }
                     }
-                    b"w:footnoteReference" | b"w:endnoteReference" if in_run => {
+                    "w:footnoteReference" | "w:endnoteReference" if in_run => {
                         run_has_note_ref = true;
                     }
-                    b"w:fldChar" if in_run => {
+                    "w:fldChar" if in_run => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:fldCharType" {
-                                if let Ok(v) = std::str::from_utf8(&attr.value) {
-                                    match v.trim() {
-                                        "begin" => fld_char_depth += 1,
-                                        "end" => fld_char_depth = fld_char_depth.saturating_sub(1),
-                                        _ => {}
-                                    }
+                            if attr.key.as_ref() == "w:fldCharType" {
+                                match attr.value.trim() {
+                                    "begin" => fld_char_depth += 1,
+                                    "end" => fld_char_depth = fld_char_depth.saturating_sub(1),
+                                    _ => {}
                                 }
                             }
                         }
@@ -1109,13 +1099,16 @@ pub fn scan_superscript_findings_in_part(
                 }
             }
             Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
-                if let Ok(t) = e.unescape() {
+                run_text.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
                     run_text.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -1123,8 +1116,8 @@ pub fn scan_superscript_findings_in_part(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:t" => in_wt = false,
-                    b"w:r" if in_run => {
+                    "w:t" => in_wt = false,
+                    "w:r" if in_run => {
                         if !run_text.is_empty() {
                             let is_sup = run_is_sup
                                 && fld_char_depth == 0
@@ -1142,11 +1135,11 @@ pub fn scan_superscript_findings_in_part(
                         run_is_sup = false;
                         run_has_note_ref = false;
                     }
-                    b"w:fldSimple" => fld_simple_depth = fld_simple_depth.saturating_sub(1),
-                    b"w:pPr" if !para_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
-                    b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                    b"w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
-                    b"w:p" => {
+                    "w:fldSimple" => fld_simple_depth = fld_simple_depth.saturating_sub(1),
+                    "w:pPr" if !para_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
+                    "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                    "w:p" => {
                         if let Some((p_idx, p_id, runs)) = para_stack.pop() {
                             flush_paragraph(p_idx, p_id, runs);
                         }
@@ -1798,9 +1791,9 @@ fn collect_sdt_enclosing_revisions(xml: &str, sdt_spans: &[ByteSpan]) -> Vec<boo
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:ins" => ins_depth += 1,
-                b"w:del" => del_depth += 1,
-                b"w:sdt" => {
+                "w:ins" => ins_depth += 1,
+                "w:del" => del_depth += 1,
+                "w:sdt" => {
                     if let Some(&idx) = start_to_idx.get(&pos) {
                         out[idx] = ins_depth > 0 || del_depth > 0;
                         seen.insert(idx);
@@ -1812,7 +1805,7 @@ fn collect_sdt_enclosing_revisions(xml: &str, sdt_spans: &[ByteSpan]) -> Vec<boo
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => {
-                if e.name().as_ref() == b"w:sdt" {
+                if e.name().as_ref() == "w:sdt" {
                     if let Some(&idx) = start_to_idx.get(&pos) {
                         out[idx] = ins_depth > 0 || del_depth > 0;
                         seen.insert(idx);
@@ -1823,8 +1816,8 @@ fn collect_sdt_enclosing_revisions(xml: &str, sdt_spans: &[ByteSpan]) -> Vec<boo
                 }
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"w:ins" => ins_depth = ins_depth.saturating_sub(1),
-                b"w:del" => del_depth = del_depth.saturating_sub(1),
+                "w:ins" => ins_depth = ins_depth.saturating_sub(1),
+                "w:del" => del_depth = del_depth.saturating_sub(1),
                 _ => {}
             },
             _ => {}
@@ -1840,14 +1833,17 @@ fn extract_plain_w_t(fragment: &str) -> String {
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"w:t" => {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "w:t" => {
                 in_t = true;
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:t" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "w:t" => {
                 in_t = false;
             }
             Ok(Event::Text(ref e)) if in_t => {
-                if let Ok(t) = e.unescape() {
+                out.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(ref e)) if in_t => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
                     out.push_str(&t);
                 }
             }

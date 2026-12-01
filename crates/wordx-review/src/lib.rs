@@ -225,22 +225,6 @@ pub(crate) fn is_bytes_disabled_on_off(bytes: &[u8]) -> bool {
     t == b"0" || t.eq_ignore_ascii_case(b"false") || t.eq_ignore_ascii_case(b"off")
 }
 
-#[inline]
-pub(crate) fn bytes_to_cow_str(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => std::borrow::Cow::Borrowed(s),
-        Err(_) => String::from_utf8_lossy(bytes),
-    }
-}
-
-#[inline]
-pub(crate) fn bytes_to_string(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

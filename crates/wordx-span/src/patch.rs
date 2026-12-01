@@ -140,22 +140,12 @@ fn check_root_ignorable(root_open_tag: &str) -> Result<(), SpanError> {
                 let mut ignorable_raw: Option<String> = None;
                 for attr in e.attributes().flatten() {
                     let key = attr.key.as_ref();
-                    if let Some(prefix) = key.strip_prefix(b"xmlns:") {
-                        namespaces.push(
-                            std::str::from_utf8(prefix)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|_| String::from_utf8_lossy(prefix).into_owned()),
-                        );
-                    } else if key == b"xmlns" {
+                    if let Some(prefix) = key.strip_prefix("xmlns:") {
+                        namespaces.push(prefix.to_string());
+                    } else if key == "xmlns" {
                         namespaces.push(String::new());
-                    } else if key == b"mc:Ignorable" {
-                        ignorable_raw = Some(
-                            std::str::from_utf8(&attr.value)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|_| {
-                                    String::from_utf8_lossy(&attr.value).into_owned()
-                                }),
-                        );
+                    } else if key == "mc:Ignorable" {
+                        ignorable_raw = Some(attr.value.to_string());
                     }
                 }
                 if let Some(raw) = ignorable_raw {
@@ -210,12 +200,7 @@ fn extract_root_open_tag(xml: &str) -> Option<&str> {
             Ok(Event::Start(ref e))
                 if matches!(
                     e.name().as_ref(),
-                    b"w:document"
-                        | b"w:hdr"
-                        | b"w:ftr"
-                        | b"w:footnotes"
-                        | b"w:endnotes"
-                        | b"w:comments"
+                    "w:document" | "w:hdr" | "w:ftr" | "w:footnotes" | "w:endnotes" | "w:comments"
                 ) =>
             {
                 let end = reader.buffer_position() as usize;

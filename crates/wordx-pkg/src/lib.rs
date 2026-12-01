@@ -485,9 +485,9 @@ fn build_entry_index<R: Read + Seek>(
         let raw_file = archive.by_index_raw(i)?;
         let uncompressed = raw_file.size();
         let compressed = raw_file.compressed_size();
-        let raw_name = raw_file.name();
+        let raw_name = raw_file.name()?;
         let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
-        let norm = validate_archive_entry_name(raw_name, is_dir)?;
+        let norm = validate_archive_entry_name(&raw_name, is_dir)?;
 
         if uncompressed > limits.max_part_bytes {
             return Err(PkgError::ZipBombLimitExceeded(format!(
@@ -531,7 +531,18 @@ fn read_bounded_zip_entry<R: Read>(
     let init_cap = declared.min(1024 * 1024) as usize;
     let mut buf = Vec::with_capacity(init_cap);
     let limit = max_part_bytes.saturating_add(1);
-    entry.by_ref().take(limit).read_to_end(&mut buf)?;
+    if let Err(err) = entry.by_ref().take(limit).read_to_end(&mut buf) {
+        if err.kind() == std::io::ErrorKind::InvalidData
+            && err
+                .to_string()
+                .contains("larger than its declared uncompressed size")
+        {
+            return Err(PkgError::ZipBombLimitExceeded(format!(
+                "part '{part_name}' decompressed beyond declared size ({declared} bytes)"
+            )));
+        }
+        return Err(err.into());
+    }
     if (buf.len() as u64) > max_part_bytes {
         return Err(PkgError::ZipBombLimitExceeded(format!(
             "part '{part_name}' decompressed beyond max_part_bytes={max_part_bytes}"
@@ -867,9 +878,9 @@ impl DocxPackage {
 
         for i in 0..archive.len() {
             let raw_file = archive.by_index_raw(i)?;
-            let raw_name = raw_file.name();
+            let raw_name = raw_file.name()?;
             let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
-            let norm = validate_archive_entry_name(raw_name, is_dir)?;
+            let norm = validate_archive_entry_name(&raw_name, is_dir)?;
             if self.removed_parts.contains(&norm) {
                 continue;
             }
@@ -882,7 +893,7 @@ impl DocxPackage {
                 writer.start_file(&norm, opts)?;
                 writer.write_all(new_bytes)?;
                 rewritten += 1;
-            } else if raw_file.name().contains('\\') {
+            } else if raw_name.contains('\\') {
                 // Normalize backslash entry names into valid forward-slash ZIP paths.
                 drop(raw_file);
                 let mut entry = archive.by_index(i)?;
@@ -1098,8 +1109,14 @@ mod tests {
         assert!(pkg.has_part("word/media/image1.png"));
         let (out_bytes, _, _) = pkg.save_to_bytes().unwrap();
         let ar = ZipArchive::new(Cursor::new(&out_bytes)).unwrap();
-        assert!(ar.file_names().any(|n| n == "word/media/image1.png"));
-        assert!(!ar.file_names().any(|n| n.contains('\\')));
+        assert!(
+            ar.file_names()
+                .any(|n| n.as_deref().ok() == Some("word/media/image1.png"))
+        );
+        assert!(
+            !ar.file_names()
+                .any(|n| n.map(|s| s.contains('\\')).unwrap_or(false))
+        );
     }
 
     #[test]

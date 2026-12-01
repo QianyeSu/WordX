@@ -226,11 +226,16 @@ fn collect_element_texts(xml: &str) -> Result<Vec<(String, String)>, ReviewError
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                stack.push((crate::bytes_to_string(e.name().as_ref()), String::new()));
+                stack.push((e.name().as_ref().to_string(), String::new()));
             }
             Ok(Event::Text(ref e)) => {
                 if let Some((_, buf)) = stack.last_mut() {
-                    if let Ok(t) = e.unescape() {
+                    buf.push_str(&e.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if let Some((_, buf)) = stack.last_mut() {
+                    if let Ok(t) = wordx_span::decode_general_ref(e) {
                         buf.push_str(&t);
                     }
                 }
@@ -335,9 +340,8 @@ fn clear_xml_elements_by_local_name(
                 depth += 1;
                 if active_target.is_none() {
                     let local_bytes = e.local_name();
-                    if let Some(&matched) = target_locals
-                        .iter()
-                        .find(|t| t.as_bytes() == local_bytes.as_ref())
+                    if let Some(&matched) =
+                        target_locals.iter().find(|t| **t == local_bytes.as_ref())
                     {
                         active_target = Some((matched.to_string(), depth, ev_end));
                     }
@@ -515,14 +519,14 @@ pub fn strip_rsids_in_xml(xml: &str) -> Result<(String, usize), ReviewError> {
     Ok((updated, count))
 }
 
-fn is_vanish_tag(local: &[u8]) -> bool {
-    local == b"vanish" || local == b"webHidden"
+fn is_vanish_tag(local: &str) -> bool {
+    local == "vanish" || local == "webHidden"
 }
 
 fn is_on_off_tag_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
-        if attr.key.local_name().as_ref() == b"val" {
-            return !crate::is_bytes_disabled_on_off(&attr.value);
+        if attr.key.local_name().as_ref() == "val" {
+            return !crate::is_bytes_disabled_on_off(attr.value.as_bytes());
         }
     }
     true
@@ -572,23 +576,20 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                 let local = e.local_name();
                 let local_bytes = local.as_ref();
 
-                if qname.as_ref() == b"mc:Fallback" {
+                if qname.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
-                } else if matches!(qname.as_ref(), b"m:oMath" | b"m:oMathPara") {
+                } else if matches!(qname.as_ref(), "m:oMath" | "m:oMathPara") {
                     math_depth += 1;
                     for run in &mut run_stack {
                         run.has_protected_child = true;
                     }
-                } else if std::str::from_utf8(local_bytes)
-                    .map(|s| s.ends_with("PrChange"))
-                    .unwrap_or(false)
-                {
+                } else if local_bytes.ends_with("PrChange") {
                     pr_change_depth += 1;
                 }
 
-                if qname.as_ref() == b"w:pPr" {
+                if qname.as_ref() == "w:pPr" {
                     ppr_depth += 1;
-                } else if qname.as_ref() == b"w:r" {
+                } else if qname.as_ref() == "w:r" {
                     run_stack.push(ActiveRunState {
                         start: ev_start,
                         depth,
@@ -596,7 +597,7 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                         vanish_spans: Vec::new(),
                         has_protected_child: false,
                     });
-                } else if qname.as_ref() == b"w:rPr" {
+                } else if qname.as_ref() == "w:rPr" {
                     if let Some(top_run) = run_stack.last_mut() {
                         if depth == top_run.depth + 1 && top_run.rpr_depth == 0 {
                             top_run.rpr_depth = depth;
@@ -608,15 +609,15 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                     }
                 } else if matches!(
                     qname.as_ref(),
-                    b"w:fldChar"
-                        | b"w:instrText"
-                        | b"w:delInstrText"
-                        | b"w:drawing"
-                        | b"w:pict"
-                        | b"w:object"
-                        | b"w:commentReference"
-                        | b"w:footnoteReference"
-                        | b"w:endnoteReference"
+                    "w:fldChar"
+                        | "w:instrText"
+                        | "w:delInstrText"
+                        | "w:drawing"
+                        | "w:pict"
+                        | "w:object"
+                        | "w:commentReference"
+                        | "w:footnoteReference"
+                        | "w:endnoteReference"
                 ) {
                     for run in &mut run_stack {
                         run.has_protected_child = true;
@@ -647,15 +648,15 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
 
                 if matches!(
                     qname.as_ref(),
-                    b"w:fldChar"
-                        | b"w:instrText"
-                        | b"w:delInstrText"
-                        | b"w:drawing"
-                        | b"w:pict"
-                        | b"w:object"
-                        | b"w:commentReference"
-                        | b"w:footnoteReference"
-                        | b"w:endnoteReference"
+                    "w:fldChar"
+                        | "w:instrText"
+                        | "w:delInstrText"
+                        | "w:drawing"
+                        | "w:pict"
+                        | "w:object"
+                        | "w:commentReference"
+                        | "w:footnoteReference"
+                        | "w:endnoteReference"
                 ) {
                     for run in &mut run_stack {
                         run.has_protected_child = true;
@@ -701,18 +702,18 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                 }
 
                 if let Some(top_run) = run_stack.last_mut() {
-                    if top_run.rpr_depth == depth && qname.as_ref() == b"w:rPr" {
+                    if top_run.rpr_depth == depth && qname.as_ref() == "w:rPr" {
                         top_run.rpr_depth = 0;
                     }
                 }
-                if ppr_rpr_depth == depth && qname.as_ref() == b"w:rPr" {
+                if ppr_rpr_depth == depth && qname.as_ref() == "w:rPr" {
                     ppr_rpr_depth = 0;
                 }
-                if qname.as_ref() == b"w:pPr" && ppr_depth > 0 {
+                if qname.as_ref() == "w:pPr" && ppr_depth > 0 {
                     ppr_depth -= 1;
                 }
 
-                if run_stack.last().is_some_and(|r| r.depth == depth) && qname.as_ref() == b"w:r" {
+                if run_stack.last().is_some_and(|r| r.depth == depth) && qname.as_ref() == "w:r" {
                     let run = run_stack.pop().unwrap();
                     if !run.vanish_spans.is_empty() {
                         if !run.has_protected_child
@@ -734,15 +735,11 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
                     }
                 }
 
-                if qname.as_ref() == b"mc:Fallback" && fallback_depth > 0 {
+                if qname.as_ref() == "mc:Fallback" && fallback_depth > 0 {
                     fallback_depth -= 1;
-                } else if matches!(qname.as_ref(), b"m:oMath" | b"m:oMathPara") && math_depth > 0 {
+                } else if matches!(qname.as_ref(), "m:oMath" | "m:oMathPara") && math_depth > 0 {
                     math_depth -= 1;
-                } else if std::str::from_utf8(local.as_ref())
-                    .map(|s| s.ends_with("PrChange"))
-                    .unwrap_or(false)
-                    && pr_change_depth > 0
-                {
+                } else if local.as_ref().ends_with("PrChange") && pr_change_depth > 0 {
                     pr_change_depth -= 1;
                 }
                 depth = depth.saturating_sub(1);
@@ -761,7 +758,7 @@ pub fn strip_hidden_text_in_xml(xml: &str) -> Result<(String, usize), ReviewErro
 
 fn strip_tags_by_local_name_matching<F>(
     xml: &str,
-    local_name: &[u8],
+    local_name: &str,
     pred: F,
 ) -> Result<(String, usize), ReviewError>
 where
@@ -786,12 +783,7 @@ where
                 let attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| {
-                        (
-                            crate::bytes_to_string(a.key.as_ref()),
-                            crate::bytes_to_string(&a.value),
-                        )
-                    })
+                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
                     .collect();
                 if pred(&attrs) {
                     patches.delete(ByteSpan {
@@ -805,12 +797,7 @@ where
                 let attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| {
-                        (
-                            crate::bytes_to_string(a.key.as_ref()),
-                            crate::bytes_to_string(&a.value),
-                        )
-                    })
+                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
                     .collect();
                 if pred(&attrs) {
                     pending_start = Some(ev_start);
@@ -850,14 +837,14 @@ pub fn find_duplicate_docpr_ids(
             {
                 Event::Eof => break,
                 Event::Start(ref e) => {
-                    if e.name().as_ref() == b"mc:Fallback" {
+                    if e.name().as_ref() == "mc:Fallback" {
                         fallback_depth += 1;
                         continue;
                     }
-                    if fallback_depth == 0 && e.local_name().as_ref() == b"docPr" {
+                    if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == b"id" {
-                                let id = crate::bytes_to_cow_str(&attr.value).trim().to_string();
+                            if attr.key.local_name().as_ref() == "id" {
+                                let id = attr.value.trim().to_string();
                                 if !id.is_empty() {
                                     occurrences
                                         .entry(id)
@@ -869,10 +856,10 @@ pub fn find_duplicate_docpr_ids(
                     }
                 }
                 Event::Empty(ref e) => {
-                    if fallback_depth == 0 && e.local_name().as_ref() == b"docPr" {
+                    if fallback_depth == 0 && e.local_name().as_ref() == "docPr" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == b"id" {
-                                let id = crate::bytes_to_cow_str(&attr.value).trim().to_string();
+                            if attr.key.local_name().as_ref() == "id" {
+                                let id = attr.value.trim().to_string();
                                 if !id.is_empty() {
                                     occurrences
                                         .entry(id)
@@ -883,7 +870,7 @@ pub fn find_duplicate_docpr_ids(
                         }
                     }
                 }
-                Event::End(ref e) if e.name().as_ref() == b"mc:Fallback" => {
+                Event::End(ref e) if e.name().as_ref() == "mc:Fallback" => {
                     fallback_depth = fallback_depth.saturating_sub(1);
                 }
                 _ => {}
@@ -926,12 +913,10 @@ pub fn fix_duplicate_docpr_ids_in_parts(
                 .map_err(|e| ReviewError::Xml(e.to_string()))?
             {
                 Event::Eof => break,
-                Event::Start(ref e) | Event::Empty(ref e)
-                    if e.local_name().as_ref() == b"docPr" =>
-                {
+                Event::Start(ref e) | Event::Empty(ref e) if e.local_name().as_ref() == "docPr" => {
                     for attr in e.attributes().flatten() {
-                        if attr.key.local_name().as_ref() == b"id" {
-                            let id = crate::bytes_to_cow_str(&attr.value).trim().to_string();
+                        if attr.key.local_name().as_ref() == "id" {
+                            let id = attr.value.trim().to_string();
                             if !id.is_empty() {
                                 if let Ok(n) = id.parse::<u64>() {
                                     max_numeric_id = max_numeric_id.max(n);
@@ -968,16 +953,16 @@ pub fn fix_duplicate_docpr_ids_in_parts(
             let is_docpr = match ev {
                 Event::Eof => break,
                 Event::Start(ref e) => {
-                    if e.name().as_ref() == b"mc:Fallback" {
+                    if e.name().as_ref() == "mc:Fallback" {
                         fallback_depth += 1;
                         false
                     } else {
-                        fallback_depth == 0 && e.local_name().as_ref() == b"docPr"
+                        fallback_depth == 0 && e.local_name().as_ref() == "docPr"
                     }
                 }
-                Event::Empty(ref e) => fallback_depth == 0 && e.local_name().as_ref() == b"docPr",
+                Event::Empty(ref e) => fallback_depth == 0 && e.local_name().as_ref() == "docPr",
                 Event::End(ref e) => {
-                    if e.name().as_ref() == b"mc:Fallback" {
+                    if e.name().as_ref() == "mc:Fallback" {
                         fallback_depth = fallback_depth.saturating_sub(1);
                     }
                     false
@@ -1094,9 +1079,8 @@ pub fn collect_part_rel_ids(xml: &str) -> Result<BTreeSet<String>, ReviewError> 
             Event::Start(ref e) | Event::Empty(ref e) => {
                 for attr in e.attributes().flatten() {
                     let key = attr.key.as_ref();
-                    if key.starts_with(b"r:") || key == b"o:relid" {
-                        let cow = crate::bytes_to_cow_str(&attr.value);
-                        let trimmed = cow.trim();
+                    if key.starts_with("r:") || key == "o:relid" {
+                        let trimmed = attr.value.trim();
                         if !trimmed.is_empty() {
                             ids.insert(trimmed.to_string());
                         }
@@ -1147,23 +1131,21 @@ pub fn audit_media_references(
             {
                 Event::Eof => break,
                 Event::Start(ref e) | Event::Empty(ref e)
-                    if e.local_name().as_ref() == b"Relationship" =>
+                    if e.local_name().as_ref() == "Relationship" =>
                 {
                     let mut id = None;
                     let mut target = None;
                     let mut is_external = false;
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            b"Id" => {
-                                id = Some(crate::bytes_to_cow_str(&attr.value).trim().to_string());
+                            "Id" => {
+                                id = Some(attr.value.trim().to_string());
                             }
-                            b"Target" => {
-                                target =
-                                    Some(crate::bytes_to_cow_str(&attr.value).trim().to_string());
+                            "Target" => {
+                                target = Some(attr.value.trim().to_string());
                             }
-                            b"TargetMode" => {
-                                is_external = crate::trim_ascii_bytes(&attr.value)
-                                    .eq_ignore_ascii_case(b"External");
+                            "TargetMode" => {
+                                is_external = attr.value.trim().eq_ignore_ascii_case("External");
                             }
                             _ => {}
                         }
@@ -1215,7 +1197,7 @@ pub fn prune_unused_media_rels_in_xml(
     if orphaned_rel_ids.is_empty() {
         return Ok((rels_xml.to_string(), 0));
     }
-    strip_tags_by_local_name_matching(rels_xml, b"Relationship", |attrs| {
+    strip_tags_by_local_name_matching(rels_xml, "Relationship", |attrs| {
         attrs
             .iter()
             .any(|(k, v)| k == "Id" && orphaned_rel_ids.contains(v.trim()))
@@ -1230,7 +1212,7 @@ pub fn prune_content_type_overrides_for_parts(
     if removed_parts.is_empty() {
         return Ok((ct_xml.to_string(), 0));
     }
-    strip_tags_by_local_name_matching(ct_xml, b"Override", |attrs| {
+    strip_tags_by_local_name_matching(ct_xml, "Override", |attrs| {
         attrs.iter().any(|(k, v)| {
             k == "PartName" && removed_parts.contains(v.trim().trim_start_matches('/'))
         })
@@ -1318,12 +1300,11 @@ fn extract_rel_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
     let mut is_external = false;
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
-            b"Id" => id = crate::bytes_to_cow_str(&attr.value).trim().to_string(),
-            b"Type" => rel_type = crate::bytes_to_cow_str(&attr.value).trim().to_string(),
-            b"Target" => target = crate::bytes_to_cow_str(&attr.value).trim().to_string(),
-            b"TargetMode" => {
-                is_external =
-                    crate::trim_ascii_bytes(&attr.value).eq_ignore_ascii_case(b"External");
+            "Id" => id = attr.value.trim().to_string(),
+            "Type" => rel_type = attr.value.trim().to_string(),
+            "Target" => target = attr.value.trim().to_string(),
+            "TargetMode" => {
+                is_external = attr.value.trim().eq_ignore_ascii_case("External");
             }
             _ => {}
         }
@@ -1370,7 +1351,7 @@ pub fn audit_package_security(
             {
                 Event::Eof => break,
                 Event::Start(ref e) | Event::Empty(ref e)
-                    if e.local_name().as_ref() == b"Relationship" =>
+                    if e.local_name().as_ref() == "Relationship" =>
                 {
                     let (id, rel_type, target, is_external) = extract_rel_attrs(e);
                     let rel = ParsedRel {
@@ -1465,8 +1446,8 @@ pub fn audit_package_security(
                     let lname = e.local_name();
                     if norm == "[Content_Types].xml" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"ContentType" {
-                                let ct = crate::bytes_to_cow_str(&attr.value);
+                            if attr.key.as_ref() == "ContentType" {
+                                let ct = attr.value.as_ref();
                                 let lower = ct.to_ascii_lowercase();
                                 if lower.contains("vbaproject")
                                     || lower.contains("activex")
@@ -1476,17 +1457,16 @@ pub fn audit_package_security(
                                         kind: SecurityThreatKind::MacroOrActiveX,
                                         part: norm.clone(),
                                         rel_id: None,
-                                        target: Some(ct.into_owned()),
+                                        target: Some(ct.to_string()),
                                         detail: "macro-enabled or ActiveX ContentType declared"
                                             .to_string(),
                                     });
                                 }
                             }
                         }
-                    } else if norm == "word/settings.xml" && lname.as_ref() == b"attachedTemplate" {
+                    } else if norm == "word/settings.xml" && lname.as_ref() == "attachedTemplate" {
                         let r_id = e.attributes().flatten().find_map(|a| {
-                            (a.key.as_ref() == b"r:id")
-                                .then(|| crate::bytes_to_cow_str(&a.value).trim().to_string())
+                            (a.key.as_ref() == "r:id").then(|| a.value.trim().to_string())
                         });
                         if let Some(ref id) = r_id {
                             saw_settings_template_rids.insert(id.clone());
@@ -1500,17 +1480,15 @@ pub fn audit_package_security(
                             detail: "<w:attachedTemplate> declared in word/settings.xml"
                                 .to_string(),
                         });
-                    } else if matches!(lname.as_ref(), b"blip" | b"imagedata") {
+                    } else if matches!(lname.as_ref(), "blip" | "imagedata") {
                         let ext_rels = external_rel_by_owner.get(&norm);
                         for attr in e.attributes().flatten() {
-                            let key_bytes = attr.key.as_ref();
-                            let is_rlink = key_bytes == b"r:link";
-                            if !is_rlink && !matches!(key_bytes, b"r:embed" | b"r:id" | b"o:relid")
-                            {
+                            let key = attr.key.as_ref();
+                            let is_rlink = key == "r:link";
+                            if !is_rlink && !matches!(key, "r:embed" | "r:id" | "o:relid") {
                                 continue;
                             }
-                            let val_cow = crate::bytes_to_cow_str(&attr.value);
-                            let val = val_cow.trim();
+                            let val = attr.value.trim();
                             if val.is_empty() {
                                 continue;
                             }
@@ -1520,7 +1498,6 @@ pub fn audit_package_security(
                                     .iter()
                                     .any(|(p, r)| p == &norm && r == val)
                             {
-                                let key = std::str::from_utf8(key_bytes).unwrap_or("");
                                 let val_owned = val.to_string();
                                 flagged_tracking_rels.insert((norm.clone(), val_owned.clone()));
                                 let target = ext_rels
@@ -1533,7 +1510,7 @@ pub fn audit_package_security(
                                     target,
                                     detail: format!(
                                         "external image/tracking-pixel attribute '{key}' in <{}>",
-                                        crate::bytes_to_cow_str(e.name().as_ref())
+                                        e.name().as_ref()
                                     ),
                                 });
                             }
@@ -1583,7 +1560,7 @@ pub fn audit_package_security(
 pub fn strip_external_template_in_settings(
     settings_xml: &str,
 ) -> Result<(String, usize), ReviewError> {
-    strip_tags_by_local_name_matching(settings_xml, b"attachedTemplate", |_| true)
+    strip_tags_by_local_name_matching(settings_xml, "attachedTemplate", |_| true)
 }
 
 /// Strips matching security-sensitive `<Relationship>` tags from a `.rels` part via `PatchSet`,
@@ -1657,7 +1634,7 @@ pub fn strip_security_rels_in_xml(
 
         match ev {
             Event::Eof => break,
-            Event::Empty(ref e) if e.local_name().as_ref() == b"Relationship" => {
+            Event::Empty(ref e) if e.local_name().as_ref() == "Relationship" => {
                 let (id, rel_type, target, is_external) = extract_rel_attrs(e);
                 if let Some(kind) = classify_rel(&id, &rel_type, &target, is_external) {
                     patches.delete(ByteSpan {
@@ -1667,13 +1644,13 @@ pub fn strip_security_rels_in_xml(
                     record_removal(kind, id, &rel_type);
                 }
             }
-            Event::Start(ref e) if e.local_name().as_ref() == b"Relationship" => {
+            Event::Start(ref e) if e.local_name().as_ref() == "Relationship" => {
                 let (id, rel_type, target, is_external) = extract_rel_attrs(e);
                 if let Some(kind) = classify_rel(&id, &rel_type, &target, is_external) {
                     pending_start = Some((ev_start, kind, format!("{id}\0{rel_type}")));
                 }
             }
-            Event::End(ref e) if e.local_name().as_ref() == b"Relationship" => {
+            Event::End(ref e) if e.local_name().as_ref() == "Relationship" => {
                 if let Some((start, kind, meta)) = pending_start.take() {
                     patches.delete(ByteSpan { start, end: ev_end });
                     let (id, rel_type) = meta.split_once('\0').unwrap_or(("", ""));
@@ -1721,13 +1698,10 @@ pub fn strip_security_refs_in_xml(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let lname = e.local_name();
-                if lname.as_ref() == b"hyperlink" {
+                if lname.as_ref() == "hyperlink" {
                     let unwrap = e.attributes().flatten().any(|a| {
-                        a.key.as_ref() == b"r:id"
-                            && std::str::from_utf8(&a.value)
-                                .ok()
-                                .map(str::trim)
-                                .is_some_and(|id| dangerous_hyperlink_rids.contains(id))
+                        a.key.as_ref() == "r:id"
+                            && dangerous_hyperlink_rids.contains(a.value.trim())
                     });
                     if unwrap {
                         patches.delete(ByteSpan {
@@ -1737,18 +1711,15 @@ pub fn strip_security_refs_in_xml(
                         other_refs_stripped += 1;
                     }
                     hyperlink_unwrap_stack.push(unwrap);
-                } else if lname.as_ref() == b"control" && !control_rids.is_empty() {
-                    let matches_control = e.attributes().flatten().any(|a| {
-                        a.key.as_ref() == b"r:id"
-                            && std::str::from_utf8(&a.value)
-                                .ok()
-                                .map(str::trim)
-                                .is_some_and(|id| control_rids.contains(id))
-                    });
+                } else if lname.as_ref() == "control" && !control_rids.is_empty() {
+                    let matches_control = e
+                        .attributes()
+                        .flatten()
+                        .any(|a| a.key.as_ref() == "r:id" && control_rids.contains(a.value.trim()));
                     if matches_control {
                         pending_control_start = Some(ev_start);
                     }
-                } else if matches!(lname.as_ref(), b"blip" | b"imagedata") {
+                } else if matches!(lname.as_ref(), "blip" | "imagedata") {
                     let tag = &xml[ev_start..ev_end];
                     for attr in scan_tag_attributes(tag) {
                         let val = &tag[attr.val_start..attr.val_end];
@@ -1767,13 +1738,10 @@ pub fn strip_security_refs_in_xml(
             }
             Event::Empty(ref e) => {
                 let lname = e.local_name();
-                if lname.as_ref() == b"hyperlink" {
+                if lname.as_ref() == "hyperlink" {
                     let matches_bad = e.attributes().flatten().any(|a| {
-                        a.key.as_ref() == b"r:id"
-                            && std::str::from_utf8(&a.value)
-                                .ok()
-                                .map(str::trim)
-                                .is_some_and(|id| dangerous_hyperlink_rids.contains(id))
+                        a.key.as_ref() == "r:id"
+                            && dangerous_hyperlink_rids.contains(a.value.trim())
                     });
                     if matches_bad {
                         patches.delete(ByteSpan {
@@ -1782,14 +1750,11 @@ pub fn strip_security_refs_in_xml(
                         });
                         other_refs_stripped += 1;
                     }
-                } else if lname.as_ref() == b"control" && !control_rids.is_empty() {
-                    let matches_control = e.attributes().flatten().any(|a| {
-                        a.key.as_ref() == b"r:id"
-                            && std::str::from_utf8(&a.value)
-                                .ok()
-                                .map(str::trim)
-                                .is_some_and(|id| control_rids.contains(id))
-                    });
+                } else if lname.as_ref() == "control" && !control_rids.is_empty() {
+                    let matches_control = e
+                        .attributes()
+                        .flatten()
+                        .any(|a| a.key.as_ref() == "r:id" && control_rids.contains(a.value.trim()));
                     if matches_control {
                         patches.delete(ByteSpan {
                             start: ev_start,
@@ -1797,7 +1762,7 @@ pub fn strip_security_refs_in_xml(
                         });
                         other_refs_stripped += 1;
                     }
-                } else if matches!(lname.as_ref(), b"blip" | b"imagedata") {
+                } else if matches!(lname.as_ref(), "blip" | "imagedata") {
                     let tag = &xml[ev_start..ev_end];
                     for attr in scan_tag_attributes(tag) {
                         let val = &tag[attr.val_start..attr.val_end];
@@ -1816,14 +1781,14 @@ pub fn strip_security_refs_in_xml(
             }
             Event::End(ref e) => {
                 let lname = e.local_name();
-                if lname.as_ref() == b"hyperlink" {
+                if lname.as_ref() == "hyperlink" {
                     if hyperlink_unwrap_stack.pop() == Some(true) {
                         patches.delete(ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         });
                     }
-                } else if lname.as_ref() == b"control" {
+                } else if lname.as_ref() == "control" {
                     if let Some(start) = pending_control_start.take() {
                         patches.delete(ByteSpan { start, end: ev_end });
                         other_refs_stripped += 1;
@@ -1861,7 +1826,7 @@ pub fn normalize_macro_enabled_content_types(ct_xml: &str) -> Result<(String, us
             Event::Eof => break,
             Event::Empty(ref e) | Event::Start(ref e) => {
                 let lname = e.local_name();
-                if !matches!(lname.as_ref(), b"Override" | b"Default") {
+                if !matches!(lname.as_ref(), "Override" | "Default") {
                     continue;
                 }
                 let tag = &ct_xml[ev_start..ev_end];

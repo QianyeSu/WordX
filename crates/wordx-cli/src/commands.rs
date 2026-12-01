@@ -1219,14 +1219,14 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
         match event {
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == b"w:txbxContent" {
+                if qn.as_ref() == "w:txbxContent" {
                     txbx_depth += 1;
                     continue;
                 }
@@ -1234,44 +1234,44 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     continue;
                 }
                 if math_depth > 0 {
-                    if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
+                    if matches!(qn.as_ref(), "m:oMath" | "m:oMathPara") {
                         math_depth += 1;
                     }
                     continue;
                 }
                 match qn.as_ref() {
-                    b"m:oMathPara" => {
+                    "m:oMathPara" => {
                         math_depth = 1;
                         math_start = ev_start;
                         math_is_display = true;
                     }
-                    b"m:oMath" => {
+                    "m:oMath" => {
                         math_depth = 1;
                         math_start = ev_start;
                         math_is_display = false;
                     }
-                    b"w:drawing" => in_drawing = true,
-                    b"w:ins" => {
+                    "w:drawing" => in_drawing = true,
+                    "w:ins" => {
                         ins_depth += 1;
                         if view == ReadView::Markup {
                             out.push_str("{+");
                         }
                     }
-                    b"w:del" => {
+                    "w:del" => {
                         del_depth += 1;
                         if view == ReadView::Markup {
                             out.push_str("{-");
                         }
                     }
-                    b"w:r" => {
+                    "w:r" => {
                         run_fld_begin = false;
                         run_fld_sep = false;
                         run_fld_end = false;
                     }
-                    b"w:t" => in_wt = true,
-                    b"w:delText" => in_del_text = true,
-                    b"w:instrText" => in_instr = true,
-                    b"w:tab" => push_visible_compact_char(
+                    "w:t" => in_wt = true,
+                    "w:delText" => in_del_text = true,
+                    "w:instrText" => in_instr = true,
+                    "w:tab" => push_visible_compact_char(
                         '\t',
                         view,
                         del_depth,
@@ -1281,7 +1281,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         &mut out,
                         &mut field_disp,
                     ),
-                    b"w:br" | b"w:cr" => push_visible_compact_char(
+                    "w:br" | "w:cr" => push_visible_compact_char(
                         ' ',
                         view,
                         del_depth,
@@ -1291,7 +1291,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         &mut out,
                         &mut field_disp,
                     ),
-                    b"w:noBreakHyphen" => push_visible_compact_char(
+                    "w:noBreakHyphen" => push_visible_compact_char(
                         '\u{2011}',
                         view,
                         del_depth,
@@ -1301,8 +1301,8 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         &mut out,
                         &mut field_disp,
                     ),
-                    b"w:softHyphen" => {}
-                    b"w:sym" => {
+                    "w:softHyphen" => {}
+                    "w:sym" => {
                         if let Some(ch) = decode_w_sym_elem(e) {
                             push_visible_compact_char(
                                 ch,
@@ -1316,13 +1316,13 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                             );
                         }
                     }
-                    b"w:fldChar" => {
+                    "w:fldChar" => {
                         for a in e.attributes().flatten() {
-                            if a.key.as_ref() == b"w:fldCharType" {
+                            if a.key.as_ref() == "w:fldCharType" {
                                 match a.value.as_ref() {
-                                    b"begin" => run_fld_begin = true,
-                                    b"separate" => run_fld_sep = true,
-                                    b"end" => run_fld_end = true,
+                                    "begin" => run_fld_begin = true,
+                                    "separate" => run_fld_sep = true,
+                                    "end" => run_fld_end = true,
                                     _ => {}
                                 }
                             }
@@ -1336,19 +1336,19 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:fldChar" => {
+                    "w:fldChar" => {
                         for a in e.attributes().flatten() {
-                            if a.key.as_ref() == b"w:fldCharType" {
+                            if a.key.as_ref() == "w:fldCharType" {
                                 match a.value.as_ref() {
-                                    b"begin" => run_fld_begin = true,
-                                    b"separate" => run_fld_sep = true,
-                                    b"end" => run_fld_end = true,
+                                    "begin" => run_fld_begin = true,
+                                    "separate" => run_fld_sep = true,
+                                    "end" => run_fld_end = true,
                                     _ => {}
                                 }
                             }
                         }
                     }
-                    b"w:tab" => push_visible_compact_char(
+                    "w:tab" => push_visible_compact_char(
                         '\t',
                         view,
                         del_depth,
@@ -1358,7 +1358,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         &mut out,
                         &mut field_disp,
                     ),
-                    b"w:br" | b"w:cr" => push_visible_compact_char(
+                    "w:br" | "w:cr" => push_visible_compact_char(
                         ' ',
                         view,
                         del_depth,
@@ -1368,7 +1368,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         &mut out,
                         &mut field_disp,
                     ),
-                    b"w:noBreakHyphen" => push_visible_compact_char(
+                    "w:noBreakHyphen" => push_visible_compact_char(
                         '\u{2011}',
                         view,
                         del_depth,
@@ -1378,8 +1378,8 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                         &mut out,
                         &mut field_disp,
                     ),
-                    b"w:softHyphen" => {}
-                    b"w:sym" => {
+                    "w:softHyphen" => {}
+                    "w:sym" => {
                         if let Some(ch) = decode_w_sym_elem(e) {
                             push_visible_compact_char(
                                 ch,
@@ -1396,12 +1396,17 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     _ => {}
                 }
             }
-            Event::Text(ref e) => {
+            Event::Text(_) | Event::GeneralRef(_) => {
                 if fallback_depth > 0 || txbx_depth > 0 || math_depth > 0 || in_drawing {
                     continue;
                 }
-                let Ok(t) = e.unescape() else {
-                    continue;
+                let t = match event {
+                    Event::Text(ref e) => e.xml10_content(),
+                    Event::GeneralRef(ref e) => match wordx_span::decode_general_ref(e) {
+                        Ok(c) => c,
+                        Err(_) => continue,
+                    },
+                    _ => unreachable!(),
                 };
                 if in_instr && field_depth > 0 {
                     field_instr.push_str(&t);
@@ -1425,14 +1430,14 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == b"w:txbxContent" {
+                if qn.as_ref() == "w:txbxContent" {
                     txbx_depth = txbx_depth.saturating_sub(1);
                     continue;
                 }
@@ -1440,7 +1445,7 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     continue;
                 }
                 if math_depth > 0 {
-                    if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
+                    if matches!(qn.as_ref(), "m:oMath" | "m:oMathPara") {
                         math_depth -= 1;
                         if math_depth == 0 {
                             let visible = match view {
@@ -1462,14 +1467,14 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:drawing" => {
+                    "w:drawing" => {
                         in_drawing = false;
                         out.push_str("[Figure]");
                     }
-                    b"w:t" => in_wt = false,
-                    b"w:delText" => in_del_text = false,
-                    b"w:instrText" => in_instr = false,
-                    b"w:r" => {
+                    "w:t" => in_wt = false,
+                    "w:delText" => in_del_text = false,
+                    "w:instrText" => in_instr = false,
+                    "w:r" => {
                         if run_fld_begin {
                             if field_depth == 0 {
                                 field_instr.clear();
@@ -1521,13 +1526,13 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                             }
                         }
                     }
-                    b"w:ins" => {
+                    "w:ins" => {
                         if view == ReadView::Markup {
                             out.push_str("+}");
                         }
                         ins_depth = ins_depth.saturating_sub(1);
                     }
-                    b"w:del" => {
+                    "w:del" => {
                         if view == ReadView::Markup {
                             out.push_str("-}");
                         }
@@ -1594,17 +1599,16 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let lname = e.local_name();
-                if lname.as_ref() == b"Default" {
+                if lname.as_ref() == "Default" {
                     let mut ext = None;
                     let mut ctype = None;
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            b"Extension" => {
-                                ext =
-                                    Some(String::from_utf8_lossy(&attr.value).to_ascii_lowercase());
+                            "Extension" => {
+                                ext = Some(attr.value.to_ascii_lowercase());
                             }
-                            b"ContentType" => {
-                                ctype = Some(String::from_utf8_lossy(&attr.value).into_owned());
+                            "ContentType" => {
+                                ctype = Some(attr.value.to_string());
                             }
                             _ => {}
                         }
@@ -1612,11 +1616,10 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
                     if let (Some(k), Some(v)) = (ext, ctype) {
                         default_exts.insert(k, v);
                     }
-                } else if lname.as_ref() == b"Override" {
+                } else if lname.as_ref() == "Override" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"PartName" {
-                            override_parts
-                                .insert(String::from_utf8_lossy(&attr.value).into_owned());
+                        if attr.key.as_ref() == "PartName" {
+                            override_parts.insert(attr.value.to_string());
                         }
                     }
                 }
@@ -1676,7 +1679,7 @@ fn validate_para_ids_and_doc_invariants(
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -1703,7 +1706,7 @@ fn validate_para_ids_and_doc_invariants(
                     errors,
                 );
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"mc:Fallback" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "mc:Fallback" => {
                 fallback_depth = fallback_depth.saturating_sub(1);
             }
             Err(_) => break,
@@ -1720,13 +1723,13 @@ fn check_element_attrs(
     errors: &mut Vec<String>,
 ) {
     let qn = e.name();
-    let is_rev = qn.as_ref() == b"w:ins" || qn.as_ref() == b"w:del";
+    let is_rev = qn.as_ref() == "w:ins" || qn.as_ref() == "w:del";
 
     for attr in e.attributes().flatten() {
         let key = attr.key.as_ref();
-        let val = String::from_utf8_lossy(&attr.value);
+        let val = attr.value.as_ref();
 
-        if key == b"w14:paraId" || attr.key.local_name().as_ref() == b"paraId" {
+        if key == "w14:paraId" || attr.key.local_name().as_ref() == "paraId" {
             match u32::from_str_radix(val.trim(), 16) {
                 Ok(n) if n > 0 && n < 0x8000_0000 => {}
                 Ok(_) => errors.push(format!(
@@ -1737,12 +1740,12 @@ fn check_element_attrs(
         }
 
         if let Some(rels) = doc_rel_ids {
-            if matches!(key, b"r:id" | b"r:embed" | b"r:link") && !rels.contains(val.as_ref()) {
+            if matches!(key, "r:id" | "r:embed" | "r:link") && !rels.contains(val) {
                 errors.push(format!(
                     "{part_name}: missing relationship Id '{val}' in word/_rels/document.xml.rels"
                 ));
             }
-            if is_rev && key == b"w:id" && !seen_rev_ids.insert(val.to_string()) {
+            if is_rev && key == "w:id" && !seen_rev_ids.insert(val.to_string()) {
                 errors.push(format!("{part_name}: duplicate revision w:id='{val}'"));
             }
         }
@@ -1756,10 +1759,10 @@ fn parse_declared_rel_ids(rels_xml: &str) -> Result<std::collections::HashSet<St
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"Relationship" {
+                if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"Id" {
-                            ids.insert(String::from_utf8_lossy(&attr.value).into_owned());
+                        if attr.key.as_ref() == "Id" {
+                            ids.insert(attr.value.to_string());
                         }
                     }
                 }
@@ -1777,20 +1780,16 @@ fn validate_rels_targets(rels_part: &str, rels_xml: &str, part_errors: &mut Vec<
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"Relationship" {
+                if e.local_name().as_ref() == "Relationship" {
                     let mut id = String::new();
                     let mut target = None;
                     let mut is_external = false;
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            b"Id" => id = String::from_utf8_lossy(&attr.value).into_owned(),
-                            b"Target" => {
-                                target = Some(String::from_utf8_lossy(&attr.value).into_owned())
-                            }
-                            b"TargetMode" => {
-                                is_external = String::from_utf8_lossy(&attr.value)
-                                    .trim()
-                                    .eq_ignore_ascii_case("external");
+                            "Id" => id = attr.value.to_string(),
+                            "Target" => target = Some(attr.value.to_string()),
+                            "TargetMode" => {
+                                is_external = attr.value.trim().eq_ignore_ascii_case("external");
                             }
                             _ => {}
                         }
@@ -4581,7 +4580,7 @@ mod tests {
             false,
         )
         .unwrap();
-        std::fs::write(&lock_doc, b"not-a-valid-zip-lock-file").unwrap();
+        std::fs::write(&lock_doc, "not-a-valid-zip-lock-file").unwrap();
 
         let mut pkg = DocxPackage::open(&warn_doc).unwrap();
         pkg.set_part_string(
@@ -5209,7 +5208,7 @@ pub fn run_doctor_report() -> DoctorReport {
     // 4. Temp directory writability + RAM disk / CARGO_TARGET_DIR status
     let tmp = std::env::temp_dir();
     let probe = tmp.join(format!(".wordx_doctor_probe_{}", std::process::id()));
-    let tmp_ok = std::fs::write(&probe, b"ok").is_ok();
+    let tmp_ok = std::fs::write(&probe, "ok").is_ok();
     let _ = std::fs::remove_file(&probe);
     checks.push(DoctorCheck {
         name: "temp_dir".to_string(),

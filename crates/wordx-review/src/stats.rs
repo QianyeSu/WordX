@@ -186,14 +186,14 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:style" => {
+                "w:style" => {
                     let mut is_para = true;
                     let mut style_id = None;
                     for a in e.attributes().flatten() {
                         match a.key.as_ref() {
-                            b"w:type" => is_para = a.value.as_ref() == b"paragraph",
-                            b"w:styleId" => {
-                                style_id = Some(String::from_utf8_lossy(&a.value).into_owned());
+                            "w:type" => is_para = a.value.as_ref() == "paragraph",
+                            "w:styleId" => {
+                                style_id = Some(a.value.to_string());
                             }
                             _ => {}
                         }
@@ -206,17 +206,17 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
                         cur_id = None;
                     }
                 }
-                b"w:name" if cur_id.is_some() => {
+                "w:name" if cur_id.is_some() => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val" {
-                            cur_name = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        if a.key.as_ref() == "w:val" {
+                            cur_name = Some(a.value.to_string());
                         }
                     }
                 }
-                b"w:outlineLvl" if cur_id.is_some() => {
+                "w:outlineLvl" if cur_id.is_some() => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val"
-                            && let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>()
+                        if a.key.as_ref() == "w:val"
+                            && let Ok(v) = a.value.trim().parse::<u8>()
                             && v <= 8
                         {
                             cur_level = Some(v + 1);
@@ -226,17 +226,17 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                b"w:name" if cur_id.is_some() => {
+                "w:name" if cur_id.is_some() => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val" {
-                            cur_name = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        if a.key.as_ref() == "w:val" {
+                            cur_name = Some(a.value.to_string());
                         }
                     }
                 }
-                b"w:outlineLvl" if cur_id.is_some() => {
+                "w:outlineLvl" if cur_id.is_some() => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val"
-                            && let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>()
+                        if a.key.as_ref() == "w:val"
+                            && let Ok(v) = a.value.trim().parse::<u8>()
                             && v <= 8
                         {
                             cur_level = Some(v + 1);
@@ -245,7 +245,7 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
                 }
                 _ => {}
             },
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:style" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "w:style" => {
                 if let Some(id) = cur_id.take() {
                     let resolved = cur_level
                         .or_else(|| cur_name.as_deref().and_then(infer_heading_level_from_name))
@@ -275,11 +275,11 @@ pub fn extract_inline_outline_lvl(para_xml: &str) -> Option<u8> {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:pPr" => in_ppr = true,
-                b"w:outlineLvl" if in_ppr => {
+                "w:pPr" => in_ppr = true,
+                "w:outlineLvl" if in_ppr => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val"
-                            && let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>()
+                        if a.key.as_ref() == "w:val"
+                            && let Ok(v) = a.value.trim().parse::<u8>()
                             && v <= 8
                         {
                             return Some(v + 1);
@@ -288,17 +288,17 @@ pub fn extract_inline_outline_lvl(para_xml: &str) -> Option<u8> {
                 }
                 _ => {}
             },
-            Ok(Event::Empty(ref e)) if in_ppr && e.name().as_ref() == b"w:outlineLvl" => {
+            Ok(Event::Empty(ref e)) if in_ppr && e.name().as_ref() == "w:outlineLvl" => {
                 for a in e.attributes().flatten() {
-                    if a.key.as_ref() == b"w:val"
-                        && let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>()
+                    if a.key.as_ref() == "w:val"
+                        && let Ok(v) = a.value.trim().parse::<u8>()
                         && v <= 8
                     {
                         return Some(v + 1);
                     }
                 }
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:pPr" => break,
+            Ok(Event::End(ref e)) if e.name().as_ref() == "w:pPr" => break,
             _ => {}
         }
     }
@@ -539,9 +539,9 @@ pub fn sync_app_xml_stats(app_xml: Option<&str>, stats: &DocStatsReport) -> Stri
         match ev {
             Event::Eof => break,
             Event::Empty(ref e) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local = e.local_name().as_ref().to_string();
                 if local == "Properties" {
-                    let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let qname = e.name().as_ref().to_string();
                     let raw = &xml[ev_start..ev_end];
                     let open = raw.trim_end().strip_suffix("/>").unwrap_or(raw);
                     empty_props_span = Some((
@@ -552,7 +552,7 @@ pub fn sync_app_xml_stats(app_xml: Option<&str>, stats: &DocStatsReport) -> Stri
                         format!("{open}>{{INNER}}</{qname}>"),
                     ));
                 } else if let Some(idx) = targets.iter().position(|(t, _)| *t == local) {
-                    let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let qname = e.name().as_ref().to_string();
                     let val = &targets[idx].1;
                     patches.replace(
                         ByteSpan {
@@ -565,13 +565,13 @@ pub fn sync_app_xml_stats(app_xml: Option<&str>, stats: &DocStatsReport) -> Stri
                 }
             }
             Event::Start(ref e) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local = e.local_name().as_ref().to_string();
                 if let Some(idx) = targets.iter().position(|(t, _)| *t == local) {
                     active = Some((idx, ev_end));
                 }
             }
             Event::End(ref e) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local = e.local_name().as_ref().to_string();
                 if local == "Properties" {
                     close_props_offset = Some(ev_start);
                 } else if let Some((idx, content_start)) = active {

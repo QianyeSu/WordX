@@ -364,15 +364,14 @@ fn extract_revision_authors(para_xml: &str) -> Result<Vec<String>, ReviewError> 
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let name = e.name();
-                let qn = std::str::from_utf8(name.as_ref())
-                    .map_err(|err| ReviewError::Xml(err.to_string()))?;
+                let qn = name.as_ref();
                 if is_revision_id_element(qn)
                     || matches!(qn, "w:moveFromRangeStart" | "w:moveToRangeStart")
                 {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"w:author" {
+                        if attr.key.as_ref() == "w:author" {
                             let val = attr
-                                .unescape_value()
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .map_err(|err| ReviewError::Xml(err.to_string()))?
                                 .into_owned();
                             let trimmed = val.trim().to_string();
@@ -402,13 +401,12 @@ fn collect_comment_ids_in_xml(para_xml: &str) -> Result<Vec<String>, ReviewError
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let name = e.name();
-                let qn = std::str::from_utf8(name.as_ref())
-                    .map_err(|err| ReviewError::Xml(err.to_string()))?;
+                let qn = name.as_ref();
                 if matches!(qn, "w:commentRangeStart" | "w:commentReference") {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"w:id" {
+                        if attr.key.as_ref() == "w:id" {
                             let val = attr
-                                .unescape_value()
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .map_err(|err| ReviewError::Xml(err.to_string()))?
                                 .into_owned();
                             if !val.is_empty() && seen.insert(val.clone()) {
@@ -450,8 +448,7 @@ fn prepare_spliced_paragraph(
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let name = e.name();
-                let qn = std::str::from_utf8(name.as_ref())
-                    .map_err(|err| ReviewError::Xml(err.to_string()))?;
+                let qn = name.as_ref();
                 let tag = &stripped[ev_start..ev_end];
 
                 if first_p && qn == "w:p" {

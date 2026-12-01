@@ -171,7 +171,7 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local = e.local_name().as_ref().to_string();
                 if stack.is_empty() && local == "Sources" {
                     is_sources_doc = true;
                 } else if is_sources_doc {
@@ -187,7 +187,7 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
                 stack.push(local);
             }
             Ok(Event::End(ref e)) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let local = e.local_name().as_ref().to_string();
                 if is_sources_doc {
                     if local == "Person" && in_person {
                         in_person = false;
@@ -215,45 +215,28 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
                 }
             }
             Ok(Event::Text(ref e)) if is_sources_doc => {
-                let Ok(txt) = e.unescape() else {
-                    continue;
-                };
-                if txt.is_empty() {
-                    continue;
-                }
-                let Some(ref mut src) = cur_source else {
-                    continue;
-                };
-                let leaf = stack.last().map(String::as_str).unwrap_or("");
-                if in_person {
-                    match leaf {
-                        "Last" => cur_person_last.push_str(&txt),
-                        "First" => cur_person_first.push_str(&txt),
-                        "Middle" => cur_person_middle.push_str(&txt),
-                        _ => {}
-                    }
-                } else {
-                    match leaf {
-                        "Tag" => src.tag.push_str(&txt),
-                        "SourceType" => src.source_type.push_str(&txt),
-                        "Title" => src.title.push_str(&txt),
-                        "Year" => src.year.push_str(&txt),
-                        "JournalName" => append_opt(&mut src.journal, &txt),
-                        "BookTitle" | "ConferenceName" => append_opt(&mut src.book_title, &txt),
-                        "Volume" => append_opt(&mut src.volume, &txt),
-                        "Issue" => append_opt(&mut src.issue, &txt),
-                        "Pages" => append_opt(&mut src.pages, &txt),
-                        "Publisher" => append_opt(&mut src.publisher, &txt),
-                        "DOI" => append_opt(&mut src.doi, &txt),
-                        "URL" => append_opt(&mut src.url, &txt),
-                        "Corporate" => {
-                            let t = txt.trim();
-                            if !t.is_empty() {
-                                src.corporate_authors.push(t.to_string());
-                            }
-                        }
-                        _ => {}
-                    }
+                let txt = e.xml10_content();
+                push_source_text(
+                    cur_source.as_mut(),
+                    &stack,
+                    in_person,
+                    &mut cur_person_last,
+                    &mut cur_person_first,
+                    &mut cur_person_middle,
+                    &txt,
+                );
+            }
+            Ok(Event::GeneralRef(ref e)) if is_sources_doc => {
+                if let Ok(txt) = wordx_span::decode_general_ref(e) {
+                    push_source_text(
+                        cur_source.as_mut(),
+                        &stack,
+                        in_person,
+                        &mut cur_person_last,
+                        &mut cur_person_first,
+                        &mut cur_person_middle,
+                        &txt,
+                    );
                 }
             }
             Err(err) => {
@@ -264,8 +247,55 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
             _ => {}
         }
     }
-
     Ok(out)
+}
+
+fn push_source_text(
+    cur_source: Option<&mut WordSourceEntry>,
+    stack: &[String],
+    in_person: bool,
+    cur_person_last: &mut String,
+    cur_person_first: &mut String,
+    cur_person_middle: &mut String,
+    txt: &str,
+) {
+    if txt.is_empty() {
+        return;
+    }
+    let Some(src) = cur_source else {
+        return;
+    };
+    let leaf = stack.last().map(String::as_str).unwrap_or("");
+    if in_person {
+        match leaf {
+            "Last" => cur_person_last.push_str(txt),
+            "First" => cur_person_first.push_str(txt),
+            "Middle" => cur_person_middle.push_str(txt),
+            _ => {}
+        }
+    } else {
+        match leaf {
+            "Tag" => src.tag.push_str(txt),
+            "SourceType" => src.source_type.push_str(txt),
+            "Title" => src.title.push_str(txt),
+            "Year" => src.year.push_str(txt),
+            "JournalName" => append_opt(&mut src.journal, txt),
+            "BookTitle" | "ConferenceName" => append_opt(&mut src.book_title, txt),
+            "Volume" => append_opt(&mut src.volume, txt),
+            "Issue" => append_opt(&mut src.issue, txt),
+            "Pages" => append_opt(&mut src.pages, txt),
+            "Publisher" => append_opt(&mut src.publisher, txt),
+            "DOI" => append_opt(&mut src.doi, txt),
+            "URL" => append_opt(&mut src.url, txt),
+            "Corporate" => {
+                let t = txt.trim();
+                if !t.is_empty() {
+                    src.corporate_authors.push(t.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Scans `customXml/item*.xml` parts and extracts all Word `b:Sources` entries.

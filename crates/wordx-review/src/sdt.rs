@@ -337,7 +337,7 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -346,7 +346,7 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                 }
 
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         let p_idx = next_para_idx;
                         next_para_idx += 1;
                         para_stack.push(p_idx);
@@ -359,9 +359,9 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                             }
                         }
                     }
-                    b"w:del" => del_depth += 1,
-                    b"w:t" => in_t = true,
-                    b"w:sdt" => {
+                    "w:del" => del_depth += 1,
+                    "w:t" => in_t = true,
+                    "w:sdt" => {
                         let idx = next_sdt_idx;
                         next_sdt_idx += 1;
                         stack.push(ActiveSdt {
@@ -382,14 +382,14 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                             content_self_closing_span: None,
                         });
                     }
-                    b"w:sdtPr" => {
+                    "w:sdtPr" => {
                         if let Some(top) = stack.last_mut() {
                             if top.content_depth == 0 {
                                 top.pr_depth += 1;
                             }
                         }
                     }
-                    b"w:sdtContent" => {
+                    "w:sdtContent" => {
                         if let Some(top) = stack.last_mut() {
                             if top.content_depth == 0 && top.content_open_end.is_none() {
                                 top.content_open_end = Some(ev_end);
@@ -420,8 +420,8 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                 }
                 let qn = e.name();
                 match qn.as_ref() {
-                    b"w:p" => next_para_idx += 1,
-                    b"w:sdt" => {
+                    "w:p" => next_para_idx += 1,
+                    "w:sdt" => {
                         let idx = next_sdt_idx;
                         next_sdt_idx += 1;
                         done.push(ParsedSdt {
@@ -441,7 +441,7 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                             content_self_closing_span: None,
                         });
                     }
-                    b"w:sdtContent" => {
+                    "w:sdtContent" => {
                         if let Some(top) = stack.last_mut() {
                             if top.content_depth == 0 && top.content_self_closing_span.is_none() {
                                 top.content_self_closing_span = Some(ByteSpan {
@@ -451,7 +451,7 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                             }
                         }
                     }
-                    b"w:br" | b"w:cr" if del_depth == 0 => {
+                    "w:br" | "w:cr" if del_depth == 0 => {
                         if let Some(top) = stack.last_mut() {
                             if top.content_depth > 0 {
                                 top.text.push('\n');
@@ -476,7 +476,15 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                 }
             }
             Event::Text(ref e) if in_t && del_depth == 0 && fallback_depth == 0 => {
-                if let Ok(t) = e.unescape() {
+                let t = e.xml10_content();
+                for active in &mut stack {
+                    if active.content_depth > 0 {
+                        active.text.push_str(&t);
+                    }
+                }
+            }
+            Event::GeneralRef(ref e) if in_t && del_depth == 0 && fallback_depth == 0 => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
                     for active in &mut stack {
                         if active.content_depth > 0 {
                             active.text.push_str(&t);
@@ -486,7 +494,7 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -495,19 +503,19 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                 }
 
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         para_stack.pop();
                     }
-                    b"w:del" => del_depth = del_depth.saturating_sub(1),
-                    b"w:t" => in_t = false,
-                    b"w:sdtPr" => {
+                    "w:del" => del_depth = del_depth.saturating_sub(1),
+                    "w:t" => in_t = false,
+                    "w:sdtPr" => {
                         if let Some(top) = stack.last_mut() {
                             if top.content_depth == 0 {
                                 top.pr_depth = top.pr_depth.saturating_sub(1);
                             }
                         }
                     }
-                    b"w:sdtContent" => {
+                    "w:sdtContent" => {
                         if let Some(top) = stack.last_mut() {
                             top.content_depth = top.content_depth.saturating_sub(1);
                             if top.content_depth == 0 && top.content_close_start.is_none() {
@@ -515,7 +523,7 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                             }
                         }
                     }
-                    b"w:sdt" => {
+                    "w:sdt" => {
                         if let Some(finished) = stack.pop() {
                             let is_citation = finished.tag.as_deref().is_some_and(|t| {
                                 let up = t.to_ascii_uppercase();
@@ -572,20 +580,20 @@ fn apply_sdt_pr_element(
 ) {
     let lname = e.local_name();
     match lname.as_ref() {
-        b"id" => *id = attr_val(e, b"w:val"),
-        b"tag" => *tag = attr_val(e, b"w:val"),
-        b"alias" => *alias = attr_val(e, b"w:val"),
-        b"lock" => *lock = attr_val(e, b"w:val"),
-        b"dataBinding" => *has_data_binding = true,
-        b"checkbox" => *explicit_kind = Some(SdtKind::Checkbox),
-        b"date" => *explicit_kind = Some(SdtKind::Date),
-        b"dropDownList" | b"comboBox" => *explicit_kind = Some(SdtKind::Dropdown),
-        b"text" => {
+        "id" => *id = attr_val(e, "w:val"),
+        "tag" => *tag = attr_val(e, "w:val"),
+        "alias" => *alias = attr_val(e, "w:val"),
+        "lock" => *lock = attr_val(e, "w:val"),
+        "dataBinding" => *has_data_binding = true,
+        "checkbox" => *explicit_kind = Some(SdtKind::Checkbox),
+        "date" => *explicit_kind = Some(SdtKind::Date),
+        "dropDownList" | "comboBox" => *explicit_kind = Some(SdtKind::Dropdown),
+        "text" => {
             if explicit_kind.is_none() {
                 *explicit_kind = Some(SdtKind::Text);
             }
         }
-        b"richText" => {
+        "richText" => {
             if explicit_kind.is_none() {
                 *explicit_kind = Some(SdtKind::RichText);
             }
@@ -594,13 +602,13 @@ fn apply_sdt_pr_element(
     }
 }
 
-fn attr_val(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+fn attr_val(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
             return Some(
-                attr.unescape_value()
+                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned()),
+                    .unwrap_or_else(|_| attr.value.to_string()),
             );
         }
     }
@@ -636,8 +644,8 @@ fn collect_direct_para_spans(content_inner: &str, base_offset: usize) -> Vec<Byt
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => match e.name().as_ref() {
-                b"w:sdt" => sdt_depth += 1,
-                b"w:p" if sdt_depth == 0 => {
+                "w:sdt" => sdt_depth += 1,
+                "w:p" if sdt_depth == 0 => {
                     if depth == 0 {
                         p_start = ev_start;
                     }
@@ -646,7 +654,7 @@ fn collect_direct_para_spans(content_inner: &str, base_offset: usize) -> Vec<Byt
                 _ => {}
             },
             Event::Empty(ref e) => {
-                if e.name().as_ref() == b"w:p" && sdt_depth == 0 && depth == 0 {
+                if e.name().as_ref() == "w:p" && sdt_depth == 0 && depth == 0 {
                     spans.push(ByteSpan {
                         start: base_offset + ev_start,
                         end: base_offset + ev_end,
@@ -654,8 +662,8 @@ fn collect_direct_para_spans(content_inner: &str, base_offset: usize) -> Vec<Byt
                 }
             }
             Event::End(ref e) => match e.name().as_ref() {
-                b"w:sdt" => sdt_depth = sdt_depth.saturating_sub(1),
-                b"w:p" if sdt_depth == 0 => {
+                "w:sdt" => sdt_depth = sdt_depth.saturating_sub(1),
+                "w:p" if sdt_depth == 0 => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
                         spans.push(ByteSpan {
@@ -688,20 +696,20 @@ fn extract_first_rpr_xml(content_inner: &str) -> Option<String> {
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => match e.name().as_ref() {
-                b"w:r" => in_run = true,
-                b"w:rPr" if in_run => rpr_start = Some(ev_start),
+                "w:r" => in_run = true,
+                "w:rPr" if in_run => rpr_start = Some(ev_start),
                 _ => {}
             },
-            Event::Empty(ref e) if in_run && e.name().as_ref() == b"w:rPr" => {
+            Event::Empty(ref e) if in_run && e.name().as_ref() == "w:rPr" => {
                 return Some(content_inner[ev_start..ev_end].to_string());
             }
             Event::End(ref e) => match e.name().as_ref() {
-                b"w:rPr" => {
+                "w:rPr" => {
                     if let Some(start) = rpr_start.take() {
                         return Some(content_inner[start..ev_end].to_string());
                     }
                 }
-                b"w:r" => in_run = false,
+                "w:r" => in_run = false,
                 _ => {}
             },
             _ => {}

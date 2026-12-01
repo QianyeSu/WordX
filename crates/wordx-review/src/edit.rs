@@ -415,7 +415,7 @@ fn gap_is_cross_format_safe(gap_xml: &str) -> bool {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if !matches!(
                     e.name().as_ref(),
-                    b"w:ins" | b"w:proofErr" | b"w:noProof" | b"w:rPr"
+                    "w:ins" | "w:proofErr" | "w:noProof" | "w:rPr"
                 ) {
                     return false;
                 }
@@ -423,13 +423,13 @@ fn gap_is_cross_format_safe(gap_xml: &str) -> bool {
             Ok(Event::End(ref e)) => {
                 if !matches!(
                     e.name().as_ref(),
-                    b"w:ins" | b"w:proofErr" | b"w:noProof" | b"w:rPr"
+                    "w:ins" | "w:proofErr" | "w:noProof" | "w:rPr"
                 ) {
                     return false;
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if !e.as_ref().iter().all(|b| b.is_ascii_whitespace()) {
+                if !e.as_ref().bytes().all(|b| b.is_ascii_whitespace()) {
                     return false;
                 }
             }

@@ -547,38 +547,28 @@ fn parse_direct_children(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if depth == 0 && e.name().as_ref() == outer_tag.as_bytes() {
+                if depth == 0 && e.name().as_ref() == outer_tag {
                     depth = 1;
                     continue;
                 }
                 if depth == 1 {
                     cur_start = ev_start;
-                    cur_name = crate::bytes_to_string(e.name().as_ref());
+                    cur_name = e.name().as_ref().to_string();
                     cur_attrs = e
                         .attributes()
                         .flatten()
-                        .map(|a| {
-                            (
-                                crate::bytes_to_string(a.key.as_ref()),
-                                crate::bytes_to_string(&a.value),
-                            )
-                        })
+                        .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
                         .collect();
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
                 if depth == 1 {
-                    let qn = crate::bytes_to_string(e.name().as_ref());
+                    let qn = e.name().as_ref().to_string();
                     let attrs = e
                         .attributes()
                         .flatten()
-                        .map(|a| {
-                            (
-                                crate::bytes_to_string(a.key.as_ref()),
-                                crate::bytes_to_string(&a.value),
-                            )
-                        })
+                        .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
                         .collect();
                     children.push(XmlChildElem {
                         name: qn,
@@ -863,8 +853,8 @@ fn push_uniq<T: PartialEq>(v: &mut Vec<T>, item: T) {
 
 fn parse_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for a in e.attributes().flatten() {
-        if a.key.as_ref() == b"w:val" {
-            return !crate::is_bytes_disabled_on_off(&a.value);
+        if a.key.as_ref() == "w:val" {
+            return !crate::is_bytes_disabled_on_off(a.value.as_bytes());
         }
     }
     true
@@ -915,11 +905,11 @@ fn scan_para_formatting(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => match e.name().as_ref() {
-                b"w:p" => p_depth += 1,
-                b"w:pPr" if p_depth == 1 => ppr_depth += 1,
-                b"m:oMath" | b"m:oMathPara" => math_depth += 1,
-                b"w:del" if ppr_depth == 0 => del_depth += 1,
-                b"w:r" if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
+                "w:p" => p_depth += 1,
+                "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                "m:oMath" | "m:oMathPara" => math_depth += 1,
+                "w:del" if ppr_depth == 0 => del_depth += 1,
+                "w:r" if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
                     in_run = true;
                     in_rpr = false;
                     run_has_wt = false;
@@ -927,95 +917,90 @@ fn scan_para_formatting(
                     run_sz = None;
                     run_color = None;
                 }
-                b"w:rPr" if in_run => in_rpr = true,
-                b"w:t" if in_run => run_has_wt = true,
+                "w:rPr" if in_run => in_rpr = true,
+                "w:t" if in_run => run_has_wt = true,
                 _ => {}
             },
             Event::Empty(ref e) => {
                 if p_depth == 1 && ppr_depth == 1 {
                     match e.name().as_ref() {
-                        b"w:jc" => {
+                        "w:jc" => {
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:val" {
-                                    out.align = Some(crate::bytes_to_string(&a.value));
+                                if a.key.as_ref() == "w:val" {
+                                    out.align = Some(a.value.to_string());
                                 }
                             }
                         }
-                        b"w:keepNext" => out.keep_next = Some(parse_on_off(e)),
-                        b"w:pageBreakBefore" => out.page_break_before = Some(parse_on_off(e)),
-                        b"w:widowControl" => out.widow_control = Some(parse_on_off(e)),
-                        b"w:autoSpaceDE" => out.auto_space_de = Some(parse_on_off(e)),
-                        b"w:autoSpaceDN" => out.auto_space_dn = Some(parse_on_off(e)),
-                        b"w:kinsoku" => out.kinsoku = Some(parse_on_off(e)),
-                        b"w:overflowPunct" => out.overflow_punct = Some(parse_on_off(e)),
-                        b"w:bidi" => out.bidi = Some(parse_on_off(e)),
-                        b"w:suppressLineNumbers" => {
+                        "w:keepNext" => out.keep_next = Some(parse_on_off(e)),
+                        "w:pageBreakBefore" => out.page_break_before = Some(parse_on_off(e)),
+                        "w:widowControl" => out.widow_control = Some(parse_on_off(e)),
+                        "w:autoSpaceDE" => out.auto_space_de = Some(parse_on_off(e)),
+                        "w:autoSpaceDN" => out.auto_space_dn = Some(parse_on_off(e)),
+                        "w:kinsoku" => out.kinsoku = Some(parse_on_off(e)),
+                        "w:overflowPunct" => out.overflow_punct = Some(parse_on_off(e)),
+                        "w:bidi" => out.bidi = Some(parse_on_off(e)),
+                        "w:suppressLineNumbers" => {
                             out.suppress_line_numbers = Some(parse_on_off(e))
                         }
-                        b"w:spacing" => {
+                        "w:spacing" => {
                             for a in e.attributes().flatten() {
                                 match a.key.as_ref() {
-                                    b"w:line" => out.line = Some(crate::bytes_to_string(&a.value)),
-                                    b"w:lineRule" => {
-                                        out.line_rule = Some(crate::bytes_to_string(&a.value))
-                                    }
+                                    "w:line" => out.line = Some(a.value.to_string()),
+                                    "w:lineRule" => out.line_rule = Some(a.value.to_string()),
                                     _ => {}
                                 }
                             }
                         }
-                        b"w:ind" => {
+                        "w:ind" => {
                             for a in e.attributes().flatten() {
                                 let k = match a.key.as_ref() {
-                                    b"w:firstLine" => "w:firstLine",
-                                    b"w:firstLineChars" => "w:firstLineChars",
+                                    "w:firstLine" => "w:firstLine",
+                                    "w:firstLineChars" => "w:firstLineChars",
                                     _ => continue,
                                 };
-                                let v = crate::bytes_to_cow_str(&a.value);
-                                out.first_line = Some(format!("{k}={v}"));
+                                out.first_line = Some(format!("{k}={}", a.value));
                             }
                         }
                         _ => {}
                     }
                 } else if in_run && in_rpr {
                     match e.name().as_ref() {
-                        b"w:rFonts" => {
+                        "w:rFonts" => {
                             for a in e.attributes().flatten() {
-                                if matches!(a.key.as_ref(), b"w:ascii" | b"w:hAnsi") {
-                                    run_font = Some(crate::bytes_to_string(&a.value));
+                                if matches!(a.key.as_ref(), "w:ascii" | "w:hAnsi") {
+                                    run_font = Some(a.value.to_string());
                                 }
                             }
                         }
-                        b"w:sz" => {
+                        "w:sz" => {
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:val" {
-                                    if let Ok(hp) =
-                                        std::str::from_utf8(&a.value).unwrap_or("").parse::<f32>()
-                                    {
+                                if a.key.as_ref() == "w:val" {
+                                    if let Ok(hp) = a.value.parse::<f32>() {
                                         run_sz = Some(hp / 2.0);
                                     }
                                 }
                             }
                         }
-                        b"w:color" => {
+                        "w:color" => {
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:val" {
-                                    run_color = Some(crate::bytes_to_string(&a.value));
+                                if a.key.as_ref() == "w:val" {
+                                    run_color = Some(a.value.to_string());
                                 }
                             }
                         }
                         _ => {}
                     }
-                } else if in_run && e.name().as_ref() == b"w:t" {
+                } else if in_run && e.name().as_ref() == "w:t" {
                     run_has_wt = true;
                 }
             }
             Event::End(ref e) => match e.name().as_ref() {
-                b"w:p" => p_depth = p_depth.saturating_sub(1),
-                b"w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
-                b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                b"w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
-                b"w:rPr" if in_run => in_rpr = false,
-                b"w:r" if in_run => {
+                "w:p" => p_depth = p_depth.saturating_sub(1),
+                "w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
+                "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                "w:rPr" if in_run => in_rpr = false,
+                "w:r" if in_run => {
                     in_run = false;
                     if run_has_wt {
                         if let Some(f) = run_font.take() {
@@ -1064,13 +1049,13 @@ fn find_sect_pr_spans(doc_xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == b"w:sectPr" => {
+            Event::Start(ref e) if e.name().as_ref() == "w:sectPr" => {
                 if depth == 0 {
                     start = ev_start;
                 }
                 depth += 1;
             }
-            Event::End(ref e) if e.name().as_ref() == b"w:sectPr" => {
+            Event::End(ref e) if e.name().as_ref() == "w:sectPr" => {
                 if depth > 0 {
                     depth -= 1;
                     if depth == 0 {
@@ -1078,7 +1063,7 @@ fn find_sect_pr_spans(doc_xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
                     }
                 }
             }
-            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == b"w:sectPr" => {
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == "w:sectPr" => {
                 spans.push(ByteSpan {
                     start: ev_start,
                     end: ev_end,
@@ -1221,11 +1206,11 @@ pub fn format_text(
             match ev {
                 Event::Eof => break,
                 Event::Start(ref e) => match e.name().as_ref() {
-                    b"w:p" => p_depth += 1,
-                    b"w:pPr" if p_depth == 1 => ppr_depth += 1,
-                    b"m:oMath" | b"m:oMathPara" => math_depth += 1,
-                    b"w:del" if p_depth == 1 && ppr_depth == 0 => del_depth += 1,
-                    b"w:r"
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                    "m:oMath" | "m:oMathPara" => math_depth += 1,
+                    "w:del" if p_depth == 1 && ppr_depth == 0 => del_depth += 1,
+                    "w:r"
                         if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 =>
                     {
                         cur_run = Some(RunScan {
@@ -1239,32 +1224,32 @@ pub fn format_text(
                             fld_end: false,
                         });
                     }
-                    b"w:rPr" => {
+                    "w:rPr" => {
                         if let Some(r) = cur_run.as_mut() {
                             r.rpr_start = Some(base + ev_start);
                         }
                     }
-                    b"w:t" => {
+                    "w:t" => {
                         if let Some(r) = cur_run.as_mut() {
                             r.has_wt = true;
                         }
                     }
-                    b"w:fldChar" => {
+                    "w:fldChar" => {
                         if let Some(r) = cur_run.as_mut() {
                             r.has_fld_or_instr = true;
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:fldCharType" {
+                                if a.key.as_ref() == "w:fldCharType" {
                                     match a.value.as_ref() {
-                                        b"begin" => r.fld_begin = true,
-                                        b"separate" => r.fld_sep = true,
-                                        b"end" => r.fld_end = true,
+                                        "begin" => r.fld_begin = true,
+                                        "separate" => r.fld_sep = true,
+                                        "end" => r.fld_end = true,
                                         _ => {}
                                     }
                                 }
                             }
                         }
                     }
-                    b"w:instrText" | b"w:drawing" => {
+                    "w:instrText" | "w:drawing" => {
                         if let Some(r) = cur_run.as_mut() {
                             r.has_fld_or_instr = true;
                         }
@@ -1274,7 +1259,7 @@ pub fn format_text(
                 Event::Empty(ref e) => {
                     if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 {
                         match e.name().as_ref() {
-                            b"w:rPr" => {
+                            "w:rPr" => {
                                 if let Some(r) = cur_run.as_mut() {
                                     r.rpr_span = Some(ByteSpan {
                                         start: base + ev_start,
@@ -1282,27 +1267,27 @@ pub fn format_text(
                                     });
                                 }
                             }
-                            b"w:t" => {
+                            "w:t" => {
                                 if let Some(r) = cur_run.as_mut() {
                                     r.has_wt = true;
                                 }
                             }
-                            b"w:fldChar" => {
+                            "w:fldChar" => {
                                 if let Some(r) = cur_run.as_mut() {
                                     r.has_fld_or_instr = true;
                                     for a in e.attributes().flatten() {
-                                        if a.key.as_ref() == b"w:fldCharType" {
+                                        if a.key.as_ref() == "w:fldCharType" {
                                             match a.value.as_ref() {
-                                                b"begin" => r.fld_begin = true,
-                                                b"separate" => r.fld_sep = true,
-                                                b"end" => r.fld_end = true,
+                                                "begin" => r.fld_begin = true,
+                                                "separate" => r.fld_sep = true,
+                                                "end" => r.fld_end = true,
                                                 _ => {}
                                             }
                                         }
                                     }
                                 }
                             }
-                            b"w:drawing" => {
+                            "w:drawing" => {
                                 if let Some(r) = cur_run.as_mut() {
                                     r.has_fld_or_instr = true;
                                 }
@@ -1312,13 +1297,13 @@ pub fn format_text(
                     }
                 }
                 Event::End(ref e) => match e.name().as_ref() {
-                    b"w:p" => p_depth = p_depth.saturating_sub(1),
-                    b"w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
-                    b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                    b"w:del" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:p" => p_depth = p_depth.saturating_sub(1),
+                    "w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
+                    "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    "w:del" if p_depth == 1 && ppr_depth == 0 => {
                         del_depth = del_depth.saturating_sub(1)
                     }
-                    b"w:rPr" => {
+                    "w:rPr" => {
                         if let Some(r) = cur_run.as_mut() {
                             if let Some(rs) = r.rpr_start.take() {
                                 r.rpr_span = Some(ByteSpan {
@@ -1328,7 +1313,7 @@ pub fn format_text(
                             }
                         }
                     }
-                    b"w:r" => {
+                    "w:r" => {
                         if let Some(r) = cur_run.take() {
                             if r.fld_begin {
                                 complex_field_depth += 1;
@@ -2214,17 +2199,12 @@ pub fn is_safe_standard_font(name: &str) -> bool {
 }
 
 #[inline]
-fn font_local_name(raw: &[u8]) -> &[u8] {
-    if let Some(pos) = raw.iter().rposition(|&b| b == b':') {
+fn font_local_name(raw: &str) -> &str {
+    if let Some(pos) = raw.rfind(':') {
         &raw[pos + 1..]
     } else {
         raw
     }
-}
-
-#[inline]
-fn font_utf8<'a>(bytes: &'a [u8], ctx: &str) -> Result<&'a str, ReviewError> {
-    std::str::from_utf8(bytes).map_err(|e| ReviewError::Xml(format!("invalid UTF-8 in {ctx}: {e}")))
 }
 
 fn parse_font_rels_targets(
@@ -2241,7 +2221,7 @@ fn parse_font_rels_targets(
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let qn = e.name();
-                if font_local_name(qn.as_ref()) != b"Relationship" {
+                if font_local_name(qn.as_ref()) != "Relationship" {
                     continue;
                 }
                 let mut id = None;
@@ -2249,11 +2229,11 @@ fn parse_font_rels_targets(
                 let mut target_mode = None;
                 for attr in e.attributes().flatten() {
                     let k = font_local_name(attr.key.as_ref());
-                    let v = font_utf8(&attr.value, "fontTable Relationship")?.to_string();
+                    let v = attr.value.to_string();
                     match k {
-                        b"Id" => id = Some(v),
-                        b"Target" => target = Some(v),
-                        b"TargetMode" => target_mode = Some(v),
+                        "Id" => id = Some(v),
+                        "Target" => target = Some(v),
+                        "TargetMode" => target_mode = Some(v),
                         _ => {}
                     }
                 }
@@ -2292,17 +2272,17 @@ fn collect_used_rfonts(xml: &str) -> Result<BTreeSet<String>, ReviewError> {
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
-                if fallback_depth == 0 && font_local_name(qn.as_ref()) == b"rFonts" {
+                if fallback_depth == 0 && font_local_name(qn.as_ref()) == "rFonts" {
                     for attr in e.attributes().flatten() {
                         if matches!(
                             attr.key.as_ref(),
-                            b"w:ascii" | b"w:hAnsi" | b"w:eastAsia" | b"w:cs"
+                            "w:ascii" | "w:hAnsi" | "w:eastAsia" | "w:cs"
                         ) {
-                            let val = font_utf8(&attr.value, "w:rFonts")?.trim();
+                            let val = attr.value.trim();
                             if !val.is_empty() {
                                 used.insert(val.to_string());
                             }
@@ -2312,13 +2292,13 @@ fn collect_used_rfonts(xml: &str) -> Result<BTreeSet<String>, ReviewError> {
             }
             Event::Empty(ref e) if fallback_depth == 0 => {
                 let qn = e.name();
-                if font_local_name(qn.as_ref()) == b"rFonts" {
+                if font_local_name(qn.as_ref()) == "rFonts" {
                     for attr in e.attributes().flatten() {
                         if matches!(
                             attr.key.as_ref(),
-                            b"w:ascii" | b"w:hAnsi" | b"w:eastAsia" | b"w:cs"
+                            "w:ascii" | "w:hAnsi" | "w:eastAsia" | "w:cs"
                         ) {
-                            let val = font_utf8(&attr.value, "w:rFonts")?.trim();
+                            let val = attr.value.trim();
                             if !val.is_empty() {
                                 used.insert(val.to_string());
                             }
@@ -2328,7 +2308,7 @@ fn collect_used_rfonts(xml: &str) -> Result<BTreeSet<String>, ReviewError> {
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                 }
             }
@@ -2383,7 +2363,7 @@ pub fn audit_font_table(
                 Event::Empty(e) => (e, true),
                 Event::End(ref e) => {
                     let qn = e.name();
-                    if font_local_name(qn.as_ref()) == b"font" {
+                    if font_local_name(qn.as_ref()) == "font" {
                         if let Some(entry) = cur_font.take() {
                             declared_fonts.push(entry);
                         }
@@ -2394,11 +2374,11 @@ pub fn audit_font_table(
             };
             let qn = e.name();
             let ln = font_local_name(qn.as_ref());
-            if ln == b"font" && cur_font.is_none() {
+            if ln == "font" && cur_font.is_none() {
                 let mut font_name = String::new();
                 for attr in e.attributes().flatten() {
-                    if font_local_name(attr.key.as_ref()) == b"name" {
-                        font_name = font_utf8(&attr.value, "w:font w:name")?.trim().to_string();
+                    if font_local_name(attr.key.as_ref()) == "name" {
+                        font_name = attr.value.trim().to_string();
                     }
                 }
                 if !font_name.is_empty() {
@@ -2426,43 +2406,39 @@ pub fn audit_font_table(
                 }
             } else if let Some(ref mut entry) = cur_font {
                 match ln {
-                    b"altName" => {
+                    "altName" => {
                         for attr in e.attributes().flatten() {
-                            if font_local_name(attr.key.as_ref()) == b"val" {
-                                entry.alt_name =
-                                    Some(font_utf8(&attr.value, "w:altName")?.trim().to_string());
+                            if font_local_name(attr.key.as_ref()) == "val" {
+                                entry.alt_name = Some(attr.value.trim().to_string());
                             }
                         }
                     }
-                    b"charset" => {
+                    "charset" => {
                         for attr in e.attributes().flatten() {
-                            if font_local_name(attr.key.as_ref()) == b"val" {
-                                entry.charset =
-                                    Some(font_utf8(&attr.value, "w:charset")?.trim().to_string());
+                            if font_local_name(attr.key.as_ref()) == "val" {
+                                entry.charset = Some(attr.value.trim().to_string());
                             }
                         }
                     }
-                    b"family" => {
+                    "family" => {
                         for attr in e.attributes().flatten() {
-                            if font_local_name(attr.key.as_ref()) == b"val" {
-                                entry.family =
-                                    Some(font_utf8(&attr.value, "w:family")?.trim().to_string());
+                            if font_local_name(attr.key.as_ref()) == "val" {
+                                entry.family = Some(attr.value.trim().to_string());
                             }
                         }
                     }
-                    b"pitch" => {
+                    "pitch" => {
                         for attr in e.attributes().flatten() {
-                            if font_local_name(attr.key.as_ref()) == b"val" {
-                                entry.pitch =
-                                    Some(font_utf8(&attr.value, "w:pitch")?.trim().to_string());
+                            if font_local_name(attr.key.as_ref()) == "val" {
+                                entry.pitch = Some(attr.value.trim().to_string());
                             }
                         }
                     }
-                    b"embedRegular" | b"embedBold" | b"embedItalic" | b"embedBoldItalic" => {
+                    "embedRegular" | "embedBold" | "embedItalic" | "embedBoldItalic" => {
                         let variant = match ln {
-                            b"embedRegular" => "regular",
-                            b"embedBold" => "bold",
-                            b"embedItalic" => "italic",
+                            "embedRegular" => "regular",
+                            "embedBold" => "bold",
+                            "embedItalic" => "italic",
                             _ => "boldItalic",
                         };
                         let mut rel_id = String::new();
@@ -2471,13 +2447,12 @@ pub fn audit_font_table(
                         for attr in e.attributes().flatten() {
                             let ak = attr.key.as_ref();
                             let aln = font_local_name(ak);
-                            if ak == b"r:id" || aln == b"id" {
-                                rel_id = font_utf8(&attr.value, "embed r:id")?.trim().to_string();
-                            } else if aln == b"fontKey" {
-                                font_key =
-                                    Some(font_utf8(&attr.value, "w:fontKey")?.trim().to_string());
-                            } else if aln == b"subsetted" {
-                                let v = font_utf8(&attr.value, "w:subsetted")?.trim();
+                            if ak == "r:id" || aln == "id" {
+                                rel_id = attr.value.trim().to_string();
+                            } else if aln == "fontKey" {
+                                font_key = Some(attr.value.trim().to_string());
+                            } else if aln == "subsetted" {
+                                let v = attr.value.trim();
                                 subsetted = v == "1" || v.eq_ignore_ascii_case("true");
                             }
                         }

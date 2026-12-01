@@ -77,7 +77,7 @@ pub fn list_bookmarks(
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -85,14 +85,13 @@ pub fn list_bookmarks(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
                         para_stack.push(idx);
                     }
-                    b"w:bookmarkStart" => {
-                        if let (Some(id), Some(name)) =
-                            (attr_str(e, b"w:id"), attr_str(e, b"w:name"))
+                    "w:bookmarkStart" => {
+                        if let (Some(id), Some(name)) = (attr_str(e, "w:id"), attr_str(e, "w:name"))
                         {
                             out.push(BookmarkInfo {
                                 id,
@@ -103,8 +102,8 @@ pub fn list_bookmarks(
                             });
                         }
                     }
-                    b"w:bookmarkEnd" => {
-                        if let Some(id) = attr_str(e, b"w:id") {
+                    "w:bookmarkEnd" => {
+                        if let Some(id) = attr_str(e, "w:id") {
                             let cur_p = para_stack.last().copied();
                             if let Some(bm) = out.iter_mut().rev().find(|b| b.id == id && !b.paired)
                             {
@@ -121,10 +120,9 @@ pub fn list_bookmarks(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:p" => next_para_idx += 1,
-                    b"w:bookmarkStart" => {
-                        if let (Some(id), Some(name)) =
-                            (attr_str(e, b"w:id"), attr_str(e, b"w:name"))
+                    "w:p" => next_para_idx += 1,
+                    "w:bookmarkStart" => {
+                        if let (Some(id), Some(name)) = (attr_str(e, "w:id"), attr_str(e, "w:name"))
                         {
                             out.push(BookmarkInfo {
                                 id,
@@ -135,8 +133,8 @@ pub fn list_bookmarks(
                             });
                         }
                     }
-                    b"w:bookmarkEnd" => {
-                        if let Some(id) = attr_str(e, b"w:id") {
+                    "w:bookmarkEnd" => {
+                        if let Some(id) = attr_str(e, "w:id") {
                             let cur_p = para_stack.last().copied();
                             if let Some(bm) = out.iter_mut().rev().find(|b| b.id == id && !b.paired)
                             {
@@ -150,14 +148,14 @@ pub fn list_bookmarks(
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == b"w:p" {
+                if qn.as_ref() == "w:p" {
                     para_stack.pop();
                 }
             }
@@ -358,7 +356,7 @@ pub fn delete_bookmark(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -366,13 +364,13 @@ pub fn delete_bookmark(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:bookmarkStart" => {
-                        if let Some(bm_id) = attr_str(e, b"w:id") {
-                            open_start = Some((ev_start, bm_id, attr_str(e, b"w:name")));
+                    "w:bookmarkStart" => {
+                        if let Some(bm_id) = attr_str(e, "w:id") {
+                            open_start = Some((ev_start, bm_id, attr_str(e, "w:name")));
                         }
                     }
-                    b"w:bookmarkEnd" => {
-                        if let Some(bm_id) = attr_str(e, b"w:id") {
+                    "w:bookmarkEnd" => {
+                        if let Some(bm_id) = attr_str(e, "w:id") {
                             open_end = Some((ev_start, bm_id));
                         }
                     }
@@ -384,12 +382,12 @@ pub fn delete_bookmark(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:bookmarkStart" => {
-                        if let Some(bm_id) = attr_str(e, b"w:id") {
+                    "w:bookmarkStart" => {
+                        if let Some(bm_id) = attr_str(e, "w:id") {
                             markers.push(BmMarker {
                                 is_start: true,
                                 id: bm_id,
-                                name: attr_str(e, b"w:name"),
+                                name: attr_str(e, "w:name"),
                                 span: ByteSpan {
                                     start: ev_start,
                                     end: ev_end,
@@ -397,8 +395,8 @@ pub fn delete_bookmark(
                             });
                         }
                     }
-                    b"w:bookmarkEnd" => {
-                        if let Some(bm_id) = attr_str(e, b"w:id") {
+                    "w:bookmarkEnd" => {
+                        if let Some(bm_id) = attr_str(e, "w:id") {
                             markers.push(BmMarker {
                                 is_start: false,
                                 id: bm_id,
@@ -415,7 +413,7 @@ pub fn delete_bookmark(
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -423,7 +421,7 @@ pub fn delete_bookmark(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:bookmarkStart" => {
+                    "w:bookmarkStart" => {
                         if let Some((start, bm_id, bm_name)) = open_start.take() {
                             markers.push(BmMarker {
                                 is_start: true,
@@ -433,7 +431,7 @@ pub fn delete_bookmark(
                             });
                         }
                     }
-                    b"w:bookmarkEnd" => {
+                    "w:bookmarkEnd" => {
                         if let Some((start, bm_id)) = open_end.take() {
                             markers.push(BmMarker {
                                 is_start: false,
@@ -532,7 +530,7 @@ pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -540,19 +538,19 @@ pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
                         para_stack.push(idx);
                     }
-                    b"w:bookmarkStart" => validate_handle_start(
+                    "w:bookmarkStart" => validate_handle_start(
                         e,
                         para_stack.last().copied(),
                         &mut seen_start_ids,
                         &mut open_starts,
                         &mut issues,
                     ),
-                    b"w:bookmarkEnd" => validate_handle_end(
+                    "w:bookmarkEnd" => validate_handle_end(
                         e,
                         para_stack.last().copied(),
                         &mut open_starts,
@@ -566,15 +564,15 @@ pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:p" => next_para_idx += 1,
-                    b"w:bookmarkStart" => validate_handle_start(
+                    "w:p" => next_para_idx += 1,
+                    "w:bookmarkStart" => validate_handle_start(
                         e,
                         para_stack.last().copied(),
                         &mut seen_start_ids,
                         &mut open_starts,
                         &mut issues,
                     ),
-                    b"w:bookmarkEnd" => validate_handle_end(
+                    "w:bookmarkEnd" => validate_handle_end(
                         e,
                         para_stack.last().copied(),
                         &mut open_starts,
@@ -585,14 +583,14 @@ pub fn validate_bookmarks(doc_xml: &str) -> Vec<BookmarkIssue> {
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == b"w:p" {
+                if qn.as_ref() == "w:p" {
                     para_stack.pop();
                 }
             }
@@ -626,10 +624,10 @@ fn validate_handle_start(
     open_starts: &mut Vec<(String, Option<String>, Option<usize>)>,
     issues: &mut Vec<BookmarkIssue>,
 ) {
-    let Some(id) = attr_str(e, b"w:id") else {
+    let Some(id) = attr_str(e, "w:id") else {
         return;
     };
-    let name = attr_str(e, b"w:name");
+    let name = attr_str(e, "w:name");
     if !seen_start_ids.insert(id.clone()) {
         issues.push(BookmarkIssue {
             kind: "duplicate_id".to_string(),
@@ -648,7 +646,7 @@ fn validate_handle_end(
     open_starts: &mut Vec<(String, Option<String>, Option<usize>)>,
     issues: &mut Vec<BookmarkIssue>,
 ) {
-    let Some(id) = attr_str(e, b"w:id") else {
+    let Some(id) = attr_str(e, "w:id") else {
         return;
     };
     if let Some(pos) = open_starts.iter().rposition(|(sid, _, _)| *sid == id) {
@@ -674,9 +672,9 @@ fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if matches!(e.name().as_ref(), b"w:bookmarkStart" | b"w:bookmarkEnd") =>
+                if matches!(e.name().as_ref(), "w:bookmarkStart" | "w:bookmarkEnd") =>
             {
-                if let Some(val) = attr_str(e, b"w:id") {
+                if let Some(val) = attr_str(e, "w:id") {
                     if let Ok(n) = val.parse::<u64>() {
                         max_id = max_id.max(n);
                         saw_any = true;
@@ -690,13 +688,13 @@ fn alloc_next_bookmark_id(doc_xml: &str) -> Result<u64, ReviewError> {
     Ok(if saw_any { max_id + 1 } else { 1 })
 }
 
-fn attr_str(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+fn attr_str(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
             return Some(
-                attr.unescape_value()
+                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned()),
+                    .unwrap_or_else(|_| attr.value.to_string()),
             );
         }
     }

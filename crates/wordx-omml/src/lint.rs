@@ -45,10 +45,8 @@ pub struct MathFormatReport {
 fn attr_is_on(e: &BytesStart<'_>) -> bool {
     for a in e.attributes().flatten() {
         let k = a.key.as_ref();
-        if k == b"w:val" || k == b"m:val" {
-            let v = String::from_utf8_lossy(&a.value)
-                .trim()
-                .to_ascii_lowercase();
+        if k == "w:val" || k == "m:val" {
+            let v = a.value.trim().to_ascii_lowercase();
             return !matches!(v.as_str(), "0" | "false" | "off");
         }
     }
@@ -61,16 +59,14 @@ fn collect_non_cambria_fonts(e: &BytesStart<'_>, skip_east_asia: bool) -> Vec<St
         let k = a.key.as_ref();
         let is_font_attr = matches!(
             k,
-            b"w:ascii" | b"w:hAnsi" | b"w:cs" | b"w:asciiTheme" | b"w:hAnsiTheme" | b"w:csTheme"
-        ) || (!skip_east_asia
-            && matches!(k, b"w:eastAsia" | b"w:eastAsiaTheme"));
+            "w:ascii" | "w:hAnsi" | "w:cs" | "w:asciiTheme" | "w:hAnsiTheme" | "w:csTheme"
+        ) || (!skip_east_asia && matches!(k, "w:eastAsia" | "w:eastAsiaTheme"));
         if !is_font_attr {
             continue;
         }
-        let val = String::from_utf8_lossy(&a.value).trim().to_string();
+        let val = a.value.trim().to_string();
         if !val.is_empty() && !val.eq_ignore_ascii_case("Cambria Math") {
-            let key_s = String::from_utf8_lossy(k).into_owned();
-            bad.push(format!("{key_s}=\"{val}\""));
+            bad.push(format!("{k}=\"{val}\""));
         }
     }
     bad
@@ -99,7 +95,7 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
         match ev {
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -107,20 +103,20 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     continue;
                 }
                 match qn.as_ref() {
-                    b"m:r" => {
+                    "m:r" => {
                         in_mr = true;
                         mr_is_nor = false;
                         in_mt = false;
                     }
-                    b"m:nor" if in_mr => {
+                    "m:nor" if in_mr => {
                         if attr_is_on(e) {
                             mr_is_nor = true;
                         }
                     }
-                    b"m:ctrlPr" => {
+                    "m:ctrlPr" => {
                         in_ctrl_pr += 1;
                     }
-                    b"w:rFonts" if in_mr || in_ctrl_pr > 0 => {
+                    "w:rFonts" if in_mr || in_ctrl_pr > 0 => {
                         let bad = collect_non_cambria_fonts(e, in_mr && mr_is_nor);
                         if !bad.is_empty() {
                             issues.push(OmmlIssue {
@@ -133,7 +129,7 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                             });
                         }
                     }
-                    b"m:t" => {
+                    "m:t" => {
                         in_mt = true;
                     }
                     _ => {}
@@ -144,12 +140,12 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"m:nor" if in_mr => {
+                    "m:nor" if in_mr => {
                         if attr_is_on(e) {
                             mr_is_nor = true;
                         }
                     }
-                    b"w:rFonts" if in_mr || in_ctrl_pr > 0 => {
+                    "w:rFonts" if in_mr || in_ctrl_pr > 0 => {
                         let bad = collect_non_cambria_fonts(e, in_mr && mr_is_nor);
                         if !bad.is_empty() {
                             issues.push(OmmlIssue {
@@ -167,7 +163,7 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -175,22 +171,40 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     continue;
                 }
                 match qn.as_ref() {
-                    b"m:r" => {
+                    "m:r" => {
                         in_mr = false;
                         mr_is_nor = false;
                         in_mt = false;
                     }
-                    b"m:ctrlPr" => {
+                    "m:ctrlPr" => {
                         in_ctrl_pr = in_ctrl_pr.saturating_sub(1);
                     }
-                    b"m:t" => {
+                    "m:t" => {
                         in_mt = false;
                     }
                     _ => {}
                 }
             }
             Event::Text(ref e) if in_mt && fallback_depth == 0 => {
-                if let Ok(t) = e.unescape() {
+                let text = e.xml10_content().into_owned();
+                if text.contains('/') {
+                    issues.push(OmmlIssue {
+                        code: "OMML001".to_string(),
+                        message: "slash '/' found inside <m:t>; use stacked <m:f> fraction instead"
+                            .to_string(),
+                        snippet: text.clone(),
+                    });
+                }
+                if !mr_is_nor && text.contains('-') {
+                    issues.push(OmmlIssue {
+                        code: "OMML003".to_string(),
+                        message: "ASCII hyphen '-' found inside <m:t>; use Unicode minus '−' (U+2212) instead".to_string(),
+                        snippet: text,
+                    });
+                }
+            }
+            Event::GeneralRef(ref e) if in_mt && fallback_depth == 0 => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
                     let text = t.into_owned();
                     if text.contains('/') {
                         issues.push(OmmlIssue {
@@ -227,22 +241,22 @@ fn rfonts_matches_target(e: &BytesStart<'_>, target_font: &str, skip_east_asia: 
     let mut hansi: Option<String> = None;
     for a in e.attributes().flatten() {
         let key = a.key.as_ref();
-        let val = String::from_utf8_lossy(&a.value).trim().to_string();
+        let val = a.value.trim().to_string();
         match key {
-            b"w:ascii" => ascii = Some(val),
-            b"w:hAnsi" => hansi = Some(val),
-            b"w:cs" => {
+            "w:ascii" => ascii = Some(val),
+            "w:hAnsi" => hansi = Some(val),
+            "w:cs" => {
                 if !val.is_empty() && !val.eq_ignore_ascii_case(target_font) {
                     return false;
                 }
             }
-            b"w:eastAsia" => {
+            "w:eastAsia" => {
                 if !skip_east_asia && !val.is_empty() && !val.eq_ignore_ascii_case(target_font) {
                     return false;
                 }
             }
-            b"w:asciiTheme" | b"w:hAnsiTheme" | b"w:csTheme" => return false,
-            b"w:eastAsiaTheme" if !skip_east_asia => return false,
+            "w:asciiTheme" | "w:hAnsiTheme" | "w:csTheme" => return false,
+            "w:eastAsiaTheme" if !skip_east_asia => return false,
             _ => {}
         }
     }
@@ -391,8 +405,8 @@ fn process_wrpr(
 
 fn extract_m_val(e: &BytesStart<'_>) -> Option<String> {
     for a in e.attributes().flatten() {
-        if a.key.as_ref() == b"m:val" || a.key.as_ref() == b"w:val" {
-            return Some(String::from_utf8_lossy(&a.value).into_owned());
+        if a.key.as_ref() == "m:val" || a.key.as_ref() == "w:val" {
+            return Some(a.value.into_owned());
         }
     }
     None
@@ -406,18 +420,18 @@ fn handle_wrpr_start(
     skip_east_asia: bool,
 ) {
     match e.name().as_ref() {
-        b"w:rFonts" => {
+        "w:rFonts" => {
             let matches = rfonts_matches_target(e, target_font, skip_east_asia);
             wrpr.open_rfonts = Some((ev_start, matches));
         }
-        b"w:b" => {
+        "w:b" => {
             if attr_is_on(e) {
                 wrpr.has_bold = true;
             } else {
                 wrpr.bold_off = true;
             }
         }
-        b"w:i" => {
+        "w:i" => {
             if attr_is_on(e) {
                 wrpr.has_italic = true;
             } else {
@@ -437,10 +451,10 @@ fn handle_wrpr_empty(
     skip_east_asia: bool,
 ) {
     match e.name().as_ref() {
-        b"w:rStyle" => {
+        "w:rStyle" => {
             wrpr.rstyle_end = Some(ev_end);
         }
-        b"w:rFonts" => {
+        "w:rFonts" => {
             let matches = rfonts_matches_target(e, target_font, skip_east_asia);
             wrpr.rfonts_spans.push((
                 ByteSpan {
@@ -450,14 +464,14 @@ fn handle_wrpr_empty(
                 matches,
             ));
         }
-        b"w:b" => {
+        "w:b" => {
             if attr_is_on(e) {
                 wrpr.has_bold = true;
             } else {
                 wrpr.bold_off = true;
             }
         }
-        b"w:i" => {
+        "w:i" => {
             if attr_is_on(e) {
                 wrpr.has_italic = true;
             } else {
@@ -509,7 +523,7 @@ pub fn normalize_omml_xml(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -518,36 +532,36 @@ pub fn normalize_omml_xml(
                 }
 
                 match qn.as_ref() {
-                    b"m:oMathPara" => {
+                    "m:oMathPara" => {
                         if math_depth == 0 {
                             rep.math_blocks_scanned += 1;
                         }
                         math_depth += 1;
                     }
-                    b"m:oMath" => {
+                    "m:oMath" => {
                         if math_depth == 0 {
                             rep.math_blocks_scanned += 1;
                         }
                         math_depth += 1;
                     }
                     _ if math_depth > 0 => match qn.as_ref() {
-                        b"m:ctrlPr" if cur_mr.is_none() => {
+                        "m:ctrlPr" if cur_mr.is_none() => {
                             cur_ctrl = Some(CtrlPrScan {
                                 open_tag_end: ev_end,
                                 in_wrpr: false,
                                 wrpr: None,
                             });
                         }
-                        b"m:r" => {
+                        "m:r" => {
                             rep.runs_scanned += 1;
                             cur_mr = Some(MrScan::new(ev_end));
                         }
-                        b"m:rPr" => {
+                        "m:rPr" => {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_mrpr = true;
                             }
                         }
-                        b"m:nor" => {
+                        "m:nor" => {
                             if let Some(mr) = cur_mr.as_mut()
                                 && mr.in_mrpr
                                 && attr_is_on(e)
@@ -555,14 +569,14 @@ pub fn normalize_omml_xml(
                                 mr.has_nor = true;
                             }
                         }
-                        b"m:sty" => {
+                        "m:sty" => {
                             if let Some(mr) = cur_mr.as_mut()
                                 && mr.in_mrpr
                             {
                                 mr.open_sty = Some((ev_start, extract_m_val(e)));
                             }
                         }
-                        b"m:brk" | b"m:aln" => {
+                        "m:brk" | "m:aln" => {
                             if let Some(mr) = cur_mr.as_mut()
                                 && mr.in_mrpr
                                 && mr.mrpr_post_sty_pos.is_none()
@@ -570,7 +584,7 @@ pub fn normalize_omml_xml(
                                 mr.mrpr_post_sty_pos = Some(ev_start);
                             }
                         }
-                        b"w:rPr" => {
+                        "w:rPr" => {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_wrpr = true;
                                 if mr.wrpr.is_none() {
@@ -583,7 +597,7 @@ pub fn normalize_omml_xml(
                                 }
                             }
                         }
-                        b"m:t" => {
+                        "m:t" => {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_mt = true;
                             }
@@ -610,7 +624,7 @@ pub fn normalize_omml_xml(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"m:ctrlPr" if cur_mr.is_none() => {
+                    "m:ctrlPr" if cur_mr.is_none() => {
                         patches.replace(
                             ByteSpan {
                                 start: ev_start,
@@ -623,7 +637,7 @@ pub fn normalize_omml_xml(
                         );
                         rep.fonts_inserted += 1;
                     }
-                    b"m:rPr" => {
+                    "m:rPr" => {
                         if let Some(mr) = cur_mr.as_mut() {
                             mr.mrpr_empty_span = Some(ByteSpan {
                                 start: ev_start,
@@ -632,7 +646,7 @@ pub fn normalize_omml_xml(
                             mr.mrpr_after_end = Some(ev_end);
                         }
                     }
-                    b"m:nor" => {
+                    "m:nor" => {
                         if let Some(mr) = cur_mr.as_mut()
                             && mr.in_mrpr
                             && attr_is_on(e)
@@ -640,7 +654,7 @@ pub fn normalize_omml_xml(
                             mr.has_nor = true;
                         }
                     }
-                    b"m:sty" => {
+                    "m:sty" => {
                         if let Some(mr) = cur_mr.as_mut()
                             && mr.in_mrpr
                         {
@@ -653,7 +667,7 @@ pub fn normalize_omml_xml(
                             ));
                         }
                     }
-                    b"m:brk" | b"m:aln" => {
+                    "m:brk" | "m:aln" => {
                         if let Some(mr) = cur_mr.as_mut()
                             && mr.in_mrpr
                             && mr.mrpr_post_sty_pos.is_none()
@@ -661,7 +675,7 @@ pub fn normalize_omml_xml(
                             mr.mrpr_post_sty_pos = Some(ev_start);
                         }
                     }
-                    b"w:rPr" => {
+                    "w:rPr" => {
                         let span = ByteSpan {
                             start: ev_start,
                             end: ev_end,
@@ -694,7 +708,26 @@ pub fn normalize_omml_xml(
             Event::Text(ref e) if fallback_depth == 0 && math_depth > 0 => {
                 if let Some(mr) = cur_mr.as_mut()
                     && mr.in_mt
-                    && let Ok(t) = e.unescape()
+                {
+                    let t = e.xml10_content();
+                    let s = t.as_ref();
+                    mr.mt_text.push_str(s);
+                    let minus_cnt = s.matches('-').count();
+                    if minus_cnt > 0 {
+                        mr.mt_text_spans.push((
+                            ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            },
+                            minus_cnt,
+                        ));
+                    }
+                }
+            }
+            Event::GeneralRef(ref e) if fallback_depth == 0 && math_depth > 0 => {
+                if let Some(mr) = cur_mr.as_mut()
+                    && mr.in_mt
+                    && let Ok(t) = wordx_span::decode_general_ref(e)
                 {
                     let s = t.as_ref();
                     mr.mt_text.push_str(s);
@@ -712,7 +745,7 @@ pub fn normalize_omml_xml(
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -721,18 +754,18 @@ pub fn normalize_omml_xml(
                 }
 
                 match qn.as_ref() {
-                    b"m:oMathPara" | b"m:oMath" => {
+                    "m:oMathPara" | "m:oMath" => {
                         math_depth = math_depth.saturating_sub(1);
                     }
                     _ if math_depth > 0 => match qn.as_ref() {
-                        b"m:rPr" => {
+                        "m:rPr" => {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_mrpr = false;
                                 mr.mrpr_end_tag_start = Some(ev_start);
                                 mr.mrpr_after_end = Some(ev_end);
                             }
                         }
-                        b"m:sty" => {
+                        "m:sty" => {
                             if let Some(mr) = cur_mr.as_mut()
                                 && mr.in_mrpr
                                 && let Some((start, val)) = mr.open_sty.take()
@@ -740,14 +773,14 @@ pub fn normalize_omml_xml(
                                 mr.sty_span = Some((ByteSpan { start, end: ev_end }, val));
                             }
                         }
-                        b"w:rPr" => {
+                        "w:rPr" => {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_wrpr = false;
                             } else if let Some(ctrl) = cur_ctrl.as_mut() {
                                 ctrl.in_wrpr = false;
                             }
                         }
-                        b"w:rStyle" => {
+                        "w:rStyle" => {
                             if let Some(mr) = cur_mr.as_mut()
                                 && mr.in_wrpr
                                 && let Some(wrpr) = mr.wrpr.as_mut()
@@ -760,7 +793,7 @@ pub fn normalize_omml_xml(
                                 wrpr.rstyle_end = Some(ev_end);
                             }
                         }
-                        b"w:rFonts" => {
+                        "w:rFonts" => {
                             if let Some(mr) = cur_mr.as_mut()
                                 && mr.in_wrpr
                                 && let Some(wrpr) = mr.wrpr.as_mut()
@@ -777,12 +810,12 @@ pub fn normalize_omml_xml(
                                     .push((ByteSpan { start, end: ev_end }, matches));
                             }
                         }
-                        b"m:t" => {
+                        "m:t" => {
                             if let Some(mr) = cur_mr.as_mut() {
                                 mr.in_mt = false;
                             }
                         }
-                        b"m:ctrlPr" if cur_mr.is_none() => {
+                        "m:ctrlPr" if cur_mr.is_none() => {
                             if let Some(ctrl) = cur_ctrl.take() {
                                 if let Some(wrpr) = ctrl.wrpr.as_ref() {
                                     process_wrpr(wrpr, target_font, &mut patches, &mut rep);
@@ -798,7 +831,7 @@ pub fn normalize_omml_xml(
                                 }
                             }
                         }
-                        b"m:r" => {
+                        "m:r" => {
                             if let Some(mr) = cur_mr.take() {
                                 let desired_sty: Option<&'static str> =
                                     if opts.normalize_sty && !mr.has_nor && mr.sty_span.is_none() {

@@ -3009,39 +3009,39 @@ fn find_eq_arr_label(doc_xml: &str, para_span: ByteSpan) -> Option<(LabelKey, By
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => match e.name().as_ref() {
-                b"m:eqArr" => {
+                "m:eqArr" => {
                     eq_arr_depth += 1;
                     tokens.clear();
                 }
-                b"m:eqArrPr" | b"m:ctrlPr" | b"m:rPr" | b"w:rPr" if eq_arr_depth > 0 => {
+                "m:eqArrPr" | "m:ctrlPr" | "m:rPr" | "w:rPr" if eq_arr_depth > 0 => {
                     skip_depth += 1;
                 }
-                b"m:e" if eq_arr_depth > 0 && skip_depth == 0 => top_e_depth += 1,
-                b"m:d" if eq_arr_depth > 0 && skip_depth == 0 => d_stack.push((false, '(', ')')),
-                b"m:dPr" if eq_arr_depth > 0 && skip_depth == 0 => {
+                "m:e" if eq_arr_depth > 0 && skip_depth == 0 => top_e_depth += 1,
+                "m:d" if eq_arr_depth > 0 && skip_depth == 0 => d_stack.push((false, '(', ')')),
+                "m:dPr" if eq_arr_depth > 0 && skip_depth == 0 => {
                     if let Some(d) = d_stack.last_mut() {
                         d.0 = true;
                     }
                 }
-                b"m:t" if eq_arr_depth > 0 && skip_depth == 0 => in_mt = true,
+                "m:t" if eq_arr_depth > 0 && skip_depth == 0 => in_mt = true,
                 _ => {}
             },
             Event::Empty(ref e) if eq_arr_depth > 0 && skip_depth == 0 => {
                 let qn = e.name();
-                if qn.as_ref() == b"m:begChr" && d_stack.last().is_some_and(|d| d.0) {
+                if qn.as_ref() == "m:begChr" && d_stack.last().is_some_and(|d| d.0) {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"m:val" {
-                            if let Some(ch) = String::from_utf8_lossy(&a.value).chars().next() {
+                        if a.key.as_ref() == "m:val" {
+                            if let Some(ch) = a.value.chars().next() {
                                 if let Some(d) = d_stack.last_mut() {
                                     d.1 = ch;
                                 }
                             }
                         }
                     }
-                } else if qn.as_ref() == b"m:endChr" && d_stack.last().is_some_and(|d| d.0) {
+                } else if qn.as_ref() == "m:endChr" && d_stack.last().is_some_and(|d| d.0) {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"m:val" {
-                            if let Some(ch) = String::from_utf8_lossy(&a.value).chars().next() {
+                        if a.key.as_ref() == "m:val" {
+                            if let Some(ch) = a.value.chars().next() {
                                 if let Some(d) = d_stack.last_mut() {
                                     d.2 = ch;
                                 }
@@ -3051,7 +3051,21 @@ fn find_eq_arr_label(doc_xml: &str, para_span: ByteSpan) -> Option<(LabelKey, By
                 }
             }
             Event::Text(ref e) if in_mt && eq_arr_depth > 0 && skip_depth == 0 => {
-                let text = e.unescape().ok()?.into_owned();
+                let text = e.xml10_content().into_owned();
+                let in_paren_delim = d_stack.last().is_some_and(|&(_, b, end_c)| {
+                    (b == '(' || b == '（') && (end_c == ')' || end_c == '）')
+                });
+                tokens.push(MathTextTok {
+                    raw_span: ByteSpan {
+                        start: base + ev_start,
+                        end: base + ev_end,
+                    },
+                    text,
+                    in_paren_delim,
+                });
+            }
+            Event::GeneralRef(ref e) if in_mt && eq_arr_depth > 0 && skip_depth == 0 => {
+                let text = wordx_span::decode_general_ref(e).ok()?.into_owned();
                 let in_paren_delim = d_stack.last().is_some_and(|&(_, b, end_c)| {
                     (b == '(' || b == '（') && (end_c == ')' || end_c == '）')
                 });
@@ -3065,19 +3079,19 @@ fn find_eq_arr_label(doc_xml: &str, para_span: ByteSpan) -> Option<(LabelKey, By
                 });
             }
             Event::End(ref e) => match e.name().as_ref() {
-                b"m:t" => in_mt = false,
-                b"m:eqArrPr" | b"m:ctrlPr" | b"m:rPr" | b"w:rPr" if eq_arr_depth > 0 => {
+                "m:t" => in_mt = false,
+                "m:eqArrPr" | "m:ctrlPr" | "m:rPr" | "w:rPr" if eq_arr_depth > 0 => {
                     skip_depth = skip_depth.saturating_sub(1);
                 }
-                b"m:dPr" if eq_arr_depth > 0 && skip_depth == 0 => {
+                "m:dPr" if eq_arr_depth > 0 && skip_depth == 0 => {
                     if let Some(d) = d_stack.last_mut() {
                         d.0 = false;
                     }
                 }
-                b"m:d" if eq_arr_depth > 0 && skip_depth == 0 => {
+                "m:d" if eq_arr_depth > 0 && skip_depth == 0 => {
                     d_stack.pop();
                 }
-                b"m:e" if eq_arr_depth > 0 && skip_depth == 0 => {
+                "m:e" if eq_arr_depth > 0 && skip_depth == 0 => {
                     top_e_depth = top_e_depth.saturating_sub(1);
                     if top_e_depth == 0 {
                         if let Some(found) = extract_from_tokens(&tokens) {
@@ -3086,7 +3100,7 @@ fn find_eq_arr_label(doc_xml: &str, para_span: ByteSpan) -> Option<(LabelKey, By
                         tokens.clear();
                     }
                 }
-                b"m:eqArr" => {
+                "m:eqArr" => {
                     if let Some(found) = extract_from_tokens(&tokens) {
                         return Some(found);
                     }
@@ -4928,24 +4942,18 @@ fn collect_eq_mentions(
 fn attr_is_falsy(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for a in e.attributes().flatten() {
         let key = a.key.as_ref();
-        if key == b"w:val" || key == b"val" {
-            if let Ok(v) = std::str::from_utf8(a.value.as_ref()) {
-                let t = v.trim();
-                return t == "0"
-                    || t.eq_ignore_ascii_case("false")
-                    || t.eq_ignore_ascii_case("off");
-            }
+        if key == "w:val" || key == "val" {
+            let t = a.value.trim();
+            return t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off");
         }
     }
     false
 }
 
-fn attr_str_val(e: &quick_xml::events::BytesStart<'_>, keys: &[&[u8]]) -> Option<String> {
+fn attr_str_val(e: &quick_xml::events::BytesStart<'_>, keys: &[&str]) -> Option<String> {
     for a in e.attributes().flatten() {
         if keys.contains(&a.key.as_ref()) {
-            if let Ok(v) = std::str::from_utf8(a.value.as_ref()) {
-                return Some(v.to_string());
-            }
+            return Some(a.value.to_string());
         }
     }
     None
@@ -4980,15 +4988,15 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
             Ok(Event::Start(ref e)) => {
                 let name = e.name();
                 let nb = name.as_ref();
-                if nb == b"mc:Fallback" {
+                if nb == "mc:Fallback" {
                     fallback_depth += 1;
-                } else if nb == b"w:del" {
+                } else if nb == "w:del" {
                     del_depth += 1;
-                } else if nb == b"w:txbxContent" {
+                } else if nb == "w:txbxContent" {
                     txbx_depth += 1;
                 } else if fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 {
                     match nb {
-                        b"w:p" => {
+                        "w:p" => {
                             in_p = true;
                             para_count += 1;
                             para_open_end = reader.buffer_position() as usize;
@@ -4999,12 +5007,12 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                             para_sect_continuous = false;
                             para_sect_parity = 0;
                         }
-                        b"w:pPr" if in_p => in_ppr = true,
-                        b"w:sectPr" if in_p && in_ppr => {
+                        "w:pPr" if in_p => in_ppr = true,
+                        "w:sectPr" if in_p && in_ppr => {
                             in_para_sect_pr = true;
                             para_has_sect_pr = true;
                         }
-                        b"w:pageBreakBefore"
+                        "w:pageBreakBefore"
                             if in_p && in_ppr && !in_para_sect_pr && para_count > 1 =>
                         {
                             if !attr_is_falsy(e) {
@@ -5013,8 +5021,8 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                                 breaks.push((para_open_end, cur_page));
                             }
                         }
-                        b"w:type" if in_para_sect_pr => {
-                            if let Some(val) = attr_str_val(e, &[b"w:val", b"val"]) {
+                        "w:type" if in_para_sect_pr => {
+                            if let Some(val) = attr_str_val(e, &["w:val", "val"]) {
                                 if val.eq_ignore_ascii_case("continuous")
                                     || val.eq_ignore_ascii_case("nextColumn")
                                 {
@@ -5026,8 +5034,8 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                                 }
                             }
                         }
-                        b"w:br" => {
-                            if attr_str_val(e, &[b"w:type", b"type"])
+                        "w:br" => {
+                            if attr_str_val(e, &["w:type", "type"])
                                 .is_some_and(|v| v.eq_ignore_ascii_case("page"))
                             {
                                 cur_page += 1;
@@ -5035,7 +5043,7 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                                 breaks.push((reader.buffer_position() as usize, cur_page));
                             }
                         }
-                        b"w:lastRenderedPageBreak" => {
+                        "w:lastRenderedPageBreak" => {
                             if just_broke_explicit {
                                 just_broke_explicit = false;
                             } else {
@@ -5048,11 +5056,11 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                                 breaks.push((pos, cur_page));
                             }
                         }
-                        b"w:drawing" | b"w:pict" => {
+                        "w:drawing" | "w:pict" => {
                             para_content_seen = true;
                             just_broke_explicit = false;
                         }
-                        b"w:t" if in_p => in_w_t = true,
+                        "w:t" if in_p => in_w_t = true,
                         _ => {}
                     }
                 }
@@ -5061,10 +5069,10 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                 if fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 {
                     let name = e.name();
                     match name.as_ref() {
-                        b"w:p" => {
+                        "w:p" => {
                             para_count += 1;
                         }
-                        b"w:pageBreakBefore"
+                        "w:pageBreakBefore"
                             if in_p && in_ppr && !in_para_sect_pr && para_count > 1 =>
                         {
                             if !attr_is_falsy(e) {
@@ -5073,8 +5081,8 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                                 breaks.push((para_open_end, cur_page));
                             }
                         }
-                        b"w:type" if in_para_sect_pr => {
-                            if let Some(val) = attr_str_val(e, &[b"w:val", b"val"]) {
+                        "w:type" if in_para_sect_pr => {
+                            if let Some(val) = attr_str_val(e, &["w:val", "val"]) {
                                 if val.eq_ignore_ascii_case("continuous")
                                     || val.eq_ignore_ascii_case("nextColumn")
                                 {
@@ -5086,8 +5094,8 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                                 }
                             }
                         }
-                        b"w:br" => {
-                            if attr_str_val(e, &[b"w:type", b"type"])
+                        "w:br" => {
+                            if attr_str_val(e, &["w:type", "type"])
                                 .is_some_and(|v| v.eq_ignore_ascii_case("page"))
                             {
                                 cur_page += 1;
@@ -5095,7 +5103,7 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                                 breaks.push((reader.buffer_position() as usize, cur_page));
                             }
                         }
-                        b"w:lastRenderedPageBreak" => {
+                        "w:lastRenderedPageBreak" => {
                             if just_broke_explicit {
                                 just_broke_explicit = false;
                             } else {
@@ -5108,7 +5116,7 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                                 breaks.push((pos, cur_page));
                             }
                         }
-                        b"w:drawing" | b"w:pict" => {
+                        "w:drawing" | "w:pict" => {
                             para_content_seen = true;
                             just_broke_explicit = false;
                         }
@@ -5121,8 +5129,14 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
                     && del_depth == 0
                     && txbx_depth == 0
                     && in_w_t
-                    && !t.as_ref().iter().all(|b| b.is_ascii_whitespace())
+                    && !t.as_ref().bytes().all(|b| b.is_ascii_whitespace())
                 {
+                    para_content_seen = true;
+                    just_broke_explicit = false;
+                }
+            }
+            Ok(Event::GeneralRef(_)) => {
+                if fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 && in_w_t {
                     para_content_seen = true;
                     just_broke_explicit = false;
                 }
@@ -5130,18 +5144,18 @@ fn compute_page_breaks(doc_xml: &str) -> Vec<(usize, usize)> {
             Ok(Event::End(ref e)) => {
                 let name = e.name();
                 let nb = name.as_ref();
-                if nb == b"mc:Fallback" {
+                if nb == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
-                } else if nb == b"w:del" {
+                } else if nb == "w:del" {
                     del_depth = del_depth.saturating_sub(1);
-                } else if nb == b"w:txbxContent" {
+                } else if nb == "w:txbxContent" {
                     txbx_depth = txbx_depth.saturating_sub(1);
                 } else if fallback_depth == 0 && del_depth == 0 && txbx_depth == 0 {
                     match nb {
-                        b"w:t" => in_w_t = false,
-                        b"w:sectPr" if in_p => in_para_sect_pr = false,
-                        b"w:pPr" if in_p => in_ppr = false,
-                        b"w:p" if in_p => {
+                        "w:t" => in_w_t = false,
+                        "w:sectPr" if in_p => in_para_sect_pr = false,
+                        "w:pPr" if in_p => in_ppr = false,
+                        "w:p" if in_p => {
                             if para_has_sect_pr && !para_sect_continuous {
                                 cur_page += match para_sect_parity {
                                     1 => {
@@ -6550,42 +6564,41 @@ fn superscript_runs_signature(para_xml: &str) -> Vec<(String, bool)> {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:r" => {
+                "w:r" => {
                     in_r = true;
                     is_sup = false;
                     cur_text.clear();
                 }
-                b"w:rPr" if in_r => in_rpr = true,
-                b"w:vertAlign" if in_rpr => {
+                "w:rPr" if in_r => in_rpr = true,
+                "w:vertAlign" if in_rpr => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val"
-                            && std::str::from_utf8(&a.value).ok() == Some("superscript")
-                        {
+                        if a.key.as_ref() == "w:val" && a.value.as_ref() == "superscript" {
                             is_sup = true;
                         }
                     }
                 }
-                b"w:t" if in_r && !in_rpr => in_wt = true,
+                "w:t" if in_r && !in_rpr => in_wt = true,
                 _ => {}
             },
-            Ok(Event::Empty(ref e)) if in_rpr && e.name().as_ref() == b"w:vertAlign" => {
+            Ok(Event::Empty(ref e)) if in_rpr && e.name().as_ref() == "w:vertAlign" => {
                 for a in e.attributes().flatten() {
-                    if a.key.as_ref() == b"w:val"
-                        && std::str::from_utf8(&a.value).ok() == Some("superscript")
-                    {
+                    if a.key.as_ref() == "w:val" && a.value.as_ref() == "superscript" {
                         is_sup = true;
                     }
                 }
             }
             Ok(Event::Text(ref e)) if in_wt => {
-                if let Ok(t) = e.unescape() {
+                cur_text.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(ref e)) if in_wt => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
                     cur_text.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"w:rPr" => in_rpr = false,
-                b"w:t" => in_wt = false,
-                b"w:r" => {
+                "w:rPr" => in_rpr = false,
+                "w:t" => in_wt = false,
+                "w:r" => {
                     if !cur_text.is_empty() {
                         out.push((std::mem::take(&mut cur_text), is_sup));
                     }
@@ -6621,11 +6634,11 @@ fn strip_annotation_markers_xml(fragment: &str) -> String {
             Event::Empty(ref e) => {
                 if matches!(
                     e.name().as_ref(),
-                    b"w:bookmarkStart"
-                        | b"w:bookmarkEnd"
-                        | b"w:commentRangeStart"
-                        | b"w:commentRangeEnd"
-                        | b"w:commentReference"
+                    "w:bookmarkStart"
+                        | "w:bookmarkEnd"
+                        | "w:commentRangeStart"
+                        | "w:commentRangeEnd"
+                        | "w:commentReference"
                 ) {
                     delete_spans.push(ByteSpan {
                         start: ev_start,
@@ -6636,11 +6649,11 @@ fn strip_annotation_markers_xml(fragment: &str) -> String {
             Event::Start(ref e) => {
                 if matches!(
                     e.name().as_ref(),
-                    b"w:bookmarkStart"
-                        | b"w:bookmarkEnd"
-                        | b"w:commentRangeStart"
-                        | b"w:commentRangeEnd"
-                        | b"w:commentReference"
+                    "w:bookmarkStart"
+                        | "w:bookmarkEnd"
+                        | "w:commentRangeStart"
+                        | "w:commentRangeEnd"
+                        | "w:commentReference"
                 ) {
                     del_open_start = Some(ev_start);
                 }
@@ -6648,11 +6661,11 @@ fn strip_annotation_markers_xml(fragment: &str) -> String {
             Event::End(ref e) => {
                 if matches!(
                     e.name().as_ref(),
-                    b"w:bookmarkStart"
-                        | b"w:bookmarkEnd"
-                        | b"w:commentRangeStart"
-                        | b"w:commentRangeEnd"
-                        | b"w:commentReference"
+                    "w:bookmarkStart"
+                        | "w:bookmarkEnd"
+                        | "w:commentRangeStart"
+                        | "w:commentRangeEnd"
+                        | "w:commentReference"
                 ) {
                     if let Some(s) = del_open_start.take() {
                         delete_spans.push(ByteSpan {
@@ -6697,19 +6710,19 @@ fn split_para_prefix_and_inner(doc_xml: &str, para_span: ByteSpan) -> (String, S
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if e.name().as_ref() == b"w:p" && inner_start.is_none() {
+                if e.name().as_ref() == "w:p" && inner_start.is_none() {
                     inner_start = Some(ev_end);
-                } else if e.name().as_ref() == b"w:pPr" {
+                } else if e.name().as_ref() == "w:pPr" {
                     ppr_depth += 1;
                 } else if ppr_depth == 0 {
                     break;
                 }
             }
-            Event::Empty(ref e) if e.name().as_ref() == b"w:pPr" && ppr_depth == 0 => {
+            Event::Empty(ref e) if e.name().as_ref() == "w:pPr" && ppr_depth == 0 => {
                 inner_start = Some(ev_end);
                 break;
             }
-            Event::End(ref e) if e.name().as_ref() == b"w:pPr" => {
+            Event::End(ref e) if e.name().as_ref() == "w:pPr" => {
                 ppr_depth = ppr_depth.saturating_sub(1);
                 if ppr_depth == 0 {
                     inner_start = Some(ev_end);
@@ -6784,7 +6797,7 @@ fn find_body_open_end_offset(doc_xml: &str) -> Result<usize, ReviewError> {
     let mut reader = Reader::from_str(doc_xml);
     loop {
         match reader.read_event() {
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"w:body" => {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "w:body" => {
                 return Ok(reader.buffer_position() as usize);
             }
             Ok(Event::Eof) => break,

@@ -193,13 +193,16 @@ fn parse_sect_children(sect_xml: &str) -> Result<(String, Vec<SectChild>), Revie
                     open_tag = sect_xml[ev_start..ev_end].to_string();
                 } else if depth == 1 {
                     child_start = ev_start;
-                    child_name = crate::bytes_to_string(e.name().as_ref());
+                    child_name = e.name().as_ref().to_string();
                     child_attrs = e
                         .attributes()
                         .flatten()
                         .filter_map(|a| {
-                            let k = crate::bytes_to_string(a.key.as_ref());
-                            let v = a.unescape_value().ok()?.into_owned();
+                            let k = a.key.as_ref().to_string();
+                            let v = a
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .ok()?
+                                .into_owned();
                             Some((k, v))
                         })
                         .collect();
@@ -207,7 +210,7 @@ fn parse_sect_children(sect_xml: &str) -> Result<(String, Vec<SectChild>), Revie
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                if depth == 0 && e.name().as_ref() == b"w:sectPr" {
+                if depth == 0 && e.name().as_ref() == "w:sectPr" {
                     open_tag = sect_xml[ev_start..ev_end]
                         .trim_end_matches("/>")
                         .trim_end()
@@ -215,13 +218,16 @@ fn parse_sect_children(sect_xml: &str) -> Result<(String, Vec<SectChild>), Revie
                         + ">";
                     break;
                 } else if depth == 1 {
-                    let name = crate::bytes_to_string(e.name().as_ref());
+                    let name = e.name().as_ref().to_string();
                     let attrs = e
                         .attributes()
                         .flatten()
                         .filter_map(|a| {
-                            let k = crate::bytes_to_string(a.key.as_ref());
-                            let v = a.unescape_value().ok()?.into_owned();
+                            let k = a.key.as_ref().to_string();
+                            let v = a
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .ok()?
+                                .into_owned();
                             Some((k, v))
                         })
                         .collect();
@@ -279,7 +285,7 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     mc_fallback_depth += 1;
                     continue;
                 }
@@ -287,18 +293,18 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:body" => in_body = true,
-                    b"w:tbl" if in_body => tbl_depth += 1,
-                    b"w:p" if in_body => {
+                    "w:body" => in_body = true,
+                    "w:tbl" if in_body => tbl_depth += 1,
+                    "w:p" if in_body => {
                         if p_depth == 0 {
                             cur_top_para_idx = Some(next_para_idx);
                         }
                         next_para_idx += 1;
                         p_depth += 1;
                     }
-                    b"w:pPr" if in_body && p_depth > 0 => ppr_depth += 1,
-                    b"w:sectPrChange" => sect_change_depth += 1,
-                    b"w:sectPr" if in_body && sect_change_depth == 0 => {
+                    "w:pPr" if in_body && p_depth > 0 => ppr_depth += 1,
+                    "w:sectPrChange" => sect_change_depth += 1,
+                    "w:sectPr" if in_body && sect_change_depth == 0 => {
                         if sect_depth == 0 {
                             sect_start = ev_start;
                             sect_is_trailing = p_depth == 0 && tbl_depth == 0;
@@ -318,10 +324,10 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:p" if in_body => {
+                    "w:p" if in_body => {
                         next_para_idx += 1;
                     }
-                    b"w:sectPr" if in_body && sect_change_depth == 0 && sect_depth == 0 => {
+                    "w:sectPr" if in_body && sect_change_depth == 0 && sect_depth == 0 => {
                         slots.push(SectPrSlot {
                             span: ByteSpan {
                                 start: ev_start,
@@ -340,7 +346,7 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     mc_fallback_depth = mc_fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -348,7 +354,7 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:sectPr" if in_body && sect_change_depth == 0 && sect_depth > 0 => {
+                    "w:sectPr" if in_body && sect_change_depth == 0 && sect_depth > 0 => {
                         sect_depth -= 1;
                         if sect_depth == 0 {
                             slots.push(SectPrSlot {
@@ -361,16 +367,16 @@ pub(crate) fn find_body_section_slots(doc_xml: &str) -> Result<Vec<SectPrSlot>, 
                             });
                         }
                     }
-                    b"w:sectPrChange" => sect_change_depth = sect_change_depth.saturating_sub(1),
-                    b"w:pPr" if in_body => ppr_depth = ppr_depth.saturating_sub(1),
-                    b"w:p" if in_body => {
+                    "w:sectPrChange" => sect_change_depth = sect_change_depth.saturating_sub(1),
+                    "w:pPr" if in_body => ppr_depth = ppr_depth.saturating_sub(1),
+                    "w:p" if in_body => {
                         p_depth = p_depth.saturating_sub(1);
                         if p_depth == 0 {
                             cur_top_para_idx = None;
                         }
                     }
-                    b"w:tbl" if in_body => tbl_depth = tbl_depth.saturating_sub(1),
-                    b"w:body" => in_body = false,
+                    "w:tbl" if in_body => tbl_depth = tbl_depth.saturating_sub(1),
+                    "w:body" => in_body = false,
                     _ => {}
                 }
             }
@@ -725,10 +731,10 @@ pub(crate) fn find_body_bounds(doc_xml: &str) -> Option<(usize, usize)> {
         let ev_start = reader.buffer_position() as usize;
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) if e.name().as_ref() == b"w:body" => {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "w:body" => {
                 body_open_end = Some(reader.buffer_position() as usize);
             }
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:body" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "w:body" => {
                 if let Some(open_end) = body_open_end {
                     return Some((open_end, ev_start));
                 }
@@ -1062,17 +1068,17 @@ fn parse_doc_rels_map(rels_xml: &str) -> Result<(BTreeMap<String, String>, usize
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.local_name().as_ref() == b"Relationship" =>
+                if e.local_name().as_ref() == "Relationship" =>
             {
                 let mut id = None;
                 let mut target = None;
                 for attr in e.attributes().flatten() {
                     let val = attr
-                        .unescape_value()
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map(|v| v.into_owned())
                         .unwrap_or_default();
                     match attr.key.as_ref() {
-                        b"Id" => {
+                        "Id" => {
                             if let Some(num) = val
                                 .strip_prefix("rId")
                                 .and_then(|s| s.parse::<usize>().ok())
@@ -1081,7 +1087,7 @@ fn parse_doc_rels_map(rels_xml: &str) -> Result<(BTreeMap<String, String>, usize
                             }
                             id = Some(val);
                         }
-                        b"Target" => target = Some(val),
+                        "Target" => target = Some(val),
                         _ => {}
                     }
                 }
@@ -1118,12 +1124,12 @@ fn settings_has_even_and_odd(settings_xml: Option<&str>) -> bool {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.local_name().as_ref() == b"evenAndOddHeaders" =>
+                if e.local_name().as_ref() == "evenAndOddHeaders" =>
             {
                 let mut val_ok = true;
                 for attr in e.attributes().flatten() {
-                    if attr.key.local_name().as_ref() == b"val"
-                        && crate::is_bytes_disabled_on_off(&attr.value)
+                    if attr.key.local_name().as_ref() == "val"
+                        && crate::is_bytes_disabled_on_off(attr.value.as_bytes())
                     {
                         val_ok = false;
                     }
@@ -1234,12 +1240,10 @@ fn ensure_hf_in_content_types(
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.local_name().as_ref() == b"Override" =>
+                if e.local_name().as_ref() == "Override" =>
             {
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == b"PartName"
-                        && attr.value.as_ref() == target_part.as_bytes()
-                    {
+                    if attr.key.as_ref() == "PartName" && attr.value.as_ref() == target_part {
                         return Ok((ct_xml.to_string(), false));
                     }
                 }
@@ -1471,17 +1475,17 @@ fn replace_header_footer_part_body(
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == root.as_bytes() && open_end.is_none() => {
+            Event::Start(ref e) if e.name().as_ref() == root && open_end.is_none() => {
                 open_end = Some(ev_end);
             }
-            Event::Empty(ref e) if e.name().as_ref() == root.as_bytes() && open_end.is_none() => {
+            Event::Empty(ref e) if e.name().as_ref() == root && open_end.is_none() => {
                 self_closing = Some(ByteSpan {
                     start: ev_start,
                     end: ev_end,
                 });
                 break;
             }
-            Event::End(ref e) if e.name().as_ref() == root.as_bytes() => {
+            Event::End(ref e) if e.name().as_ref() == root => {
                 close_start = Some(ev_start);
             }
             _ => {}
@@ -2036,13 +2040,13 @@ fn parse_direct_xml_children(container_xml: &str) -> Result<Vec<(String, String)
             Event::Start(ref e) => {
                 if depth == 1 {
                     child_start = ev_start;
-                    child_name = crate::bytes_to_string(e.name().as_ref());
+                    child_name = e.name().as_ref().to_string();
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
                 if depth == 1 {
-                    let name = crate::bytes_to_string(e.name().as_ref());
+                    let name = e.name().as_ref().to_string();
                     children.push((name, container_xml[ev_start..ev_end].to_string()));
                 }
             }
@@ -2125,41 +2129,41 @@ fn upsert_sect_raw_child(children: &mut Vec<SectChild>, name: &str, raw_xml: Str
     }
 }
 
-const POST_FOOTNOTE_PR_SETTINGS: &[&[u8]] = &[
-    b"endnotePr",
-    b"compat",
-    b"docVars",
-    b"rsids",
-    b"mathPr",
-    b"uiCompat97To2003",
-    b"attachedSchema",
-    b"themeFontLang",
-    b"clrSchemeMapping",
-    b"doNotIncludeSubdocsInStats",
-    b"doNotAutoCompressPictures",
-    b"compatSetting",
-    b"decimalSymbol",
-    b"listSeparator",
-    b"docId",
-    b"chartTrackingRefBased",
+const POST_FOOTNOTE_PR_SETTINGS: &[&str] = &[
+    "endnotePr",
+    "compat",
+    "docVars",
+    "rsids",
+    "mathPr",
+    "uiCompat97To2003",
+    "attachedSchema",
+    "themeFontLang",
+    "clrSchemeMapping",
+    "doNotIncludeSubdocsInStats",
+    "doNotAutoCompressPictures",
+    "compatSetting",
+    "decimalSymbol",
+    "listSeparator",
+    "docId",
+    "chartTrackingRefBased",
 ];
 
-const POST_ENDNOTE_PR_SETTINGS: &[&[u8]] = &[
-    b"compat",
-    b"docVars",
-    b"rsids",
-    b"mathPr",
-    b"uiCompat97To2003",
-    b"attachedSchema",
-    b"themeFontLang",
-    b"clrSchemeMapping",
-    b"doNotIncludeSubdocsInStats",
-    b"doNotAutoCompressPictures",
-    b"compatSetting",
-    b"decimalSymbol",
-    b"listSeparator",
-    b"docId",
-    b"chartTrackingRefBased",
+const POST_ENDNOTE_PR_SETTINGS: &[&str] = &[
+    "compat",
+    "docVars",
+    "rsids",
+    "mathPr",
+    "uiCompat97To2003",
+    "attachedSchema",
+    "themeFontLang",
+    "clrSchemeMapping",
+    "doNotIncludeSubdocsInStats",
+    "doNotAutoCompressPictures",
+    "compatSetting",
+    "decimalSymbol",
+    "listSeparator",
+    "docId",
+    "chartTrackingRefBased",
 ];
 
 fn patch_settings_note_pr(
@@ -2182,8 +2186,8 @@ fn patch_settings_note_pr(
     };
 
     let target_local = match kind {
-        NoteKind::Footnote => b"footnotePr".as_slice(),
-        NoteKind::Endnote => b"endnotePr".as_slice(),
+        NoteKind::Footnote => "footnotePr",
+        NoteKind::Endnote => "endnotePr",
     };
     let post_elements = match kind {
         NoteKind::Footnote => POST_FOOTNOTE_PR_SETTINGS,
@@ -2209,7 +2213,7 @@ fn patch_settings_note_pr(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if depth == 0 && e.local_name().as_ref() == b"settings" {
+                if depth == 0 && e.local_name().as_ref() == "settings" {
                     in_settings = true;
                 } else if in_settings && depth == 1 {
                     let lname = e.local_name();
@@ -2224,7 +2228,7 @@ fn patch_settings_note_pr(
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                if depth == 0 && e.local_name().as_ref() == b"settings" {
+                if depth == 0 && e.local_name().as_ref() == "settings" {
                     let prefix = xml[ev_start..ev_end]
                         .strip_suffix("/>")
                         .map(str::trim_end)
@@ -2263,7 +2267,7 @@ fn patch_settings_note_pr(
                         });
                         break;
                     }
-                } else if in_settings && depth == 0 && e.local_name().as_ref() == b"settings" {
+                } else if in_settings && depth == 0 && e.local_name().as_ref() == "settings" {
                     if insert_at.is_none() {
                         insert_at = Some(ev_start);
                     }
@@ -2549,38 +2553,37 @@ fn find_watermark_para_spans(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if depth == 0 && e.name().as_ref() == b"w:hdr" {
+                if depth == 0 && e.name().as_ref() == "w:hdr" {
                     root_open = Some(ByteSpan {
                         start: ev_start,
                         end: ev_end,
                     });
                 } else if depth == 1 {
                     let nb = e.name();
-                    if nb.as_ref() == b"w:p" {
+                    if nb.as_ref() == "w:p" {
                         cur_p_start = Some(ev_start);
                         total_blocks += 1;
-                    } else if nb.as_ref() == b"w:tbl" {
+                    } else if nb.as_ref() == "w:tbl" {
                         total_blocks += 1;
                     }
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                if depth == 0 && e.name().as_ref() == b"w:hdr" {
+                if depth == 0 && e.name().as_ref() == "w:hdr" {
                     root_empty = Some(ByteSpan {
                         start: ev_start,
                         end: ev_end,
                     });
                     break;
-                } else if depth == 1
-                    && (e.name().as_ref() == b"w:p" || e.name().as_ref() == b"w:tbl")
+                } else if depth == 1 && (e.name().as_ref() == "w:p" || e.name().as_ref() == "w:tbl")
                 {
                     total_blocks += 1;
                 }
             }
             Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
-                if depth == 1 && e.name().as_ref() == b"w:p" {
+                if depth == 1 && e.name().as_ref() == "w:p" {
                     if let Some(ps) = cur_p_start.take() {
                         let slice = &hdr_xml[ps..ev_end];
                         if slice.contains("PowerPlusWaterMarkObject")

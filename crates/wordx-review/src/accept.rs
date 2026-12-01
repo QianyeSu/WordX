@@ -383,14 +383,14 @@ pub fn format_revision_summary_markdown(report: &RevisionSummaryReport) -> Strin
     out
 }
 
-const PROP_CHANGE_TAGS: &[&[u8]] = &[
-    b"w:rPrChange",
-    b"w:pPrChange",
-    b"w:sectPrChange",
-    b"w:tblPrChange",
-    b"w:tcPrChange",
-    b"w:trPrChange",
-    b"w:tblGridChange",
+const PROP_CHANGE_TAGS: &[&str] = &[
+    "w:rPrChange",
+    "w:pPrChange",
+    "w:sectPrChange",
+    "w:tblPrChange",
+    "w:tcPrChange",
+    "w:trPrChange",
+    "w:tblGridChange",
 ];
 
 fn extract_rev_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, String) {
@@ -398,11 +398,11 @@ fn extract_rev_attrs(e: &quick_xml::events::BytesStart<'_>) -> (String, String, 
     let mut author = String::new();
     let mut date = String::new();
     for attr in e.attributes().flatten() {
-        let v = String::from_utf8_lossy(&attr.value).into_owned();
+        let v = attr.value.to_string();
         match attr.key.as_ref() {
-            b"w:id" => id = v,
-            b"w:author" => author = v,
-            b"w:date" => date = v,
+            "w:id" => id = v,
+            "w:author" => author = v,
+            "w:date" => date = v,
             _ => {}
         }
     }
@@ -427,28 +427,28 @@ struct RevFrame {
     id: String,
 }
 
-fn prop_change_kind_name(tag: &[u8]) -> Option<&'static str> {
+fn prop_change_kind_name(tag: &str) -> Option<&'static str> {
     match tag {
-        b"w:rPrChange" => Some("rPrChange"),
-        b"w:pPrChange" => Some("pPrChange"),
-        b"w:sectPrChange" => Some("sectPrChange"),
-        b"w:tblPrChange" => Some("tblPrChange"),
-        b"w:tcPrChange" => Some("tcPrChange"),
-        b"w:trPrChange" => Some("trPrChange"),
-        b"w:tblGridChange" => Some("tblGridChange"),
+        "w:rPrChange" => Some("rPrChange"),
+        "w:pPrChange" => Some("pPrChange"),
+        "w:sectPrChange" => Some("sectPrChange"),
+        "w:tblPrChange" => Some("tblPrChange"),
+        "w:tcPrChange" => Some("tcPrChange"),
+        "w:trPrChange" => Some("trPrChange"),
+        "w:tblGridChange" => Some("tblGridChange"),
         _ => None,
     }
 }
 
-fn enclosing_pr_tag_for_change(change_tag: &[u8]) -> Option<&'static [u8]> {
+fn enclosing_pr_tag_for_change(change_tag: &str) -> Option<&'static str> {
     match change_tag {
-        b"w:rPrChange" => Some(b"w:rPr"),
-        b"w:pPrChange" => Some(b"w:pPr"),
-        b"w:sectPrChange" => Some(b"w:sectPr"),
-        b"w:tblPrChange" => Some(b"w:tblPr"),
-        b"w:tcPrChange" => Some(b"w:tcPr"),
-        b"w:trPrChange" => Some(b"w:trPr"),
-        b"w:tblGridChange" => Some(b"w:tblGrid"),
+        "w:rPrChange" => Some("w:rPr"),
+        "w:pPrChange" => Some("w:pPr"),
+        "w:sectPrChange" => Some("w:sectPr"),
+        "w:tblPrChange" => Some("w:tblPr"),
+        "w:tcPrChange" => Some("w:tcPr"),
+        "w:trPrChange" => Some("w:trPr"),
+        "w:tblGridChange" => Some("w:tblGrid"),
         _ => None,
     }
 }
@@ -474,6 +474,34 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
     let mut in_wt = false;
     let mut in_del_text = false;
 
+    let push_rev_list_text = |rev_stack: &[ListFrame],
+                              slots: &mut [Option<RevisionEntry>],
+                              in_wt: bool,
+                              in_del_text: bool,
+                              txt: &str| {
+        if in_wt {
+            if let Some(active) = rev_stack
+                .iter()
+                .rev()
+                .find(|r| matches!(r.kind, RevKind::Ins | RevKind::MoveTo | RevKind::MoveFrom))
+            {
+                if let Some(Some(entry)) = slots.get_mut(active.slot) {
+                    entry.text.push_str(txt);
+                }
+            }
+        } else if in_del_text {
+            if let Some(active) = rev_stack
+                .iter()
+                .rev()
+                .find(|r| matches!(r.kind, RevKind::Del | RevKind::MoveFrom))
+            {
+                if let Some(Some(entry)) = slots.get_mut(active.slot) {
+                    entry.text.push_str(txt);
+                }
+            }
+        }
+    };
+
     loop {
         let ev = match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
@@ -483,7 +511,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
         match ev {
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -520,15 +548,15 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         p_stack.push(next_para_idx);
                         next_para_idx += 1;
                     }
-                    b"w:ins" | b"w:del" | b"w:moveFrom" | b"w:moveTo" => {
+                    "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo" => {
                         let (rev_kind, kind_str) = match qn.as_ref() {
-                            b"w:ins" => (RevKind::Ins, "ins"),
-                            b"w:del" => (RevKind::Del, "del"),
-                            b"w:moveFrom" => (RevKind::MoveFrom, "moveFrom"),
+                            "w:ins" => (RevKind::Ins, "ins"),
+                            "w:del" => (RevKind::Del, "del"),
+                            "w:moveFrom" => (RevKind::MoveFrom, "moveFrom"),
                             _ => (RevKind::MoveTo, "moveTo"),
                         };
                         let (id, author, date) = extract_rev_attrs(e);
@@ -551,8 +579,8 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             kind: rev_kind,
                         });
                     }
-                    b"w:moveFromRangeStart" | b"w:moveToRangeStart" => {
-                        let kind = if qn.as_ref() == b"w:moveFromRangeStart" {
+                    "w:moveFromRangeStart" | "w:moveToRangeStart" => {
+                        let kind = if qn.as_ref() == "w:moveFromRangeStart" {
                             "moveFromRangeStart"
                         } else {
                             "moveToRangeStart"
@@ -571,8 +599,8 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             parent_id,
                         }));
                     }
-                    b"w:t" => in_wt = true,
-                    b"w:delText" => in_del_text = true,
+                    "w:t" => in_wt = true,
+                    "w:delText" => in_del_text = true,
                     _ => {}
                 }
             }
@@ -598,21 +626,21 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         next_para_idx += 1;
                     }
-                    b"w:ins"
-                    | b"w:del"
-                    | b"w:moveFrom"
-                    | b"w:moveTo"
-                    | b"w:moveFromRangeStart"
-                    | b"w:moveToRangeStart" => {
+                    "w:ins"
+                    | "w:del"
+                    | "w:moveFrom"
+                    | "w:moveTo"
+                    | "w:moveFromRangeStart"
+                    | "w:moveToRangeStart" => {
                         let kind = match qn.as_ref() {
-                            b"w:ins" => "ins",
-                            b"w:del" => "del",
-                            b"w:moveFrom" => "moveFrom",
-                            b"w:moveTo" => "moveTo",
-                            b"w:moveFromRangeStart" => "moveFromRangeStart",
+                            "w:ins" => "ins",
+                            "w:del" => "del",
+                            "w:moveFrom" => "moveFrom",
+                            "w:moveTo" => "moveTo",
+                            "w:moveFromRangeStart" => "moveFromRangeStart",
                             _ => "moveToRangeStart",
                         };
                         let (id, author, date) = extract_rev_attrs(e);
@@ -636,33 +664,20 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                 if fallback_depth > 0 || prop_snapshot_depth > 0 {
                     continue;
                 }
-                if in_wt {
-                    if let Some(active) = rev_stack.iter().rev().find(|r| {
-                        matches!(r.kind, RevKind::Ins | RevKind::MoveTo | RevKind::MoveFrom)
-                    }) {
-                        if let (Ok(txt), Some(Some(entry))) =
-                            (e.unescape(), slots.get_mut(active.slot))
-                        {
-                            entry.text.push_str(&txt);
-                        }
-                    }
-                } else if in_del_text {
-                    if let Some(active) = rev_stack
-                        .iter()
-                        .rev()
-                        .find(|r| matches!(r.kind, RevKind::Del | RevKind::MoveFrom))
-                    {
-                        if let (Ok(txt), Some(Some(entry))) =
-                            (e.unescape(), slots.get_mut(active.slot))
-                        {
-                            entry.text.push_str(&txt);
-                        }
-                    }
+                let txt = e.xml10_content();
+                push_rev_list_text(&rev_stack, &mut slots, in_wt, in_del_text, &txt);
+            }
+            Event::GeneralRef(ref e) => {
+                if fallback_depth > 0 || prop_snapshot_depth > 0 {
+                    continue;
+                }
+                if let Ok(txt) = wordx_span::decode_general_ref(e) {
+                    push_rev_list_text(&rev_stack, &mut slots, in_wt, in_del_text, &txt);
                 }
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -684,34 +699,34 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         p_stack.pop();
                     }
-                    b"w:ins" => {
+                    "w:ins" => {
                         if let Some(pos) = rev_stack.iter().rposition(|r| r.kind == RevKind::Ins) {
                             rev_stack.remove(pos);
                         }
                     }
-                    b"w:del" => {
+                    "w:del" => {
                         if let Some(pos) = rev_stack.iter().rposition(|r| r.kind == RevKind::Del) {
                             rev_stack.remove(pos);
                         }
                     }
-                    b"w:moveFrom" => {
+                    "w:moveFrom" => {
                         if let Some(pos) =
                             rev_stack.iter().rposition(|r| r.kind == RevKind::MoveFrom)
                         {
                             rev_stack.remove(pos);
                         }
                     }
-                    b"w:moveTo" => {
+                    "w:moveTo" => {
                         if let Some(pos) = rev_stack.iter().rposition(|r| r.kind == RevKind::MoveTo)
                         {
                             rev_stack.remove(pos);
                         }
                     }
-                    b"w:t" => in_wt = false,
-                    b"w:delText" => in_del_text = false,
+                    "w:t" => in_wt = false,
+                    "w:delText" => in_del_text = false,
                     _ => {}
                 }
             }
@@ -826,7 +841,7 @@ fn accept_revisions_impl(
             Event::Start(ref e) => {
                 depth += 1;
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -840,7 +855,7 @@ fn accept_revisions_impl(
                     continue;
                 }
 
-                if qn.as_ref() == b"w:tr" {
+                if qn.as_ref() == "w:tr" {
                     tr_stack.push(TrFrame {
                         start: ev_start,
                         tr_depth: depth,
@@ -858,18 +873,18 @@ fn accept_revisions_impl(
                 if let Some(tr) = tr_stack.last_mut() {
                     if tr.tr_pr_depth.is_none()
                         && depth == tr.tr_depth + 1
-                        && qn.as_ref() == b"w:trPr"
+                        && qn.as_ref() == "w:trPr"
                     {
                         tr.tr_pr_depth = Some(depth);
                         tr.tr_pr_span_start = Some(ev_start);
                         continue;
                     }
                     if let Some(pr_d) = tr.tr_pr_depth {
-                        if depth == pr_d + 1 && matches!(qn.as_ref(), b"w:ins" | b"w:del") {
+                        if depth == pr_d + 1 && matches!(qn.as_ref(), "w:ins" | "w:del") {
                             let (m, _) = matches_filter(e);
                             let matched = !ancestor_deleting(&rev_stack) && m;
                             tr.pending_tr_tag =
-                                Some((ev_start, depth, qn.as_ref() == b"w:ins", matched));
+                                Some((ev_start, depth, qn.as_ref() == "w:ins", matched));
                             continue;
                         } else if depth == pr_d + 1 && !PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                             tr.tr_pr_has_other_children = true;
@@ -901,14 +916,11 @@ fn accept_revisions_impl(
                     continue;
                 }
 
-                if matches!(
-                    qn.as_ref(),
-                    b"w:del" | b"w:ins" | b"w:moveFrom" | b"w:moveTo"
-                ) {
+                if matches!(qn.as_ref(), "w:del" | "w:ins" | "w:moveFrom" | "w:moveTo") {
                     let kind = match qn.as_ref() {
-                        b"w:del" => RevKind::Del,
-                        b"w:ins" => RevKind::Ins,
-                        b"w:moveFrom" => RevKind::MoveFrom,
+                        "w:del" => RevKind::Del,
+                        "w:ins" => RevKind::Ins,
+                        "w:moveFrom" => RevKind::MoveFrom,
                         _ => RevKind::MoveTo,
                     };
                     let anc_del = ancestor_deleting(&rev_stack);
@@ -934,7 +946,7 @@ fn accept_revisions_impl(
                 if let Some(tr) = tr_stack.last_mut() {
                     if tr.tr_pr_depth.is_some_and(|d| empty_depth == d + 1) {
                         match qn.as_ref() {
-                            b"w:ins" => {
+                            "w:ins" => {
                                 let (m, _) = matches_filter(e);
                                 if m {
                                     tr.matched_ins = true;
@@ -948,7 +960,7 @@ fn accept_revisions_impl(
                                 }
                                 continue;
                             }
-                            b"w:del" => {
+                            "w:del" => {
                                 let (m, _) = matches_filter(e);
                                 if m {
                                     tr.matched_del = true;
@@ -971,21 +983,18 @@ fn accept_revisions_impl(
                     }
                 }
 
-                if matches!(
-                    qn.as_ref(),
-                    b"w:ins" | b"w:del" | b"w:moveFrom" | b"w:moveTo"
-                ) {
+                if matches!(qn.as_ref(), "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo") {
                     let (m, _) = matches_filter(e);
                     if m {
                         pending_deletes.push(ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         });
-                        if matches!(qn.as_ref(), b"w:del" | b"w:moveFrom") {
+                        if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
                             del_removed += 1;
                         }
                     }
-                } else if qn.as_ref() == b"w:moveFromRangeStart" {
+                } else if qn.as_ref() == "w:moveFromRangeStart" {
                     let (m, id) = matches_filter(e);
                     if m {
                         if !id.is_empty() {
@@ -996,7 +1005,7 @@ fn accept_revisions_impl(
                             end: ev_end,
                         });
                     }
-                } else if qn.as_ref() == b"w:moveFromRangeEnd" {
+                } else if qn.as_ref() == "w:moveFromRangeEnd" {
                     let (id, _, _) = extract_rev_attrs(e);
                     let m = filter.is_none()
                         || matched_from_ids.contains(&id)
@@ -1007,7 +1016,7 @@ fn accept_revisions_impl(
                             end: ev_end,
                         });
                     }
-                } else if qn.as_ref() == b"w:moveToRangeStart" {
+                } else if qn.as_ref() == "w:moveToRangeStart" {
                     let (m, id) = matches_filter(e);
                     if m {
                         if !id.is_empty() {
@@ -1018,7 +1027,7 @@ fn accept_revisions_impl(
                             end: ev_end,
                         });
                     }
-                } else if qn.as_ref() == b"w:moveToRangeEnd" {
+                } else if qn.as_ref() == "w:moveToRangeEnd" {
                     let (id, _, _) = extract_rev_attrs(e);
                     let m = filter.is_none()
                         || matched_to_ids.contains(&id)
@@ -1044,7 +1053,7 @@ fn accept_revisions_impl(
                 let closing_depth = depth;
                 depth = depth.saturating_sub(1);
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -1075,7 +1084,7 @@ fn accept_revisions_impl(
 
                 if let Some(tr) = tr_stack.last_mut() {
                     if let Some((tag_s, tag_d, is_ins, matched)) = tr.pending_tr_tag {
-                        if closing_depth == tag_d && matches!(qn.as_ref(), b"w:ins" | b"w:del") {
+                        if closing_depth == tag_d && matches!(qn.as_ref(), "w:ins" | "w:del") {
                             tr.pending_tr_tag = None;
                             if matched {
                                 if is_ins {
@@ -1095,7 +1104,7 @@ fn accept_revisions_impl(
                             continue;
                         }
                     }
-                    if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == b"w:trPr" {
+                    if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == "w:trPr" {
                         tr.tr_pr_depth = None;
                         if !tr.matched_del && !tr.matched_tags.is_empty() {
                             if !tr.tr_pr_has_other_children {
@@ -1111,7 +1120,7 @@ fn accept_revisions_impl(
                         }
                         continue;
                     }
-                    if tr.tr_depth == closing_depth && qn.as_ref() == b"w:tr" {
+                    if tr.tr_depth == closing_depth && qn.as_ref() == "w:tr" {
                         let done_tr = tr_stack.pop().unwrap();
                         if done_tr.matched_del {
                             deleted_tr_spans.push(ByteSpan {
@@ -1123,8 +1132,8 @@ fn accept_revisions_impl(
                     }
                 }
 
-                if matches!(qn.as_ref(), b"w:del" | b"w:moveFrom") {
-                    let target_kind = if qn.as_ref() == b"w:del" {
+                if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
+                    let target_kind = if qn.as_ref() == "w:del" {
                         RevKind::Del
                     } else {
                         RevKind::MoveFrom
@@ -1139,8 +1148,8 @@ fn accept_revisions_impl(
                             del_removed += 1;
                         }
                     }
-                } else if matches!(qn.as_ref(), b"w:ins" | b"w:moveTo") {
-                    let target_kind = if qn.as_ref() == b"w:ins" {
+                } else if matches!(qn.as_ref(), "w:ins" | "w:moveTo") {
+                    let target_kind = if qn.as_ref() == "w:ins" {
                         RevKind::Ins
                     } else {
                         RevKind::MoveTo
@@ -1234,7 +1243,7 @@ pub fn reject_revisions(
     let mut fallback_depth = 0usize;
     let mut prop_snapshot_depth = 0usize;
     let mut rev_stack: Vec<RevFrame> = Vec::new();
-    let mut pr_stack: Vec<(usize, &'static [u8])> = Vec::new();
+    let mut pr_stack: Vec<(usize, &'static str)> = Vec::new();
     let mut matched_from_ids: HashSet<String> = HashSet::new();
     let mut matched_to_ids: HashSet<String> = HashSet::new();
 
@@ -1270,7 +1279,7 @@ pub fn reject_revisions(
             Event::Start(ref e) => {
                 depth += 1;
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -1284,7 +1293,7 @@ pub fn reject_revisions(
                     continue;
                 }
 
-                if qn.as_ref() == b"w:tr" {
+                if qn.as_ref() == "w:tr" {
                     tr_stack.push(TrFrame {
                         start: ev_start,
                         tr_depth: depth,
@@ -1302,20 +1311,20 @@ pub fn reject_revisions(
                 if let Some(tr) = tr_stack.last_mut() {
                     if tr.tr_pr_depth.is_none()
                         && depth == tr.tr_depth + 1
-                        && qn.as_ref() == b"w:trPr"
+                        && qn.as_ref() == "w:trPr"
                     {
                         tr.tr_pr_depth = Some(depth);
                         tr.tr_pr_span_start = Some(ev_start);
                         // Also push onto pr_stack so w:trPrChange rollback works seamlessly.
-                        pr_stack.push((ev_start, b"w:trPr"));
+                        pr_stack.push((ev_start, "w:trPr"));
                         continue;
                     }
                     if let Some(pr_d) = tr.tr_pr_depth {
-                        if depth == pr_d + 1 && matches!(qn.as_ref(), b"w:ins" | b"w:del") {
+                        if depth == pr_d + 1 && matches!(qn.as_ref(), "w:ins" | "w:del") {
                             let (m, _) = matches_target(e);
                             let matched = !ancestor_deleting(&rev_stack) && m;
                             tr.pending_tr_tag =
-                                Some((ev_start, depth, qn.as_ref() == b"w:ins", matched));
+                                Some((ev_start, depth, qn.as_ref() == "w:ins", matched));
                             continue;
                         } else if depth == pr_d + 1 && !PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                             tr.tr_pr_has_other_children = true;
@@ -1352,14 +1361,11 @@ pub fn reject_revisions(
                     continue;
                 }
 
-                if matches!(
-                    qn.as_ref(),
-                    b"w:ins" | b"w:del" | b"w:moveFrom" | b"w:moveTo"
-                ) {
+                if matches!(qn.as_ref(), "w:ins" | "w:del" | "w:moveFrom" | "w:moveTo") {
                     let kind = match qn.as_ref() {
-                        b"w:ins" => RevKind::Ins,
-                        b"w:del" => RevKind::Del,
-                        b"w:moveFrom" => RevKind::MoveFrom,
+                        "w:ins" => RevKind::Ins,
+                        "w:del" => RevKind::Del,
+                        "w:moveFrom" => RevKind::MoveFrom,
                         _ => RevKind::MoveTo,
                     };
                     let anc_del = ancestor_deleting(&rev_stack);
@@ -1378,7 +1384,7 @@ pub fn reject_revisions(
                 }
 
                 if !ancestor_deleting(&rev_stack) && nearest_del_matched(&rev_stack) {
-                    if qn.as_ref() == b"w:delText" {
+                    if qn.as_ref() == "w:delText" {
                         pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
@@ -1386,7 +1392,7 @@ pub fn reject_revisions(
                             },
                             "<w:t".to_string(),
                         ));
-                    } else if qn.as_ref() == b"w:delInstrText" {
+                    } else if qn.as_ref() == "w:delInstrText" {
                         pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
@@ -1406,7 +1412,7 @@ pub fn reject_revisions(
                 if let Some(tr) = tr_stack.last_mut() {
                     if tr.tr_pr_depth.is_some_and(|d| empty_depth == d + 1) {
                         match qn.as_ref() {
-                            b"w:ins" => {
+                            "w:ins" => {
                                 let (matched, _) = matches_target(e);
                                 if matched {
                                     tr.matched_ins = true;
@@ -1416,7 +1422,7 @@ pub fn reject_revisions(
                                 }
                                 continue;
                             }
-                            b"w:del" => {
+                            "w:del" => {
                                 let (matched, _) = matches_target(e);
                                 if matched {
                                     tr.matched_del = true;
@@ -1443,7 +1449,7 @@ pub fn reject_revisions(
                     }
                 }
                 match qn.as_ref() {
-                    b"w:ins" | b"w:moveTo" => {
+                    "w:ins" | "w:moveTo" => {
                         let (matched, _) = matches_target(e);
                         if matched {
                             pending_ops.push((
@@ -1456,7 +1462,7 @@ pub fn reject_revisions(
                             ins_removed += 1;
                         }
                     }
-                    b"w:del" | b"w:moveFrom" => {
+                    "w:del" | "w:moveFrom" => {
                         let (matched, _) = matches_target(e);
                         if matched {
                             pending_ops.push((
@@ -1469,7 +1475,7 @@ pub fn reject_revisions(
                             del_restored += 1;
                         }
                     }
-                    b"w:moveFromRangeStart" => {
+                    "w:moveFromRangeStart" => {
                         let (matched, id) = matches_target(e);
                         if matched {
                             if !id.is_empty() {
@@ -1484,7 +1490,7 @@ pub fn reject_revisions(
                             ));
                         }
                     }
-                    b"w:moveFromRangeEnd" => {
+                    "w:moveFromRangeEnd" => {
                         let (id, _, _) = extract_rev_attrs(e);
                         let matched = reject_all
                             || matched_from_ids.contains(&id)
@@ -1499,7 +1505,7 @@ pub fn reject_revisions(
                             ));
                         }
                     }
-                    b"w:moveToRangeStart" => {
+                    "w:moveToRangeStart" => {
                         let (matched, id) = matches_target(e);
                         if matched {
                             if !id.is_empty() {
@@ -1514,7 +1520,7 @@ pub fn reject_revisions(
                             ));
                         }
                     }
-                    b"w:moveToRangeEnd" => {
+                    "w:moveToRangeEnd" => {
                         let (id, _, _) = extract_rev_attrs(e);
                         let matched = reject_all
                             || matched_to_ids.contains(&id)
@@ -1529,7 +1535,7 @@ pub fn reject_revisions(
                             ));
                         }
                     }
-                    b"w:delText" if nearest_del_matched(&rev_stack) => {
+                    "w:delText" if nearest_del_matched(&rev_stack) => {
                         pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
@@ -1538,7 +1544,7 @@ pub fn reject_revisions(
                             "<w:t".to_string(),
                         ));
                     }
-                    b"w:delInstrText" if nearest_del_matched(&rev_stack) => {
+                    "w:delInstrText" if nearest_del_matched(&rev_stack) => {
                         pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
@@ -1567,7 +1573,7 @@ pub fn reject_revisions(
                 let closing_depth = depth;
                 depth = depth.saturating_sub(1);
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -1622,7 +1628,7 @@ pub fn reject_revisions(
 
                 if let Some(tr) = tr_stack.last_mut() {
                     if let Some((tag_s, tag_d, is_ins, matched)) = tr.pending_tr_tag {
-                        if closing_depth == tag_d && matches!(qn.as_ref(), b"w:ins" | b"w:del") {
+                        if closing_depth == tag_d && matches!(qn.as_ref(), "w:ins" | "w:del") {
                             tr.pending_tr_tag = None;
                             if matched {
                                 if is_ins {
@@ -1642,9 +1648,9 @@ pub fn reject_revisions(
                             continue;
                         }
                     }
-                    if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == b"w:trPr" {
+                    if tr.tr_pr_depth == Some(closing_depth) && qn.as_ref() == "w:trPr" {
                         tr.tr_pr_depth = None;
-                        if let Some(pos) = pr_stack.iter().rposition(|(_, t)| *t == b"w:trPr") {
+                        if let Some(pos) = pr_stack.iter().rposition(|(_, t)| *t == "w:trPr") {
                             pr_stack.remove(pos);
                         }
                         if !tr.matched_ins && !tr.matched_tags.is_empty() {
@@ -1666,7 +1672,7 @@ pub fn reject_revisions(
                         }
                         continue;
                     }
-                    if tr.tr_depth == closing_depth && qn.as_ref() == b"w:tr" {
+                    if tr.tr_depth == closing_depth && qn.as_ref() == "w:tr" {
                         let done_tr = tr_stack.pop().unwrap();
                         if done_tr.matched_ins {
                             deleted_tr_spans.push(ByteSpan {
@@ -1685,8 +1691,8 @@ pub fn reject_revisions(
                     continue;
                 }
 
-                if matches!(qn.as_ref(), b"w:ins" | b"w:moveTo") {
-                    let target_kind = if qn.as_ref() == b"w:ins" {
+                if matches!(qn.as_ref(), "w:ins" | "w:moveTo") {
+                    let target_kind = if qn.as_ref() == "w:ins" {
                         RevKind::Ins
                     } else {
                         RevKind::MoveTo
@@ -1706,8 +1712,8 @@ pub fn reject_revisions(
                     continue;
                 }
 
-                if matches!(qn.as_ref(), b"w:del" | b"w:moveFrom") {
-                    let target_kind = if qn.as_ref() == b"w:del" {
+                if matches!(qn.as_ref(), "w:del" | "w:moveFrom") {
+                    let target_kind = if qn.as_ref() == "w:del" {
                         RevKind::Del
                     } else {
                         RevKind::MoveFrom
@@ -1730,7 +1736,7 @@ pub fn reject_revisions(
                 }
 
                 if !ancestor_deleting(&rev_stack) && nearest_del_matched(&rev_stack) {
-                    if qn.as_ref() == b"w:delText" {
+                    if qn.as_ref() == "w:delText" {
                         pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
@@ -1738,7 +1744,7 @@ pub fn reject_revisions(
                             },
                             "</w:t>".to_string(),
                         ));
-                    } else if qn.as_ref() == b"w:delInstrText" {
+                    } else if qn.as_ref() == "w:delInstrText" {
                         pending_ops.push((
                             ByteSpan {
                                 start: ev_start,
@@ -1809,20 +1815,20 @@ pub fn reject_revisions(
     ))
 }
 
-fn pr_tag_name(tag: &[u8]) -> Option<&'static [u8]> {
+fn pr_tag_name(tag: &str) -> Option<&'static str> {
     match tag {
-        b"w:rPr" => Some(b"w:rPr"),
-        b"w:pPr" => Some(b"w:pPr"),
-        b"w:sectPr" => Some(b"w:sectPr"),
-        b"w:tblPr" => Some(b"w:tblPr"),
-        b"w:tcPr" => Some(b"w:tcPr"),
-        b"w:trPr" => Some(b"w:trPr"),
-        b"w:tblGrid" => Some(b"w:tblGrid"),
+        "w:rPr" => Some("w:rPr"),
+        "w:pPr" => Some("w:pPr"),
+        "w:sectPr" => Some("w:sectPr"),
+        "w:tblPr" => Some("w:tblPr"),
+        "w:tcPr" => Some("w:tcPr"),
+        "w:trPr" => Some("w:trPr"),
+        "w:tblGrid" => Some("w:tblGrid"),
         _ => None,
     }
 }
 
-fn extract_snapshot_pr<'a>(inner_xml: &'a str, pr_tag: &[u8]) -> Option<&'a str> {
+fn extract_snapshot_pr<'a>(inner_xml: &'a str, pr_tag: &str) -> Option<&'a str> {
     let mut reader = Reader::from_str(inner_xml);
     reader.config_mut().trim_text(false);
     let mut depth = 0usize;
@@ -1853,7 +1859,7 @@ fn extract_snapshot_pr<'a>(inner_xml: &'a str, pr_tag: &[u8]) -> Option<&'a str>
     }
 }
 
-fn find_matching_pr_end(doc_xml: &str, pr_start: usize, pr_tag: &[u8]) -> Option<usize> {
+fn find_matching_pr_end(doc_xml: &str, pr_start: usize, pr_tag: &str) -> Option<usize> {
     let mut reader = Reader::from_str(&doc_xml[pr_start..]);
     reader.config_mut().trim_text(false);
     let mut depth = 0usize;
@@ -1886,20 +1892,20 @@ fn guard_ins_slice(ins_slice: &str, id: &str) -> Result<(), ReviewError> {
         {
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => match e.name().as_ref() {
-                b"m:oMath" | b"m:oMathPara" => {
+                "m:oMath" | "m:oMathPara" => {
                     return Err(ReviewError::Edit(format!(
                         "refusing to reject <w:ins> id='{id}' because it contains protected <m:oMath>"
                     )));
                 }
-                b"w:fldChar" | b"w:fldSimple" | b"w:instrText" => {
+                "w:fldChar" | "w:fldSimple" | "w:instrText" => {
                     return Err(ReviewError::Edit(format!(
                         "refusing to reject <w:ins> id='{id}' because it contains protected field/citation markup"
                     )));
                 }
-                b"w:tag" => {
+                "w:tag" => {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"w:val" {
-                            let v = String::from_utf8_lossy(&attr.value);
+                        if attr.key.as_ref() == "w:val" {
+                            let v = attr.value.as_ref();
                             if v.contains("ZOTERO")
                                 || v.contains("MENDELEY")
                                 || v.contains("CITATION")
@@ -2021,15 +2027,15 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => match e.name().as_ref() {
-                b"w:r" => {
+                "w:r" => {
                     in_run = true;
                     run_start = ev_start;
                     run_has_comment_ref = false;
                     run_has_other_content = false;
                     comment_ref_span = None;
                 }
-                b"w:t" | b"w:delText" | b"w:instrText" | b"w:fldChar" | b"w:drawing" | b"w:sym"
-                | b"w:tab" | b"w:br"
+                "w:t" | "w:delText" | "w:instrText" | "w:fldChar" | "w:drawing" | "w:sym"
+                | "w:tab" | "w:br"
                     if in_run =>
                 {
                     run_has_other_content = true;
@@ -2037,14 +2043,14 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
                 _ => {}
             },
             Event::Empty(ref e) => match e.name().as_ref() {
-                b"w:commentRangeStart" | b"w:commentRangeEnd" => {
+                "w:commentRangeStart" | "w:commentRangeEnd" => {
                     patches.delete(ByteSpan {
                         start: ev_start,
                         end: ev_end,
                     });
                     stripped += 1;
                 }
-                b"w:commentReference" => {
+                "w:commentReference" => {
                     if in_run {
                         run_has_comment_ref = true;
                         comment_ref_span = Some(ByteSpan {
@@ -2059,12 +2065,12 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
                     }
                     stripped += 1;
                 }
-                b"w:t" | b"w:fldChar" | b"w:drawing" | b"w:sym" | b"w:tab" | b"w:br" if in_run => {
+                "w:t" | "w:fldChar" | "w:drawing" | "w:sym" | "w:tab" | "w:br" if in_run => {
                     run_has_other_content = true;
                 }
                 _ => {}
             },
-            Event::End(ref e) if e.name().as_ref() == b"w:r" => {
+            Event::End(ref e) if e.name().as_ref() == "w:r" => {
                 if in_run && run_has_comment_ref {
                     if !run_has_other_content {
                         patches.delete(ByteSpan {
@@ -2087,7 +2093,7 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
 
 /// Removes `comments*.xml` relationships from `word/_rels/document.xml.rels`.
 pub fn strip_comment_entries_from_rels(rels_xml: &str) -> Result<String, ReviewError> {
-    strip_empty_tags_matching(rels_xml, b"Relationship", |attrs| {
+    strip_empty_tags_matching(rels_xml, "Relationship", |attrs| {
         attrs.iter().any(|(k, v)| {
             (k == "Target" && v.contains("comments")) || (k == "Type" && v.ends_with("/comments"))
         })
@@ -2096,14 +2102,14 @@ pub fn strip_comment_entries_from_rels(rels_xml: &str) -> Result<String, ReviewE
 
 /// Removes `/word/comments*.xml` overrides from `[Content_Types].xml`.
 pub fn strip_comment_entries_from_content_types(ct_xml: &str) -> Result<String, ReviewError> {
-    strip_empty_tags_matching(ct_xml, b"Override", |attrs| {
+    strip_empty_tags_matching(ct_xml, "Override", |attrs| {
         attrs
             .iter()
             .any(|(k, v)| k == "PartName" && v.contains("comments"))
     })
 }
 
-fn strip_empty_tags_matching<F>(xml: &str, tag: &[u8], pred: F) -> Result<String, ReviewError>
+fn strip_empty_tags_matching<F>(xml: &str, tag: &str, pred: F) -> Result<String, ReviewError>
 where
     F: Fn(&[(String, String)]) -> bool,
 {
@@ -2124,12 +2130,7 @@ where
                 let attrs: Vec<(String, String)> = e
                     .attributes()
                     .flatten()
-                    .map(|a| {
-                        (
-                            String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                            String::from_utf8_lossy(&a.value).into_owned(),
-                        )
-                    })
+                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
                     .collect();
                 if pred(&attrs) {
                     patches.delete(ByteSpan {
@@ -2197,12 +2198,10 @@ fn is_review_markup_hex(raw: &str) -> bool {
 
 fn is_hyperlink_rstyle(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
-        if attr.key.local_name().as_ref() == b"val" {
-            if let Ok(val) = std::str::from_utf8(&attr.value) {
-                if val.trim().eq_ignore_ascii_case("Hyperlink") {
-                    return true;
-                }
-            }
+        if attr.key.local_name().as_ref() == "val"
+            && attr.value.trim().eq_ignore_ascii_case("Hyperlink")
+        {
+            return true;
         }
     }
     false
@@ -2210,10 +2209,8 @@ fn is_hyperlink_rstyle(e: &quick_xml::events::BytesStart<'_>) -> bool {
 
 fn color_val_is_review_markup(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
-        if attr.key.local_name().as_ref() == b"val" {
-            if let Ok(val) = std::str::from_utf8(&attr.value) {
-                return is_review_markup_hex(val);
-            }
+        if attr.key.local_name().as_ref() == "val" {
+            return is_review_markup_hex(attr.value.as_ref());
         }
     }
     false
@@ -2264,32 +2261,32 @@ pub fn scan_and_clean_review_colors(
                 let local = e.local_name();
                 let local_bytes = local.as_ref();
 
-                if qname.as_ref() == b"mc:Fallback" {
+                if qname.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
-                } else if qname.as_ref() == b"m:oMath" || qname.as_ref() == b"m:oMathPara" {
+                } else if qname.as_ref() == "m:oMath" || qname.as_ref() == "m:oMathPara" {
                     math_depth += 1;
-                } else if local_bytes == b"hyperlink" {
+                } else if local_bytes == "hyperlink" {
                     hyperlink_depth += 1;
-                } else if local_bytes.ends_with(b"PrChange") {
+                } else if local_bytes.ends_with("PrChange") {
                     pr_change_depth += 1;
                 } else if fallback_depth == 0
                     && math_depth == 0
                     && hyperlink_depth == 0
                     && pr_change_depth == 0
                 {
-                    if local_bytes == b"r" {
+                    if local_bytes == "r" {
                         run_stack.push(RunColorState {
                             rpr_depth: 0,
                             is_hyperlink: false,
                             review_color_spans: Vec::new(),
                         });
                     } else if let Some(top) = run_stack.last_mut() {
-                        if local_bytes == b"rPr" && top.rpr_depth == 0 {
+                        if local_bytes == "rPr" && top.rpr_depth == 0 {
                             top.rpr_depth = depth;
                         } else if top.rpr_depth > 0 && depth == top.rpr_depth + 1 {
-                            if local_bytes == b"rStyle" && is_hyperlink_rstyle(e) {
+                            if local_bytes == "rStyle" && is_hyperlink_rstyle(e) {
                                 top.is_hyperlink = true;
-                            } else if local_bytes == b"color" && color_val_is_review_markup(e) {
+                            } else if local_bytes == "color" && color_val_is_review_markup(e) {
                                 pending_color_start = Some((ev_start, depth));
                             }
                         }
@@ -2305,13 +2302,13 @@ pub fn scan_and_clean_review_colors(
                     && math_depth == 0
                     && hyperlink_depth == 0
                     && pr_change_depth == 0
-                    && qname.as_ref() != b"mc:Fallback"
+                    && qname.as_ref() != "mc:Fallback"
                 {
                     if let Some(top) = run_stack.last_mut() {
                         if top.rpr_depth > 0 && child_depth == top.rpr_depth + 1 {
-                            if local_bytes == b"rStyle" && is_hyperlink_rstyle(e) {
+                            if local_bytes == "rStyle" && is_hyperlink_rstyle(e) {
                                 top.is_hyperlink = true;
-                            } else if local_bytes == b"color" && color_val_is_review_markup(e) {
+                            } else if local_bytes == "color" && color_val_is_review_markup(e) {
                                 top.review_color_spans.push(ByteSpan {
                                     start: ev_start,
                                     end: ev_end,
@@ -2327,7 +2324,7 @@ pub fn scan_and_clean_review_colors(
                 let local_bytes = local.as_ref();
 
                 if let Some((c_start, c_depth)) = pending_color_start {
-                    if depth == c_depth && local_bytes == b"color" {
+                    if depth == c_depth && local_bytes == "color" {
                         if let Some(top) = run_stack.last_mut() {
                             top.review_color_spans.push(ByteSpan {
                                 start: c_start,
@@ -2338,18 +2335,18 @@ pub fn scan_and_clean_review_colors(
                     }
                 }
 
-                if qname.as_ref() == b"mc:Fallback" {
+                if qname.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
-                } else if qname.as_ref() == b"m:oMath" || qname.as_ref() == b"m:oMathPara" {
+                } else if qname.as_ref() == "m:oMath" || qname.as_ref() == "m:oMathPara" {
                     math_depth = math_depth.saturating_sub(1);
-                } else if local_bytes == b"hyperlink" {
+                } else if local_bytes == "hyperlink" {
                     hyperlink_depth = hyperlink_depth.saturating_sub(1);
-                } else if local_bytes.ends_with(b"PrChange") {
+                } else if local_bytes.ends_with("PrChange") {
                     pr_change_depth = pr_change_depth.saturating_sub(1);
                 } else if let Some(top) = run_stack.last_mut() {
-                    if top.rpr_depth == depth && local_bytes == b"rPr" {
+                    if top.rpr_depth == depth && local_bytes == "rPr" {
                         top.rpr_depth = 0;
-                    } else if local_bytes == b"r" && top.rpr_depth == 0 {
+                    } else if local_bytes == "r" && top.rpr_depth == 0 {
                         if let Some(done) = run_stack.pop() {
                             if !done.is_hyperlink && !done.review_color_spans.is_empty() {
                                 matched_runs += 1;

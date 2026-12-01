@@ -152,17 +152,12 @@ struct RelEntry {
 }
 
 #[inline]
-fn local_name(raw: &[u8]) -> &[u8] {
-    if let Some(pos) = raw.iter().rposition(|&b| b == b':') {
+fn local_name(raw: &str) -> &str {
+    if let Some(pos) = raw.rfind(':') {
         &raw[pos + 1..]
     } else {
         raw
     }
-}
-
-#[inline]
-fn utf8_str<'a>(bytes: &'a [u8], ctx: &str) -> Result<&'a str, ReviewError> {
-    std::str::from_utf8(bytes).map_err(|e| ReviewError::Xml(format!("invalid UTF-8 in {ctx}: {e}")))
 }
 
 fn trim_ascii(s: &str) -> &str {
@@ -232,7 +227,7 @@ fn parse_relationships(rels_xml: &str) -> Result<Vec<RelEntry>, ReviewError> {
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let qname = e.name();
-                if local_name(qname.as_ref()) != b"Relationship" {
+                if local_name(qname.as_ref()) != "Relationship" {
                     continue;
                 }
                 let mut id = None;
@@ -240,11 +235,11 @@ fn parse_relationships(rels_xml: &str) -> Result<Vec<RelEntry>, ReviewError> {
                 let mut target = None;
                 for attr in e.attributes().flatten() {
                     let k = local_name(attr.key.as_ref());
-                    let v = utf8_str(&attr.value, "Relationship attribute")?.to_string();
+                    let v = attr.value.to_string();
                     match k {
-                        b"Id" => id = Some(v),
-                        b"Type" => rel_type = Some(v),
-                        b"Target" => target = Some(v),
+                        "Id" => id = Some(v),
+                        "Type" => rel_type = Some(v),
+                        "Target" => target = Some(v),
                         _ => {}
                     }
                 }
@@ -339,20 +334,19 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                 Event::Start(ref e) => {
                     let qname = e.name();
                     let ln = local_name(qname.as_ref());
-                    if ln == b"body" {
+                    if ln == "body" {
                         body_depth += 1;
-                    } else if body_depth > 0 && ln == b"p" {
+                    } else if body_depth > 0 && ln == "p" {
                         if para_depth == 0 {
                             current_para = Some(next_para);
                             next_para += 1;
                         }
                         para_depth += 1;
-                    } else if ln == b"chart" {
+                    } else if ln == "chart" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"r:id"
-                                || local_name(attr.key.as_ref()) == b"id"
+                            if attr.key.as_ref() == "r:id" || local_name(attr.key.as_ref()) == "id"
                             {
-                                let rid = utf8_str(&attr.value, "c:chart r:id")?.to_string();
+                                let rid = attr.value.to_string();
                                 if let Some((_, target)) = doc_rels_map.get(&rid) {
                                     if pkg.has_part(target) && seen_parts.insert(target.clone()) {
                                         ordered.push((target.clone(), Some(rid), current_para));
@@ -365,14 +359,13 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                 Event::Empty(ref e) => {
                     let qname = e.name();
                     let ln = local_name(qname.as_ref());
-                    if body_depth > 0 && ln == b"p" && para_depth == 0 {
+                    if body_depth > 0 && ln == "p" && para_depth == 0 {
                         next_para += 1;
-                    } else if ln == b"chart" {
+                    } else if ln == "chart" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"r:id"
-                                || local_name(attr.key.as_ref()) == b"id"
+                            if attr.key.as_ref() == "r:id" || local_name(attr.key.as_ref()) == "id"
                             {
-                                let rid = utf8_str(&attr.value, "c:chart r:id")?.to_string();
+                                let rid = attr.value.to_string();
                                 if let Some((_, target)) = doc_rels_map.get(&rid) {
                                     if pkg.has_part(target) && seen_parts.insert(target.clone()) {
                                         ordered.push((target.clone(), Some(rid), current_para));
@@ -385,12 +378,12 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                 Event::End(ref e) => {
                     let qname = e.name();
                     let ln = local_name(qname.as_ref());
-                    if ln == b"p" && para_depth > 0 {
+                    if ln == "p" && para_depth > 0 {
                         para_depth -= 1;
                         if para_depth == 0 {
                             current_para = None;
                         }
-                    } else if ln == b"body" && body_depth > 0 {
+                    } else if ln == "body" && body_depth > 0 {
                         body_depth -= 1;
                     }
                 }
@@ -468,20 +461,19 @@ fn resolve_discovered_chart<'a>(
         })
 }
 
-fn unescape_text_event(t: &quick_xml::events::BytesText<'_>) -> Result<String, ReviewError> {
-    let raw = utf8_str(t.as_ref(), "XML text")?;
-    let unescaped = quick_xml::escape::unescape(raw)
-        .map_err(|e| ReviewError::Xml(format!("XML entity unescape error: {e}")))?;
-    Ok(unescaped.into_owned())
+fn decode_general_ref_chart(g: &quick_xml::events::BytesRef<'_>) -> Result<String, ReviewError> {
+    wordx_span::decode_general_ref(g)
+        .map(|s| s.into_owned())
+        .map_err(|e| ReviewError::Xml(format!("XML entity unescape error: {e}")))
 }
 
 fn attr_val<'a>(
     e: &quick_xml::events::BytesStart<'a>,
-    target_local: &[u8],
+    target_local: &str,
 ) -> Result<Option<String>, ReviewError> {
     for attr in e.attributes().flatten() {
         if local_name(attr.key.as_ref()) == target_local {
-            return Ok(Some(utf8_str(&attr.value, "XML attribute")?.to_string()));
+            return Ok(Some(attr.value.to_string()));
         }
     }
     Ok(None)
@@ -572,12 +564,12 @@ fn extract_title_text(xml_fragment: &str) -> Result<Option<String>, ReviewError>
             Event::Start(ref e) => {
                 let qname = e.name();
                 match local_name(qname.as_ref()) {
-                    b"p" => {
+                    "p" => {
                         in_p = true;
                         cur_para.clear();
                     }
-                    b"t" => in_a_t = true,
-                    b"v" => {
+                    "t" => in_a_t = true,
+                    "v" => {
                         in_c_v = true;
                         cache_vals.push(String::new());
                     }
@@ -587,18 +579,32 @@ fn extract_title_text(xml_fragment: &str) -> Result<Option<String>, ReviewError>
             Event::End(ref e) => {
                 let qname = e.name();
                 match local_name(qname.as_ref()) {
-                    b"p" if in_p => {
+                    "p" if in_p => {
                         in_p = false;
                         paras.push(std::mem::take(&mut cur_para));
                     }
-                    b"t" => in_a_t = false,
-                    b"v" => in_c_v = false,
+                    "t" => in_a_t = false,
+                    "v" => in_c_v = false,
                     _ => {}
                 }
             }
             Event::Text(ref t) => {
+                let s = t.xml10_content();
                 if in_a_t {
-                    let s = unescape_text_event(t)?;
+                    if in_p {
+                        cur_para.push_str(&s);
+                    } else {
+                        paras.push(s.into_owned());
+                    }
+                } else if in_c_v {
+                    if let Some(last) = cache_vals.last_mut() {
+                        last.push_str(&s);
+                    }
+                }
+            }
+            Event::GeneralRef(ref g) => {
+                let s = decode_general_ref_chart(g)?;
+                if in_a_t {
                     if in_p {
                         cur_para.push_str(&s);
                     } else {
@@ -606,12 +612,12 @@ fn extract_title_text(xml_fragment: &str) -> Result<Option<String>, ReviewError>
                     }
                 } else if in_c_v {
                     if let Some(last) = cache_vals.last_mut() {
-                        last.push_str(&unescape_text_event(t)?);
+                        last.push_str(&s);
                     }
                 }
             }
             Event::CData(ref c) => {
-                let s = utf8_str(c.as_ref(), "CDATA")?;
+                let s = c.as_ref();
                 if in_a_t {
                     if in_p {
                         cur_para.push_str(s);
@@ -664,13 +670,13 @@ fn parse_rich_preservation(rich_xml: &str) -> Result<ParsedRichBlock, ReviewErro
                 let qname = e.name();
                 let ln = local_name(qname.as_ref());
                 if capture.is_none() {
-                    if ln == b"bodyPr" && body_pr.is_none() {
+                    if ln == "bodyPr" && body_pr.is_none() {
                         body_pr = Some(rich_xml[ev_start..ev_end].to_string());
-                    } else if ln == b"lstStyle" && lst_style.is_none() {
+                    } else if ln == "lstStyle" && lst_style.is_none() {
                         lst_style = Some(rich_xml[ev_start..ev_end].to_string());
-                    } else if ln == b"pPr" && p_pr.is_none() {
+                    } else if ln == "pPr" && p_pr.is_none() {
                         p_pr = Some(rich_xml[ev_start..ev_end].to_string());
-                    } else if ln == b"rPr" && r_pr.is_none() {
+                    } else if ln == "rPr" && r_pr.is_none() {
                         r_pr = Some(rich_xml[ev_start..ev_end].to_string());
                     }
                 }
@@ -682,10 +688,10 @@ fn parse_rich_preservation(rich_xml: &str) -> Result<ParsedRichBlock, ReviewErro
                     let qname = e.name();
                     let ln = local_name(qname.as_ref());
                     let tag = match ln {
-                        b"bodyPr" if body_pr.is_none() => Some("bodyPr"),
-                        b"lstStyle" if lst_style.is_none() => Some("lstStyle"),
-                        b"pPr" if p_pr.is_none() => Some("pPr"),
-                        b"rPr" if r_pr.is_none() => Some("rPr"),
+                        "bodyPr" if body_pr.is_none() => Some("bodyPr"),
+                        "lstStyle" if lst_style.is_none() => Some("lstStyle"),
+                        "pPr" if p_pr.is_none() => Some("pPr"),
+                        "rPr" if r_pr.is_none() => Some("rPr"),
                         _ => None,
                     };
                     if let Some(name) = tag {
@@ -766,15 +772,15 @@ fn parse_cache_container(
                 if depth == 2 && container_kind.is_none() {
                     if matches!(
                         ln,
-                        b"strRef" | b"numRef" | b"strLit" | b"numLit" | b"multiLvlStrRef"
+                        "strRef" | "numRef" | "strLit" | "numLit" | "multiLvlStrRef"
                     ) {
-                        container_kind = Some(utf8_str(ln, "cache kind")?.to_string());
+                        container_kind = Some(ln.to_string());
                         container_start = ev_start;
-                        if matches!(ln, b"strLit" | b"numLit") {
+                        if matches!(ln, "strLit" | "numLit") {
                             cache_start = ev_start;
                             cache_depth = depth;
                         }
-                    } else if ln == b"v" {
+                    } else if ln == "v" {
                         container_kind = Some("directV".to_string());
                         container_start = ev_start;
                         direct_v_start = Some(ev_start);
@@ -783,27 +789,27 @@ fn parse_cache_container(
                         cur_pt_val.clear();
                     }
                 } else if container_kind.is_some() {
-                    if matches!(ln, b"strCache" | b"numCache" | b"multiLvlStrCache")
+                    if matches!(ln, "strCache" | "numCache" | "multiLvlStrCache")
                         && cache_depth == 0
                     {
                         cache_start = ev_start;
                         cache_depth = depth;
-                    } else if ln == b"f" && !in_formula {
+                    } else if ln == "f" && !in_formula {
                         in_formula = true;
                         has_formula = true;
                         formula_start = ev_start;
                         formula_text.clear();
-                    } else if ln == b"formatCode" && !in_fmt {
+                    } else if ln == "formatCode" && !in_fmt {
                         in_fmt = true;
                         fmt_start = ev_start;
-                    } else if ln == b"pt" {
-                        let parsed_idx = attr_val(e, b"idx")?
+                    } else if ln == "pt" {
+                        let parsed_idx = attr_val(e, "idx")?
                             .and_then(|s| s.trim().parse::<u32>().ok())
                             .unwrap_or(seq_idx);
                         seq_idx += 1;
                         cur_pt_idx = Some(parsed_idx);
                         cur_pt_val.clear();
-                    } else if ln == b"v" {
+                    } else if ln == "v" {
                         in_v = true;
                         cur_pt_val.clear();
                     }
@@ -812,32 +818,41 @@ fn parse_cache_container(
             Event::Empty(ref e) => {
                 let qname = e.name();
                 let ln = local_name(qname.as_ref());
-                if depth == 1 && matches!(ln, b"strCache" | b"numCache") && cache_span.is_none() {
+                if depth == 1 && matches!(ln, "strCache" | "numCache") && cache_span.is_none() {
                     cache_span = Some(ByteSpan {
                         start: base_offset + ev_start,
                         end: base_offset + ev_end,
                     });
                 } else if container_kind.is_some()
-                    && matches!(ln, b"strCache" | b"numCache")
+                    && matches!(ln, "strCache" | "numCache")
                     && cache_span.is_none()
                 {
                     cache_span = Some(ByteSpan {
                         start: base_offset + ev_start,
                         end: base_offset + ev_end,
                     });
-                } else if ln == b"formatCode" && format_code_xml.is_none() {
+                } else if ln == "formatCode" && format_code_xml.is_none() {
                     format_code_xml = Some(fragment[ev_start..ev_end].to_string());
                 }
             }
             Event::Text(ref t) => {
+                let s = t.xml10_content();
                 if in_formula {
-                    formula_text.push_str(&unescape_text_event(t)?);
+                    formula_text.push_str(&s);
                 } else if in_v {
-                    cur_pt_val.push_str(&unescape_text_event(t)?);
+                    cur_pt_val.push_str(&s);
+                }
+            }
+            Event::GeneralRef(ref g) => {
+                let s = decode_general_ref_chart(g)?;
+                if in_formula {
+                    formula_text.push_str(&s);
+                } else if in_v {
+                    cur_pt_val.push_str(&s);
                 }
             }
             Event::CData(ref c) => {
-                let s = utf8_str(c.as_ref(), "CDATA")?;
+                let s = c.as_ref();
                 if in_formula {
                     formula_text.push_str(s);
                 } else if in_v {
@@ -847,7 +862,7 @@ fn parse_cache_container(
             Event::End(ref e) => {
                 let qname = e.name();
                 let ln = local_name(qname.as_ref());
-                if ln == b"v" && in_v {
+                if ln == "v" && in_v {
                     in_v = false;
                     if let Some(idx) = cur_pt_idx {
                         points.push((idx, std::mem::take(&mut cur_pt_val)));
@@ -867,14 +882,14 @@ fn parse_cache_container(
                             points,
                         }));
                     }
-                } else if ln == b"pt" {
+                } else if ln == "pt" {
                     cur_pt_idx = None;
-                } else if ln == b"formatCode" && in_fmt {
+                } else if ln == "formatCode" && in_fmt {
                     in_fmt = false;
                     if format_code_xml.is_none() {
                         format_code_xml = Some(fragment[fmt_start..ev_end].to_string());
                     }
-                } else if ln == b"f" && in_formula {
+                } else if ln == "f" && in_formula {
                     in_formula = false;
                     formula_span = Some(ByteSpan {
                         start: base_offset + formula_start,
@@ -929,7 +944,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
     let mut series_list = Vec::new();
     let mut chart_title: Option<ParsedTitleBlock> = None;
 
-    let mut elem_stack: Vec<Vec<u8>> = Vec::new();
+    let mut elem_stack: Vec<String> = Vec::new();
     let mut in_chart_title: Option<usize> = None; // start offset
     let mut chart_title_tx_span: Option<ByteSpan> = None;
     let mut chart_title_tx_start: Option<usize> = None;
@@ -965,18 +980,18 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qname = e.name();
-                let full_name = utf8_str(qname.as_ref(), "chart tag")?.to_string();
-                let ln = local_name(qname.as_ref()).to_vec();
+                let full_name = qname.as_ref().to_string();
+                let ln = local_name(qname.as_ref()).to_string();
 
-                if elem_stack.is_empty() && ln == b"chartSpace" {
+                if elem_stack.is_empty() && ln == "chartSpace" {
                     chart_prefix = if let Some(pos) = full_name.find(':') {
                         format!("{}:", &full_name[..pos])
                     } else {
                         String::new()
                     };
                     for attr in e.attributes().flatten() {
-                        let k = utf8_str(attr.key.as_ref(), "xmlns attr")?;
-                        let v = utf8_str(&attr.value, "xmlns uri")?;
+                        let k = attr.key.as_ref();
+                        let v = attr.value.as_ref();
                         if v == DRAWINGML_MAIN_NS {
                             if let Some(pfx) = k.strip_prefix("xmlns:") {
                                 a_prefix = format!("{pfx}:");
@@ -991,40 +1006,38 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
 
                 elem_stack.push(ln.clone());
 
-                if ln == b"chart" && chart_depth == 0 {
+                if ln == "chart" && chart_depth == 0 {
                     chart_depth = elem_stack.len();
                     chart_open_end = Some(ev_end);
                 } else if chart_depth > 0 && elem_stack.len() == chart_depth + 1 {
-                    if ln == b"title" {
+                    if ln == "title" {
                         in_chart_title = Some(ev_start);
                         chart_title_tx_span = None;
                         chart_title_tx_start = None;
-                    } else if ln == b"plotArea" {
+                    } else if ln == "plotArea" {
                         plot_depth = elem_stack.len();
                     }
                 } else if in_chart_title.is_some()
                     && elem_stack.len() == chart_depth + 2
-                    && ln == b"tx"
+                    && ln == "tx"
                 {
                     chart_title_tx_start = Some(ev_start);
                 } else if plot_depth > 0 && elem_stack.len() == plot_depth + 1 {
-                    let ln_str = utf8_str(&ln, "plotArea child")?;
-                    if PLOT_CHART_TYPES.contains(&ln_str) {
-                        chart_types.push(ln_str.to_string());
-                    } else if matches!(ln.as_slice(), b"catAx" | b"valAx" | b"dateAx" | b"serAx") {
-                        in_axis = Some((ln_str.to_string(), ev_start));
+                    if PLOT_CHART_TYPES.contains(&ln.as_str()) {
+                        chart_types.push(ln);
+                    } else if matches!(ln.as_str(), "catAx" | "valAx" | "dateAx" | "serAx") {
+                        in_axis = Some((ln, ev_start));
                         axis_id = None;
                         axis_pos = None;
                         axis_title_start = None;
                         axis_title = None;
                     }
-                } else if in_axis.is_some() && elem_stack.len() == plot_depth + 2 && ln == b"title"
-                {
+                } else if in_axis.is_some() && elem_stack.len() == plot_depth + 2 && ln == "title" {
                     axis_title_start = Some(ev_start);
                 } else if plot_depth > 0
                     && in_series.is_none()
                     && elem_stack.len() == plot_depth + 2
-                    && ln == b"ser"
+                    && ln == "ser"
                 {
                     ser_depth = elem_stack.len();
                     in_series = Some((series_list.len(), ev_start));
@@ -1037,10 +1050,10 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                     cur_ser_cat_span = None;
                     cur_ser_val_span = None;
                 } else if ser_depth > 0 && elem_stack.len() == ser_depth + 1 {
-                    match ln.as_slice() {
-                        b"tx" => cur_ser_child_cap = Some(("tx", full_name, ev_start)),
-                        b"cat" | b"xVal" => cur_ser_child_cap = Some(("cat", full_name, ev_start)),
-                        b"val" | b"yVal" => cur_ser_child_cap = Some(("val", full_name, ev_start)),
+                    match ln.as_str() {
+                        "tx" => cur_ser_child_cap = Some(("tx", full_name, ev_start)),
+                        "cat" | "xVal" => cur_ser_child_cap = Some(("cat", full_name, ev_start)),
+                        "val" | "yVal" => cur_ser_child_cap = Some(("val", full_name, ev_start)),
                         _ => {}
                     }
                 }
@@ -1048,10 +1061,10 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
             Event::Empty(ref e) => {
                 let qname = e.name();
                 let ln = local_name(qname.as_ref());
-                let full_name = utf8_str(qname.as_ref(), "empty chart tag")?.to_string();
+                let full_name = qname.as_ref().to_string();
 
                 if chart_depth > 0 && elem_stack.len() == chart_depth {
-                    if ln == b"title" && in_chart_title.is_none() && chart_title.is_none() {
+                    if ln == "title" && in_chart_title.is_none() && chart_title.is_none() {
                         let span = ByteSpan {
                             start: ev_start,
                             end: ev_end,
@@ -1063,8 +1076,8 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                             str_ref: None,
                             text: None,
                         });
-                    } else if ln == b"autoTitleDeleted" {
-                        if let Some(v) = attr_val(e, b"val")? {
+                    } else if ln == "autoTitleDeleted" {
+                        if let Some(v) = attr_val(e, "val")? {
                             if v == "1" || v.eq_ignore_ascii_case("true") {
                                 if let Some(rel_pos) = chart_xml[ev_start..ev_end].find("val=") {
                                     let rest = &chart_xml[ev_start + rel_pos + 4..ev_end];
@@ -1082,35 +1095,34 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                         }
                     }
                 } else if in_axis.is_some() && elem_stack.len() == plot_depth + 1 {
-                    if ln == b"axId" {
-                        axis_id = attr_val(e, b"val")?;
-                    } else if ln == b"axPos" {
-                        axis_pos = attr_val(e, b"val")?;
+                    if ln == "axId" {
+                        axis_id = attr_val(e, "val")?;
+                    } else if ln == "axPos" {
+                        axis_pos = attr_val(e, "val")?;
                     }
                 } else if ser_depth > 0 && elem_stack.len() == ser_depth {
                     match ln {
-                        b"idx" => {
-                            cur_ser_idx = attr_val(e, b"val")?.and_then(|s| s.trim().parse().ok());
+                        "idx" => {
+                            cur_ser_idx = attr_val(e, "val")?.and_then(|s| s.trim().parse().ok());
                             cur_ser_idx_span = Some(ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
                             });
                         }
-                        b"order" => {
-                            cur_ser_order =
-                                attr_val(e, b"val")?.and_then(|s| s.trim().parse().ok());
+                        "order" => {
+                            cur_ser_order = attr_val(e, "val")?.and_then(|s| s.trim().parse().ok());
                             cur_ser_order_span = Some(ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
                             });
                         }
-                        b"tx" => {
+                        "tx" => {
                             cur_ser_tx_span = Some(ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
                             });
                         }
-                        b"cat" | b"xVal" => {
+                        "cat" | "xVal" => {
                             cur_ser_cat_span = Some((
                                 ByteSpan {
                                     start: ev_start,
@@ -1119,7 +1131,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                                 full_name,
                             ));
                         }
-                        b"val" | b"yVal" => {
+                        "val" | "yVal" => {
                             cur_ser_val_span = Some((
                                 ByteSpan {
                                     start: ev_start,
@@ -1137,14 +1149,14 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                 let ln = local_name(qname.as_ref());
                 let cur_depth = elem_stack.len();
 
-                if in_chart_title.is_some() && cur_depth == chart_depth + 2 && ln == b"tx" {
+                if in_chart_title.is_some() && cur_depth == chart_depth + 2 && ln == "tx" {
                     if let Some(tx_start) = chart_title_tx_start.take() {
                         chart_title_tx_span = Some(ByteSpan {
                             start: tx_start,
                             end: ev_end,
                         });
                     }
-                } else if in_chart_title.is_some() && cur_depth == chart_depth + 1 && ln == b"title"
+                } else if in_chart_title.is_some() && cur_depth == chart_depth + 1 && ln == "title"
                 {
                     if let Some(t_start) = in_chart_title.take() {
                         let span = ByteSpan {
@@ -1177,7 +1189,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                             text,
                         });
                     }
-                } else if in_axis.is_some() && cur_depth == plot_depth + 2 && ln == b"title" {
+                } else if in_axis.is_some() && cur_depth == plot_depth + 2 && ln == "title" {
                     if let Some(t_start) = axis_title_start.take() {
                         axis_title = extract_title_text(&chart_xml[t_start..ev_end])?;
                     }
@@ -1202,18 +1214,18 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                             "val" => cur_ser_val_span = Some((sp, tag_name)),
                             _ => {}
                         }
-                    } else if ln == b"idx" && cur_ser_idx_span.is_none() {
+                    } else if ln == "idx" && cur_ser_idx_span.is_none() {
                         cur_ser_idx_span = Some(ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         });
-                    } else if ln == b"order" && cur_ser_order_span.is_none() {
+                    } else if ln == "order" && cur_ser_order_span.is_none() {
                         cur_ser_order_span = Some(ByteSpan {
                             start: ev_start,
                             end: ev_end,
                         });
                     }
-                } else if ser_depth > 0 && cur_depth == ser_depth && ln == b"ser" {
+                } else if ser_depth > 0 && cur_depth == ser_depth && ln == "ser" {
                     if let Some((series_index, ser_start)) = in_series.take() {
                         let span = ByteSpan {
                             start: ser_start,
@@ -1752,14 +1764,14 @@ fn resolve_sheet_path_for_name(
                 Event::Eof => break,
                 Event::Start(ref e) | Event::Empty(ref e) => {
                     let qname = e.name();
-                    if local_name(qname.as_ref()) != b"sheet" {
+                    if local_name(qname.as_ref()) != "sheet" {
                         continue;
                     }
-                    let name = attr_val(e, b"name")?;
+                    let name = attr_val(e, "name")?;
                     let mut rid = None;
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"r:id" || local_name(attr.key.as_ref()) == b"id" {
-                            let val = utf8_str(&attr.value, "sheet r:id")?;
+                        if attr.key.as_ref() == "r:id" || local_name(attr.key.as_ref()) == "id" {
+                            let val = attr.value.as_ref();
                             if val.starts_with("rId") || rid.is_none() {
                                 rid = Some(val.to_string());
                             }
@@ -1809,7 +1821,7 @@ fn resolve_sheet_path_for_name(
     })
 }
 
-fn rebuild_attrs_without(raw_open_tag: &str, skip_keys: &[&[u8]]) -> Result<String, ReviewError> {
+fn rebuild_attrs_without(raw_open_tag: &str, skip_keys: &[&str]) -> Result<String, ReviewError> {
     let mut reader = Reader::from_str(raw_open_tag);
     reader.config_mut().trim_text(false);
     loop {
@@ -1821,13 +1833,12 @@ fn rebuild_attrs_without(raw_open_tag: &str, skip_keys: &[&[u8]]) -> Result<Stri
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let mut out = String::new();
                 for attr in e.attributes().flatten() {
-                    let key_bytes = attr.key.as_ref();
-                    let ln = local_name(key_bytes);
+                    let key_str = attr.key.as_ref();
+                    let ln = local_name(key_str);
                     if skip_keys.iter().any(|k| *k == ln) {
                         continue;
                     }
-                    let key_str = utf8_str(key_bytes, "cell attr key")?;
-                    let val_str = utf8_str(&attr.value, "cell attr val")?;
+                    let val_str = attr.value.as_ref();
                     out.push(' ');
                     out.push_str(key_str);
                     out.push_str("=\"");
@@ -1871,7 +1882,7 @@ pub fn update_xlsx_worksheet_cells(
     let mut reader = Reader::from_str(sheet_xml);
     reader.config_mut().trim_text(false);
 
-    let mut elem_stack: Vec<Vec<u8>> = Vec::new();
+    let mut elem_stack: Vec<String> = Vec::new();
     let mut sheet_data_span: Option<ByteSpan> = None;
     let mut sheet_data_start: Option<usize> = None;
     let mut sheet_data_depth = 0usize;
@@ -1893,11 +1904,11 @@ pub fn update_xlsx_worksheet_cells(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qname = e.name();
-                let full_name = utf8_str(qname.as_ref(), "xlsx tag")?.to_string();
-                let ln = local_name(qname.as_ref()).to_vec();
+                let full_name = qname.as_ref().to_string();
+                let ln = local_name(qname.as_ref()).to_string();
                 elem_stack.push(ln.clone());
 
-                if ln == b"sheetData" && sheet_data_start.is_none() {
+                if ln == "sheetData" && sheet_data_start.is_none() {
                     sheet_pfx = if let Some(pos) = full_name.find(':') {
                         format!("{}:", &full_name[..pos])
                     } else {
@@ -1907,18 +1918,18 @@ pub fn update_xlsx_worksheet_cells(
                     sheet_data_depth = elem_stack.len();
                 } else if sheet_data_depth > 0
                     && elem_stack.len() == sheet_data_depth + 1
-                    && ln == b"row"
+                    && ln == "row"
                 {
-                    let r_num = attr_val(e, b"r")?
+                    let r_num = attr_val(e, "r")?
                         .and_then(|s| s.trim().parse::<u32>().ok())
                         .unwrap_or(fallback_row_num);
                     fallback_row_num = r_num + 1;
                     let extra_attrs =
-                        rebuild_attrs_without(&sheet_xml[ev_start..ev_end], &[b"r", b"spans"])?;
+                        rebuild_attrs_without(&sheet_xml[ev_start..ev_end], &["r", "spans"])?;
                     cur_row = Some((r_num, extra_attrs, BTreeMap::new(), 1));
                 } else if let Some((_, _, _, ref mut next_col)) = cur_row {
-                    if elem_stack.len() == sheet_data_depth + 2 && ln == b"c" {
-                        let col = attr_val(e, b"r")?
+                    if elem_stack.len() == sheet_data_depth + 2 && ln == "c" {
+                        let col = attr_val(e, "r")?
                             .and_then(|ref_str| parse_cell_coord(&ref_str).map(|(_, _, c, _, _)| c))
                             .unwrap_or(*next_col);
                         *next_col = col + 1;
@@ -1929,9 +1940,9 @@ pub fn update_xlsx_worksheet_cells(
             }
             Event::Empty(ref e) => {
                 let qname = e.name();
-                let full_name = utf8_str(qname.as_ref(), "xlsx empty tag")?.to_string();
+                let full_name = qname.as_ref().to_string();
                 let ln = local_name(qname.as_ref());
-                if ln == b"sheetData" && sheet_data_span.is_none() {
+                if ln == "sheetData" && sheet_data_span.is_none() {
                     sheet_pfx = if let Some(pos) = full_name.find(':') {
                         format!("{}:", &full_name[..pos])
                     } else {
@@ -1943,22 +1954,22 @@ pub fn update_xlsx_worksheet_cells(
                     });
                 } else if sheet_data_depth > 0
                     && elem_stack.len() == sheet_data_depth
-                    && ln == b"row"
+                    && ln == "row"
                 {
-                    let r_num = attr_val(e, b"r")?
+                    let r_num = attr_val(e, "r")?
                         .and_then(|s| s.trim().parse::<u32>().ok())
                         .unwrap_or(fallback_row_num);
                     fallback_row_num = r_num + 1;
                     let extra_attrs =
-                        rebuild_attrs_without(&sheet_xml[ev_start..ev_end], &[b"r", b"spans"])?;
+                        rebuild_attrs_without(&sheet_xml[ev_start..ev_end], &["r", "spans"])?;
                     rows.entry(r_num).or_insert(ExistingSheetRow {
                         row: r_num,
                         extra_attrs,
                         cells: BTreeMap::new(),
                     });
                 } else if let Some((_, _, ref mut cells, ref mut next_col)) = cur_row {
-                    if elem_stack.len() == sheet_data_depth + 1 && ln == b"c" {
-                        let col = attr_val(e, b"r")?
+                    if elem_stack.len() == sheet_data_depth + 1 && ln == "c" {
+                        let col = attr_val(e, "r")?
                             .and_then(|ref_str| parse_cell_coord(&ref_str).map(|(_, _, c, _, _)| c))
                             .unwrap_or(*next_col);
                         *next_col = col + 1;
@@ -1978,7 +1989,7 @@ pub fn update_xlsx_worksheet_cells(
                 let ln = local_name(qname.as_ref());
                 let cur_depth = elem_stack.len();
 
-                if cur_depth == sheet_data_depth + 2 && ln == b"c" {
+                if cur_depth == sheet_data_depth + 2 && ln == "c" {
                     if let (Some((col, open_tag, c_start)), Some((_, _, cells, _))) =
                         (cur_cell.take(), cur_row.as_mut())
                     {
@@ -1990,7 +2001,7 @@ pub fn update_xlsx_worksheet_cells(
                             },
                         );
                     }
-                } else if cur_depth == sheet_data_depth + 1 && ln == b"row" {
+                } else if cur_depth == sheet_data_depth + 1 && ln == "row" {
                     if let Some((row, extra_attrs, cells, _)) = cur_row.take() {
                         rows.insert(
                             row,
@@ -2001,9 +2012,7 @@ pub fn update_xlsx_worksheet_cells(
                             },
                         );
                     }
-                } else if sheet_data_depth > 0
-                    && cur_depth == sheet_data_depth
-                    && ln == b"sheetData"
+                } else if sheet_data_depth > 0 && cur_depth == sheet_data_depth && ln == "sheetData"
                 {
                     if let Some(sd_start) = sheet_data_start.take() {
                         sheet_data_span = Some(ByteSpan {
@@ -2035,7 +2044,7 @@ pub fn update_xlsx_worksheet_cells(
         });
         let cell_ref = format!("{}{}", index_to_col_letters(upd.col), upd.row);
         let preserved_attrs = if let Some(existing) = row_entry.cells.get(&upd.col) {
-            rebuild_attrs_without(&existing.open_tag, &[b"r", b"t"])?
+            rebuild_attrs_without(&existing.open_tag, &["r", "t"])?
         } else {
             String::new()
         };

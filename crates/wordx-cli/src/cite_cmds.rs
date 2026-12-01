@@ -505,10 +505,10 @@ fn resolve_target_part_path(part: Option<&str>) -> Result<&'static str, String> 
 }
 
 fn locate_note_span(xml: &str, part_path: &str, note_id: u64) -> Result<ByteSpan, String> {
-    let tag_bytes: &[u8] = if part_path == "word/endnotes.xml" {
-        b"w:endnote"
+    let tag_name = if part_path == "word/endnotes.xml" {
+        "w:endnote"
     } else {
-        b"w:footnote"
+        "w:footnote"
     };
     let id_str = note_id.to_string();
     let mut reader = Reader::from_str(xml);
@@ -521,16 +521,14 @@ fn locate_note_span(xml: &str, part_path: &str, note_id: u64) -> Result<ByteSpan
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == tag_bytes => {
+            Event::Start(ref e) if e.name().as_ref() == tag_name => {
                 let mut id_match = false;
                 let mut is_separator = false;
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == b"w:id"
-                        && String::from_utf8_lossy(&attr.value) == id_str
-                    {
+                    if attr.key.as_ref() == "w:id" && attr.value.as_ref() == id_str {
                         id_match = true;
-                    } else if attr.key.as_ref() == b"w:type" {
-                        let t = String::from_utf8_lossy(&attr.value);
+                    } else if attr.key.as_ref() == "w:type" {
+                        let t = attr.value.as_ref();
                         if t.eq_ignore_ascii_case("separator")
                             || t.eq_ignore_ascii_case("continuationSeparator")
                         {
@@ -542,7 +540,7 @@ fn locate_note_span(xml: &str, part_path: &str, note_id: u64) -> Result<ByteSpan
                     active_start = Some((ev_start, is_separator));
                 }
             }
-            Event::End(ref e) if e.name().as_ref() == tag_bytes => {
+            Event::End(ref e) if e.name().as_ref() == tag_name => {
                 if let Some((st, is_sep)) = active_start.take() {
                     if is_sep {
                         return Err(format!(
@@ -565,10 +563,10 @@ fn find_enclosing_note_id(xml: &str, part_path: &str, para_span: ByteSpan) -> Op
     if part_path == "word/document.xml" {
         return None;
     }
-    let tag_bytes: &[u8] = if part_path == "word/endnotes.xml" {
-        b"w:endnote"
+    let tag_name = if part_path == "word/endnotes.xml" {
+        "w:endnote"
     } else {
-        b"w:footnote"
+        "w:footnote"
     };
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -583,16 +581,16 @@ fn find_enclosing_note_id(xml: &str, part_path: &str, para_span: ByteSpan) -> Op
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == tag_bytes => {
+            Event::Start(ref e) if e.name().as_ref() == tag_name => {
                 let mut id_val = None;
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == b"w:id" {
-                        id_val = String::from_utf8_lossy(&attr.value).parse::<u64>().ok();
+                    if attr.key.as_ref() == "w:id" {
+                        id_val = attr.value.parse::<u64>().ok();
                     }
                 }
                 active = Some((ev_start, id_val));
             }
-            Event::End(ref e) if e.name().as_ref() == tag_bytes => {
+            Event::End(ref e) if e.name().as_ref() == tag_name => {
                 if let Some((st, id_val)) = active.take() {
                     if st <= para_span.start && para_span.end <= ev_end {
                         return id_val;
@@ -3476,14 +3474,17 @@ mod tests {
         loop {
             match reader.read_event().unwrap() {
                 Event::Eof => break,
-                Event::Start(ref e) if e.local_name().as_ref() == b"lpwstr" => {
+                Event::Start(ref e) if e.local_name().as_ref() == "lpwstr" => {
                     in_lpwstr = true;
                     chunk_buf.clear();
                 }
                 Event::Text(ref e) if in_lpwstr => {
-                    chunk_buf.push_str(&e.unescape().unwrap());
+                    chunk_buf.push_str(&e.xml10_content());
                 }
-                Event::End(ref e) if e.local_name().as_ref() == b"lpwstr" => {
+                Event::GeneralRef(ref e) if in_lpwstr => {
+                    chunk_buf.push_str(&wordx_span::decode_general_ref(e).unwrap());
+                }
+                Event::End(ref e) if e.local_name().as_ref() == "lpwstr" => {
                     assert!(
                         chunk_buf.chars().count() <= 255,
                         "chunk len {} > 255: {}",

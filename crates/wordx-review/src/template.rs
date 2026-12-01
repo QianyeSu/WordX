@@ -1302,7 +1302,7 @@ fn mint_unique_para_ids_in_cloned_row(
 
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) | Event::Empty(ref e) if e.name().as_ref() == b"w:p" => {
+            Event::Start(ref e) | Event::Empty(ref e) if e.name().as_ref() == "w:p" => {
                 let tag = &row_xml[ev_start..ev_end];
                 if let Some(pos) = tag.find("w14:paraId=") {
                     let after = &tag[pos + "w14:paraId=".len()..];

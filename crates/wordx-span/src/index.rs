@@ -357,23 +357,23 @@ struct FallbackTextboxTracker {
     last_matched_tb_idx: Option<usize>,
 }
 
-fn is_vml_shape_tag(qname: &[u8]) -> bool {
-    matches!(qname, b"v:shape" | b"v:rect" | b"v:roundrect" | b"v:oval")
+fn is_vml_shape_tag(qname: &str) -> bool {
+    matches!(qname, "v:shape" | "v:rect" | "v:roundrect" | "v:oval")
 }
 
 impl FallbackTextboxTracker {
     fn handle_start(
         &mut self,
-        qname: &[u8],
+        qname: &str,
         e: &quick_xml::events::BytesStart<'_>,
         ev_start: usize,
     ) {
         if is_vml_shape_tag(qname) {
             self.vml_stack.push(extract_vml_shape_meta(e));
-        } else if qname == b"v:textbox" {
+        } else if qname == "v:textbox" {
             self.pending_v_textbox = Some(ev_start);
             self.last_matched_tb_idx = None;
-        } else if qname == b"w:txbxContent" {
+        } else if qname == "w:txbxContent" {
             self.stack.push(ActiveFallbackTxbx {
                 content_start: ev_start,
                 textbox_start: self.pending_v_textbox.take(),
@@ -387,17 +387,17 @@ impl FallbackTextboxTracker {
             });
         } else if let Some(active) = self.stack.last_mut() {
             match qname {
-                b"w:p" => active.p_stack.push(ActiveFbPara {
+                "w:p" => active.p_stack.push(ActiveFbPara {
                     start: ev_start,
                     plain_text: String::new(),
                     original_text: String::new(),
                     final_text: String::new(),
                 }),
-                b"w:ins" | b"w:moveTo" => active.ins_depth += 1,
-                b"w:del" | b"w:moveFrom" => active.del_depth += 1,
-                b"w:t" => active.in_t = true,
-                b"w:delText" => active.in_del_t = true,
-                b"w:noBreakHyphen" => {
+                "w:ins" | "w:moveTo" => active.ins_depth += 1,
+                "w:del" | "w:moveFrom" => active.del_depth += 1,
+                "w:t" => active.in_t = true,
+                "w:delText" => active.in_del_t = true,
+                "w:noBreakHyphen" => {
                     if let Some(p) = active.p_stack.last_mut() {
                         if active.del_depth == 0 {
                             p.plain_text.push('\u{2011}');
@@ -408,7 +408,7 @@ impl FallbackTextboxTracker {
                         }
                     }
                 }
-                b"w:sym" => {
+                "w:sym" => {
                     if let Some(ch) = decode_w_sym_elem(e) {
                         if let Some(p) = active.p_stack.last_mut() {
                             if active.del_depth == 0 {
@@ -428,19 +428,19 @@ impl FallbackTextboxTracker {
 
     fn handle_empty(
         &mut self,
-        qname: &[u8],
+        qname: &str,
         e: &quick_xml::events::BytesStart<'_>,
         ev_start: usize,
         ev_end: usize,
         ac_stack: &mut [ActiveAlternateContent],
         textboxes: &mut Vec<TextboxSpan>,
     ) {
-        if qname == b"v:textbox" {
+        if qname == "v:textbox" {
             self.pending_v_textbox = None;
             self.last_matched_tb_idx = None;
             return;
         }
-        if qname == b"w:txbxContent" {
+        if qname == "w:txbxContent" {
             let vml_meta = self.vml_stack.last();
             let tb_span = self.pending_v_textbox.take().map(|s| ByteSpan {
                 start: s,
@@ -463,7 +463,7 @@ impl FallbackTextboxTracker {
         }
         if let Some(active) = self.stack.last_mut() {
             match qname {
-                b"w:p" => {
+                "w:p" => {
                     let span = ByteSpan {
                         start: ev_start,
                         end: ev_end,
@@ -478,7 +478,7 @@ impl FallbackTextboxTracker {
                         final_text: String::new(),
                     });
                 }
-                b"w:br" | b"w:cr" => {
+                "w:br" | "w:cr" => {
                     if let Some(p) = active.p_stack.last_mut() {
                         if active.in_del_t || active.del_depth > 0 {
                             p.original_text.push('\n');
@@ -491,7 +491,7 @@ impl FallbackTextboxTracker {
                         }
                     }
                 }
-                b"w:tab" => {
+                "w:tab" => {
                     if let Some(p) = active.p_stack.last_mut() {
                         if active.del_depth == 0 {
                             p.plain_text.push('\t');
@@ -502,7 +502,7 @@ impl FallbackTextboxTracker {
                         }
                     }
                 }
-                b"w:noBreakHyphen" => {
+                "w:noBreakHyphen" => {
                     if let Some(p) = active.p_stack.last_mut() {
                         if active.del_depth == 0 {
                             p.plain_text.push('\u{2011}');
@@ -513,7 +513,7 @@ impl FallbackTextboxTracker {
                         }
                     }
                 }
-                b"w:sym" => {
+                "w:sym" => {
                     if let Some(ch) = decode_w_sym_elem(e) {
                         if let Some(p) = active.p_stack.last_mut() {
                             if active.del_depth == 0 {
@@ -553,7 +553,7 @@ impl FallbackTextboxTracker {
 
     fn handle_end(
         &mut self,
-        qname: &[u8],
+        qname: &str,
         ev_end: usize,
         ac_stack: &mut [ActiveAlternateContent],
         textboxes: &mut Vec<TextboxSpan>,
@@ -563,7 +563,7 @@ impl FallbackTextboxTracker {
             self.last_matched_tb_idx = None;
             return;
         }
-        if qname == b"v:textbox" {
+        if qname == "v:textbox" {
             if let Some(tb_idx) = self.last_matched_tb_idx.take() {
                 if let Some(tb) = textboxes.get_mut(tb_idx) {
                     if let Some(existing) = tb.fallback_textbox_span {
@@ -577,7 +577,7 @@ impl FallbackTextboxTracker {
             self.pending_v_textbox = None;
             return;
         }
-        if qname == b"w:txbxContent" {
+        if qname == "w:txbxContent" {
             if let Some(mut done) = self.stack.pop() {
                 done.paragraphs.sort_by_key(|p| p.span.start);
                 for (i, p) in done.paragraphs.iter_mut().enumerate() {
@@ -607,11 +607,11 @@ impl FallbackTextboxTracker {
         }
         if let Some(active) = self.stack.last_mut() {
             match qname {
-                b"w:t" => active.in_t = false,
-                b"w:delText" => active.in_del_t = false,
-                b"w:ins" | b"w:moveTo" => active.ins_depth = active.ins_depth.saturating_sub(1),
-                b"w:del" | b"w:moveFrom" => active.del_depth = active.del_depth.saturating_sub(1),
-                b"w:p" => {
+                "w:t" => active.in_t = false,
+                "w:delText" => active.in_del_t = false,
+                "w:ins" | "w:moveTo" => active.ins_depth = active.ins_depth.saturating_sub(1),
+                "w:del" | "w:moveFrom" => active.del_depth = active.del_depth.saturating_sub(1),
+                "w:p" => {
                     if let Some(p) = active.p_stack.pop() {
                         let span = ByteSpan {
                             start: p.start,
@@ -640,19 +640,19 @@ fn extract_vml_shape_meta(e: &quick_xml::events::BytesStart<'_>) -> ShapeMeta {
     let mut alt = None;
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
-            b"id" => {
+            "id" => {
                 let v = attr_str(&attr);
                 if !v.is_empty() {
                     id = Some(v);
                 }
             }
-            b"o:title" => {
+            "o:title" => {
                 let v = attr_str(&attr);
                 if !v.is_empty() {
                     title = Some(v);
                 }
             }
-            b"alt" => {
+            "alt" => {
                 let v = attr_str(&attr);
                 if !v.is_empty() {
                     alt = Some(v);
@@ -676,13 +676,13 @@ fn merge_shape_meta(
     let mut cand_name = None;
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
-            b"id" | b"w:id" => {
+            "id" | "w:id" => {
                 let v = attr_str(&attr);
                 if !v.is_empty() {
                     cand_id = Some(v);
                 }
             }
-            b"name" => {
+            "name" => {
                 let v = attr_str(&attr);
                 if !v.is_empty() {
                     cand_name = Some(v);
@@ -782,24 +782,8 @@ fn attach_fallback_textbox_content(
 }
 
 #[inline]
-fn bytes_to_string(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_owned(),
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-    }
-}
-
-#[inline]
-fn bytes_to_cow_str(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => std::borrow::Cow::Borrowed(s),
-        Err(_) => String::from_utf8_lossy(bytes),
-    }
-}
-
-#[inline]
 fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    bytes_to_string(&attr.value)
+    attr.value.to_string()
 }
 
 /// Decodes an OOXML `<w:sym w:font="..." w:char="..."/>` element into a standard Unicode scalar.
@@ -960,16 +944,16 @@ pub fn decode_w_sym_elem(e: &quick_xml::events::BytesStart<'_>) -> Option<char> 
     let mut ch = None;
     for attr in e.attributes().flatten() {
         match attr.key.local_name().as_ref() {
-            b"font" => {
+            "font" => {
                 font = Some(
-                    attr.unescape_value()
+                    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| attr_str(&attr)),
                 );
             }
-            b"char" => {
+            "char" => {
                 ch = Some(
-                    attr.unescape_value()
+                    attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map(|c| c.into_owned())
                         .unwrap_or_else(|_| attr_str(&attr)),
                 );
@@ -983,9 +967,9 @@ pub fn decode_w_sym_elem(e: &quick_xml::events::BytesStart<'_>) -> Option<char> 
 fn extract_fld_simple_instr(e: &quick_xml::events::BytesStart<'_>) -> String {
     for attr in e.attributes().flatten() {
         let k = attr.key.as_ref();
-        if k == b"w:instr" || k == b"instr" {
+        if k == "w:instr" || k == "instr" {
             return attr
-                .unescape_value()
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .map(|c| c.into_owned())
                 .unwrap_or_else(|_| attr_str(&attr));
         }
@@ -1001,7 +985,7 @@ fn push_unique(vec: &mut Vec<String>, val: String) {
 
 fn extract_w_id(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
     for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == b"w:id" {
+        if attr.key.as_ref() == "w:id" {
             let v = attr_str(&attr);
             if !v.is_empty() {
                 return Some(v);
@@ -1013,11 +997,9 @@ fn extract_w_id(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
 
 fn is_on_off_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == b"w:val" {
+        if attr.key.as_ref() == "w:val" {
             let v = attr.value.trim_ascii();
-            return !(v == b"0"
-                || v.eq_ignore_ascii_case(b"false")
-                || v.eq_ignore_ascii_case(b"off"));
+            return !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
     }
     true
@@ -1031,7 +1013,7 @@ fn record_revision_attrs(
     let mut rev_id = None;
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
-            b"w:id" => {
+            "w:id" => {
                 let id_str = attr_str(&attr);
                 if let Ok(id_num) = id_str.parse::<u64>() {
                     stats.max_id = stats.max_id.max(id_num);
@@ -1041,7 +1023,7 @@ fn record_revision_attrs(
                 }
                 rev_id = Some(id_str);
             }
-            b"w:author" => {
+            "w:author" => {
                 push_unique(&mut stats.authors, attr_str(&attr));
             }
             _ => {}
@@ -1126,7 +1108,7 @@ impl DocumentIndex {
                     let qn = e.name();
                     let qname = qn.as_ref();
 
-                    if qname == b"mc:Fallback" {
+                    if qname == "mc:Fallback" {
                         fallback_depth += 1;
                         if fallback_depth == 1 {
                             if let Some(ac) = ac_stack.last_mut() {
@@ -1143,12 +1125,12 @@ impl DocumentIndex {
                     if !found_root
                         && matches!(
                             qname,
-                            b"w:document"
-                                | b"w:hdr"
-                                | b"w:ftr"
-                                | b"w:footnotes"
-                                | b"w:endnotes"
-                                | b"w:comments"
+                            "w:document"
+                                | "w:hdr"
+                                | "w:ftr"
+                                | "w:footnotes"
+                                | "w:endnotes"
+                                | "w:comments"
                         )
                     {
                         found_root = true;
@@ -1159,11 +1141,11 @@ impl DocumentIndex {
                         for attr in e.attributes().flatten() {
                             let k = attr.key.as_ref();
                             let v = attr_str(&attr);
-                            if let Some(prefix) = k.strip_prefix(b"xmlns:") {
-                                namespaces.push((bytes_to_string(prefix), v));
-                            } else if k == b"xmlns" {
+                            if let Some(prefix) = k.strip_prefix("xmlns:") {
+                                namespaces.push((prefix.to_string(), v));
+                            } else if k == "xmlns" {
                                 namespaces.push((String::new(), v));
-                            } else if k == b"mc:Ignorable" {
+                            } else if k == "mc:Ignorable" {
                                 mc_ignorable =
                                     v.split_whitespace().map(|s| s.to_string()).collect();
                             }
@@ -1171,7 +1153,7 @@ impl DocumentIndex {
                     }
 
                     match qname {
-                        b"mc:AlternateContent" => {
+                        "mc:AlternateContent" => {
                             ac_stack.push(ActiveAlternateContent {
                                 start: ev_start,
                                 host_para_idx: p_stack.last().map(|p| p.index),
@@ -1180,9 +1162,9 @@ impl DocumentIndex {
                                 fallback_matched_count: 0,
                             });
                         }
-                        b"wps:txbx" => {
+                        "wps:txbx" => {
                             let wps_id = e.attributes().flatten().find_map(|a| {
-                                if matches!(a.key.as_ref(), b"id" | b"w:id") {
+                                if matches!(a.key.as_ref(), "id" | "w:id") {
                                     let v = attr_str(&a);
                                     if v.is_empty() { None } else { Some(v) }
                                 } else {
@@ -1192,24 +1174,24 @@ impl DocumentIndex {
                             pending_wps_txbx = Some((ev_start, wps_id));
                             last_choice_tb_idx = None;
                         }
-                        b"v:textbox" => {
+                        "v:textbox" => {
                             pending_v_textbox_choice = Some(ev_start);
                             last_choice_tb_idx = None;
                         }
                         _ if is_vml_shape_tag(qname) => {
                             vml_choice_stack.push(extract_vml_shape_meta(e));
                         }
-                        b"wp:docPr" => {
+                        "wp:docPr" => {
                             if let Some(meta) = drawing_meta_stack.last_mut() {
                                 merge_shape_meta(meta, e, false);
                             }
                         }
-                        b"wps:cNvPr" => {
+                        "wps:cNvPr" => {
                             if let Some(meta) = drawing_meta_stack.last_mut() {
                                 merge_shape_meta(meta, e, true);
                             }
                         }
-                        b"w:txbxContent" => {
+                        "w:txbxContent" => {
                             txbx_depth += 1;
                             let is_vml_standalone =
                                 pending_v_textbox_choice.is_some() && pending_wps_txbx.is_none();
@@ -1263,7 +1245,7 @@ impl DocumentIndex {
                                 fallback_para_spans: Vec::new(),
                             });
                         }
-                        b"w:tbl" => {
+                        "w:tbl" => {
                             let idx = next_table_idx;
                             next_table_idx += 1;
                             let nesting_depth = tbl_stack.len();
@@ -1278,13 +1260,13 @@ impl DocumentIndex {
                                 parent_table_idx,
                             });
                         }
-                        b"w:tr" => {
+                        "w:tr" => {
                             if let Some(t) = tbl_stack.last_mut() {
                                 t.rows += 1;
                                 t.current_row_cols = 0;
                             }
                         }
-                        b"w:tc" => {
+                        "w:tc" => {
                             if let Some(t) = tbl_stack.last_mut() {
                                 t.current_row_cols += 1;
                                 if t.current_row_cols > t.max_cols {
@@ -1292,13 +1274,13 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:p" => {
+                        "w:p" => {
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w14:paraId"
-                                    || attr.key.local_name().as_ref() == b"paraId"
+                                if attr.key.as_ref() == "w14:paraId"
+                                    || attr.key.local_name().as_ref() == "paraId"
                                 {
                                     para_id = Some(attr_str(&attr));
                                 }
@@ -1337,12 +1319,12 @@ impl DocumentIndex {
                                 has_hidden_text: false,
                             });
                         }
-                        b"w:pPr" => {
+                        "w:pPr" => {
                             if let Some(p) = p_stack.last_mut() {
                                 p.ppr_depth += 1;
                             }
                         }
-                        b"w:ins" => {
+                        "w:ins" => {
                             ins_depth += 1;
                             revision_stats.ins_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
@@ -1350,7 +1332,7 @@ impl DocumentIndex {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:del" => {
+                        "w:del" => {
                             del_depth += 1;
                             revision_stats.del_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
@@ -1358,7 +1340,7 @@ impl DocumentIndex {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveFrom" => {
+                        "w:moveFrom" => {
                             del_depth += 1;
                             revision_stats.move_from_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
@@ -1366,7 +1348,7 @@ impl DocumentIndex {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveTo" => {
+                        "w:moveTo" => {
                             ins_depth += 1;
                             revision_stats.move_to_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
@@ -1374,7 +1356,7 @@ impl DocumentIndex {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveFromRangeStart" => {
+                        "w:moveFromRangeStart" => {
                             if let Some(id) =
                                 record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
                             {
@@ -1384,7 +1366,7 @@ impl DocumentIndex {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveFromRangeEnd" => {
+                        "w:moveFromRangeEnd" => {
                             if let Some(id) = extract_w_id(e) {
                                 if !open_move_from_ranges.remove(&id) {
                                     revision_stats
@@ -1393,7 +1375,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:moveToRangeStart" => {
+                        "w:moveToRangeStart" => {
                             if let Some(id) =
                                 record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
                             {
@@ -1403,7 +1385,7 @@ impl DocumentIndex {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveToRangeEnd" => {
+                        "w:moveToRangeEnd" => {
                             if let Some(id) = extract_w_id(e) {
                                 if !open_move_to_ranges.remove(&id) {
                                     revision_stats
@@ -1412,29 +1394,28 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:tblGridChange" => {
+                        "w:tblGridChange" => {
                             revision_stats.tbl_grid_change_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
-                        b"w:rPrChange" | b"w:pPrChange" => {
+                        "w:rPrChange" | "w:pPrChange" => {
                             pr_change_depth += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
-                        b"w:sectPrChange" | b"w:tblPrChange" | b"w:tcPrChange"
-                        | b"w:trPrChange" => {
+                        "w:sectPrChange" | "w:tblPrChange" | "w:tcPrChange" | "w:trPrChange" => {
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
-                        b"w:rPr" => {
+                        "w:rPr" => {
                             rpr_depth += 1;
                         }
-                        b"w:vanish" | b"w:webHidden" => {
+                        "w:vanish" | "w:webHidden" => {
                             if rpr_depth > 0 && pr_change_depth == 0 && is_on_off_enabled(e) {
                                 if let Some(p) = p_stack.last_mut() {
                                     p.has_hidden_text = true;
                                 }
                             }
                         }
-                        b"w:r" => {
+                        "w:r" => {
                             current_run = Some(ActiveRun {
                                 start: ev_start,
                                 is_fld_char_begin: false,
@@ -1444,36 +1425,36 @@ impl DocumentIndex {
                                 fld_data: None,
                             });
                         }
-                        b"w:t" => {
+                        "w:t" => {
                             in_text = true;
                         }
-                        b"w:delText" => {
+                        "w:delText" => {
                             in_del_text = true;
                         }
-                        b"w:instrText" => {
+                        "w:instrText" => {
                             in_instr_text = true;
                             if let Some(r) = current_run.as_mut() {
                                 r.has_instr_text = true;
                             }
                         }
-                        b"w:fldData" => {
+                        "w:fldData" => {
                             in_fld_data = true;
                         }
-                        b"w:fldChar" => {
+                        "w:fldChar" => {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w:fldCharType" {
+                                if attr.key.as_ref() == "w:fldCharType" {
                                     if let Some(r) = current_run.as_mut() {
                                         match attr.value.as_ref() {
-                                            b"begin" => r.is_fld_char_begin = true,
-                                            b"separate" => r.is_fld_char_separate = true,
-                                            b"end" => r.is_fld_char_end = true,
+                                            "begin" => r.is_fld_char_begin = true,
+                                            "separate" => r.is_fld_char_separate = true,
+                                            "end" => r.is_fld_char_end = true,
                                             _ => {}
                                         }
                                     }
                                 }
                             }
                         }
-                        b"w:fldSimple" => {
+                        "w:fldSimple" => {
                             simple_fields_count += 1;
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_citations = true;
@@ -1492,13 +1473,13 @@ impl DocumentIndex {
                                 in_revision: ins_depth > 0 || del_depth > 0,
                             });
                         }
-                        b"w:sdt" => {
+                        "w:sdt" => {
                             sdt_stack.push(ActiveSdt {
                                 start: ev_start,
                                 is_citation: false,
                             });
                         }
-                        b"m:oMathPara" => {
+                        "m:oMathPara" => {
                             let para_idx = p_stack.last().map(|p| p.index);
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_math = true;
@@ -1514,7 +1495,7 @@ impl DocumentIndex {
                                 contains_slash_text: false,
                             });
                         }
-                        b"m:oMath" => {
+                        "m:oMath" => {
                             // Only open a standalone MathSpan if not already inside m:oMathPara.
                             let inside_para_math = math_stack.last().is_some_and(|m| m.is_display);
                             if !inside_para_math {
@@ -1534,23 +1515,23 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        b"m:t" => {
+                        "m:t" => {
                             in_math_text = true;
                         }
-                        b"w:drawing" => {
+                        "w:drawing" => {
                             drawing_count += 1;
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_drawings = true;
                             }
                             drawing_meta_stack.push(ShapeMeta::default());
                         }
-                        b"w:bookmarkStart" => {
+                        "w:bookmarkStart" => {
                             let mut bm_id = None;
                             let mut bm_name = None;
                             for attr in e.attributes().flatten() {
                                 match attr.key.as_ref() {
-                                    b"w:id" => bm_id = Some(attr_str(&attr)),
-                                    b"w:name" => bm_name = Some(attr_str(&attr)),
+                                    "w:id" => bm_id = Some(attr_str(&attr)),
+                                    "w:name" => bm_name = Some(attr_str(&attr)),
                                     _ => {}
                                 }
                             }
@@ -1567,9 +1548,9 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        b"w:bookmarkEnd" => {
+                        "w:bookmarkEnd" => {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w:id" {
+                                if attr.key.as_ref() == "w:id" {
                                     let id = attr_str(&attr);
                                     if let Some(bm) = bookmarks
                                         .iter_mut()
@@ -1584,7 +1565,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:noBreakHyphen" => {
+                        "w:noBreakHyphen" => {
                             if let Some(p) = p_stack.last_mut() {
                                 if del_depth == 0 {
                                     p.plain_text.push('\u{2011}');
@@ -1605,8 +1586,8 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:softHyphen" => {}
-                        b"w:sym" => {
+                        "w:softHyphen" => {}
+                        "w:sym" => {
                             if let Some(ch) = decode_w_sym_elem(e) {
                                 if let Some(p) = p_stack.last_mut() {
                                     if del_depth == 0 {
@@ -1648,25 +1629,25 @@ impl DocumentIndex {
                     }
 
                     match qname {
-                        b"wp:docPr" => {
+                        "wp:docPr" => {
                             if let Some(meta) = drawing_meta_stack.last_mut() {
                                 merge_shape_meta(meta, e, false);
                             }
                         }
-                        b"wps:cNvPr" => {
+                        "wps:cNvPr" => {
                             if let Some(meta) = drawing_meta_stack.last_mut() {
                                 merge_shape_meta(meta, e, true);
                             }
                         }
-                        b"v:textbox" => {
+                        "v:textbox" => {
                             pending_v_textbox_choice = None;
                             last_choice_tb_idx = None;
                         }
-                        b"wps:txbx" => {
+                        "wps:txbx" => {
                             pending_wps_txbx = None;
                             last_choice_tb_idx = None;
                         }
-                        b"w:txbxContent" => {
+                        "w:txbxContent" => {
                             let is_vml_standalone =
                                 pending_v_textbox_choice.is_some() && pending_wps_txbx.is_none();
                             let wps_info = pending_wps_txbx.take();
@@ -1732,13 +1713,13 @@ impl DocumentIndex {
                             }
                             last_choice_tb_idx = Some(tb_idx);
                         }
-                        b"w:p" => {
+                        "w:p" => {
                             let in_table = !tbl_stack.is_empty();
                             let in_textbox = txbx_depth > 0;
                             let mut para_id = None;
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w14:paraId"
-                                    || attr.key.local_name().as_ref() == b"paraId"
+                                if attr.key.as_ref() == "w14:paraId"
+                                    || attr.key.local_name().as_ref() == "paraId"
                                 {
                                     para_id = Some(attr_str(&attr));
                                 }
@@ -1796,36 +1777,36 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:pStyle" => {
+                        "w:pStyle" => {
                             if let Some(p) = p_stack.last_mut() {
                                 if p.ppr_depth == 1 && p.style.is_none() {
                                     for attr in e.attributes().flatten() {
-                                        if attr.key.as_ref() == b"w:val" {
+                                        if attr.key.as_ref() == "w:val" {
                                             p.style = Some(attr_str(&attr));
                                         }
                                     }
                                 }
                             }
                         }
-                        b"w:fldChar" => {
+                        "w:fldChar" => {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w:fldCharType" {
+                                if attr.key.as_ref() == "w:fldCharType" {
                                     if let Some(r) = current_run.as_mut() {
                                         match attr.value.as_ref() {
-                                            b"begin" => r.is_fld_char_begin = true,
-                                            b"separate" => r.is_fld_char_separate = true,
-                                            b"end" => r.is_fld_char_end = true,
+                                            "begin" => r.is_fld_char_begin = true,
+                                            "separate" => r.is_fld_char_separate = true,
+                                            "end" => r.is_fld_char_end = true,
                                             _ => {}
                                         }
                                     }
                                 }
                             }
                         }
-                        b"w:tag" => {
+                        "w:tag" => {
                             if let Some(sdt) = sdt_stack.last_mut() {
                                 for attr in e.attributes().flatten() {
-                                    if attr.key.as_ref() == b"w:val" {
-                                        let v = bytes_to_cow_str(&attr.value);
+                                    if attr.key.as_ref() == "w:val" {
+                                        let v = &attr.value;
                                         if v.contains("MENDELEY")
                                             || v.contains("ZOTERO")
                                             || v.contains("CITATION")
@@ -1836,13 +1817,13 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:commentRangeStart" | b"w:commentReference" => {
+                        "w:commentRangeStart" | "w:commentReference" => {
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_comments = true;
                             }
-                            if qname == b"w:commentReference" {
+                            if qname == "w:commentReference" {
                                 for attr in e.attributes().flatten() {
-                                    if attr.key.as_ref() == b"w:id" {
+                                    if attr.key.as_ref() == "w:id" {
                                         comment_refs.push(CommentRef {
                                             id: attr_str(&attr),
                                             para_idx: p_stack.last().map(|p| p.index),
@@ -1851,40 +1832,40 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:pPr" => {
+                        "w:pPr" => {
                             if let Some(p) = p_stack.last_mut() {
                                 p.ppr_depth += 1;
                             }
                         }
-                        b"w:ins" => {
+                        "w:ins" => {
                             revision_stats.ins_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:del" => {
+                        "w:del" => {
                             revision_stats.del_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveFrom" => {
+                        "w:moveFrom" => {
                             revision_stats.move_from_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveTo" => {
+                        "w:moveTo" => {
                             revision_stats.move_to_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveFromRangeStart" => {
+                        "w:moveFromRangeStart" => {
                             if let Some(id) =
                                 record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
                             {
@@ -1894,7 +1875,7 @@ impl DocumentIndex {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveFromRangeEnd" => {
+                        "w:moveFromRangeEnd" => {
                             if let Some(id) = extract_w_id(e) {
                                 if !open_move_from_ranges.remove(&id) {
                                     revision_stats
@@ -1903,7 +1884,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:moveToRangeStart" => {
+                        "w:moveToRangeStart" => {
                             if let Some(id) =
                                 record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats)
                             {
@@ -1913,7 +1894,7 @@ impl DocumentIndex {
                                 p.has_revisions = true;
                             }
                         }
-                        b"w:moveToRangeEnd" => {
+                        "w:moveToRangeEnd" => {
                             if let Some(id) = extract_w_id(e) {
                                 if !open_move_to_ranges.remove(&id) {
                                     revision_stats
@@ -1922,22 +1903,22 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:tblGridChange" => {
+                        "w:tblGridChange" => {
                             revision_stats.tbl_grid_change_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
-                        b"w:rPrChange" | b"w:pPrChange" | b"w:sectPrChange" | b"w:tblPrChange"
-                        | b"w:tcPrChange" | b"w:trPrChange" => {
+                        "w:rPrChange" | "w:pPrChange" | "w:sectPrChange" | "w:tblPrChange"
+                        | "w:tcPrChange" | "w:trPrChange" => {
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
-                        b"w:vanish" | b"w:webHidden" => {
+                        "w:vanish" | "w:webHidden" => {
                             if rpr_depth > 0 && pr_change_depth == 0 && is_on_off_enabled(e) {
                                 if let Some(p) = p_stack.last_mut() {
                                     p.has_hidden_text = true;
                                 }
                             }
                         }
-                        b"w:br" | b"w:cr" => {
+                        "w:br" | "w:cr" => {
                             if in_del_text || del_depth > 0 {
                                 if let Some(p) = p_stack.last_mut() {
                                     p.original_text.push('\n');
@@ -1950,7 +1931,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:tab" => {
+                        "w:tab" => {
                             if let Some(p) = p_stack.last_mut() {
                                 if del_depth == 0 {
                                     p.plain_text.push('\t');
@@ -1961,7 +1942,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:noBreakHyphen" => {
+                        "w:noBreakHyphen" => {
                             if let Some(p) = p_stack.last_mut() {
                                 if del_depth == 0 {
                                     p.plain_text.push('\u{2011}');
@@ -1982,8 +1963,8 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:softHyphen" => {}
-                        b"w:sym" => {
+                        "w:softHyphen" => {}
+                        "w:sym" => {
                             if let Some(ch) = decode_w_sym_elem(e) {
                                 if let Some(p) = p_stack.last_mut() {
                                     if del_depth == 0 {
@@ -2006,13 +1987,13 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:bookmarkStart" => {
+                        "w:bookmarkStart" => {
                             let mut bm_id = None;
                             let mut bm_name = None;
                             for attr in e.attributes().flatten() {
                                 match attr.key.as_ref() {
-                                    b"w:id" => bm_id = Some(attr_str(&attr)),
-                                    b"w:name" => bm_name = Some(attr_str(&attr)),
+                                    "w:id" => bm_id = Some(attr_str(&attr)),
+                                    "w:name" => bm_name = Some(attr_str(&attr)),
                                     _ => {}
                                 }
                             }
@@ -2029,9 +2010,9 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        b"w:bookmarkEnd" => {
+                        "w:bookmarkEnd" => {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w:id" {
+                                if attr.key.as_ref() == "w:id" {
                                     let id = attr_str(&attr);
                                     if let Some(bm) = bookmarks
                                         .iter_mut()
@@ -2046,7 +2027,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:fldSimple" => {
+                        "w:fldSimple" => {
                             simple_fields_count += 1;
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_citations = true;
@@ -2075,11 +2056,17 @@ impl DocumentIndex {
                         _ => {}
                     }
                 }
-                Event::Text(ref e) => {
-                    let decoded = e.unescape().map_err(|err| SpanError::XmlParse {
-                        offset: ev_start,
-                        detail: err.to_string(),
-                    })?;
+                Event::Text(_) | Event::GeneralRef(_) => {
+                    let decoded = match &event {
+                        Event::Text(e) => e.xml10_content(),
+                        Event::GeneralRef(e) => {
+                            crate::decode_general_ref(e).map_err(|err| SpanError::XmlParse {
+                                offset: ev_start,
+                                detail: err.to_string(),
+                            })?
+                        }
+                        _ => unreachable!(),
+                    };
                     let txt = decoded.as_ref();
                     if fallback_depth > 0 {
                         fb_tracker.handle_text(txt);
@@ -2129,7 +2116,7 @@ impl DocumentIndex {
                 Event::End(ref e) => {
                     let qn = e.name();
                     let qname = qn.as_ref();
-                    if qname == b"mc:Fallback" {
+                    if qname == "mc:Fallback" {
                         fallback_depth = fallback_depth.saturating_sub(1);
                         if fallback_depth == 0 {
                             if let Some(ac) = ac_stack.last_mut() {
@@ -2144,7 +2131,7 @@ impl DocumentIndex {
                     }
 
                     match qname {
-                        b"mc:AlternateContent" => {
+                        "mc:AlternateContent" => {
                             if let Some(ac) = ac_stack.pop() {
                                 let ac_span = ByteSpan {
                                     start: ac.start,
@@ -2157,14 +2144,14 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:drawing" => {
+                        "w:drawing" => {
                             drawing_meta_stack.pop();
                         }
                         _ if is_vml_shape_tag(qname) => {
                             vml_choice_stack.pop();
                             last_choice_tb_idx = None;
                         }
-                        b"wps:txbx" => {
+                        "wps:txbx" => {
                             if let Some(tb_idx) = last_choice_tb_idx.take() {
                                 if let Some(tb) = textboxes.get_mut(tb_idx) {
                                     if let Some(existing) = tb.choice_txbx_span {
@@ -2177,7 +2164,7 @@ impl DocumentIndex {
                             }
                             pending_wps_txbx = None;
                         }
-                        b"v:textbox" => {
+                        "v:textbox" => {
                             if let Some(tb_idx) = last_choice_tb_idx.take() {
                                 if let Some(tb) = textboxes.get_mut(tb_idx) {
                                     if let Some(existing) = tb.fallback_textbox_span {
@@ -2190,7 +2177,7 @@ impl DocumentIndex {
                             }
                             pending_v_textbox_choice = None;
                         }
-                        b"w:txbxContent" => {
+                        "w:txbxContent" => {
                             txbx_depth = txbx_depth.saturating_sub(1);
                             if let Some(mut done) = choice_txbx_stack.pop() {
                                 done.paragraphs.sort_by_key(|p| p.span.start);
@@ -2222,18 +2209,18 @@ impl DocumentIndex {
                                 last_choice_tb_idx = Some(done.tb_idx);
                             }
                         }
-                        b"w:t" => in_text = false,
-                        b"w:delText" => in_del_text = false,
-                        b"w:instrText" => in_instr_text = false,
-                        b"w:fldData" => in_fld_data = false,
-                        b"m:t" => in_math_text = false,
-                        b"w:rPr" => {
+                        "w:t" => in_text = false,
+                        "w:delText" => in_del_text = false,
+                        "w:instrText" => in_instr_text = false,
+                        "w:fldData" => in_fld_data = false,
+                        "m:t" => in_math_text = false,
+                        "w:rPr" => {
                             rpr_depth = rpr_depth.saturating_sub(1);
                         }
-                        b"w:rPrChange" | b"w:pPrChange" => {
+                        "w:rPrChange" | "w:pPrChange" => {
                             pr_change_depth = pr_change_depth.saturating_sub(1);
                         }
-                        b"w:pPr" => {
+                        "w:pPr" => {
                             if let Some(p) = p_stack.last_mut() {
                                 p.ppr_depth = p.ppr_depth.saturating_sub(1);
                                 if p.ppr_depth == 0 && p.p_pr_end.is_none() {
@@ -2241,7 +2228,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:r" => {
+                        "w:r" => {
                             if let Some(r) = current_run.take() {
                                 let run_span = ByteSpan {
                                     start: r.start,
@@ -2318,7 +2305,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:fldSimple" => {
+                        "w:fldSimple" => {
                             if let Some(sf) = simple_field_stack.pop() {
                                 let close_span = ByteSpan {
                                     start: ev_start,
@@ -2343,13 +2330,13 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        b"w:ins" | b"w:moveTo" => {
+                        "w:ins" | "w:moveTo" => {
                             ins_depth = ins_depth.saturating_sub(1);
                         }
-                        b"w:del" | b"w:moveFrom" => {
+                        "w:del" | "w:moveFrom" => {
                             del_depth = del_depth.saturating_sub(1);
                         }
-                        b"w:sdt" => {
+                        "w:sdt" => {
                             if let Some(sdt) = sdt_stack.pop() {
                                 if sdt.is_citation {
                                     sdt_citation_spans.push(ByteSpan {
@@ -2362,7 +2349,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"m:oMathPara" => {
+                        "m:oMathPara" => {
                             if let Some(m) = math_stack.pop() {
                                 math_spans.push(MathSpan {
                                     index: m.index,
@@ -2377,7 +2364,7 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        b"m:oMath" => {
+                        "m:oMath" => {
                             if let Some(last) = math_stack.last() {
                                 if !last.is_display {
                                     let m = math_stack.pop().unwrap();
@@ -2395,7 +2382,7 @@ impl DocumentIndex {
                                 }
                             }
                         }
-                        b"w:p" => {
+                        "w:p" => {
                             if let Some(p) = p_stack.pop() {
                                 let p_span = ByteSpan {
                                     start: p.start,
@@ -2440,7 +2427,7 @@ impl DocumentIndex {
                                 });
                             }
                         }
-                        b"w:tbl" => {
+                        "w:tbl" => {
                             if let Some(t) = tbl_stack.pop() {
                                 tables.push(TableSpan {
                                     index: t.index,

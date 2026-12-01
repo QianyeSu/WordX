@@ -98,10 +98,10 @@ fn normalize_style_key(s: &str) -> String {
     s.trim().to_ascii_lowercase()
 }
 
-fn read_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+fn read_attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
-            if let Ok(v) = attr.unescape_value() {
+            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                 return Some(v.into_owned());
             }
         }
@@ -128,12 +128,12 @@ pub fn list_styles(styles_xml: &str) -> Result<Vec<StyleDef>, ReviewError> {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:style" && !in_style {
+                if qn.as_ref() == "w:style" && !in_style {
                     in_style = true;
                     style_depth = 1;
-                    cur_id = read_attr(e, b"w:styleId").unwrap_or_default();
-                    cur_type = read_attr(e, b"w:type").unwrap_or_default();
-                    cur_default = read_attr(e, b"w:default")
+                    cur_id = read_attr(e, "w:styleId").unwrap_or_default();
+                    cur_type = read_attr(e, "w:type").unwrap_or_default();
+                    cur_default = read_attr(e, "w:default")
                         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
                     cur_name = None;
                     cur_based_on = None;
@@ -141,8 +141,8 @@ pub fn list_styles(styles_xml: &str) -> Result<Vec<StyleDef>, ReviewError> {
                     style_depth += 1;
                     if style_depth == 2 {
                         match qn.as_ref() {
-                            b"w:name" => cur_name = read_attr(e, b"w:val"),
-                            b"w:basedOn" => cur_based_on = read_attr(e, b"w:val"),
+                            "w:name" => cur_name = read_attr(e, "w:val"),
+                            "w:basedOn" => cur_based_on = read_attr(e, "w:val"),
                             _ => {}
                         }
                     }
@@ -150,22 +150,22 @@ pub fn list_styles(styles_xml: &str) -> Result<Vec<StyleDef>, ReviewError> {
             }
             Ok(Event::Empty(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:style" && !in_style {
-                    let id = read_attr(e, b"w:styleId").unwrap_or_default();
+                if qn.as_ref() == "w:style" && !in_style {
+                    let id = read_attr(e, "w:styleId").unwrap_or_default();
                     if !id.is_empty() {
                         styles.push(StyleDef {
                             style_id: id,
-                            style_type: read_attr(e, b"w:type").unwrap_or_default(),
+                            style_type: read_attr(e, "w:type").unwrap_or_default(),
                             name: None,
                             based_on: None,
-                            is_default: read_attr(e, b"w:default")
+                            is_default: read_attr(e, "w:default")
                                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
                         });
                     }
                 } else if in_style && style_depth == 1 {
                     match qn.as_ref() {
-                        b"w:name" => cur_name = read_attr(e, b"w:val"),
-                        b"w:basedOn" => cur_based_on = read_attr(e, b"w:val"),
+                        "w:name" => cur_name = read_attr(e, "w:val"),
+                        "w:basedOn" => cur_based_on = read_attr(e, "w:val"),
                         _ => {}
                     }
                 }
@@ -282,16 +282,16 @@ fn find_style_span(styles_xml: &str, style_id: &str) -> Result<Option<ByteSpan>,
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if depth == 1 && e.name().as_ref() == b"w:style" {
-                    if read_attr(e, b"w:styleId").as_deref() == Some(style_id) {
+                if depth == 1 && e.name().as_ref() == "w:style" {
+                    if read_attr(e, "w:styleId").as_deref() == Some(style_id) {
                         target_start = Some(ev_start);
                     }
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                if depth == 1 && e.name().as_ref() == b"w:style" {
-                    if read_attr(e, b"w:styleId").as_deref() == Some(style_id) {
+                if depth == 1 && e.name().as_ref() == "w:style" {
+                    if read_attr(e, "w:styleId").as_deref() == Some(style_id) {
                         return Ok(Some(ByteSpan {
                             start: ev_start,
                             end: ev_end,
@@ -301,7 +301,7 @@ fn find_style_span(styles_xml: &str, style_id: &str) -> Result<Option<ByteSpan>,
             }
             Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
-                if depth == 1 && e.name().as_ref() == b"w:style" {
+                if depth == 1 && e.name().as_ref() == "w:style" {
                     if let Some(st) = target_start.take() {
                         return Ok(Some(ByteSpan {
                             start: st,
@@ -324,7 +324,7 @@ fn find_styles_close_offset(styles_xml: &str) -> Option<usize> {
         let ev_start = reader.buffer_position() as usize;
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:styles" => {
+            Ok(Event::End(ref e)) if e.name().as_ref() == "w:styles" => {
                 return Some(ev_start);
             }
             _ => {}
@@ -504,12 +504,12 @@ fn merge_existing_style(existing_style_xml: &str, spec: &StyleSpec) -> Result<St
                     open_tag = existing_style_xml[ev_start..ev_end].to_string();
                 } else if depth == 1 {
                     child_start = ev_start;
-                    child_name = crate::bytes_to_string(e.name().as_ref());
+                    child_name = e.name().as_ref().to_string();
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                if depth == 0 && e.name().as_ref() == b"w:style" {
+                if depth == 0 && e.name().as_ref() == "w:style" {
                     open_tag = existing_style_xml[ev_start..ev_end]
                         .trim_end_matches("/>")
                         .trim_end()
@@ -518,7 +518,7 @@ fn merge_existing_style(existing_style_xml: &str, spec: &StyleSpec) -> Result<St
                     break;
                 } else if depth == 1 {
                     children.push((
-                        crate::bytes_to_string(e.name().as_ref()),
+                        e.name().as_ref().to_string(),
                         existing_style_xml[ev_start..ev_end].to_string(),
                     ));
                 }
@@ -636,16 +636,16 @@ fn patch_para_pstyle(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if depth == 0 && qn.as_ref() == b"w:p" {
+                if depth == 0 && qn.as_ref() == "w:p" {
                     p_open_end = Some(para_base + ev_end);
-                } else if depth == 1 && qn.as_ref() == b"w:pPr" && ppr_span.is_none() {
+                } else if depth == 1 && qn.as_ref() == "w:pPr" && ppr_span.is_none() {
                     ppr_depth = 1;
                     ppr_open_end = Some(para_base + ev_end);
                     ppr_span = Some(ByteSpan {
                         start: para_base + ev_start,
                         end: para_base + ev_end,
                     });
-                } else if ppr_depth == 1 && qn.as_ref() == b"w:pStyle" {
+                } else if ppr_depth == 1 && qn.as_ref() == "w:pStyle" {
                     pstyle_span = Some(ByteSpan {
                         start: para_base + ev_start,
                         end: para_base + ev_end,
@@ -657,18 +657,18 @@ fn patch_para_pstyle(
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
-                if depth == 0 && qn.as_ref() == b"w:p" {
+                if depth == 0 && qn.as_ref() == "w:p" {
                     p_is_empty = true;
                     p_open_str = para_xml[ev_start..ev_end].to_string();
                     break;
-                } else if depth == 1 && qn.as_ref() == b"w:pPr" && ppr_span.is_none() {
+                } else if depth == 1 && qn.as_ref() == "w:pPr" && ppr_span.is_none() {
                     ppr_is_empty = true;
                     ppr_open_str = para_xml[ev_start..ev_end].to_string();
                     ppr_span = Some(ByteSpan {
                         start: para_base + ev_start,
                         end: para_base + ev_end,
                     });
-                } else if ppr_depth == 1 && qn.as_ref() == b"w:pStyle" {
+                } else if ppr_depth == 1 && qn.as_ref() == "w:pStyle" {
                     pstyle_span = Some(ByteSpan {
                         start: para_base + ev_start,
                         end: para_base + ev_end,
@@ -678,7 +678,7 @@ fn patch_para_pstyle(
             Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
                 if ppr_depth > 0 {
-                    if ppr_depth == 1 && e.name().as_ref() == b"w:pPr" {
+                    if ppr_depth == 1 && e.name().as_ref() == "w:pPr" {
                         if let Some(ref mut sp) = ppr_span {
                             sp.end = para_base + ev_end;
                         }
@@ -813,21 +813,21 @@ pub fn clear_direct_formatting(
                 Event::Eof => break,
                 Event::Start(ref e) => {
                     let qn = e.name();
-                    if qn.as_ref() == b"mc:Fallback" {
+                    if qn.as_ref() == "mc:Fallback" {
                         mc_fallback_depth += 1;
                         continue;
                     }
                     if mc_fallback_depth > 0 {
                         continue;
                     }
-                    if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
+                    if matches!(qn.as_ref(), "m:oMath" | "m:oMathPara") {
                         math_depth += 1;
                         continue;
                     }
                     if math_depth > 0 {
                         continue;
                     }
-                    if qn.as_ref() == b"w:pPr" && !in_run {
+                    if qn.as_ref() == "w:pPr" && !in_run {
                         ppr_depth += 1;
                         continue;
                     }
@@ -836,26 +836,26 @@ pub fn clear_direct_formatting(
                     }
 
                     match qn.as_ref() {
-                        b"w:r" if !in_run => {
+                        "w:r" if !in_run => {
                             in_run = true;
                             run_protected = fld_depth > 0;
                             run_rpr_target = None;
                             vert_align_xml = None;
                         }
-                        b"w:rPr" if in_run && !run_protected && rpr_depth == 0 => {
+                        "w:rPr" if in_run && !run_protected && rpr_depth == 0 => {
                             rpr_depth = 1;
                             rpr_start = p_base + ev_start;
                             vert_align_xml = None;
                         }
-                        b"w:vertAlign" if rpr_depth == 1 => {
+                        "w:vertAlign" if rpr_depth == 1 => {
                             vert_align_xml = Some(p_xml[ev_start..ev_end].to_string());
                         }
-                        b"w:footnoteReference"
-                        | b"w:endnoteReference"
-                        | b"w:commentReference"
-                        | b"w:drawing"
-                        | b"w:pict"
-                        | b"w:instrText"
+                        "w:footnoteReference"
+                        | "w:endnoteReference"
+                        | "w:commentReference"
+                        | "w:drawing"
+                        | "w:pict"
+                        | "w:instrText"
                             if in_run =>
                         {
                             run_protected = true;
@@ -869,8 +869,8 @@ pub fn clear_direct_formatting(
                         continue;
                     }
                     match e.name().as_ref() {
-                        b"w:fldChar" => {
-                            if let Some(ft) = read_attr(e, b"w:fldCharType") {
+                        "w:fldChar" => {
+                            if let Some(ft) = read_attr(e, "w:fldCharType") {
                                 if ft == "begin" {
                                     fld_depth += 1;
                                     run_protected = true;
@@ -880,10 +880,10 @@ pub fn clear_direct_formatting(
                                 }
                             }
                         }
-                        b"w:vertAlign" if rpr_depth == 1 => {
+                        "w:vertAlign" if rpr_depth == 1 => {
                             vert_align_xml = Some(p_xml[ev_start..ev_end].to_string());
                         }
-                        b"w:rPr" if in_run && !run_protected && rpr_depth == 0 => {
+                        "w:rPr" if in_run && !run_protected && rpr_depth == 0 => {
                             run_rpr_target = Some((
                                 ByteSpan {
                                     start: p_base + ev_start,
@@ -892,11 +892,11 @@ pub fn clear_direct_formatting(
                                 None,
                             ));
                         }
-                        b"w:footnoteReference"
-                        | b"w:endnoteReference"
-                        | b"w:commentReference"
-                        | b"w:drawing"
-                        | b"w:pict"
+                        "w:footnoteReference"
+                        | "w:endnoteReference"
+                        | "w:commentReference"
+                        | "w:drawing"
+                        | "w:pict"
                             if in_run =>
                         {
                             run_protected = true;
@@ -906,21 +906,21 @@ pub fn clear_direct_formatting(
                 }
                 Event::End(ref e) => {
                     let qn = e.name();
-                    if qn.as_ref() == b"mc:Fallback" {
+                    if qn.as_ref() == "mc:Fallback" {
                         mc_fallback_depth = mc_fallback_depth.saturating_sub(1);
                         continue;
                     }
                     if mc_fallback_depth > 0 {
                         continue;
                     }
-                    if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
+                    if matches!(qn.as_ref(), "m:oMath" | "m:oMathPara") {
                         math_depth = math_depth.saturating_sub(1);
                         continue;
                     }
                     if math_depth > 0 {
                         continue;
                     }
-                    if qn.as_ref() == b"w:pPr" && ppr_depth > 0 {
+                    if qn.as_ref() == "w:pPr" && ppr_depth > 0 {
                         ppr_depth -= 1;
                         continue;
                     }
@@ -929,7 +929,7 @@ pub fn clear_direct_formatting(
                     }
 
                     if rpr_depth > 0 {
-                        if rpr_depth == 1 && qn.as_ref() == b"w:rPr" {
+                        if rpr_depth == 1 && qn.as_ref() == "w:rPr" {
                             run_rpr_target = Some((
                                 ByteSpan {
                                     start: rpr_start,
@@ -939,7 +939,7 @@ pub fn clear_direct_formatting(
                             ));
                         }
                         rpr_depth -= 1;
-                    } else if qn.as_ref() == b"w:r" && in_run {
+                    } else if qn.as_ref() == "w:r" && in_run {
                         in_run = false;
                         if !run_protected {
                             if let Some((sp, va)) = run_rpr_target.take() {
@@ -1074,31 +1074,31 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if depth == 0 && qn.as_ref() == b"w:styles" {
+                if depth == 0 && qn.as_ref() == "w:styles" {
                     open_tag = styles_xml[ev_start..ev_end].to_string();
                 } else if depth == 1 {
                     match qn.as_ref() {
-                        b"w:docDefaults" => {
+                        "w:docDefaults" => {
                             active_kind = Some("docDefaults");
                             active_start = ev_start;
                         }
-                        b"w:latentStyles" => {
+                        "w:latentStyles" => {
                             active_kind = Some("latentStyles");
                             active_start = ev_start;
                         }
-                        b"w:style" => {
+                        "w:style" => {
                             active_kind = Some("style");
                             active_start = ev_start;
-                            active_style_id = read_attr(e, b"w:styleId").unwrap_or_default();
+                            active_style_id = read_attr(e, "w:styleId").unwrap_or_default();
                             active_deps.clear();
                         }
                         _ => {}
                     }
                 } else if depth == 2
                     && active_kind == Some("style")
-                    && matches!(qn.as_ref(), b"w:basedOn" | b"w:link" | b"w:next")
+                    && matches!(qn.as_ref(), "w:basedOn" | "w:link" | "w:next")
                 {
-                    if let Some(dep) = read_attr(e, b"w:val") {
+                    if let Some(dep) = read_attr(e, "w:val") {
                         if !dep.is_empty() && !active_deps.contains(&dep) {
                             active_deps.push(dep);
                         }
@@ -1108,7 +1108,7 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
-                if depth == 0 && qn.as_ref() == b"w:styles" {
+                if depth == 0 && qn.as_ref() == "w:styles" {
                     open_tag = format!(
                         "{}>",
                         styles_xml[ev_start..ev_end]
@@ -1119,10 +1119,10 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
                 } else if depth == 1 {
                     let raw = styles_xml[ev_start..ev_end].to_string();
                     match qn.as_ref() {
-                        b"w:docDefaults" => doc_defaults = Some(raw),
-                        b"w:latentStyles" => latent_styles = Some(raw),
-                        b"w:style" => {
-                            let id = read_attr(e, b"w:styleId").unwrap_or_default();
+                        "w:docDefaults" => doc_defaults = Some(raw),
+                        "w:latentStyles" => latent_styles = Some(raw),
+                        "w:style" => {
+                            let id = read_attr(e, "w:styleId").unwrap_or_default();
                             if !id.is_empty() {
                                 styles.push(ParsedStyleItem {
                                     style_id: id,
@@ -1135,9 +1135,9 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
                     }
                 } else if depth == 2
                     && active_kind == Some("style")
-                    && matches!(qn.as_ref(), b"w:basedOn" | b"w:link" | b"w:next")
+                    && matches!(qn.as_ref(), "w:basedOn" | "w:link" | "w:next")
                 {
-                    if let Some(dep) = read_attr(e, b"w:val") {
+                    if let Some(dep) = read_attr(e, "w:val") {
                         if !dep.is_empty() && !active_deps.contains(&dep) {
                             active_deps.push(dep);
                         }
@@ -1191,12 +1191,14 @@ fn merge_styles_open_tag_xmlns(target_open_tag: &str, ref_open_tag: &str) -> Str
     let mut extra_attrs = String::new();
     if let Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) = reader.read_event() {
         for attr in e.attributes().flatten() {
-            let key = crate::bytes_to_cow_str(attr.key.as_ref());
+            let key = attr.key.as_ref();
             if key == "xmlns" || key.starts_with("xmlns:") {
                 let needle_eq = format!("{key}=");
                 if !target_open_tag.contains(&needle_eq) {
-                    let val = crate::bytes_to_cow_str(&attr.value);
-                    extra_attrs.push_str(&format!(r#" {key}="{}""#, escape_xml_attr(val.as_ref())));
+                    extra_attrs.push_str(&format!(
+                        r#" {key}="{}""#,
+                        escape_xml_attr(attr.value.as_ref())
+                    ));
                 }
             }
         }
@@ -1428,10 +1430,7 @@ fn parse_direct_children(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                let qn = e.name();
-                let name = std::str::from_utf8(qn.as_ref())
-                    .map_err(|err| ReviewError::Xml(err.to_string()))?
-                    .to_string();
+                let name = e.name().as_ref().to_string();
                 if depth == 0 {
                     open_tag = container_xml[ev_start..ev_end].to_string();
                 } else if depth == 1 {
@@ -1441,10 +1440,7 @@ fn parse_direct_children(
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                let qn = e.name();
-                let name = std::str::from_utf8(qn.as_ref())
-                    .map_err(|err| ReviewError::Xml(err.to_string()))?
-                    .to_string();
+                let name = e.name().as_ref().to_string();
                 if depth == 0 {
                     open_tag = format!(
                         "{}>",
@@ -1478,12 +1474,7 @@ fn merge_rfonts_tag(existing: Option<&str>, font: Option<&str>, east_asia: Optio
         let mut reader = Reader::from_str(raw);
         if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
             for attr in e.attributes().flatten() {
-                if let (Ok(k), Ok(v)) = (
-                    std::str::from_utf8(attr.key.as_ref()),
-                    std::str::from_utf8(&attr.value),
-                ) {
-                    attrs.insert(k.to_string(), v.to_string());
-                }
+                attrs.insert(attr.key.as_ref().to_string(), attr.value.to_string());
             }
         }
     }
@@ -1683,7 +1674,7 @@ pub struct StylesRuntimeCatalog {
 }
 
 fn parse_style_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    match read_attr(e, b"w:val") {
+    match read_attr(e, "w:val") {
         None => true,
         Some(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -1711,63 +1702,62 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
     let mut in_style_numpr = false;
     let mut in_style_rpr = false;
 
-    let record_rpr_elem = |name: &[u8],
+    let record_rpr_elem = |name: &str,
                            e: &quick_xml::events::BytesStart<'_>,
                            target: &mut StyleRuntimeInfo| {
         match name {
-            b"w:rFonts" => {
-                if let Some(f) = read_attr(e, b"w:ascii").or_else(|| read_attr(e, b"w:hAnsi")) {
+            "w:rFonts" => {
+                if let Some(f) = read_attr(e, "w:ascii").or_else(|| read_attr(e, "w:hAnsi")) {
                     let t = f.trim();
                     if !t.is_empty() {
                         target.font_ascii = Some(t.to_string());
                     }
                 }
-                if let Some(ea) = read_attr(e, b"w:eastAsia") {
+                if let Some(ea) = read_attr(e, "w:eastAsia") {
                     let t = ea.trim();
                     if !t.is_empty() {
                         target.font_east_asia = Some(t.to_string());
                     }
                 }
             }
-            b"w:sz" => {
-                if let Some(hp) = read_attr(e, b"w:val").and_then(|v| v.trim().parse::<u32>().ok())
-                {
+            "w:sz" => {
+                if let Some(hp) = read_attr(e, "w:val").and_then(|v| v.trim().parse::<u32>().ok()) {
                     target.size_half_pt = Some(hp);
                 }
             }
-            b"w:color" => {
-                if let Some(c) = read_attr(e, b"w:val") {
+            "w:color" => {
+                if let Some(c) = read_attr(e, "w:val") {
                     let t = c.trim();
                     if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
                         target.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
                     }
                 }
             }
-            b"w:b" => target.bold = Some(parse_style_on_off(e)),
-            b"w:i" => target.italic = Some(parse_style_on_off(e)),
-            b"w:caps" => target.caps = Some(parse_style_on_off(e)),
+            "w:b" => target.bold = Some(parse_style_on_off(e)),
+            "w:i" => target.italic = Some(parse_style_on_off(e)),
+            "w:caps" => target.caps = Some(parse_style_on_off(e)),
             _ => {}
         }
     };
 
-    let record_ppr_elem = |name: &[u8],
+    let record_ppr_elem = |name: &str,
                            e: &quick_xml::events::BytesStart<'_>,
                            in_numpr: bool,
                            target: &mut StyleRuntimeInfo| {
         match name {
-            b"w:outlineLvl" => {
-                if let Some(v) = read_attr(e, b"w:val").and_then(|s| s.trim().parse::<u8>().ok()) {
+            "w:outlineLvl" => {
+                if let Some(v) = read_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok()) {
                     target.outline_lvl = Some(v);
                 }
             }
-            b"w:snapToGrid" => target.snap_to_grid = Some(parse_style_on_off(e)),
-            b"w:numId" if in_numpr => {
-                if let Some(v) = read_attr(e, b"w:val").and_then(|s| s.trim().parse::<u64>().ok()) {
+            "w:snapToGrid" => target.snap_to_grid = Some(parse_style_on_off(e)),
+            "w:numId" if in_numpr => {
+                if let Some(v) = read_attr(e, "w:val").and_then(|s| s.trim().parse::<u64>().ok()) {
                     target.num_id = Some(v);
                 }
             }
-            b"w:ilvl" if in_numpr => {
-                if let Some(v) = read_attr(e, b"w:val").and_then(|s| s.trim().parse::<u8>().ok()) {
+            "w:ilvl" if in_numpr => {
+                if let Some(v) = read_attr(e, "w:val").and_then(|s| s.trim().parse::<u8>().ok()) {
                     target.ilvl = Some(v);
                 }
             }
@@ -1781,27 +1771,27 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
             Err(e) => return Err(ReviewError::Xml(e.to_string())),
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:docDefaults" {
+                if qn.as_ref() == "w:docDefaults" {
                     in_doc_defaults = true;
                 } else if in_doc_defaults {
                     match qn.as_ref() {
-                        b"w:pPrDefault" => in_ppr_default = true,
-                        b"w:rPrDefault" => in_rpr_default = true,
-                        b"w:pPr" if in_ppr_default => default_ppr = true,
-                        b"w:rPr" if in_rpr_default => default_rpr = true,
+                        "w:pPrDefault" => in_ppr_default = true,
+                        "w:rPrDefault" => in_rpr_default = true,
+                        "w:pPr" if in_ppr_default => default_ppr = true,
+                        "w:rPr" if in_rpr_default => default_rpr = true,
                         _ if default_rpr => record_rpr_elem(qn.as_ref(), e, &mut cat.defaults),
                         _ if default_ppr => {
                             record_ppr_elem(qn.as_ref(), e, false, &mut cat.defaults);
                         }
                         _ => {}
                     }
-                } else if qn.as_ref() == b"w:style" && !in_style {
+                } else if qn.as_ref() == "w:style" && !in_style {
                     in_style = true;
                     style_depth = 1;
                     cur_style = StyleRuntimeInfo {
-                        style_id: read_attr(e, b"w:styleId").unwrap_or_default(),
-                        style_type: read_attr(e, b"w:type").unwrap_or_default(),
-                        is_default: read_attr(e, b"w:default")
+                        style_id: read_attr(e, "w:styleId").unwrap_or_default(),
+                        style_type: read_attr(e, "w:type").unwrap_or_default(),
+                        is_default: read_attr(e, "w:default")
                             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
                         ..Default::default()
                     };
@@ -1812,14 +1802,14 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
                     style_depth += 1;
                     if style_depth == 2 {
                         match qn.as_ref() {
-                            b"w:name" => cur_style.name = read_attr(e, b"w:val"),
-                            b"w:basedOn" => cur_style.based_on = read_attr(e, b"w:val"),
-                            b"w:pPr" => in_style_ppr = true,
-                            b"w:rPr" => in_style_rpr = true,
+                            "w:name" => cur_style.name = read_attr(e, "w:val"),
+                            "w:basedOn" => cur_style.based_on = read_attr(e, "w:val"),
+                            "w:pPr" => in_style_ppr = true,
+                            "w:rPr" => in_style_rpr = true,
                             _ => {}
                         }
                     } else if in_style_ppr {
-                        if style_depth == 3 && qn.as_ref() == b"w:numPr" {
+                        if style_depth == 3 && qn.as_ref() == "w:numPr" {
                             in_style_numpr = true;
                         } else if style_depth == 3 || in_style_numpr {
                             record_ppr_elem(qn.as_ref(), e, in_style_numpr, &mut cur_style);
@@ -1840,8 +1830,8 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
                 } else if in_style {
                     if style_depth == 1 {
                         match qn.as_ref() {
-                            b"w:name" => cur_style.name = read_attr(e, b"w:val"),
-                            b"w:basedOn" => cur_style.based_on = read_attr(e, b"w:val"),
+                            "w:name" => cur_style.name = read_attr(e, "w:val"),
+                            "w:basedOn" => cur_style.based_on = read_attr(e, "w:val"),
                             _ => {}
                         }
                     } else if in_style_ppr && (style_depth == 2 || in_style_numpr) {
@@ -1855,21 +1845,21 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
                 let qn = e.name();
                 if in_doc_defaults {
                     match qn.as_ref() {
-                        b"w:pPr" => default_ppr = false,
-                        b"w:rPr" => default_rpr = false,
-                        b"w:pPrDefault" => in_ppr_default = false,
-                        b"w:rPrDefault" => in_rpr_default = false,
-                        b"w:docDefaults" => in_doc_defaults = false,
+                        "w:pPr" => default_ppr = false,
+                        "w:rPr" => default_rpr = false,
+                        "w:pPrDefault" => in_ppr_default = false,
+                        "w:rPrDefault" => in_rpr_default = false,
+                        "w:docDefaults" => in_doc_defaults = false,
                         _ => {}
                     }
                 } else if in_style {
                     match qn.as_ref() {
-                        b"w:numPr" if in_style_numpr => in_style_numpr = false,
-                        b"w:pPr" if style_depth == 2 => {
+                        "w:numPr" if in_style_numpr => in_style_numpr = false,
+                        "w:pPr" if style_depth == 2 => {
                             in_style_ppr = false;
                             in_style_numpr = false;
                         }
-                        b"w:rPr" if style_depth == 2 => in_style_rpr = false,
+                        "w:rPr" if style_depth == 2 => in_style_rpr = false,
                         _ => {}
                     }
                     style_depth = style_depth.saturating_sub(1);

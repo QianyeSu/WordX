@@ -16,9 +16,9 @@ enum Node {
 fn is_nor_attr_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
     e.attributes()
         .flatten()
-        .find(|a| a.key.as_ref() == b"m:val")
+        .find(|a| a.key.as_ref() == "m:val")
         .map_or(true, |a| {
-            let v = String::from_utf8_lossy(&a.value);
+            let v = a.value.as_ref();
             !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
                 "0" | "false" | "off"
@@ -60,22 +60,22 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                     }
                     if mrpr_depth == 2 && is_nor_attr_enabled(&e) {
                         match e.name().as_ref() {
-                            b"m:nor" => mark_parent_run_attr(&mut stack, "m:nor"),
-                            b"m:aln" => mark_parent_run_attr(&mut stack, "m:aln"),
+                            "m:nor" => mark_parent_run_attr(&mut stack, "m:nor"),
+                            "m:aln" => mark_parent_run_attr(&mut stack, "m:aln"),
                             _ => {}
                         }
                     }
                     continue;
                 }
                 let qname = e.name();
-                if matches!(qname.as_ref(), b"w:rPr" | b"m:ctrlPr") {
+                if matches!(qname.as_ref(), "w:rPr" | "m:ctrlPr") {
                     skip_depth = 1;
                     if stack.len() + skip_depth + mrpr_depth > MAX_OMML_DEPTH {
                         return Err(OmmlError::NestingLimitExceeded);
                     }
                     continue;
                 }
-                if qname.as_ref() == b"m:rPr" {
+                if qname.as_ref() == "m:rPr" {
                     mrpr_depth = 1;
                     if stack.len() + skip_depth + mrpr_depth > MAX_OMML_DEPTH {
                         return Err(OmmlError::NestingLimitExceeded);
@@ -85,16 +85,11 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                 if stack.len() >= MAX_OMML_DEPTH {
                     return Err(OmmlError::NestingLimitExceeded);
                 }
-                let name = String::from_utf8_lossy(qname.as_ref()).into_owned();
+                let name = qname.as_ref().to_string();
                 let attrs = e
                     .attributes()
                     .flatten()
-                    .map(|a| {
-                        (
-                            String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                            String::from_utf8_lossy(&a.value).into_owned(),
-                        )
-                    })
+                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
                     .collect();
                 stack.push((name, attrs, Vec::new()));
             }
@@ -105,26 +100,21 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                 if mrpr_depth > 0 {
                     if mrpr_depth == 1 && is_nor_attr_enabled(&e) {
                         match e.name().as_ref() {
-                            b"m:nor" => mark_parent_run_attr(&mut stack, "m:nor"),
-                            b"m:aln" => mark_parent_run_attr(&mut stack, "m:aln"),
+                            "m:nor" => mark_parent_run_attr(&mut stack, "m:nor"),
+                            "m:aln" => mark_parent_run_attr(&mut stack, "m:aln"),
                             _ => {}
                         }
                     }
                     continue;
                 }
-                if matches!(e.name().as_ref(), b"w:rPr" | b"m:rPr" | b"m:ctrlPr") {
+                if matches!(e.name().as_ref(), "w:rPr" | "m:rPr" | "m:ctrlPr") {
                     continue;
                 }
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_string();
                 let attrs = e
                     .attributes()
                     .flatten()
-                    .map(|a| {
-                        (
-                            String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                            String::from_utf8_lossy(&a.value).into_owned(),
-                        )
-                    })
+                    .map(|a| (a.key.as_ref().to_string(), a.value.to_string()))
                     .collect();
                 let node = Node::Elem {
                     name,
@@ -141,8 +131,16 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                 if skip_depth > 0 || mrpr_depth > 0 {
                     continue;
                 }
-                let txt = e
-                    .unescape()
+                let txt = e.xml10_content().into_owned();
+                if let Some(parent) = stack.last_mut() {
+                    parent.2.push(Node::Text(txt));
+                }
+            }
+            Ok(Event::GeneralRef(e)) => {
+                if skip_depth > 0 || mrpr_depth > 0 {
+                    continue;
+                }
+                let txt = wordx_span::decode_general_ref(&e)
                     .map_err(|err| OmmlError::XmlParse(err.to_string()))?
                     .into_owned();
                 if let Some(parent) = stack.last_mut() {

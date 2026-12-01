@@ -130,7 +130,7 @@ pub fn extract_editable_clusters_with_opts(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -138,35 +138,33 @@ pub fn extract_editable_clusters_with_opts(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:proofErr" | b"w:noProof" => {}
-                    b"w:p" => {
+                    "w:proofErr" | "w:noProof" => {}
+                    "w:p" => {
                         p_depth += 1;
                     }
-                    b"w:pPr" if p_depth == 1 => {
+                    "w:pPr" if p_depth == 1 => {
                         ppr_depth += 1;
                     }
-                    b"w:del" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:del" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         del_depth += 1;
                     }
-                    b"m:oMath" | b"m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
+                    "m:oMath" | "m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         math_depth += 1;
                     }
-                    b"w:sdt" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:sdt" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         sdt_depth += 1;
                         sdt_citation_stack.push(false);
                     }
-                    b"w:sdtPr" | b"w:sdtEndPr"
-                        if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 =>
-                    {
+                    "w:sdtPr" | "w:sdtEndPr" if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 => {
                         sdt_pr_depth += 1;
                     }
-                    b"w:tag" if sdt_pr_depth > 0 => {
+                    "w:tag" if sdt_pr_depth > 0 => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:val" {
-                                let v = String::from_utf8_lossy(&attr.value).to_ascii_uppercase();
+                            if attr.key.as_ref() == "w:val" {
+                                let v = attr.value.to_ascii_uppercase();
                                 if v.contains("MENDELEY")
                                     || v.contains("ZOTERO")
                                     || v.contains("CITATION")
@@ -178,15 +176,15 @@ pub fn extract_editable_clusters_with_opts(
                             }
                         }
                     }
-                    b"w:fldSimple" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:fldSimple" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         fld_simple_depth += 1;
                     }
-                    b"w:drawing" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:drawing" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         drawing_depth += 1;
                     }
-                    b"w:ins"
+                    "w:ins"
                         if p_depth == 1
                             && ppr_depth == 0
                             && del_depth == 0
@@ -203,7 +201,7 @@ pub fn extract_editable_clusters_with_opts(
                             Vec::new(),
                         ));
                     }
-                    b"w:r"
+                    "w:r"
                         if p_depth == 1
                             && ppr_depth == 0
                             && del_depth == 0
@@ -224,44 +222,44 @@ pub fn extract_editable_clusters_with_opts(
                             fld_end: false,
                         });
                     }
-                    b"w:rPr" => {
+                    "w:rPr" => {
                         if let Some(r) = active_run.as_mut() {
                             r.rpr_start = Some(ev_start);
                         }
                     }
-                    b"w:t" => {
+                    "w:t" => {
                         if let Some(r) = active_run.as_mut() {
                             r.has_wt = true;
                             r.wt_count += 1;
                             in_wt = true;
                         }
                     }
-                    b"w:fldChar" => {
+                    "w:fldChar" => {
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:fldCharType" {
+                                if a.key.as_ref() == "w:fldCharType" {
                                     match a.value.as_ref() {
-                                        b"begin" => r.fld_begin = true,
-                                        b"end" => r.fld_end = true,
+                                        "begin" => r.fld_begin = true,
+                                        "end" => r.fld_end = true,
                                         _ => {}
                                     }
                                 }
                             }
                         }
                     }
-                    b"w:instrText"
-                    | b"w:tab"
-                    | b"w:br"
-                    | b"w:cr"
-                    | b"w:commentReference"
-                    | b"w:footnoteReference"
-                    | b"w:endnoteReference" => {
+                    "w:instrText"
+                    | "w:tab"
+                    | "w:br"
+                    | "w:cr"
+                    | "w:commentReference"
+                    | "w:footnoteReference"
+                    | "w:endnoteReference" => {
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                         }
                     }
-                    b"w:commentRangeStart" | b"w:commentRangeEnd"
+                    "w:commentRangeStart" | "w:commentRangeEnd"
                         if p_depth == 1 && ppr_depth == 0 =>
                     {
                         if let Some(r) = active_run.as_mut() {
@@ -280,11 +278,10 @@ pub fn extract_editable_clusters_with_opts(
                 let qn = e.name();
                 if p_depth == 1 && ppr_depth == 0 {
                     match qn.as_ref() {
-                        b"w:tag" if sdt_pr_depth > 0 => {
+                        "w:tag" if sdt_pr_depth > 0 => {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w:val" {
-                                    let v =
-                                        String::from_utf8_lossy(&attr.value).to_ascii_uppercase();
+                                if attr.key.as_ref() == "w:val" {
+                                    let v = attr.value.to_ascii_uppercase();
                                     if v.contains("MENDELEY")
                                         || v.contains("ZOTERO")
                                         || v.contains("CITATION")
@@ -296,47 +293,47 @@ pub fn extract_editable_clusters_with_opts(
                                 }
                             }
                         }
-                        b"w:proofErr" | b"w:noProof" => {}
-                        b"w:rPr" => {
+                        "w:proofErr" | "w:noProof" => {}
+                        "w:rPr" => {
                             if let Some(r) = active_run.as_mut() {
                                 r.rpr_xml = Some(para_xml[ev_start..ev_end].to_string());
                             }
                         }
-                        b"w:t" => {
+                        "w:t" => {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_wt = true;
                                 r.wt_count += 1;
                             }
                         }
-                        b"w:fldChar" => {
+                        "w:fldChar" => {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                                 for a in e.attributes().flatten() {
-                                    if a.key.as_ref() == b"w:fldCharType" {
+                                    if a.key.as_ref() == "w:fldCharType" {
                                         match a.value.as_ref() {
-                                            b"begin" => r.fld_begin = true,
-                                            b"end" => r.fld_end = true,
+                                            "begin" => r.fld_begin = true,
+                                            "end" => r.fld_end = true,
                                             _ => {}
                                         }
                                     }
                                 }
                             }
                         }
-                        b"w:tab"
-                        | b"w:br"
-                        | b"w:cr"
-                        | b"w:commentReference"
-                        | b"w:commentRangeStart"
-                        | b"w:commentRangeEnd"
-                        | b"w:footnoteReference"
-                        | b"w:endnoteReference" => {
+                        "w:tab"
+                        | "w:br"
+                        | "w:cr"
+                        | "w:commentReference"
+                        | "w:commentRangeStart"
+                        | "w:commentRangeEnd"
+                        | "w:footnoteReference"
+                        | "w:endnoteReference" => {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                             } else {
                                 flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                             }
                         }
-                        b"w:fldSimple" | b"w:drawing" | b"w:del" | b"m:oMath" => {
+                        "w:fldSimple" | "w:drawing" | "w:del" | "m:oMath" => {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         }
                         _ => {}
@@ -345,14 +342,19 @@ pub fn extract_editable_clusters_with_opts(
             }
             Event::Text(ref e) if in_wt && fallback_depth == 0 => {
                 if let Some(r) = active_run.as_mut() {
-                    if let Ok(t) = e.unescape() {
+                    r.text.push_str(&e.xml10_content());
+                }
+            }
+            Event::GeneralRef(ref e) if in_wt && fallback_depth == 0 => {
+                if let Some(r) = active_run.as_mut() {
+                    if let Ok(t) = crate::decode_general_ref(e) {
                         r.text.push_str(&t);
                     }
                 }
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -360,46 +362,44 @@ pub fn extract_editable_clusters_with_opts(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         if p_depth == 1 {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         }
                         p_depth = p_depth.saturating_sub(1);
                     }
-                    b"w:pPr" if p_depth == 1 => {
+                    "w:pPr" if p_depth == 1 => {
                         ppr_depth = ppr_depth.saturating_sub(1);
                     }
-                    b"w:del" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:del" if p_depth == 1 && ppr_depth == 0 => {
                         del_depth = del_depth.saturating_sub(1);
                     }
-                    b"m:oMath" | b"m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
+                    "m:oMath" | "m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
                         math_depth = math_depth.saturating_sub(1);
                     }
-                    b"w:sdtPr" | b"w:sdtEndPr"
-                        if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 =>
-                    {
+                    "w:sdtPr" | "w:sdtEndPr" if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 => {
                         sdt_pr_depth = sdt_pr_depth.saturating_sub(1);
                     }
-                    b"w:sdt" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:sdt" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         sdt_depth = sdt_depth.saturating_sub(1);
                         sdt_citation_stack.pop();
                     }
-                    b"w:fldSimple" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:fldSimple" if p_depth == 1 && ppr_depth == 0 => {
                         fld_simple_depth = fld_simple_depth.saturating_sub(1);
                     }
-                    b"w:drawing" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:drawing" if p_depth == 1 && ppr_depth == 0 => {
                         drawing_depth = drawing_depth.saturating_sub(1);
                     }
-                    b"w:t" => in_wt = false,
-                    b"w:rPr" => {
+                    "w:t" => in_wt = false,
+                    "w:rPr" => {
                         if let Some(r) = active_run.as_mut() {
                             if let Some(rs) = r.rpr_start.take() {
                                 r.rpr_xml = Some(para_xml[rs..ev_end].to_string());
                             }
                         }
                     }
-                    b"w:r" => {
+                    "w:r" => {
                         if let Some(r) = active_run.take() {
                             if r.fld_begin {
                                 flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
@@ -426,7 +426,7 @@ pub fn extract_editable_clusters_with_opts(
                             }
                         }
                     }
-                    b"w:ins" if p_depth == 1 && ppr_depth == 0 && del_depth == 0 => {
+                    "w:ins" if p_depth == 1 && ppr_depth == 0 && del_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         if let Some((abs_start, open_tag, indices)) = cur_ins.take() {
                             let full_ins = ByteSpan {

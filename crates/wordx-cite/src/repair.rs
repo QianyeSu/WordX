@@ -614,18 +614,18 @@ fn collect_all_zotero_pref_props(xml: &str) -> Result<(Vec<PrefPropChunk>, i64),
 
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.local_name().as_ref() == b"property" => {
+            Event::Start(ref e) if e.local_name().as_ref() == "property" => {
                 let mut pid = 0i64;
                 let mut name_str = None;
                 for attr in e.attributes().flatten() {
-                    let val = String::from_utf8_lossy(&attr.value).into_owned();
+                    let val = attr.value.as_ref();
                     match attr.key.as_ref() {
-                        b"pid" => {
+                        "pid" => {
                             if let Ok(p) = val.parse::<i64>() {
                                 pid = p;
                             }
                         }
-                        b"name" => name_str = Some(val),
+                        "name" => name_str = Some(val.to_string()),
                         _ => {}
                     }
                 }
@@ -642,18 +642,18 @@ fn collect_all_zotero_pref_props(xml: &str) -> Result<(Vec<PrefPropChunk>, i64),
                     max_other_pid = max_other_pid.max(pid);
                 }
             }
-            Event::Empty(ref e) if e.local_name().as_ref() == b"property" => {
+            Event::Empty(ref e) if e.local_name().as_ref() == "property" => {
                 let mut pid = 0i64;
                 let mut name_str = None;
                 for attr in e.attributes().flatten() {
-                    let val = String::from_utf8_lossy(&attr.value).into_owned();
+                    let val = attr.value.as_ref();
                     match attr.key.as_ref() {
-                        b"pid" => {
+                        "pid" => {
                             if let Ok(p) = val.parse::<i64>() {
                                 pid = p;
                             }
                         }
-                        b"name" => name_str = Some(val),
+                        "name" => name_str = Some(val.to_string()),
                         _ => {}
                     }
                 }
@@ -680,20 +680,25 @@ fn collect_all_zotero_pref_props(xml: &str) -> Result<(Vec<PrefPropChunk>, i64),
                     max_other_pid = max_other_pid.max(pid);
                 }
             }
-            Event::Start(ref e) if active.is_some() && e.local_name().as_ref() == b"lpwstr" => {
+            Event::Start(ref e) if active.is_some() && e.local_name().as_ref() == "lpwstr" => {
                 in_lpwstr = true;
             }
             Event::Text(ref e) if in_lpwstr => {
                 if let Some((_, _, _, _, ref mut buf)) = active {
-                    if let Ok(t) = e.unescape() {
+                    buf.push_str(&e.xml10_content());
+                }
+            }
+            Event::GeneralRef(ref e) if in_lpwstr => {
+                if let Some((_, _, _, _, ref mut buf)) = active {
+                    if let Ok(t) = wordx_span::decode_general_ref(e) {
                         buf.push_str(&t);
                     }
                 }
             }
-            Event::End(ref e) if e.local_name().as_ref() == b"lpwstr" => {
+            Event::End(ref e) if e.local_name().as_ref() == "lpwstr" => {
                 in_lpwstr = false;
             }
-            Event::End(ref e) if e.local_name().as_ref() == b"property" => {
+            Event::End(ref e) if e.local_name().as_ref() == "property" => {
                 if let Some((raw_name, parsed_idx, _pid, start, buf)) = active.take() {
                     out.push(PrefPropChunk {
                         raw_name,
@@ -1106,15 +1111,15 @@ fn find_unbalanced_endnote_instr_end(xml: &str, from: usize, para_end: usize) ->
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Start(ref e) => match e.name().as_ref() {
-                b"w:r" if run_depth == 0 => {
+                "w:r" if run_depth == 0 => {
                     run_depth = 1;
                     run_has_instr = false;
                     run_has_fldchar = false;
                 }
-                b"w:r" => run_depth += 1,
-                b"w:instrText" if run_depth == 1 => run_has_instr = true,
-                b"w:fldChar" if run_depth == 1 => run_has_fldchar = true,
-                b"w:ins" | b"w:del" | b"w:p" | b"w:fldSimple" | b"w:sdt" | b"m:oMath"
+                "w:r" => run_depth += 1,
+                "w:instrText" if run_depth == 1 => run_has_instr = true,
+                "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                "w:ins" | "w:del" | "w:p" | "w:fldSimple" | "w:sdt" | "m:oMath"
                     if run_depth == 0 =>
                 {
                     break;
@@ -1122,11 +1127,11 @@ fn find_unbalanced_endnote_instr_end(xml: &str, from: usize, para_end: usize) ->
                 _ => {}
             },
             Event::Empty(ref e) => match e.name().as_ref() {
-                b"w:instrText" if run_depth == 1 => run_has_instr = true,
-                b"w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                "w:instrText" if run_depth == 1 => run_has_instr = true,
+                "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
                 _ => {}
             },
-            Event::End(ref e) if e.name().as_ref() == b"w:r" => {
+            Event::End(ref e) if e.name().as_ref() == "w:r" => {
                 if run_depth == 1 {
                     run_depth = 0;
                     if run_has_instr && !run_has_fldchar {
@@ -1161,15 +1166,15 @@ fn find_unbalanced_endnote_display_end(xml: &str, from: usize, para_end: usize) 
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Start(ref e) => match e.name().as_ref() {
-                b"w:r" if run_depth == 0 => {
+                "w:r" if run_depth == 0 => {
                     run_depth = 1;
                     run_has_fldchar = false;
                     run_has_wt = false;
                 }
-                b"w:r" => run_depth += 1,
-                b"w:fldChar" if run_depth == 1 => run_has_fldchar = true,
-                b"w:t" if run_depth == 1 => run_has_wt = true,
-                b"w:ins" | b"w:del" | b"w:p" | b"w:fldSimple" | b"w:sdt" | b"m:oMath"
+                "w:r" => run_depth += 1,
+                "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                "w:t" if run_depth == 1 => run_has_wt = true,
+                "w:ins" | "w:del" | "w:p" | "w:fldSimple" | "w:sdt" | "m:oMath"
                     if run_depth == 0 =>
                 {
                     break;
@@ -1177,11 +1182,11 @@ fn find_unbalanced_endnote_display_end(xml: &str, from: usize, para_end: usize) 
                 _ => {}
             },
             Event::Empty(ref e) => match e.name().as_ref() {
-                b"w:fldChar" if run_depth == 1 => run_has_fldchar = true,
-                b"w:t" if run_depth == 1 => run_has_wt = true,
+                "w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                "w:t" if run_depth == 1 => run_has_wt = true,
                 _ => {}
             },
-            Event::End(ref e) if e.name().as_ref() == b"w:r" => {
+            Event::End(ref e) if e.name().as_ref() == "w:r" => {
                 if run_depth == 1 {
                     run_depth = 0;
                     if run_has_wt && !run_has_fldchar {
