@@ -5,10 +5,12 @@ pub mod offline;
 pub mod windows;
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -22,6 +24,18 @@ pub struct PageLine {
     pub line: i32,
 }
 
+/// Summary returned after refreshing live Word fields across document story ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldSyncBridgeReport {
+    pub updated_via: String,
+    pub stories_updated: usize,
+    pub fields_updated: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zotero_running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum BridgeError {
     #[error("I/O error communicating with Word: {0}")]
@@ -32,6 +46,8 @@ pub enum BridgeError {
     Automation(String),
     #[error("live Word page/line lookup is unavailable in offline/headless environments")]
     UnsupportedPlatform,
+    #[error("Word/Zotero bridge unavailable: {0}")]
+    NotAvailable(String),
 }
 
 /// Cross-platform coordination interface with a live Microsoft Word instance.
@@ -41,6 +57,7 @@ pub trait WordBridge {
     fn reopen(&self, doc_path: &Path) -> Result<(), BridgeError>;
     fn locate_phrase(&self, doc_path: &Path, phrase: &str) -> Result<Option<PageLine>, BridgeError>;
     fn export_pdf(&self, doc_path: &Path, out_pdf: &Path) -> Result<(), BridgeError>;
+    fn sync_fields(&self, doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError>;
 }
 
 /// Returns the platform-appropriate bridge when `live` is enabled, or `OfflineWordBridge`.
@@ -67,6 +84,106 @@ struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<Output, BridgeError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait()? {
+            Some(_) => return Ok(child.wait_with_output()?),
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BridgeError::Automation(format!(
+                        "Word automation timed out after {}s (dismiss any modal dialog in Microsoft Word)",
+                        timeout.as_secs()
+                    )));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+/// Probes whether a local Zotero Desktop Connector HTTP server is listening on `127.0.0.1:<port>`.
+pub fn probe_zotero_connector(port: u16) -> Result<(), BridgeError> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).map_err(|e| {
+        BridgeError::NotAvailable(format!(
+            "cannot reach Zotero Connector on 127.0.0.1:{port} ({e})"
+        ))
+    })?;
+    stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
+
+    let req = format!(
+        "GET /connector/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.windows(2).any(|w| w == b"\n\n")
+                {
+                    break;
+                }
+                if raw.len() >= 16 * 1024 {
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ConnectionReset
+                ) && !raw.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => return Err(BridgeError::Io(e)),
+        }
+    }
+
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw.len());
+    let hdr_str = std::str::from_utf8(&raw[..hdr_end]).map_err(|e| {
+        BridgeError::Automation(format!("non-UTF-8 response from Zotero Connector: {e}"))
+    })?;
+    let status_line = hdr_str.lines().next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| {
+            BridgeError::Automation(format!(
+                "invalid HTTP status from Zotero Connector on port {port}: '{status_line}'"
+            ))
+        })?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(BridgeError::NotAvailable(format!(
+            "Zotero Connector /connector/ping on port {port} returned HTTP {status}"
+        )))
     }
 }
 
@@ -317,6 +434,35 @@ mod tests {
         assert!(matches!(
             bridge.locate_phrase(sample, "test"),
             Err(BridgeError::UnsupportedPlatform)
+        ));
+        assert!(matches!(
+            bridge.sync_fields(sample),
+            Err(BridgeError::NotAvailable(_))
+        ));
+    }
+
+    #[test]
+    fn probes_mock_and_closed_zotero_connector_ports() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = stream.flush();
+        });
+        probe_zotero_connector(live_port).unwrap();
+        handle.join().unwrap();
+
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        assert!(matches!(
+            probe_zotero_connector(closed_port),
+            Err(BridgeError::NotAvailable(_))
         ));
     }
 

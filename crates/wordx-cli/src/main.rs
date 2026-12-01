@@ -38,7 +38,7 @@ use doc_cmds::{
     cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list, cmd_footnote_props,
     cmd_link_add, cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart,
     cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set, cmd_sanitize, cmd_sdt_get,
-    cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import, parse_custom_kv_args,
+    cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import, cmd_sync_fields, parse_custom_kv_args,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md,
@@ -468,6 +468,28 @@ enum Commands {
     Chart {
         #[command(subcommand)]
         action: ChartCmd,
+    },
+    /// Enable updateFields, sync SEQ/REF/PAGEREF & offline Zotero previews, and optionally probe Zotero/Word
+    SyncFields {
+        file: PathBuf,
+        #[arg(long)]
+        offline_cite_preview: bool,
+        #[arg(long)]
+        cite_style: Option<String>,
+        #[arg(long)]
+        word_refresh: bool,
+        #[arg(long)]
+        zotero_refresh: bool,
+        #[arg(long)]
+        zotero_port: Option<u16>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Diagnose local wordx environment (Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk)
     Doctor {
@@ -5347,6 +5369,28 @@ fn main() -> ExitCode {
                 json,
             ),
         },
+        Commands::SyncFields {
+            file,
+            offline_cite_preview,
+            cite_style,
+            word_refresh,
+            zotero_refresh,
+            zotero_port,
+            output,
+            dry_run,
+            if_match,
+            json,
+        } => cmd_sync_fields(
+            &file,
+            output.as_deref(),
+            offline_cite_preview,
+            cite_style.as_deref(),
+            word_refresh,
+            zotero_refresh,
+            zotero_port,
+            make_commit(dry_run, false, &cfg, if_match),
+            json,
+        ),
         Commands::Doctor { json } => cmd_doctor(json),
         Commands::Completions { shell } => {
             use std::io::Write;

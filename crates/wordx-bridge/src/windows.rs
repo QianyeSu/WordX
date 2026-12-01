@@ -4,7 +4,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use crate::{BridgeError, PageLine, WordBridge, absolutize_path, export_pdf_libreoffice};
+use crate::{
+    BridgeError, FieldSyncBridgeReport, PageLine, WordBridge, absolutize_path,
+    export_pdf_libreoffice, run_command_with_timeout,
+};
 
 pub struct WindowsWordBridge;
 
@@ -221,6 +224,87 @@ Write-Output 'OK'
         }
 
         export_pdf_libreoffice(doc_path, out_pdf)
+    }
+
+    fn sync_fields(&self, doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
+        if !doc_path.exists() {
+            return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
+        }
+        let abs_doc = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
+        let abs_str = clean_windows_path(&abs_doc);
+        let doc_name = abs_doc
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?;
+
+        let ps = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+$created = $false
+try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }}
+catch {{ $word = New-Object -ComObject Word.Application; $created = $true }}
+$targetFull = '{doc_path}'
+$targetName = '{name}'
+$doc = $null
+$wasOpen = $false
+foreach ($d in @($word.Documents)) {{ if ($d.FullName -eq $targetFull) {{ $doc = $d; $wasOpen = $true; break }} }}
+if ($null -eq $doc) {{
+    foreach ($d in @($word.Documents)) {{ if ([string]::IsNullOrEmpty($d.Path) -and $d.Name -eq $targetName) {{ $doc = $d; $wasOpen = $true; break }} }}
+}}
+if ($null -eq $doc) {{ $doc = $word.Documents.Open('{doc_path}') }}
+$stories = 0
+$fields = 0
+foreach ($sr in $doc.StoryRanges) {{
+    $cur = $sr
+    while ($null -ne $cur) {{
+        $stories++
+        $fields += $cur.Fields.Count
+        $cur.Fields.Update() | Out-Null
+        $cur = $cur.NextStoryRange
+    }}
+}}
+$doc.Save()
+if (-not $wasOpen) {{ $doc.Close($false) }}
+if ($created) {{ $word.Quit() }}
+Write-Output "$stories,$fields"
+"#,
+            doc_path = escape_ps_single(&abs_str),
+            name = escape_ps_single(doc_name),
+        );
+
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps]);
+        let out = run_command_with_timeout(cmd, Duration::from_secs(20)).map_err(|e| match e {
+            BridgeError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                BridgeError::NotAvailable("PowerShell Word COM bridge unavailable".to_string())
+            }
+            other => other,
+        })?;
+        if !out.status.success() {
+            let stderr = std::str::from_utf8(&out.stderr).unwrap_or("powershell failed").trim();
+            return Err(BridgeError::Automation(stderr.to_string()));
+        }
+        let stdout = std::str::from_utf8(&out.stdout)
+            .map_err(|e| BridgeError::Automation(format!("non-UTF-8 COM sync output: {e}")))?
+            .trim();
+        let parts: Vec<&str> = stdout.split(',').collect();
+        if parts.len() == 2 {
+            if let (Ok(stories_updated), Ok(fields_updated)) = (
+                parts[0].trim().parse::<usize>(),
+                parts[1].trim().parse::<usize>(),
+            ) {
+                return Ok(FieldSyncBridgeReport {
+                    updated_via: "windows_word_com".to_string(),
+                    stories_updated,
+                    fields_updated,
+                    zotero_running: None,
+                    notes: vec!["Updated fields across StoryRanges via Word COM and saved".to_string()],
+                });
+            }
+        }
+        Err(BridgeError::Automation(format!(
+            "unexpected Windows COM sync_fields output: {stdout}"
+        )))
     }
 }
 
