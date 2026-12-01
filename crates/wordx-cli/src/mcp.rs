@@ -49,13 +49,14 @@ use crate::commands::{
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
-    SanitizeSecurityOptions, apply_bookmark_add, apply_bookmark_delete, apply_chart_inspect,
-    apply_chart_list, apply_chart_update, apply_export_md, apply_export_pages, apply_export_pdf,
-    apply_footnote_add, apply_footnote_convert, apply_footnote_delete_with_opts,
+    SanitizeSecurityOptions, SyncFieldsOptions, apply_bookmark_add, apply_bookmark_delete,
+    apply_chart_inspect, apply_chart_list, apply_chart_update, apply_export_md, apply_export_pages,
+    apply_export_pdf, apply_footnote_add, apply_footnote_convert, apply_footnote_delete_with_opts,
     apply_footnote_props, apply_link_add, apply_list_add_with_opts, apply_list_restart,
     apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg, apply_sanitize_with_security,
-    apply_sdt_set, apply_split_and_write, apply_style_import_pkg, build_link_check_report,
-    inspect_package_security_and_metadata, parse_custom_kv_args, parse_list_items_input,
+    apply_sdt_set, apply_split_and_write, apply_style_import_pkg, apply_sync_fields_full,
+    build_link_check_report, inspect_package_security_and_metadata, parse_custom_kv_args,
+    parse_list_items_input,
 };
 use crate::edit_cmds::{
     apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
@@ -3197,11 +3198,11 @@ fn dispatch_tool(
             let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
             let action = req_str(args, "action")?;
-            let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let commit_opts = mcp_commit_opts(args, cfg, dry_run);
 
             match action {
                 "sync" => {
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let track = opt_bool(args, "track", false);
                     let author = opt_str(args, "author").unwrap_or(&cfg.author);
                     let rep = apply_eq_sync(&mut pkg, opt_str(args, "numbering"), track, author)?;
@@ -3213,6 +3214,7 @@ fn dispatch_tool(
                     }))
                 }
                 "link" => {
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                     let rep = apply_eq_link(&mut pkg, opt_str(args, "numbering"))?;
                     let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
@@ -3222,8 +3224,29 @@ fn dispatch_tool(
                     }))
                 }
                 "insert_numbered" => mcp_math_insert_numbered(args, sandbox, cfg),
+                "sync_fields" => {
+                    let port = match args.get("zotero_port").and_then(Value::as_u64) {
+                        Some(n) => {
+                            let p = u16::try_from(n)
+                                .ok()
+                                .filter(|&v| v > 0)
+                                .ok_or_else(|| format!("invalid Zotero Connector port '{n}'"))?;
+                            Some(p)
+                        }
+                        None => None,
+                    };
+                    let sync_opts = SyncFieldsOptions {
+                        offline_cite_preview: opt_bool(args, "offline_cite_preview", false),
+                        cite_style: opt_str(args, "cite_style").map(ToString::to_string),
+                        word_refresh: opt_bool(args, "word_refresh", false),
+                        zotero_refresh: opt_bool(args, "zotero_refresh", false),
+                        zotero_port: port,
+                    };
+                    let rep = apply_sync_fields_full(&input, &dest, &sync_opts, commit_opts)?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
                 other => Err(format!(
-                    "unknown eq_xref action '{other}' (expected sync|link|insert_numbered)"
+                    "unknown eq_xref action '{other}' (expected sync|link|insert_numbered|sync_fields)"
                 )),
             }
         }
@@ -5367,11 +5390,11 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_eq_xref",
-            "Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions, link into native bookmarks + SEQ/REF fields, or insert a numbered display equation (action='insert_numbered').",
+            "Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions, link into native bookmarks + SEQ/REF fields, insert a numbered display equation (action='insert_numbered'), or synchronize updateFields/SEQ/REF/PAGEREF/Zotero previews (action='sync_fields').",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["sync", "link", "insert_numbered"] },
+                "action": { "type": "string", "enum": ["sync", "link", "insert_numbered", "sync_fields"] },
                 "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
                 "latex": { "type": "string" },
                 "after": { "type": "string" },
@@ -5379,6 +5402,11 @@ fn build_tool_definitions() -> Vec<Value> {
                 "label": { "type": "string" },
                 "layout": { "type": "string", "enum": ["tabs", "table"] },
                 "seq": { "type": "boolean" },
+                "offline_cite_preview": { "type": "boolean" },
+                "cite_style": { "type": "string" },
+                "word_refresh": { "type": "boolean" },
+                "zotero_refresh": { "type": "boolean" },
+                "zotero_port": { "type": "integer" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
                 "if_match": { "type": "string" },
@@ -11037,6 +11065,133 @@ mod tests {
             .collect();
         assert_eq!(ro_resps[0]["result"]["isError"], false);
         assert_eq!(ro_resps[1]["result"]["isError"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_sync_fields_if_match_readonly_and_mock_zotero_roundtrip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        assert_eq!(tool_definitions().len(), 50);
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_sync_fields_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("sync_mcp.docx");
+        apply_new(&src_path, "blank", "a4", Some("SyncMCP"), Some("Author"), false).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&src_path).unwrap();
+            pkg.remove_part("word/settings.xml");
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Eq. </w:t></w:r><w:bookmarkStart w:id="1" w:name="_RefEq_1"/><w:fldSimple w:instr=" SEQ Equation \* ARABIC "><w:r><w:t>7</w:t></w:r></w:fldSimple><w:bookmarkEnd w:id="1"/></w:p>"#,
+                    r#"<w:p><w:r><w:t>Recall </w:t></w:r><w:fldSimple w:instr=" REF _RefEq_1 \h "><w:r><w:t>7</w:t></w:r></w:fldSimple></w:p>"#,
+                    r#"</w:body></w:document>"#,
+                ),
+            );
+            commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+        }
+        let sha0 = sha256_file_hex(&src_path).unwrap();
+        let bad_sha = "0".repeat(64);
+        let src_s = src_path.display().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let zot_port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = stream.flush();
+        });
+
+        let cfg = WordxConfig::default();
+        let ro_sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let ro_req = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "wordx_eq_xref", "arguments": { "file": &src_s, "action": "sync_fields" } }
+        })
+        .to_string();
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(ro_req.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let ro_resp: Value = serde_json::from_str(String::from_utf8(ro_out).unwrap().trim()).unwrap();
+        assert_eq!(ro_resp["result"]["isError"], true);
+
+        let rw_sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let rw_reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_eq_xref", "arguments": { "file": &src_s, "action": "sync_fields", "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": {
+                        "file": &src_s,
+                        "action": "sync_fields",
+                        "if_match": &sha0,
+                        "zotero_refresh": true,
+                        "zotero_port": zot_port
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &src_s } }
+            }),
+        );
+        let mut rw_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(rw_reqs.as_bytes()),
+            &mut rw_out,
+            &rw_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        srv.join().unwrap();
+
+        let resps: Vec<Value> = String::from_utf8(rw_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+        assert_eq!(resps[0]["result"]["isError"], true);
+        assert_eq!(resps[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        let rep: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(rep["settings_created"], true);
+        assert_eq!(rep["update_fields_enabled"], true);
+        assert_eq!(rep["zotero_running"], true);
+        assert_eq!(rep["xref"]["seq_updated"], 1);
+        assert_eq!(rep["xref"]["ref_updated"], 1);
+        let val: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true, "{val:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

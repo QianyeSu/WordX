@@ -5,8 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    BridgeError, PageLine, WordBridge, absolutize_path, export_pdf_libreoffice,
-    move_file_cross_fs,
+    BridgeError, FieldSyncBridgeReport, PageLine, WordBridge, absolutize_path,
+    export_pdf_libreoffice, move_file_cross_fs, run_command_with_timeout,
 };
 
 pub struct MacOsWordBridge;
@@ -29,32 +29,6 @@ impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if self.0.exists() {
             let _ = fs::remove_file(&self.0);
-        }
-    }
-}
-
-fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, BridgeError> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait()? {
-            Some(_) => return Ok(child.wait_with_output()?),
-            None => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(BridgeError::Automation(format!(
-                        "Word automation timed out after {}s (dismiss any modal dialog in Microsoft Word)",
-                        timeout.as_secs()
-                    )));
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
         }
     }
 }
@@ -449,6 +423,138 @@ end timeout"#
             }
             Err(e) => Err(e),
         }
+    }
+
+    fn sync_fields(&self, doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
+        if !doc_path.exists() {
+            return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
+        }
+        let word_available =
+            self.is_live() || Path::new("/Applications/Microsoft Word.app").exists();
+        if !word_available {
+            return Err(BridgeError::NotAvailable(
+                "Microsoft Word is not installed or unavailable on this macOS host".to_string(),
+            ));
+        }
+
+        let raw_abs = absolutize_path(doc_path);
+        let abs = fs::canonicalize(&raw_abs).unwrap_or_else(|_| raw_abs.clone());
+        let doc_name = abs
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?;
+
+        let was_already_open =
+            self.is_live() && wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_millis(300));
+        if !was_already_open {
+            launch_services_open(&abs)?;
+            let _ = wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_secs(4));
+        }
+
+        let find_block = applescript_find_doc_block(&abs, &raw_abs, doc_name);
+        let was_open_flag = if was_already_open { "true" } else { "false" };
+        let script = format!(
+            r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
+    tell application "Microsoft Word"
+        try
+{find_block}
+            if targetDoc is missing value then
+                return "ERR:document not open in Microsoft Word"
+            end if
+            set storiesUpdated to 0
+            set fieldsUpdated to 0
+            try
+                set storyList to every story range of targetDoc
+                repeat with sr in storyList
+                    set storiesUpdated to storiesUpdated + 1
+                    try
+                        set fList to every field of sr
+                        set fCount to (count of fList)
+                        if fCount > 0 then
+                            repeat with f in fList
+                                update f
+                                set fieldsUpdated to fieldsUpdated + 1
+                            end repeat
+                        end if
+                    end try
+                end repeat
+            end try
+            try
+                set secList to every section of targetDoc
+                repeat with s in secList
+                    repeat with hKind in {{header primary, header first page, header even pages}}
+                        try
+                            set hdrRange to content of (get header s index hKind)
+                            set fHdr to every field of hdrRange
+                            if (count of fHdr) > 0 then
+                                set storiesUpdated to storiesUpdated + 1
+                                repeat with f in fHdr
+                                    update f
+                                    set fieldsUpdated to fieldsUpdated + 1
+                                end repeat
+                            end if
+                        end try
+                    end repeat
+                    repeat with fKind in {{footer primary, footer first page, footer even pages}}
+                        try
+                            set ftrRange to content of (get footer s index fKind)
+                            set fFtr to every field of ftrRange
+                            if (count of fFtr) > 0 then
+                                set storiesUpdated to storiesUpdated + 1
+                                repeat with f in fFtr
+                                    update f
+                                    set fieldsUpdated to fieldsUpdated + 1
+                                end repeat
+                            end if
+                        end try
+                    end repeat
+                end repeat
+            end try
+            save targetDoc
+            if not {was_open_flag} then
+                close targetDoc saving no
+            end if
+            return (storiesUpdated as string) & "," & (fieldsUpdated as string)
+        on error errMsg
+            return "ERR:" & errMsg
+        end try
+    end tell
+end timeout"#
+        );
+
+        let out = run_osascript(&script)?;
+        if !out.status.success() {
+            let stderr = std::str::from_utf8(&out.stderr).unwrap_or("osascript failed").trim();
+            return Err(BridgeError::Automation(stderr.to_string()));
+        }
+        let stdout = std::str::from_utf8(&out.stdout)
+            .map_err(|e| BridgeError::Automation(format!("non-UTF-8 osascript output: {e}")))?
+            .trim();
+        if let Some(err) = stdout.strip_prefix("ERR:") {
+            return Err(BridgeError::Automation(err.to_string()));
+        }
+        let parts: Vec<&str> = stdout.split(',').collect();
+        if parts.len() == 2 {
+            if let (Ok(stories_updated), Ok(fields_updated)) = (
+                parts[0].trim().parse::<usize>(),
+                parts[1].trim().parse::<usize>(),
+            ) {
+                return Ok(FieldSyncBridgeReport {
+                    updated_via: "macos_word_applescript".to_string(),
+                    stories_updated,
+                    fields_updated,
+                    zotero_running: None,
+                    notes: if was_already_open {
+                        vec!["Updated fields and saved already-open Microsoft Word document".to_string()]
+                    } else {
+                        vec!["Opened document in Microsoft Word, updated fields, saved, and closed".to_string()]
+                    },
+                });
+            }
+        }
+        Err(BridgeError::Automation(format!(
+            "unexpected osascript sync_fields output: {stdout}"
+        )))
     }
 }
 

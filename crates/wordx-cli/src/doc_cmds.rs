@@ -4,8 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use wordx_bridge::{render_pdf_pages, select_bridge};
-use wordx_cite::validate_citations;
+use wordx_bridge::{FieldSyncBridgeReport, probe_zotero_connector, render_pdf_pages, select_bridge};
+use wordx_cite::{
+    PreviewCiteStyle, SyncPreviewReport, read_zotero_prefs, redact_home_path,
+    resolve_journal_style, resolve_zotero_port, validate_citations,
+};
 use wordx_pkg::{DocxPackage, SaveOptions, sha256_file_hex};
 use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
@@ -16,8 +19,8 @@ use wordx_review::{
     NoteRestart, NumberedEqLayout, NumberedEqOptions, NumberedEqReport, ParaSelector,
     RestartListResult, ReviewError, SanitizeReport, SdtSelector, SdtSetReport,
     SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions, SplitPackageWrite,
-    SplitReport, StyleImportOptions, StyleImportReport, add_bookmark, add_hyperlink,
-    add_list_items_with_opts, add_note, anonymize_authors_in_xml, apply_meta_set,
+    SplitReport, StyleImportOptions, StyleImportReport, XrefSyncReport, add_bookmark,
+    add_hyperlink, add_list_items_with_opts, add_note, anonymize_authors_in_xml, apply_meta_set,
     audit_media_references, audit_package_security, convert_note, delete_bookmark,
     delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
     ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
@@ -29,9 +32,9 @@ use wordx_review::{
     restart_list_range, sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set,
     set_note_props, source_part_for_rels, split_package, strip_external_template_in_settings,
     strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
-    strip_security_rels_in_xml, update_chart_data,
+    strip_security_rels_in_xml, sync_native_xrefs, update_chart_data,
 };
-use wordx_span::{DocumentIndex, PatchSet};
+use wordx_span::{DocumentIndex, PatchSet, ensure_update_fields};
 
 use crate::commands::{
     CommitOptions, PkgReadStore, PkgWriteStore, commit_package, parse_range,
@@ -3053,6 +3056,278 @@ pub fn cmd_chart_update_data(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SyncFieldsOptions {
+    pub offline_cite_preview: bool,
+    pub cite_style: Option<String>,
+    pub word_refresh: bool,
+    pub zotero_refresh: bool,
+    pub zotero_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncFieldsReport {
+    pub settings_created: bool,
+    pub settings_updated: bool,
+    pub update_fields_enabled: bool,
+    pub xref: XrefSyncReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cite_style_used: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cite_preview: Option<SyncPreviewReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zotero_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zotero_running: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_refresh_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_refresh: Option<FieldSyncBridgeReport>,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn ensure_sync_fields_settings(pkg: &mut DocxPackage) -> Result<(bool, bool), String> {
+    if pkg.has_part("word/settings.xml") {
+        let settings_xml = pkg
+            .read_part_string("word/settings.xml")
+            .map_err(|e| e.to_string())?;
+        let updated = match ensure_update_fields(&settings_xml).map_err(|e| e.to_string())? {
+            Some(new_xml) => {
+                pkg.set_part_string("word/settings.xml", &new_xml);
+                true
+            }
+            None => false,
+        };
+        ensure_settings_part_registered(pkg)?;
+        Ok((false, updated))
+    } else {
+        pkg.set_part_string(
+            "word/settings.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:updateFields w:val="true"/>"#,
+                r#"</w:settings>"#,
+            ),
+        );
+        ensure_settings_part_registered(pkg)?;
+        Ok((true, true))
+    }
+}
+
+fn resolve_sync_preview_style(
+    pkg: &DocxPackage,
+    explicit: Option<&str>,
+) -> Result<(PreviewCiteStyle, String), String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mode) = crate::cite_cmds::parse_preview_cite_style(raw) {
+            return Ok((mode, format!("{mode:?}")));
+        }
+        let resolved = resolve_journal_style(raw, None).map_err(|e| e.to_string())?;
+        return Ok((resolved.preview_style, format!("{:?}", resolved.preview_style)));
+    }
+
+    if pkg.has_part("docProps/custom.xml") {
+        if let Ok(custom_xml) = pkg.read_part_string("docProps/custom.xml") {
+            if let Ok(Some(prefs)) = read_zotero_prefs(Some(&custom_xml)) {
+                if let Some(style_uri) = prefs.style_id.as_deref() {
+                    if let Ok(resolved) = resolve_journal_style(style_uri, None) {
+                        return Ok((
+                            resolved.preview_style,
+                            format!("{:?}", resolved.preview_style),
+                        ));
+                    }
+                    let lower = style_uri.to_ascii_lowercase();
+                    let inferred = if (lower.contains("gb") && lower.contains("7714"))
+                        && lower.contains("author")
+                    {
+                        PreviewCiteStyle::Gbt7714AuthorYear
+                    } else if lower.contains("gb") && lower.contains("7714") {
+                        PreviewCiteStyle::Gbt7714Numeric
+                    } else if lower.contains("apa") {
+                        PreviewCiteStyle::Apa7
+                    } else if lower.contains("ieee") {
+                        PreviewCiteStyle::IeeeNumeric
+                    } else if lower.contains("author") || lower.contains("harvard") {
+                        PreviewCiteStyle::AuthorYear
+                    } else {
+                        PreviewCiteStyle::NatureNumeric
+                    };
+                    return Ok((inferred, format!("{inferred:?}")));
+                }
+            }
+        }
+    }
+
+    Ok((PreviewCiteStyle::NatureNumeric, "NatureNumeric".to_string()))
+}
+
+pub fn apply_sync_fields_full(
+    input: &Path,
+    dest: &Path,
+    opts: &SyncFieldsOptions,
+    commit: CommitOptions,
+) -> Result<SyncFieldsReport, String> {
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+
+    let (settings_created, settings_updated) = ensure_sync_fields_settings(&mut pkg)?;
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated_doc, xref_rep) = sync_native_xrefs(&doc_xml).map_err(|e| e.to_string())?;
+    if updated_doc != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated_doc);
+    }
+
+    let (cite_style_used, cite_preview) = if opts.offline_cite_preview {
+        let (style_mode, style_label) =
+            resolve_sync_preview_style(&pkg, opts.cite_style.as_deref())?;
+        let rep = crate::cite_cmds::apply_cite_sync_preview_with_opts(&mut pkg, style_mode, true)?;
+        (Some(style_label), Some(rep))
+    } else {
+        (None, None)
+    };
+
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let destination = save_rep
+        .as_ref()
+        .map(|sr| redact_home_path(&sr.destination.display().to_string()));
+
+    let mut warnings = Vec::new();
+    let (zotero_port, zotero_running) = if opts.zotero_refresh {
+        let port = resolve_zotero_port(opts.zotero_port);
+        match probe_zotero_connector(port) {
+            Ok(()) => (Some(port), Some(true)),
+            Err(e) => {
+                warnings.push(redact_home_path(&format!(
+                    "Zotero Desktop Connector unavailable on port {port}: {e}"
+                )));
+                (Some(port), Some(false))
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let (word_refresh_status, word_refresh) = if opts.word_refresh {
+        if dry_run {
+            (Some("skipped_dry_run".to_string()), None)
+        } else {
+            let target_path = save_rep
+                .as_ref()
+                .map(|sr| sr.destination.as_path())
+                .unwrap_or(dest);
+            match select_bridge(true).sync_fields(target_path) {
+                Ok(mut rep) => {
+                    rep.zotero_running = zotero_running;
+                    (Some("updated".to_string()), Some(rep))
+                }
+                Err(e) => {
+                    warnings.push(redact_home_path(&format!(
+                        "Live Word field refresh skipped/unavailable ({e}); offline updateFields=true remains set"
+                    )));
+                    (Some("unavailable_fallback".to_string()), None)
+                }
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(SyncFieldsReport {
+        settings_created,
+        settings_updated,
+        update_fields_enabled: true,
+        xref: xref_rep,
+        cite_style_used,
+        cite_preview,
+        zotero_port,
+        zotero_running,
+        word_refresh_status,
+        word_refresh,
+        dry_run,
+        destination,
+        warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_sync_fields(
+    input: &Path,
+    output: Option<&Path>,
+    offline_cite_preview: bool,
+    cite_style: Option<&str>,
+    word_refresh: bool,
+    zotero_refresh: bool,
+    zotero_port: Option<u16>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let opts = SyncFieldsOptions {
+        offline_cite_preview,
+        cite_style: cite_style.map(ToString::to_string),
+        word_refresh,
+        zotero_refresh,
+        zotero_port,
+    };
+    let rep = apply_sync_fields_full(input, dest, &opts, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{tag} Fields synced (updateFields=true, settings_created={}, seq={}, ref={}, pageref={}{})",
+            rep.settings_created,
+            rep.xref.seq_updated,
+            rep.xref.ref_updated,
+            rep.xref.pageref_updated,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+        if let Some(ref cp) = rep.cite_preview {
+            println!(
+                "  Offline cite preview ({}): {}/{} fields, bib={}",
+                rep.cite_style_used.as_deref().unwrap_or("NatureNumeric"),
+                cp.fields_updated,
+                cp.fields_scanned,
+                cp.bib_entries_updated
+            );
+        }
+        if let Some(running) = rep.zotero_running {
+            println!(
+                "  Zotero Desktop (port {}): {}",
+                rep.zotero_port.unwrap_or(23119),
+                if running { "running" } else { "offline" }
+            );
+        }
+        if let Some(ref wr) = rep.word_refresh {
+            println!(
+                "  Live Word refresh ({}): stories={}, fields={}",
+                wr.updated_via, wr.stories_updated, wr.fields_updated
+            );
+        } else if let Some(ref st) = rep.word_refresh_status {
+            println!("  Live Word refresh status: {st}");
+        }
+        for w in &rep.warnings {
+            println!("  [WARNING] {w}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3707,6 +3982,165 @@ mod tests {
         assert!(sheet1.contains(r#"<c r="B1" t="inlineStr"><is><t>Updated Series</t></is></c>"#));
         assert!(sheet1.contains(r#"<c r="A4" t="inlineStr"><is><t>C</t></is></c>"#));
         assert!(sheet1.contains(r#"<c r="B4"><v>33</v></c>"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_fields_creates_settings_syncs_xrefs_and_offline_cite_preview() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_sync_fields_cli_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("sync_src.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", Some("Sync Test"), Some("Author"), false)
+            .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        // Ensure word/settings.xml is absent initially to test creation + registration.
+        pkg.remove_part("word/settings.xml");
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>Figure </w:t></w:r><w:bookmarkStart w:id="1" w:name="_RefFig_1"/><w:fldSimple w:instr=" SEQ Figure \* ARABIC "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:bookmarkEnd w:id="1"/><w:r><w:t>: Test caption.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>See Fig. </w:t></w:r><w:fldSimple w:instr=" REF _RefFig_1 \h "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:r><w:t> </w:t></w:r>"#,
+                r#"<w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {&quot;citationID&quot;:&quot;C1&quot;,&quot;citationItems&quot;:[{&quot;itemData&quot;:{&quot;id&quot;:1,&quot;type&quot;:&quot;article-journal&quot;,&quot;title&quot;:&quot;Paper&quot;,&quot;author&quot;:[{&quot;family&quot;:&quot;Chemke&quot;,&quot;given&quot;:&quot;Rei&quot;}],&quot;issued&quot;:{&quot;date-parts&quot;:[[2020]]}}}]} "><w:r><w:t>[1]</w:t></w:r></w:fldSimple>"#,
+                r#"</w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        // Set APA Zotero preference so auto-detected style switches [1] -> (Chemke, 2020)
+        crate::cite_cmds::apply_cite_prefs_set(
+            &mut pkg,
+            &wordx_cite::ZoteroPrefsPatch {
+                style_id: Some("http://www.zotero.org/styles/apa".to_string()),
+                locale: Some("en-US".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+
+        let opts = SyncFieldsOptions {
+            offline_cite_preview: true,
+            cite_style: None,
+            word_refresh: false,
+            zotero_refresh: false,
+            zotero_port: None,
+        };
+        let rep = apply_sync_fields_full(&doc_path, &doc_path, &opts, CommitOptions::default()).unwrap();
+        assert!(rep.settings_created);
+        assert!(rep.settings_updated);
+        assert!(rep.update_fields_enabled);
+        assert_eq!(rep.xref.seq_updated, 1);
+        assert_eq!(rep.xref.ref_updated, 1);
+        assert_eq!(rep.cite_style_used.as_deref(), Some("Apa7"));
+        assert_eq!(rep.cite_preview.as_ref().unwrap().fields_updated, 1);
+
+        let val = crate::commands::build_validate_report(&doc_path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+
+        let after = DocxPackage::open(&doc_path).unwrap();
+        assert!(after.has_part("word/settings.xml"));
+        assert!(
+            after
+                .read_part_string("word/settings.xml")
+                .unwrap()
+                .contains(r#"<w:updateFields w:val="true"/>"#)
+        );
+        assert!(
+            after
+                .read_part_string("[Content_Types].xml")
+                .unwrap()
+                .contains("/word/settings.xml")
+        );
+        assert!(
+            after
+                .read_part_string("word/_rels/document.xml.rels")
+                .unwrap()
+                .contains("settings.xml")
+        );
+        let after_doc = after.read_part_string("word/document.xml").unwrap();
+        assert!(after_doc.contains("(Chemke, 2020)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_fields_zotero_probe_mock_and_closed_port_graceful_fallback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_sync_live_probe_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("probe.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", Some("Probe"), Some("Author"), false)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = stream.flush();
+        });
+
+        let opts_live = SyncFieldsOptions {
+            zotero_refresh: true,
+            zotero_port: Some(live_port),
+            ..Default::default()
+        };
+        let rep_live = apply_sync_fields_full(&doc_path, &doc_path, &opts_live, CommitOptions::default()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(rep_live.zotero_running, Some(true));
+        assert_eq!(rep_live.zotero_port, Some(live_port));
+        assert!(rep_live.warnings.is_empty());
+
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let opts_closed = SyncFieldsOptions {
+            zotero_refresh: true,
+            zotero_port: Some(closed_port),
+            ..Default::default()
+        };
+        let rep_closed =
+            apply_sync_fields_full(&doc_path, &doc_path, &opts_closed, CommitOptions::default())
+                .unwrap();
+        assert_eq!(rep_closed.zotero_running, Some(false));
+        assert_eq!(rep_closed.zotero_port, Some(closed_port));
+        assert!(!rep_closed.warnings.is_empty());
+
+        let opts_dry_word = SyncFieldsOptions {
+            word_refresh: true,
+            ..Default::default()
+        };
+        let rep_dry = apply_sync_fields_full(
+            &doc_path,
+            &doc_path,
+            &opts_dry_word,
+            CommitOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep_dry.dry_run);
+        assert_eq!(rep_dry.word_refresh_status.as_deref(), Some("skipped_dry_run"));
 
         let _ = fs::remove_dir_all(&dir);
     }
