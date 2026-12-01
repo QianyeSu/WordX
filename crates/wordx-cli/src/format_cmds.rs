@@ -287,17 +287,21 @@ pub fn apply_format_page_pkg(
                     let ct = pkg
                         .read_part_string("[Content_Types].xml")
                         .map_err(|e| e.to_string())?;
-                    let updated_ct =
+                    let (updated_ct, ct_changed) =
                         ensure_styles_in_content_types(&ct).map_err(|e| e.to_string())?;
-                    pkg.set_part_string("[Content_Types].xml", &updated_ct);
+                    if ct_changed {
+                        pkg.set_part_string("[Content_Types].xml", &updated_ct);
+                    }
                 }
                 if pkg.has_part("word/_rels/document.xml.rels") {
                     let rels = pkg
                         .read_part_string("word/_rels/document.xml.rels")
                         .map_err(|e| e.to_string())?;
-                    let updated_rels =
+                    let (updated_rels, rels_changed) =
                         ensure_styles_in_rels(&rels).map_err(|e| e.to_string())?;
-                    pkg.set_part_string("word/_rels/document.xml.rels", &updated_rels);
+                    if rels_changed {
+                        pkg.set_part_string("word/_rels/document.xml.rels", &updated_rels);
+                    }
                 }
             }
         }

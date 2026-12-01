@@ -918,7 +918,7 @@ mod tests {
         assert!(settings_out.contains("ZOTERO_PREF_1"));
 
         let val = build_validate_report(&clean).unwrap();
-        assert!(val.ok, "validate failed: {:?}", val.errors);
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
 
         // Also smoke-test LineNumber character style sync via apply_format_page_pkg.
         let mut fmt_pkg = DocxPackage::open(&clean).unwrap();
