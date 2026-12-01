@@ -1,0 +1,989 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0" />
+  <title>WordX v0.1.0 — Promo Motion Scene</title>
+  <style>
+    :root {
+      --bg: #0B1020;
+      --bg-card: rgba(16, 23, 44, 0.86);
+      --bg-card-solid: #10172C;
+      --ink: #F2F1EE;
+      --muted: #9AA3B8;
+      --border: rgba(147, 197, 253, 0.16);
+      --border-strong: rgba(96, 165, 250, 0.36);
+      --cobalt: #2B579A;
+      --cobalt-bright: #3B82F6;
+      --cobalt-light: #60A5FA;
+      --cobalt-ice: #DBEAFE;
+      --emerald: #34D399;
+      --emerald-soft: rgba(52, 211, 153, 0.14);
+      --crimson: #F87171;
+      --crimson-soft: rgba(248, 113, 113, 0.15);
+      --amber: #FBBF24;
+      --font-serif: Georgia, 'Times New Roman', serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', 'PingFang SC', 'Noto Sans SC', sans-serif;
+      --font-mono: 'SF Mono', Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .stage {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background:
+        radial-gradient(980px 620px at 50% 18%, rgba(59, 130, 246, 0.16), transparent 70%),
+        radial-gradient(840px 540px at 82% 85%, rgba(30, 78, 140, 0.20), transparent 72%),
+        linear-gradient(180deg, #0B1020 0%, #070A15 100%);
+    }
+
+    .grid-bg {
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(to right, rgba(147, 197, 253, 0.04) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(147, 197, 253, 0.04) 1px, transparent 1px);
+      background-size: 96px 96px;
+      pointer-events: none;
+    }
+
+    /* HUD Top & Bottom Bars */
+    .hud-top {
+      position: absolute;
+      top: 40px;
+      left: 72px;
+      right: 72px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 16px;
+      letter-spacing: 0.1em;
+      color: var(--muted);
+      z-index: 20;
+    }
+
+    .hud-brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .hud-brand svg {
+      width: 30px;
+      height: 30px;
+      border-radius: 7px;
+    }
+
+    .hud-act {
+      color: var(--cobalt-light);
+      font-weight: 600;
+    }
+
+    .hud-bottom {
+      position: absolute;
+      bottom: 36px;
+      left: 72px;
+      right: 72px;
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      z-index: 20;
+    }
+
+    .hud-track {
+      flex: 1;
+      height: 4px;
+      background: rgba(255, 255, 255, 0.10);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+
+    .hud-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--cobalt-bright), var(--cobalt-light));
+      border-radius: 2px;
+    }
+
+    .hud-time {
+      font-family: var(--font-mono);
+      font-size: 15px;
+      color: var(--muted);
+      min-width: 112px;
+      text-align: right;
+    }
+
+    /* Act Layers */
+    .act {
+      position: absolute;
+      inset: 104px 72px 84px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    /* -------- ACT 1: Kinetic Reveal -------- */
+    .act1 {
+      align-items: center;
+      text-align: center;
+      gap: 32px;
+    }
+
+    .act1-tile {
+      width: 156px;
+      height: 156px;
+      border-radius: 34px;
+      box-shadow: 0 24px 70px rgba(59, 130, 246, 0.34), 0 0 0 1px rgba(147, 197, 253, 0.25);
+    }
+
+    .act1-wordmark {
+      width: 540px;
+      height: auto;
+      filter: drop-shadow(0 10px 30px rgba(0, 0, 0, 0.45));
+    }
+
+    .act1-sub {
+      font-size: 38px;
+      font-weight: 500;
+      letter-spacing: -0.015em;
+      color: #E2E8F0;
+    }
+
+    .act1-pills {
+      display: flex;
+      gap: 18px;
+      margin-top: 12px;
+    }
+
+    .pill {
+      padding: 14px 24px;
+      border-radius: 10px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      font-family: var(--font-mono);
+      font-size: 20px;
+      font-weight: 600;
+      color: var(--cobalt-ice);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+    }
+
+    /* -------- Shared Section Header -------- */
+    .act-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 18px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--cobalt-light);
+      margin-bottom: 10px;
+    }
+
+    .act-heading {
+      font-size: 52px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      margin-bottom: 34px;
+    }
+
+    /* -------- ACT 2: Split Workflow Contrast -------- */
+    .split-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 36px;
+      flex: 1;
+      max-height: 670px;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 34px 36px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.36);
+      overflow: hidden;
+    }
+
+    .card--legacy {
+      border-color: rgba(251, 191, 36, 0.28);
+    }
+
+    .card--wordx {
+      border-color: rgba(59, 130, 246, 0.55);
+      box-shadow: 0 24px 64px rgba(30, 78, 140, 0.38);
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 20px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    }
+
+    .card-title {
+      font-size: 28px;
+      font-weight: 700;
+    }
+
+    .card-tag {
+      font-family: var(--font-mono);
+      font-size: 16px;
+      padding: 6px 14px;
+      border-radius: 6px;
+      font-weight: 600;
+    }
+
+    .tag-warn {
+      background: rgba(251, 191, 36, 0.14);
+      color: var(--amber);
+      border: 1px solid rgba(251, 191, 36, 0.35);
+    }
+
+    .tag-cobalt {
+      background: rgba(59, 130, 246, 0.18);
+      color: var(--cobalt-ice);
+      border: 1px solid rgba(96, 165, 250, 0.45);
+    }
+
+    .code-viewport {
+      position: relative;
+      flex: 1;
+      margin: 22px 0;
+      padding: 22px 24px;
+      border-radius: 12px;
+      background: rgba(7, 10, 21, 0.90);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+      font-family: var(--font-mono);
+      font-size: 17.2px;
+      line-height: 1.65;
+    }
+
+    .code-clip {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+
+    .code-scroll {
+      color: #CBD5E1;
+      white-space: pre;
+    }
+
+    .tok-cmt { color: #64748B; }
+    .tok-kw { color: #FBBF24; }
+    .tok-cmd { color: #60A5FA; font-weight: 600; }
+    .tok-flag { color: #93C5FD; }
+    .tok-str { color: #34D399; }
+
+    .meter-box {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .meter-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-family: var(--font-mono);
+      font-size: 22px;
+      font-weight: 600;
+    }
+
+    .meter-track {
+      height: 12px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+
+    .meter-fill-warn {
+      height: 100%;
+      background: linear-gradient(90deg, #F59E0B, #EF4444);
+      border-radius: 6px;
+    }
+
+    .meter-fill-cobalt {
+      height: 100%;
+      background: linear-gradient(90deg, #2B579A, #60A5FA);
+      border-radius: 6px;
+    }
+
+    /* -------- ACT 3: Live Manuscript Redline -------- */
+    .redline-layout {
+      display: grid;
+      grid-template-columns: 1.48fr 0.72fr;
+      gap: 34px;
+      flex: 1;
+      max-height: 670px;
+    }
+
+    .paper-sheet {
+      background: #FAF9F6;
+      color: #111113;
+      border-radius: 18px;
+      padding: 42px 48px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      box-shadow: 0 26px 70px rgba(0, 0, 0, 0.48);
+      border-top: 6px solid var(--cobalt-bright);
+    }
+
+    .paper-meta {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 16px;
+      color: #55555A;
+      padding-bottom: 18px;
+      border-bottom: 1px solid rgba(17, 17, 19, 0.12);
+    }
+
+    .paper-body {
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+      font-family: var(--font-serif);
+      font-size: 31px;
+      line-height: 1.56;
+    }
+
+    .paper-zh {
+      font-family: 'PingFang SC', 'Noto Sans SC', 'Songti SC', sans-serif;
+      font-size: 29px;
+      line-height: 1.65;
+    }
+
+    .w-del {
+      color: #B91C1C;
+      background: rgba(239, 68, 68, 0.12);
+      text-decoration: line-through;
+      text-decoration-thickness: 2.5px;
+      padding: 2px 8px;
+      border-radius: 4px;
+    }
+
+    .w-ins {
+      color: #1E4E8C;
+      background: rgba(59, 130, 246, 0.14);
+      text-decoration: underline;
+      text-decoration-thickness: 2.5px;
+      text-underline-offset: 5px;
+      padding: 2px 8px;
+      border-radius: 4px;
+    }
+
+    .w-omath {
+      display: inline-block;
+      font-family: 'Cambria Math', Georgia, serif;
+      font-style: italic;
+      color: #111113;
+      background: #EFF6FF;
+      border: 1.5px dashed #3B82F6;
+      padding: 1px 10px;
+      border-radius: 6px;
+      margin: 0 4px;
+    }
+
+    .w-zotero {
+      font-family: var(--font-mono);
+      font-size: 19px;
+      font-weight: 700;
+      color: #1E4E8C;
+      background: #DBEAFE;
+      padding: 3px 8px;
+      border-radius: 5px;
+      vertical-align: super;
+    }
+
+    .paper-footer {
+      font-family: var(--font-mono);
+      font-size: 16px;
+      color: #1E4E8C;
+      padding-top: 18px;
+      border-top: 1px solid rgba(17, 17, 19, 0.12);
+    }
+
+    .guard-stack {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 20px;
+    }
+
+    .guard-card {
+      flex: 1;
+      background: var(--bg-card);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      border-radius: 16px;
+      padding: 26px 28px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 10px;
+    }
+
+    .guard-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--emerald);
+    }
+
+    .guard-sub {
+      font-size: 20px;
+      color: #CBD5E1;
+      line-height: 1.42;
+    }
+
+    /* -------- ACT 4: Benchmark Dashboard -------- */
+    .bench-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-strong);
+      border-radius: 20px;
+      padding: 38px 44px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+      box-shadow: 0 26px 70px rgba(0, 0, 0, 0.42);
+    }
+
+    .bench-row {
+      display: grid;
+      grid-template-columns: 280px 1fr 270px;
+      align-items: center;
+      gap: 28px;
+    }
+
+    .bench-label {
+      font-size: 24px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .bench-bars {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .bar-line {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .bar-tag {
+      font-family: var(--font-mono);
+      font-size: 15px;
+      width: 78px;
+      color: var(--muted);
+    }
+
+    .bar-bg {
+      flex: 1;
+      height: 22px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.07);
+      overflow: hidden;
+    }
+
+    .bar-legacy {
+      height: 100%;
+      background: rgba(148, 163, 184, 0.55);
+      border-radius: 6px;
+    }
+
+    .bar-wordx {
+      height: 100%;
+      background: linear-gradient(90deg, #2B579A, #60A5FA);
+      border-radius: 6px;
+    }
+
+    .bar-emerald {
+      height: 100%;
+      background: linear-gradient(90deg, #059669, #34D399);
+      border-radius: 6px;
+    }
+
+    .bar-val {
+      font-family: var(--font-mono);
+      font-size: 18px;
+      font-weight: 600;
+      min-width: 112px;
+      color: var(--ink);
+    }
+
+    .bench-delta {
+      font-family: var(--font-mono);
+      font-size: 24px;
+      font-weight: 700;
+      text-align: right;
+      color: var(--cobalt-light);
+    }
+
+    .bench-delta--ok {
+      color: var(--emerald);
+    }
+
+    .bench-footnote {
+      font-family: var(--font-mono);
+      font-size: 16px;
+      color: var(--muted);
+      padding-top: 16px;
+      border-top: 1px solid rgba(255, 255, 255, 0.10);
+    }
+
+    /* -------- ACT 5: Outro -------- */
+    .act5 {
+      align-items: center;
+      text-align: center;
+      gap: 30px;
+    }
+
+    .outro-cmd {
+      padding: 20px 34px;
+      border-radius: 12px;
+      background: #0F162B;
+      border: 1px solid var(--border-strong);
+      font-family: var(--font-mono);
+      font-size: 24px;
+      color: var(--cobalt-ice);
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.4);
+    }
+
+    .outro-url {
+      font-family: var(--font-mono);
+      font-size: 30px;
+      font-weight: 700;
+      color: var(--cobalt-light);
+    }
+
+    .outro-meta {
+      font-family: var(--font-mono);
+      font-size: 20px;
+      color: var(--muted);
+      letter-spacing: 0.06em;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="grid-bg"></div>
+
+    <!-- Persistent Editorial HUD -->
+    <div class="hud-top">
+      <div class="hud-brand">
+        <svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="hudTileGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#3B82F6"/>
+              <stop offset="48%" stop-color="#2B579A"/>
+              <stop offset="100%" stop-color="#1E4E8C"/>
+            </linearGradient>
+          </defs>
+          <rect x="4" y="4" width="120" height="120" rx="24" fill="url(#hudTileGrad)"/>
+          <path d="M35 45 L25 64 L35 83" fill="none" stroke="#faf9f6" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M93 45 L103 64 L93 83" fill="none" stroke="#faf9f6" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M44 47 L53.5 81 L64 56 L74.5 81 L84 47" fill="none" stroke="#faf9f6" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>WORDX · V0.1.0</span>
+      </div>
+      <div id="hud-act" class="hud-act">01 / SURGICAL ENGINE</div>
+    </div>
+
+    <!-- ACT 1 (0.0 - 4.0s) -->
+    <section id="act1" class="act act1">
+      <div id="a1-tile" class="act1-tile">
+        <svg viewBox="0 0 128 128" width="156" height="156" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="a1Grad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#3B82F6"/>
+              <stop offset="48%" stop-color="#2B579A"/>
+              <stop offset="100%" stop-color="#1E4E8C"/>
+            </linearGradient>
+          </defs>
+          <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#a1Grad)"/>
+          <rect x="16" y="16" width="96" height="96" rx="16" fill="none" stroke="#faf9f6" stroke-opacity="0.26" stroke-width="1"/>
+          <path d="M35 45 L25 64 L35 83" fill="none" stroke="#faf9f6" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M93 45 L103 64 L93 83" fill="none" stroke="#faf9f6" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M44 47 L53.5 81 L64 56 L74.5 81 L84 47" fill="none" stroke="#faf9f6" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <line x1="64" y1="21" x2="64" y2="29" stroke="#faf9f6" stroke-width="2" stroke-linecap="round" stroke-opacity="0.65"/>
+          <line x1="64" y1="99" x2="64" y2="107" stroke="#faf9f6" stroke-width="2" stroke-linecap="round" stroke-opacity="0.65"/>
+        </svg>
+      </div>
+      <!-- Exact VectorCraft-outlined WORDX wordmark -->
+      <svg id="a1-wm" class="act1-wordmark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 243.744 35.904">
+        <g>
+          <polygon points="20.784,34.944 9.264,34.944 0,0.96 12.096,0.96 15.744,20.064 15.936,20.064 19.872,0.96 31.824,0.96 36.096,20.064 36.288,20.064 39.984,0.96 51.696,0.96 42.24,34.944 30.72,34.944 25.92,15.744 25.728,15.744" fill="#f2f1ee"/>
+          <path d="M63.312 17.76 C63.312 15.04 63.792 12.584 64.752 10.392 C65.712 8.2 67.032 6.336 68.712 4.8 C70.392 3.264 72.384 2.08 74.688 1.248 C76.992 0.416 79.488 0 82.176 0 C84.864 0 87.36 0.416 89.664 1.248 C91.968 2.08 93.968 3.264 95.664 4.8 C97.36 6.336 98.688 8.2 99.648 10.392 C100.608 12.584 101.088 15.04 101.088 17.76 C101.088 20.48 100.608 22.96 99.648 25.2 C98.688 27.44 97.36 29.352 95.664 30.936 C93.968 32.52 91.968 33.744 89.664 34.608 C87.36 35.472 84.864 35.904 82.176 35.904 C79.488 35.904 76.992 35.472 74.688 34.608 C72.384 33.744 70.392 32.52 68.712 30.936 C67.032 29.352 65.712 27.44 64.752 25.2 C63.792 22.96 63.312 20.48 63.312 17.76 Z M75.456 17.76 C75.456 18.88 75.624 19.904 75.96 20.832 C76.296 21.76 76.76 22.56 77.352 23.232 C77.944 23.904 78.656 24.424 79.488 24.792 C80.32 25.16 81.216 25.344 82.176 25.344 C83.136 25.344 84.024 25.16 84.84 24.792 C85.656 24.424 86.368 23.904 86.976 23.232 C87.584 22.56 88.056 21.76 88.392 20.832 C88.728 19.904 88.896 18.88 88.896 17.76 C88.896 16.672 88.728 15.672 88.392 14.76 C88.056 13.848 87.584 13.08 86.976 12.456 C86.368 11.832 85.656 11.344 84.84 10.992 C84.024 10.64 83.136 10.464 82.176 10.464 C81.216 10.464 80.32 10.64 79.488 10.992 C78.656 11.344 77.944 11.832 77.352 12.456 C76.76 13.08 76.296 13.848 75.96 14.76 C75.624 15.672 75.456 16.672 75.456 17.76 Z" fill="#f2f1ee"/>
+          <path d="M116.448 0.96 L131.088 0.96 C132.752 0.96 134.408 1.128 136.056 1.464 C137.704 1.8 139.176 2.392 140.472 3.24 C141.768 4.088 142.816 5.224 143.616 6.648 C144.416 8.072 144.816 9.856 144.816 12 C144.816 14.08 144.304 15.912 143.28 17.496 C142.256 19.08 140.784 20.304 138.864 21.168 L147.504 34.944 L134.352 34.944 L127.824 22.8 L127.488 22.8 L127.488 34.944 L116.448 34.944 Z M127.392 15.312 L129.648 15.312 C130.032 15.312 130.456 15.28 130.92 15.216 C131.384 15.152 131.816 15.016 132.216 14.808 C132.616 14.6 132.952 14.312 133.224 13.944 C133.496 13.576 133.632 13.088 133.632 12.48 C133.632 11.872 133.52 11.392 133.296 11.04 C133.072 10.688 132.784 10.424 132.432 10.248 C132.08 10.072 131.696 9.96 131.28 9.912 C130.864 9.864 130.48 9.84 130.128 9.84 L127.392 9.84 Z" fill="#f2f1ee"/>
+          <path d="M161.28 34.944 L161.28 0.96 L173.952 0.96 C176.64 0.96 179.208 1.224 181.656 1.752 C184.104 2.28 186.264 3.192 188.136 4.488 C190.008 5.784 191.504 7.504 192.624 9.648 C193.744 11.792 194.304 14.496 194.304 17.76 C194.304 20.736 193.768 23.312 192.696 25.488 C191.624 27.664 190.192 29.448 188.4 30.84 C186.608 32.232 184.544 33.264 182.208 33.936 C179.872 34.608 177.44 34.944 174.912 34.944 Z M172.272 10.656 L172.272 25.152 L174.384 25.152 C177.072 25.152 179.136 24.568 180.576 23.4 C182.016 22.232 182.736 20.32 182.736 17.664 C182.736 15.456 182.016 13.736 180.576 12.504 C179.136 11.272 177.216 10.656 174.816 10.656 Z" fill="#f2f1ee"/>
+          <polygon points="223.632,25.008 217.728,34.944 204.192,34.944 216.336,17.232 204.816,0.96 218.592,0.96 223.968,9.888 229.104,0.96 242.544,0.96 231.216,17.088 243.744,34.944 229.776,34.944" fill="#60a5fa"/>
+        </g>
+      </svg>
+      <p id="a1-sub" class="act1-sub">Pure-Rust Surgical .docx CLI &amp; Sandboxed MCP</p>
+      <div id="a1-pills" class="act1-pills">
+        <div class="pill">8.8 MB Binary</div>
+        <div class="pill">5.5–7.9 ms</div>
+        <div class="pill">50 MCP Tools</div>
+        <div class="pill">Zero DOM Re-Serialization</div>
+      </div>
+    </section>
+
+    <!-- ACT 2 (4.0 - 10.0s): Workflow Contrast -->
+    <section id="act2" class="act">
+      <div class="act-eyebrow">02 / WORKFLOW CONTRAST</div>
+      <h2 class="act-heading">One declarative byte-span command vs. ad-hoc XML scripts.</h2>
+      <div class="split-grid">
+        <div class="card card--legacy">
+          <div class="card-head">
+            <span class="card-title">Legacy Python / OpenXML Skill</span>
+            <span class="card-tag tag-warn">Manual XML Patching</span>
+          </div>
+          <div class="code-viewport">
+            <div class="code-clip">
+              <div id="a2-legacy-scroll" class="code-scroll"><span class="tok-cmt"># Author one-off script per edit</span>
+<span class="tok-kw">import</span> zipfile, xml.etree.ElementTree <span class="tok-kw">as</span> ET
+xml_bytes = zf.read(<span class="tok-str">"word/document.xml"</span>)
+<span class="tok-cmt"># Guard mc:Ignorable + Zotero JSON manually</span>
+idx = xml_bytes.find(b<span class="tok-str">"weakens moderately"</span>)
+<span class="tok-cmt"># Splice &lt;w:del&gt;, &lt;w:ins&gt;, Cambria Math OMML...</span>
+omml = <span class="tok-str">'&lt;m:oMath&gt;&lt;m:sSup&gt;...'</span>
+patched = xml_bytes[:start] + new_xml + xml_bytes[end:]
+ET.fromstring(patched)
+<span class="tok-cmt"># Repack every media &amp; theme ZIP entry...</span>
+zf_out.writestr(<span class="tok-str">"word/document.xml"</span>, patched)</div>
+            </div>
+          </div>
+          <div class="meter-box">
+            <div class="meter-row">
+              <span>Output Tokens</span>
+              <span id="a2-legacy-tok" style="color: var(--amber);">0 tokens</span>
+            </div>
+            <div class="meter-track">
+              <div id="a2-legacy-bar" class="meter-fill-warn" style="width: 0%;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card card--wordx">
+          <div class="card-head">
+            <span class="card-title">WordX CLI</span>
+            <span class="card-tag tag-cobalt">UTF-8 PatchSet</span>
+          </div>
+          <div class="code-viewport">
+            <div id="a2-wordx-cmd" class="code-scroll" style="white-space: pre-wrap;"><span class="tok-cmd">wordx</span> edit replace-text paper.docx \
+  <span class="tok-flag">--para</span> <span class="tok-str">id:1A2B</span> \
+  <span class="tok-flag">--old</span> <span class="tok-str">"weakens moderately"</span> \
+  <span class="tok-flag">--new</span> <span class="tok-str">"weakens significantly (*p* &lt; 0.01) $\psi^{\mathrm{KE}}$"</span> \
+  <span class="tok-flag">--track</span>
+
+<span class="tok-str">✓ Applied in 23.7 ms · Root byte-identical</span></div>
+          </div>
+          <div class="meter-box">
+            <div class="meter-row">
+              <span>23.7 ms · Output Tokens</span>
+              <span id="a2-wordx-tok" style="color: var(--cobalt-light);">0 tokens (−54.0%)</span>
+            </div>
+            <div class="meter-track">
+              <div id="a2-wordx-bar" class="meter-fill-cobalt" style="width: 0%;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ACT 3 (10.0 - 17.0s): Live Manuscript Redline + Structure Preservation -->
+    <section id="act3" class="act">
+      <div class="act-eyebrow">03 / SURGICAL REDLINE &amp; INVARIANTS</div>
+      <h2 class="act-heading">Minimal word-level diffs. Unbreakable structure.</h2>
+      <div class="redline-layout">
+        <div class="paper-sheet">
+          <div class="paper-meta">
+            <span>word/document.xml · Bilingual Word-Level Diff</span>
+            <span>author="Editor"</span>
+          </div>
+          <div class="paper-body">
+            <div>
+              Across CMIP6 (1970–2020), the northern Hadley circulation weakens
+              <span id="a3-en-del" class="w-del">moderately</span>
+              <span id="a3-en-ins" class="w-ins">significantly (<em>p</em> &lt; 0.01)</span>
+              with <span class="w-omath">ψ<sup>KE</sup> = −30.32</span><span class="w-zotero">[1]</span>.
+            </div>
+            <div class="paper-zh">
+              <span id="a3-zh-ins" class="w-ins">北半球</span>哈德莱环流<span id="a3-zh-del" class="w-del">强度变化</span><span id="a3-zh-ins2" class="w-ins">显著减弱趋势</span>明显。
+            </div>
+          </div>
+          <div class="paper-footer">
+            Unchanged tokens (“Across CMIP6…”, “哈德莱环流”, “明显”) + &lt;m:oMath&gt; stay strictly outside &lt;w:ins&gt;/&lt;w:del&gt;
+          </div>
+        </div>
+
+        <div class="guard-stack">
+          <div id="a3-g1" class="guard-card">
+            <div class="guard-badge">✓ Zotero CSL JSON 100% Valid</div>
+            <div class="guard-sub">ADDIN ZOTERO_ITEM fields stay atomic with pre-write JSON syntax checks.</div>
+          </div>
+          <div id="a3-g2" class="guard-card">
+            <div class="guard-badge">✓ Comment #1 Anchors Preserved</div>
+            <div class="guard-sub">commentRangeStart / End markers survive adjacent tracked edits cleanly.</div>
+          </div>
+          <div id="a3-g3" class="guard-card">
+            <div class="guard-badge">✓ macOS Word 0 Dialogs</div>
+            <div class="guard-sub">Byte-identical &lt;w:document&gt; root opens cleanly in Microsoft Word.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ACT 4 (17.0 - 22.5s): Animated Real Benchmark Dashboard -->
+    <section id="act4" class="act">
+      <div class="act-eyebrow">04 / CONTROLLED BENCHMARK (D87F81F)</div>
+      <h2 class="act-heading">2.18× fewer output tokens at 100% pass rate.</h2>
+      <div class="bench-card">
+        <div class="bench-row">
+          <div class="bench-label">Output Tokens</div>
+          <div class="bench-bars">
+            <div class="bar-line">
+              <span class="bar-tag">Legacy</span>
+              <div class="bar-bg"><div id="b-out-leg" class="bar-legacy" style="width: 0%;"></div></div>
+              <span class="bar-val">71,975</span>
+            </div>
+            <div class="bar-line">
+              <span class="bar-tag">WordX</span>
+              <div class="bar-bg"><div id="b-out-wx" class="bar-wordx" style="width: 0%;"></div></div>
+              <span class="bar-val" style="color: var(--cobalt-light);">33,086</span>
+            </div>
+          </div>
+          <div class="bench-delta">−54.0% (2.18×)</div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-label">Fresh Input Tokens</div>
+          <div class="bench-bars">
+            <div class="bar-line">
+              <span class="bar-tag">Legacy</span>
+              <div class="bar-bg"><div id="b-in-leg" class="bar-legacy" style="width: 0%;"></div></div>
+              <span class="bar-val">306,117</span>
+            </div>
+            <div class="bar-line">
+              <span class="bar-tag">WordX</span>
+              <div class="bar-bg"><div id="b-in-wx" class="bar-wordx" style="width: 0%;"></div></div>
+              <span class="bar-val" style="color: var(--cobalt-light);">272,686</span>
+            </div>
+          </div>
+          <div class="bench-delta">−10.9%</div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-label">Total Wall-Clock</div>
+          <div class="bench-bars">
+            <div class="bar-line">
+              <span class="bar-tag">Legacy</span>
+              <div class="bar-bg"><div id="b-wall-leg" class="bar-legacy" style="width: 0%;"></div></div>
+              <span class="bar-val">441.0 s</span>
+            </div>
+            <div class="bar-line">
+              <span class="bar-tag">WordX</span>
+              <div class="bar-bg"><div id="b-wall-wx" class="bar-wordx" style="width: 0%;"></div></div>
+              <span class="bar-val" style="color: var(--cobalt-light);">408.0 s</span>
+            </div>
+          </div>
+          <div class="bench-delta">−7.5% (−33 s)</div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-label">Checks &amp; macOS Word</div>
+          <div class="bench-bars">
+            <div class="bar-line">
+              <span class="bar-tag">Both</span>
+              <div class="bar-bg"><div id="b-chk" class="bar-emerald" style="width: 0%;"></div></div>
+              <span class="bar-val" style="color: var(--emerald);">61 / 61</span>
+            </div>
+          </div>
+          <div class="bench-delta bench-delta--ok">100% clean open</div>
+        </div>
+
+        <div class="bench-footnote">
+          Controlled 4-task bilingual benchmark (d87f81f, gemini-4-hydrogen-high). Effective cache-weighted input: 472.7k vs 467.6k (−1.1%).
+        </div>
+      </div>
+    </section>
+
+    <!-- ACT 5 (22.5 - 26.0s): Outro -->
+    <section id="act5" class="act act5">
+      <div class="act1-tile" style="width: 120px; height: 120px; border-radius: 26px;">
+        <svg viewBox="0 0 128 128" width="120" height="120" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="a5Grad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#3B82F6"/>
+              <stop offset="48%" stop-color="#2B579A"/>
+              <stop offset="100%" stop-color="#1E4E8C"/>
+            </linearGradient>
+          </defs>
+          <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#a5Grad)"/>
+          <path d="M35 45 L25 64 L35 83" fill="none" stroke="#faf9f6" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M93 45 L103 64 L93 83" fill="none" stroke="#faf9f6" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M44 47 L53.5 81 L64 56 L74.5 81 L84 47" fill="none" stroke="#faf9f6" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <svg class="act1-wordmark" style="width: 440px;" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 243.744 35.904">
+        <g>
+          <polygon points="20.784,34.944 9.264,34.944 0,0.96 12.096,0.96 15.744,20.064 15.936,20.064 19.872,0.96 31.824,0.96 36.096,20.064 36.288,20.064 39.984,0.96 51.696,0.96 42.24,34.944 30.72,34.944 25.92,15.744 25.728,15.744" fill="#f2f1ee"/>
+          <path d="M63.312 17.76 C63.312 15.04 63.792 12.584 64.752 10.392 C65.712 8.2 67.032 6.336 68.712 4.8 C70.392 3.264 72.384 2.08 74.688 1.248 C76.992 0.416 79.488 0 82.176 0 C84.864 0 87.36 0.416 89.664 1.248 C91.968 2.08 93.968 3.264 95.664 4.8 C97.36 6.336 98.688 8.2 99.648 10.392 C100.608 12.584 101.088 15.04 101.088 17.76 C101.088 20.48 100.608 22.96 99.648 25.2 C98.688 27.44 97.36 29.352 95.664 30.936 C93.968 32.52 91.968 33.744 89.664 34.608 C87.36 35.472 84.864 35.904 82.176 35.904 C79.488 35.904 76.992 35.472 74.688 34.608 C72.384 33.744 70.392 32.52 68.712 30.936 C67.032 29.352 65.712 27.44 64.752 25.2 C63.792 22.96 63.312 20.48 63.312 17.76 Z M75.456 17.76 C75.456 18.88 75.624 19.904 75.96 20.832 C76.296 21.76 76.76 22.56 77.352 23.232 C77.944 23.904 78.656 24.424 79.488 24.792 C80.32 25.16 81.216 25.344 82.176 25.344 C83.136 25.344 84.024 25.16 84.84 24.792 C85.656 24.424 86.368 23.904 86.976 23.232 C87.584 22.56 88.056 21.76 88.392 20.832 C88.728 19.904 88.896 18.88 88.896 17.76 C88.896 16.672 88.728 15.672 88.392 14.76 C88.056 13.848 87.584 13.08 86.976 12.456 C86.368 11.832 85.656 11.344 84.84 10.992 C84.024 10.64 83.136 10.464 82.176 10.464 C81.216 10.464 80.32 10.64 79.488 10.992 C78.656 11.344 77.944 11.832 77.352 12.456 C76.76 13.08 76.296 13.848 75.96 14.76 C75.624 15.672 75.456 16.672 75.456 17.76 Z" fill="#f2f1ee"/>
+          <path d="M116.448 0.96 L131.088 0.96 C132.752 0.96 134.408 1.128 136.056 1.464 C137.704 1.8 139.176 2.392 140.472 3.24 C141.768 4.088 142.816 5.224 143.616 6.648 C144.416 8.072 144.816 9.856 144.816 12 C144.816 14.08 144.304 15.912 143.28 17.496 C142.256 19.08 140.784 20.304 138.864 21.168 L147.504 34.944 L134.352 34.944 L127.824 22.8 L127.488 22.8 L127.488 34.944 L116.448 34.944 Z M127.392 15.312 L129.648 15.312 C130.032 15.312 130.456 15.28 130.92 15.216 C131.384 15.152 131.816 15.016 132.216 14.808 C132.616 14.6 132.952 14.312 133.224 13.944 C133.496 13.576 133.632 13.088 133.632 12.48 C133.632 11.872 133.52 11.392 133.296 11.04 C133.072 10.688 132.784 10.424 132.432 10.248 C132.08 10.072 131.696 9.96 131.28 9.912 C130.864 9.864 130.48 9.84 130.128 9.84 L127.392 9.84 Z" fill="#f2f1ee"/>
+          <path d="M161.28 34.944 L161.28 0.96 L173.952 0.96 C176.64 0.96 179.208 1.224 181.656 1.752 C184.104 2.28 186.264 3.192 188.136 4.488 C190.008 5.784 191.504 7.504 192.624 9.648 C193.744 11.792 194.304 14.496 194.304 17.76 C194.304 20.736 193.768 23.312 192.696 25.488 C191.624 27.664 190.192 29.448 188.4 30.84 C186.608 32.232 184.544 33.264 182.208 33.936 C179.872 34.608 177.44 34.944 174.912 34.944 Z M172.272 10.656 L172.272 25.152 L174.384 25.152 C177.072 25.152 179.136 24.568 180.576 23.4 C182.016 22.232 182.736 20.32 182.736 17.664 C182.736 15.456 182.016 13.736 180.576 12.504 C179.136 11.272 177.216 10.656 174.816 10.656 Z" fill="#f2f1ee"/>
+          <polygon points="223.632,25.008 217.728,34.944 204.192,34.944 216.336,17.232 204.816,0.96 218.592,0.96 223.968,9.888 229.104,0.96 242.544,0.96 231.216,17.088 243.744,34.944 229.776,34.944" fill="#60a5fa"/>
+        </g>
+      </svg>
+      <div class="outro-cmd">$ wordx mcp --toolset core,review,cite --untrusted-fence</div>
+      <div class="outro-url">github.com/QianyeSu/WordX</div>
+      <div class="outro-meta">Pure Rust · Zero Runtime Deps · MIT / Apache-2.0</div>
+    </section>
+
+    <div class="hud-bottom">
+      <div class="hud-track"><div id="hud-fill" class="hud-fill"></div></div>
+      <div id="hud-time" class="hud-time">00.0 / 26.0s</div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+      function norm(t, a, b) { return clamp((t - a) / (b - a), 0, 1); }
+      function easeOut(x) { return 1 - Math.pow(1 - clamp(x, 0, 1), 3); }
+      function easeInOut(x) {
+        x = clamp(x, 0, 1);
+        return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+      }
+
+      function actAlpha(t, start, end) {
+        var fadeIn = easeOut(norm(t, start, start + 0.38));
+        var fadeOut = end >= 26.0 ? 1 : 1 - easeInOut(norm(t, end - 0.35, end));
+        return clamp(Math.min(fadeIn, fadeOut), 0, 1);
+      }
+
+      var actMeta = [
+        [0.0, 4.0, '01 / SURGICAL ENGINE'],
+        [4.0, 10.0, '02 / WORKFLOW CONTRAST'],
+        [10.0, 17.0, '03 / REDLINE & INVARIANTS'],
+        [17.0, 22.5, '04 / BENCHMARK TELEMETRY'],
+        [22.5, 26.0, '05 / SHIP WITH WORDX']
+      ];
+
+      window.renderAt = function (t) {
+        t = clamp(Number(t) || 0, 0, 26.0);
+
+        document.getElementById('hud-fill').style.width = ((t / 26.0) * 100).toFixed(2) + '%';
+        document.getElementById('hud-time').textContent = t.toFixed(1).padStart(4, '0') + ' / 26.0s';
+
+        var label = actMeta[0][2];
+        for (var i = 0; i < actMeta.length; i++) {
+          if (t >= actMeta[i][0]) label = actMeta[i][2];
+        }
+        document.getElementById('hud-act').textContent = label;
+
+        // Act 1 (0.0 - 4.0s)
+        var a1 = document.getElementById('act1');
+        var o1 = actAlpha(t, 0.0, 4.0);
+        a1.style.opacity = o1.toFixed(3);
+        var p1Tile = easeOut(norm(t, 0.05, 0.9));
+        var p1Wm = easeOut(norm(t, 0.35, 1.3));
+        var p1Sub = easeOut(norm(t, 0.85, 1.7));
+        var p1Pills = easeOut(norm(t, 1.35, 2.3));
+        document.getElementById('a1-tile').style.transform = 'scale(' + (0.86 + 0.14 * p1Tile) + ') translateY(' + (16 * (1 - p1Tile)) + 'px)';
+        document.getElementById('a1-wm').style.opacity = p1Wm.toFixed(3);
+        document.getElementById('a1-wm').style.transform = 'translateY(' + (14 * (1 - p1Wm)) + 'px)';
+        document.getElementById('a1-sub').style.opacity = p1Sub.toFixed(3);
+        document.getElementById('a1-pills').style.opacity = p1Pills.toFixed(3);
+        document.getElementById('a1-pills').style.transform = 'translateY(' + (14 * (1 - p1Pills)) + 'px)';
+
+        // Act 2 (4.0 - 10.0s)
+        var a2 = document.getElementById('act2');
+        var o2 = actAlpha(t, 4.0, 10.0);
+        a2.style.opacity = o2.toFixed(3);
+        var p2 = easeOut(norm(t, 4.2, 7.3));
+        var legTok = Math.round(71975 * p2);
+        var wxTok = Math.round(33086 * easeOut(norm(t, 4.2, 6.8)));
+        document.getElementById('a2-legacy-tok').textContent = legTok.toLocaleString('en-US') + ' tokens';
+        document.getElementById('a2-legacy-bar').style.width = (92 * p2).toFixed(1) + '%';
+        document.getElementById('a2-wordx-tok').textContent = wxTok.toLocaleString('en-US') + ' tokens (−54.0%)';
+        document.getElementById('a2-wordx-bar').style.width = (42.3 * easeOut(norm(t, 4.2, 6.8))).toFixed(1) + '%';
+        var scrollY = -28.6 * easeInOut(norm(t, 4.6, 7.2));
+        document.getElementById('a2-legacy-scroll').style.transform = 'translateY(' + scrollY.toFixed(1) + 'px)';
+
+        // Act 3 (10.0 - 17.0s)
+        var a3 = document.getElementById('act3');
+        var o3 = actAlpha(t, 10.0, 17.0);
+        a3.style.opacity = o3.toFixed(3);
+        var p3Rev = easeOut(norm(t, 10.6, 12.6));
+        ['a3-en-del', 'a3-en-ins', 'a3-zh-ins', 'a3-zh-del', 'a3-zh-ins2'].forEach(function (id) {
+          var el = document.getElementById(id);
+          el.style.opacity = (0.35 + 0.65 * p3Rev).toFixed(3);
+        });
+        var g1 = easeOut(norm(t, 11.4, 12.4));
+        var g2 = easeOut(norm(t, 12.2, 13.2));
+        var g3 = easeOut(norm(t, 13.0, 14.0));
+        [
+          ['a3-g1', g1],
+          ['a3-g2', g2],
+          ['a3-g3', g3]
+        ].forEach(function (pair) {
+          var el = document.getElementById(pair[0]);
+          el.style.opacity = pair[1].toFixed(3);
+          el.style.transform = 'translateX(' + (18 * (1 - pair[1])).toFixed(1) + 'px)';
+        });
+
+        // Act 4 (17.0 - 22.5s)
+        var a4 = document.getElementById('act4');
+        var o4 = actAlpha(t, 17.0, 22.5);
+        a4.style.opacity = o4.toFixed(3);
+        var p4 = easeOut(norm(t, 17.3, 19.8));
+        document.getElementById('b-out-leg').style.width = (100 * p4).toFixed(1) + '%';
+        document.getElementById('b-out-wx').style.width = ((33086 / 71975) * 100 * p4).toFixed(1) + '%';
+        document.getElementById('b-in-leg').style.width = (100 * p4).toFixed(1) + '%';
+        document.getElementById('b-in-wx').style.width = ((272686 / 306117) * 100 * p4).toFixed(1) + '%';
+        document.getElementById('b-wall-leg').style.width = (100 * p4).toFixed(1) + '%';
+        document.getElementById('b-wall-wx').style.width = ((408.0 / 441.0) * 100 * p4).toFixed(1) + '%';
+        document.getElementById('b-chk').style.width = (100 * easeOut(norm(t, 17.8, 20.2))).toFixed(1) + '%';
+
+        // Act 5 (22.5 - 26.0s)
+        var a5 = document.getElementById('act5');
+        var o5 = actAlpha(t, 22.5, 26.0);
+        a5.style.opacity = o5.toFixed(3);
+        var p5 = easeOut(norm(t, 22.6, 24.0));
+        a5.style.transform = 'translateY(' + (12 * (1 - p5)).toFixed(1) + 'px)';
+      };
+
+      window.renderAt(0.0);
+    })();
+  </script>
+</body>
+</html>
