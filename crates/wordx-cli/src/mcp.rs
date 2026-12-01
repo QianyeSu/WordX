@@ -51,9 +51,10 @@ use crate::doc_cmds::{
     SanitizeSecurityOptions, apply_bookmark_add, apply_bookmark_delete, apply_export_md,
     apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_convert,
     apply_footnote_delete_with_opts, apply_footnote_props, apply_link_add, apply_list_add_with_opts,
-    apply_list_restart, apply_meta_get, apply_meta_set_pkg, apply_sanitize_with_security,
-    apply_sdt_set, apply_split_and_write, apply_style_import_pkg, build_link_check_report,
-    inspect_package_security_and_metadata, parse_custom_kv_args, parse_list_items_input,
+    apply_list_restart, apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg,
+    apply_sanitize_with_security, apply_sdt_set, apply_split_and_write, apply_style_import_pkg,
+    build_link_check_report, inspect_package_security_and_metadata, parse_custom_kv_args,
+    parse_list_items_input,
 };
 use crate::edit_cmds::{
     apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
@@ -613,9 +614,9 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         | "wordx_cite_search"
         | "wordx_figure_list"
         | "wordx_format_inspect"
-        | "wordx_math_render"
         | "wordx_review_list"
         | "wordx_diff" => false,
+        "wordx_math_render" => opt_str(args, "file").is_some(),
         "wordx_cite_list" => opt_str(args, "output").is_some(),
         "wordx_stats" => opt_bool(args, "sync_app_xml", false),
         "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" => {
@@ -1576,7 +1577,13 @@ fn dispatch_tool(
             }
         }
         "wordx_math_render" => {
+            if args.get("file").is_some() {
+                return mcp_math_insert_numbered(args, sandbox, cfg);
+            }
             let latex = req_str(args, "latex")?;
+            if opt_bool(args, "numbered", false) {
+                return Err("missing required string argument 'file' when numbered=true".to_string());
+            }
             let display = opt_bool(args, "display", false);
             let omml = compile_latex_to_omml(latex, display).map_err(|e| e.to_string())?;
             let issues = lint_omml(&omml);
@@ -2643,6 +2650,9 @@ fn dispatch_tool(
                         kinsoku: args.get("kinsoku").and_then(|v| v.as_bool()),
                         overflow_punct: args.get("overflow_punct").and_then(|v| v.as_bool()),
                         bidi: args.get("bidi").and_then(|v| v.as_bool()),
+                        suppress_line_numbers: args
+                            .get("suppress_line_numbers")
+                            .and_then(|v| v.as_bool()),
                     };
                     format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?
                 }
@@ -3208,7 +3218,10 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
                 }
-                other => Err(format!("unknown eq_xref action '{other}' (expected sync|link)")),
+                "insert_numbered" => mcp_math_insert_numbered(args, sandbox, cfg),
+                other => Err(format!(
+                    "unknown eq_xref action '{other}' (expected sync|link|insert_numbered)"
+                )),
             }
         }
         "wordx_review_list" => {
@@ -4593,6 +4606,40 @@ fn dispatch_tool(
     }
 }
 
+fn mcp_math_insert_numbered(
+    args: &Value,
+    sandbox: &McpSandbox,
+    cfg: &WordxConfig,
+) -> Result<Value, String> {
+    let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+    let dest_raw = opt_str(args, "output")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| input.clone());
+    let dest = sandbox.check_write_path(&dest_raw)?;
+    let dry_run = opt_bool(args, "dry_run", false);
+    let latex = req_str(args, "latex")?;
+    let after = opt_str(args, "after");
+    let before = opt_str(args, "before");
+    let label = opt_str(args, "label");
+    let layout = opt_str(args, "layout");
+    let seq = opt_bool(args, "seq", false);
+
+    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+    let rep = apply_math_insert_numbered(&mut pkg, after, before, latex, label, layout, seq)?;
+    let sr = commit_package(
+        &mut pkg,
+        &input,
+        &dest,
+        false,
+        mcp_commit_opts(args, cfg, dry_run),
+    )?;
+    Ok(json!({
+        "report": rep,
+        "dry_run": dry_run,
+        "destination": sr.map(|r| r.destination.display().to_string())
+    }))
+}
+
 fn tool_def(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "name": name,
@@ -4818,10 +4865,20 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_math_render",
-            "Compile LaTeX-subset expression into native Word OMML (<m:oMath> / <m:oMathPara>).",
+            "Compile LaTeX-subset expression into native Word OMML (<m:oMath> / <m:oMathPara>), or insert a section-aware numbered display equation when 'file' is provided.",
             json!({
                 "latex": { "type": "string" },
-                "display": { "type": "boolean" }
+                "display": { "type": "boolean" },
+                "numbered": { "type": "boolean" },
+                "file": { "type": "string" },
+                "output": { "type": "string" },
+                "after": { "type": "string" },
+                "before": { "type": "string" },
+                "label": { "type": "string" },
+                "layout": { "type": "string", "enum": ["tabs", "table"] },
+                "seq": { "type": "boolean" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
             }),
             &["latex"],
         ),
@@ -5116,6 +5173,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "kinsoku": { "type": "boolean" },
                     "overflow_punct": { "type": "boolean" },
                     "bidi": { "type": "boolean" },
+                    "suppress_line_numbers": { "type": "boolean" },
                     "paper": { "type": "string" },
                     "orientation": { "type": "string" },
                     "margin": { "type": "string" },
@@ -5187,12 +5245,18 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_eq_xref",
-            "Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions, or link into native bookmarks + SEQ/REF fields.",
+            "Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions, link into native bookmarks + SEQ/REF fields, or insert a numbered display equation (action='insert_numbered').",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["sync", "link"] },
+                "action": { "type": "string", "enum": ["sync", "link", "insert_numbered"] },
                 "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
+                "latex": { "type": "string" },
+                "after": { "type": "string" },
+                "before": { "type": "string" },
+                "label": { "type": "string" },
+                "layout": { "type": "string", "enum": ["tabs", "table"] },
+                "seq": { "type": "boolean" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
                 "if_match": { "type": "string" },
@@ -10563,6 +10627,117 @@ mod tests {
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true, "{}", val);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_math_insert_numbered_and_suppress_line_numbers_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_eq_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("eq.docx");
+        apply_new(&src_path, "nature", "a4", Some("Eq Paper"), Some("Author"), false).unwrap();
+        let sha0 = sha256_file_hex(&src_path).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+
+        let p = src_path.display().to_string();
+        let bad_sha = "0".repeat(64);
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_math_render",
+                    "arguments": {
+                        "file": &p,
+                        "after": "p0",
+                        "latex": "E = mc^2",
+                        "layout": "tabs",
+                        "label": "1",
+                        "if_match": bad_sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_math_render",
+                    "arguments": {
+                        "file": &p,
+                        "after": "p0",
+                        "latex": "E = mc^2",
+                        "layout": "tabs",
+                        "label": "1",
+                        "if_match": &sha0
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": {
+                        "file": &p,
+                        "action": "insert_numbered",
+                        "after": "p1",
+                        "latex": "\\frac{a}{b}",
+                        "layout": "table",
+                        "seq": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": {
+                        "file": &p,
+                        "target": "para",
+                        "para": "p1",
+                        "suppress_line_numbers": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 6);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 49);
+        assert_eq!(resps[1]["result"]["isError"], true);
+        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+        assert_eq!(resps[4]["result"]["isError"], false, "{}", resps[4]);
+        let val: Value =
+            serde_json::from_str(resps[5]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true, "{val:?}");
+
+        let after = DocxPackage::open(&src_path).unwrap();
+        let doc_xml = after.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains("<w:tabs>"));
+        assert!(doc_xml.contains("<w:tbl>"));
+        assert!(doc_xml.contains("SEQ Equation \\* ARABIC"));
+        assert!(doc_xml.contains(r#"<w:suppressLineNumbers w:val="1"/>"#));
+        let settings_xml = after.read_part_string("word/settings.xml").unwrap();
+        assert!(settings_xml.contains(r#"<w:updateFields w:val="true"/>"#));
 
         let _ = fs::remove_dir_all(&dir);
     }

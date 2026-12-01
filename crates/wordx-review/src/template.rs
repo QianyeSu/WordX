@@ -1316,7 +1316,11 @@ fn mint_unique_para_ids_in_cloned_row(
     }
 }
 
-fn ensure_part_xmlns(xml: &str, attr_name: &str, uri: &str) -> Result<String, ReviewError> {
+pub(crate) fn ensure_part_xmlns(
+    xml: &str,
+    attr_name: &str,
+    uri: &str,
+) -> Result<String, ReviewError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut root_span: Option<(usize, usize)> = None;

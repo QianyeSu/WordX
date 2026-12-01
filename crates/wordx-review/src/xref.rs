@@ -9,8 +9,12 @@ use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, EditableCluster, FieldSpan, PatchSet, RunBuilder, escape_xml_attr,
     escape_xml_text, extract_editable_clusters, extract_para_style_template, space_preserve_attr,
+    verify_well_formed_xml,
 };
 
+use crate::edit::{ParaSelector, resolve_paragraph};
+use crate::figure::section_textwidth_emu;
+use crate::template::ensure_part_xmlns;
 use crate::{EditOptions, ReviewError, TrackChangeBuilder};
 
 enum CachedRegex {
@@ -5470,6 +5474,235 @@ fn has_pageref_relative_switch(instr: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Section-aware numbered display equation insertion (Tabs / 3-col Table)
+// ---------------------------------------------------------------------------
+
+const OMML_NS_URI: &str = "http://schemas.openxmlformats.org/officeDocument/2006/math";
+
+/// Layout strategy used by [`insert_numbered_equation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NumberedEqLayout {
+    #[default]
+    Tabs,
+    Table,
+}
+
+impl NumberedEqLayout {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tabs" | "tab" => Ok(Self::Tabs),
+            "table" | "tbl" => Ok(Self::Table),
+            other => Err(ReviewError::Edit(format!(
+                "unknown numbered equation layout '{other}' (expected tabs|table)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tabs => "tabs",
+            Self::Table => "table",
+        }
+    }
+}
+
+/// Options controlling [`insert_numbered_equation`].
+#[derive(Debug, Clone, Default)]
+pub struct NumberedEqOptions {
+    pub layout: NumberedEqLayout,
+    pub label: Option<String>,
+    pub seq: bool,
+}
+
+/// Result returned by [`insert_numbered_equation`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NumberedEqReport {
+    pub action: String,
+    pub layout: String,
+    pub label: String,
+    pub seq: bool,
+    pub bookmark_name: Option<String>,
+    pub printable_width_dxa: u32,
+    pub para_idx: usize,
+}
+
+fn unique_eq_bookmark_name(index: &DocumentIndex, raw_num: &str, bm_id: u64) -> String {
+    let suffix: String = raw_num
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let candidate = if suffix.is_empty() {
+        format!("_RefEq_{bm_id}")
+    } else {
+        format!("_RefEq_{suffix}")
+    };
+    if index.bookmarks.iter().any(|b| b.name == candidate) {
+        format!("{candidate}_{bm_id}")
+    } else {
+        candidate
+    }
+}
+
+/// Inserts a section-aware numbered display equation before or after `anchor` using either
+/// centered/right `<w:tabs>` stops (`layout = Tabs`) or a borderless 3-column `15%/70%/15%`
+/// `<w:tbl>` (`layout = Table`), optionally emitting a bookmarked `SEQ Equation \* ARABIC` field
+/// and safely ensuring `xmlns:m` on `<w:document>`.
+pub fn insert_numbered_equation(
+    doc_xml: &str,
+    anchor: &ParaSelector,
+    before: bool,
+    latex: &str,
+    opts: &NumberedEqOptions,
+) -> Result<(String, NumberedEqReport), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let para = resolve_paragraph(&index, anchor)?;
+    if para.in_textbox {
+        return Err(ReviewError::Edit(format!(
+            "cannot insert numbered equation relative to textbox paragraph p{}",
+            para.index
+        )));
+    }
+
+    let insert_offset = if opts.layout == NumberedEqLayout::Table && para.in_table {
+        if let Some(tbl) = index
+            .tables
+            .iter()
+            .find(|t| t.nesting_depth == 0 && t.span.start <= para.span.start && para.span.end <= t.span.end)
+        {
+            if before { tbl.span.start } else { tbl.span.end }
+        } else if before {
+            para.span.start
+        } else {
+            para.span.end
+        }
+    } else if before {
+        para.span.start
+    } else {
+        para.span.end
+    };
+
+    let tpl = extract_para_style_template(para.span.slice(doc_xml));
+    let base_rpr = RunBuilder::from_style("", &tpl.run_style).build_rpr_xml();
+    let w_dxa = ((section_textwidth_emu(doc_xml, Some(para.index)) / 635) as u32).max(1200);
+    let omml = wordx_omml::compile_latex_to_omml(latex, false)
+        .map_err(|e| ReviewError::Edit(e.to_string()))?;
+
+    let raw_num = match opts.label {
+        Some(ref raw) => {
+            let cleaned = raw.trim().trim_start_matches('(').trim_end_matches(')').trim();
+            if cleaned.is_empty() {
+                return Err(ReviewError::Edit(
+                    "equation --label cannot be empty".to_string(),
+                ));
+            }
+            cleaned.to_string()
+        }
+        None => {
+            let existing = detect_equation_blocks_with_opts(doc_xml, &index, &XrefOptions::default())?;
+            (existing.len() + 1).to_string()
+        }
+    };
+    let label_display = format!("({raw_num})");
+
+    let (label_xml, bookmark_name) = if opts.seq {
+        let bm_id = next_bookmark_id(&index);
+        let bm_name = unique_eq_bookmark_name(&index, &raw_num, bm_id);
+        let open_run = RunBuilder::from_style("(", &tpl.run_style).build_xml();
+        let seq_field = build_complex_field(&base_rpr, " SEQ Equation \\* ARABIC ", &raw_num);
+        let close_run = RunBuilder::from_style(")", &tpl.run_style).build_xml();
+        let xml = format!(
+            r#"<w:bookmarkStart w:id="{bm_id}" w:name="{}"/>{open_run}{seq_field}{close_run}<w:bookmarkEnd w:id="{bm_id}"/>"#,
+            escape_xml_attr(&bm_name)
+        );
+        (xml, Some(bm_name))
+    } else {
+        let xml = RunBuilder::from_style(&label_display, &tpl.run_style).build_xml();
+        (xml, None)
+    };
+
+    let eq_xml = match opts.layout {
+        NumberedEqLayout::Tabs => {
+            let center_pos = w_dxa / 2;
+            format!(
+                r#"<w:p><w:pPr><w:tabs><w:tab w:val="center" w:pos="{center_pos}"/><w:tab w:val="right" w:pos="{w_dxa}"/></w:tabs></w:pPr><w:r><w:tab/></w:r>{omml}<w:r><w:tab/></w:r>{label_xml}</w:p>"#
+            )
+        }
+        NumberedEqLayout::Table => {
+            let left_w = (w_dxa * 15) / 100;
+            let right_w = (w_dxa * 15) / 100;
+            let mid_w = w_dxa.saturating_sub(left_w + right_w);
+            format!(
+                concat!(
+                    r#"<w:tbl>"#,
+                    r#"<w:tblPr>"#,
+                    r#"<w:tblW w:w="{w_dxa}" w:type="dxa"/>"#,
+                    r#"<w:tblBorders>"#,
+                    r#"<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>"#,
+                    r#"<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>"#,
+                    r#"<w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>"#,
+                    r#"<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>"#,
+                    r#"<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>"#,
+                    r#"<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>"#,
+                    r#"</w:tblBorders>"#,
+                    r#"<w:tblLayout w:type="fixed"/>"#,
+                    r#"<w:tblLook w:val="0000"/>"#,
+                    r#"</w:tblPr>"#,
+                    r#"<w:tblGrid><w:gridCol w:w="{left_w}"/><w:gridCol w:w="{mid_w}"/><w:gridCol w:w="{right_w}"/></w:tblGrid>"#,
+                    r#"<w:tr><w:trPr><w:cantSplit/></w:trPr>"#,
+                    r#"<w:tc><w:tcPr><w:tcW w:w="{left_w}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p/></w:tc>"#,
+                    r#"<w:tc><w:tcPr><w:tcW w:w="{mid_w}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="center"/></w:pPr>{omml}</w:p></w:tc>"#,
+                    r#"<w:tc><w:tcPr><w:tcW w:w="{right_w}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr><w:p><w:pPr><w:jc w:val="right"/></w:pPr>{label_xml}</w:p></w:tc>"#,
+                    r#"</w:tr></w:tbl>"#
+                ),
+                w_dxa = w_dxa,
+                left_w = left_w,
+                mid_w = mid_w,
+                right_w = right_w,
+                omml = omml,
+                label_xml = label_xml,
+            )
+        }
+    };
+
+    let mut patches = PatchSet::new();
+    patches.insert_at(insert_offset, eq_xml);
+    let patched = patches.apply(doc_xml)?;
+    let final_xml = ensure_part_xmlns(&patched, "xmlns:m", OMML_NS_URI)?;
+    verify_well_formed_xml(&final_xml)?;
+
+    let new_idx = DocumentIndex::parse(&final_xml)?;
+    let inserted_para_idx = match opts.layout {
+        NumberedEqLayout::Tabs => new_idx
+            .paragraphs
+            .iter()
+            .find(|p| p.span.start >= insert_offset)
+            .map(|p| p.index)
+            .unwrap_or(para.index),
+        NumberedEqLayout::Table => new_idx
+            .paragraphs
+            .iter()
+            .filter(|p| p.span.start >= insert_offset)
+            .nth(1)
+            .map(|p| p.index)
+            .unwrap_or(para.index),
+    };
+
+    Ok((
+        final_xml,
+        NumberedEqReport {
+            action: "math_insert_numbered".to_string(),
+            layout: opts.layout.as_str().to_string(),
+            label: label_display,
+            seq: opts.seq,
+            bookmark_name,
+            printable_width_dxa: w_dxa,
+            para_idx: inserted_para_idx,
+        },
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -5477,7 +5710,6 @@ fn has_pageref_relative_switch(instr: &str) -> bool {
 mod tests {
     use super::*;
     use crate::RichMode;
-    use wordx_span::verify_well_formed_xml;
 
     fn default_opts(track: bool) -> EditOptions {
         EditOptions {
@@ -6168,5 +6400,67 @@ mod tests {
         assert!(orphans[2].label.contains("Table 2"));
         assert_eq!(orphans[3].kind, "equation");
         assert!(orphans[3].label.contains("Eq. (3)"));
+    }
+
+    #[test]
+    fn insert_numbered_equation_supports_section_aware_tabs_table_seq_and_xmlns_m() {
+        // Multi-section doc WITHOUT xmlns:m on <w:document>, preserving mc:Ignorable.
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+            r#"<w:p><w:r><w:t>Portrait intro.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr></w:p>"#,
+            r#"<w:p><w:r><w:t>Landscape section.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        // 1. Tabs layout in portrait section (11906 - 2880 = 9026 -> center 4513, right 9026).
+        let (doc_tabs, rep_tabs) = insert_numbered_equation(
+            doc,
+            &ParaSelector::Index(0),
+            false,
+            r"E = mc^2",
+            &NumberedEqOptions {
+                layout: NumberedEqLayout::Tabs,
+                label: Some("1".to_string()),
+                seq: false,
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc_tabs).unwrap();
+        assert_eq!(rep_tabs.printable_width_dxa, 9026);
+        assert_eq!(rep_tabs.label, "(1)");
+        assert!(doc_tabs.contains(r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#));
+        assert!(doc_tabs.contains(r#"mc:Ignorable="w14""#));
+        assert!(doc_tabs.contains(r#"<w:tab w:val="center" w:pos="4513"/>"#));
+        assert!(doc_tabs.contains(r#"<w:tab w:val="right" w:pos="9026"/>"#));
+        assert!(doc_tabs.contains("<m:oMath>"));
+        assert!(!doc_tabs.contains("<w:ins><m:oMath"));
+
+        // 2. Table layout with --seq in landscape section (16838 - 2880 = 13958 -> 2093/9772/2093).
+        let (doc_tbl, rep_tbl) = insert_numbered_equation(
+            &doc_tabs,
+            &ParaSelector::Anchor("Landscape section".to_string()),
+            false,
+            r"\frac{a}{b}",
+            &NumberedEqOptions {
+                layout: NumberedEqLayout::Table,
+                label: None,
+                seq: true,
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc_tbl).unwrap();
+        assert_eq!(rep_tbl.printable_width_dxa, 13958);
+        assert_eq!(rep_tbl.layout, "table");
+        assert!(rep_tbl.seq);
+        assert!(rep_tbl.bookmark_name.is_some());
+        assert!(doc_tbl.contains(r#"<w:tblW w:w="13958" w:type="dxa"/>"#));
+        assert!(doc_tbl.contains(r#"<w:gridCol w:w="2093"/><w:gridCol w:w="9772"/><w:gridCol w:w="2093"/>"#));
+        assert!(doc_tbl.contains(r#"<w:vAlign w:val="center"/>"#));
+        assert!(doc_tbl.contains("SEQ Equation \\* ARABIC"));
+        let idx_final = DocumentIndex::parse(&doc_tbl).unwrap();
+        assert!(idx_final.ignorable_ok);
     }
 }

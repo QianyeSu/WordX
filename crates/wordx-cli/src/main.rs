@@ -36,8 +36,9 @@ use doc_cmds::{
     cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_export_md, cmd_export_pages,
     cmd_export_pdf, cmd_footnote_add, cmd_footnote_convert, cmd_footnote_delete,
     cmd_footnote_list, cmd_footnote_props, cmd_link_add, cmd_link_check, cmd_link_list,
-    cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_meta_get, cmd_meta_set, cmd_sanitize,
-    cmd_sdt_get, cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import, parse_custom_kv_args,
+    cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_math_insert_numbered, cmd_meta_get,
+    cmd_meta_set, cmd_sanitize, cmd_sdt_get, cmd_sdt_list, cmd_sdt_set, cmd_split,
+    cmd_style_import, parse_custom_kv_args,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md,
@@ -2060,6 +2061,32 @@ enum MathCmd {
         #[arg(long)]
         display: bool,
     },
+    /// Insert a section-aware numbered display equation (tab stops or borderless 3-column table)
+    InsertNumbered {
+        file: PathBuf,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        before: Option<String>,
+        #[arg(long)]
+        latex: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, default_value = "tabs")]
+        layout: String,
+        #[arg(long)]
+        seq: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2163,6 +2190,8 @@ enum FormatCmd {
         overflow_punct: Option<bool>,
         #[arg(long, action = clap::ArgAction::Set)]
         bidi: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        suppress_line_numbers: Option<bool>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3213,6 +3242,7 @@ fn main() -> ExitCode {
                 kinsoku,
                 overflow_punct,
                 bidi,
+                suppress_line_numbers,
                 output,
                 dry_run,
                 word_sync,
@@ -3244,6 +3274,7 @@ fn main() -> ExitCode {
                 kinsoku,
                 overflow_punct,
                 bidi,
+                suppress_line_numbers,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -4487,6 +4518,31 @@ fn main() -> ExitCode {
         },
         Commands::Math { action } => match action {
             MathCmd::Render { latex, display } => cmd_math_render(&latex, display),
+            MathCmd::InsertNumbered {
+                file,
+                after,
+                before,
+                latex,
+                label,
+                layout,
+                seq,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_math_insert_numbered(
+                &file,
+                output.as_deref(),
+                after.as_deref(),
+                before.as_deref(),
+                &latex,
+                label.as_deref(),
+                Some(&layout),
+                seq,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
         },
         Commands::Locate {
             file,
