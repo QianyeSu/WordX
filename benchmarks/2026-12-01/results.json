@@ -1,0 +1,385 @@
+{
+  "date": "2026-12-01",
+  "commit": "d87f81f",
+  "model": "gemini-4-hydrogen-high",
+  "formula": "effective_input_tokens = fresh_input_tokens + 0.1 * cache_read_tokens",
+  "summary": {
+    "arm_a_old_skill": {
+      "tasks_solved": 4,
+      "tasks_total": 4,
+      "checks_passed": 61,
+      "checks_total": 61,
+      "fresh_input_tokens": 306117,
+      "cache_read_tokens": 1665787,
+      "effective_input_tokens": 472695.7,
+      "raw_total_input_tokens": 1971904,
+      "output_tokens": 71975,
+      "tool_calls": 38,
+      "wall_clock_sec": 441.0
+    },
+    "arm_b_wordx": {
+      "tasks_solved": 4,
+      "tasks_total": 4,
+      "checks_passed": 61,
+      "checks_total": 61,
+      "fresh_input_tokens": 272686,
+      "cache_read_tokens": 1948761,
+      "effective_input_tokens": 467562.1,
+      "raw_total_input_tokens": 2221447,
+      "output_tokens": 33086,
+      "tool_calls": 82,
+      "wall_clock_sec": 408.0
+    },
+    "wordx_vs_old_skill_pct": {
+      "effective_input_tokens_pct": -1.1,
+      "fresh_input_tokens_pct": -10.9,
+      "cache_read_tokens_pct": 17.0,
+      "raw_total_input_tokens_pct": 12.7,
+      "output_tokens_pct": -54.0,
+      "tool_calls_pct": 115.8,
+      "wall_clock_sec_pct": -7.5
+    }
+  },
+  "runs": [
+    {
+      "arm": "a",
+      "arm_label": "Old Skill (Python/OpenXML)",
+      "task": 1,
+      "telemetry": {
+        "conversation_id": "9146bb00-d12f-4c0f-acfe-17a61824015e",
+        "model": "gemini-4-hydrogen-high",
+        "fresh_input_tokens": 77528,
+        "cache_read_tokens": 361913,
+        "effective_input_tokens": 113719.3,
+        "raw_total_input_tokens": 439441,
+        "output_tokens": 18124,
+        "tool_calls": 8,
+        "wall_clock_sec": 101.0
+      },
+      "grade": {
+        "passed": true,
+        "checks_passed": 18,
+        "checks_total": 18,
+        "failed_checks": [],
+        "word_open_results": [
+          "OPENED_OK|wins=1|docs=1"
+        ],
+        "checks": {
+          "wordx_validate_ok": true,
+          "ignorable_ok": true,
+          "citations_valid": true,
+          "macos_word_open_ok": true,
+          "found_en_results_para": true,
+          "found_zh_results_para": true,
+          "en_has_endash_1970_2020": true,
+          "en_has_significantly": true,
+          "en_del_moderately": true,
+          "en_reuses_untouched_words": true,
+          "en_has_italic_p": true,
+          "en_has_lt_001": true,
+          "en_omath_outside_track_changes": true,
+          "en_comment1_preserved": true,
+          "en_zotero_preserved": true,
+          "zh_final_matches": true,
+          "zh_reuses_unchanged_cjk": true,
+          "zh_has_track_changes": true
+        }
+      }
+    },
+    {
+      "arm": "a",
+      "arm_label": "Old Skill (Python/OpenXML)",
+      "task": 2,
+      "telemetry": {
+        "conversation_id": "4978f67c-272b-4e3e-b85a-bf67db1ef6c9",
+        "model": "gemini-4-hydrogen-high",
+        "fresh_input_tokens": 79879,
+        "cache_read_tokens": 446616,
+        "effective_input_tokens": 124540.6,
+        "raw_total_input_tokens": 526495,
+        "output_tokens": 23344,
+        "tool_calls": 10,
+        "wall_clock_sec": 150.0
+      },
+      "grade": {
+        "passed": true,
+        "checks_passed": 12,
+        "checks_total": 12,
+        "failed_checks": [],
+        "word_open_results": [
+          "OPENED_OK|wins=1|docs=1"
+        ],
+        "checks": {
+          "wordx_validate_ok": true,
+          "ignorable_ok": true,
+          "citations_valid": true,
+          "macos_word_open_ok": true,
+          "found_sec2_para": true,
+          "display_omathpara_present": true,
+          "eq_has_r_toa_fs_delta_psi": true,
+          "eq_has_cambria_math": true,
+          "table_present": true,
+          "found_cmip_row": true,
+          "cell_trend_true_minus": true,
+          "cell_sig_italic_p_lt_001": true
+        }
+      }
+    },
+    {
+      "arm": "a",
+      "arm_label": "Old Skill (Python/OpenXML)",
+      "task": 3,
+      "telemetry": {
+        "conversation_id": "125711a4-2ffb-4640-91cb-7804ea5be97d",
+        "model": "gemini-4-hydrogen-high",
+        "fresh_input_tokens": 71637,
+        "cache_read_tokens": 406262,
+        "effective_input_tokens": 112263.2,
+        "raw_total_input_tokens": 477899,
+        "output_tokens": 15029,
+        "tool_calls": 10,
+        "wall_clock_sec": 94.0
+      },
+      "grade": {
+        "passed": true,
+        "checks_passed": 16,
+        "checks_total": 16,
+        "failed_checks": [],
+        "word_open_results": [
+          "OPENED_OK|wins=1|docs=1",
+          "OPENED_OK|wins=1|docs=1"
+        ],
+        "checks": {
+          "wordx_validate_ok": true,
+          "ignorable_ok": true,
+          "citations_valid": true,
+          "macos_word_open_ok": true,
+          "tracked_fig_replaced_sha_match": true,
+          "tracked_anomaly_fixed": true,
+          "tracked_keeps_collaborator_rev_and_comment": true,
+          "clean_exists": true,
+          "clean_wordx_validate_ok": true,
+          "clean_ignorable_ok": true,
+          "clean_citations_valid": true,
+          "clean_macos_word_open_ok": true,
+          "clean_zero_revisions": true,
+          "clean_zero_comments": true,
+          "clean_fig_sha_match": true,
+          "clean_anomaly_text_accepted": true
+        }
+      }
+    },
+    {
+      "arm": "a",
+      "arm_label": "Old Skill (Python/OpenXML)",
+      "task": 4,
+      "telemetry": {
+        "conversation_id": "b82ad0b9-d208-4aad-ac14-5890a4a625eb",
+        "model": "gemini-4-hydrogen-high",
+        "fresh_input_tokens": 77073,
+        "cache_read_tokens": 450996,
+        "effective_input_tokens": 122172.6,
+        "raw_total_input_tokens": 528069,
+        "output_tokens": 15478,
+        "tool_calls": 10,
+        "wall_clock_sec": 96.0
+      },
+      "grade": {
+        "passed": true,
+        "checks_passed": 15,
+        "checks_total": 15,
+        "failed_checks": [],
+        "word_open_results": [
+          "OPENED_OK|wins=1|docs=1"
+        ],
+        "checks": {
+          "wordx_validate_ok": true,
+          "ignorable_ok": true,
+          "citations_valid": true,
+          "macos_word_open_ok": true,
+          "comments_xml_present": true,
+          "comment_count_eq_3": true,
+          "has_reply_comment": true,
+          "has_baseline_comment": true,
+          "intro_anchored_new_comment": true,
+          "report_json_exists": true,
+          "report_zotero_keys_exact": true,
+          "report_symbol_alpha": true,
+          "report_chinese_summary_exact": true,
+          "report_comment_count_3": true,
+          "report_equations_present": true
+        }
+      }
+    },
+    {
+      "arm": "b",
+      "arm_label": "WordX CLI",
+      "task": 1,
+      "telemetry": {
+        "conversation_id": "2f36b42d-b837-4b6a-9c97-4425456e1935",
+        "model": "gemini-4-hydrogen-high",
+        "fresh_input_tokens": 72916,
+        "cache_read_tokens": 496594,
+        "effective_input_tokens": 122575.4,
+        "raw_total_input_tokens": 569510,
+        "output_tokens": 8447,
+        "tool_calls": 15,
+        "wall_clock_sec": 90.0
+      },
+      "grade": {
+        "passed": true,
+        "checks_passed": 18,
+        "checks_total": 18,
+        "failed_checks": [],
+        "word_open_results": [
+          "OPENED_OK|wins=1|docs=1"
+        ],
+        "checks": {
+          "wordx_validate_ok": true,
+          "ignorable_ok": true,
+          "citations_valid": true,
+          "macos_word_open_ok": true,
+          "found_en_results_para": true,
+          "found_zh_results_para": true,
+          "en_has_endash_1970_2020": true,
+          "en_has_significantly": true,
+          "en_del_moderately": true,
+          "en_reuses_untouched_words": true,
+          "en_has_italic_p": true,
+          "en_has_lt_001": true,
+          "en_omath_outside_track_changes": true,
+          "en_comment1_preserved": true,
+          "en_zotero_preserved": true,
+          "zh_final_matches": true,
+          "zh_reuses_unchanged_cjk": true,
+          "zh_has_track_changes": true
+        }
+      }
+    },
+    {
+      "arm": "b",
+      "arm_label": "WordX CLI",
+      "task": 2,
+      "telemetry": {
+        "conversation_id": "cb9e49c8-b26f-4578-bc91-d1f074cd39a1",
+        "model": "gemini-4-hydrogen-high",
+        "fresh_input_tokens": 65367,
+        "cache_read_tokens": 495963,
+        "effective_input_tokens": 114963.3,
+        "raw_total_input_tokens": 561330,
+        "output_tokens": 8714,
+        "tool_calls": 20,
+        "wall_clock_sec": 94.0
+      },
+      "grade": {
+        "passed": true,
+        "checks_passed": 12,
+        "checks_total": 12,
+        "failed_checks": [],
+        "word_open_results": [
+          "OPENED_OK|wins=1|docs=1"
+        ],
+        "checks": {
+          "wordx_validate_ok": true,
+          "ignorable_ok": true,
+          "citations_valid": true,
+          "macos_word_open_ok": true,
+          "found_sec2_para": true,
+          "display_omathpara_present": true,
+          "eq_has_r_toa_fs_delta_psi": true,
+          "eq_has_cambria_math": true,
+          "table_present": true,
+          "found_cmip_row": true,
+          "cell_trend_true_minus": true,
+          "cell_sig_italic_p_lt_001": true
+        }
+      }
+    },
+    {
+      "arm": "b",
+      "arm_label": "WordX CLI",
+      "task": 3,
+      "telemetry": {
+        "conversation_id": "27306905-a483-41e3-bfef-7e46fa48ec2d",
+        "model": "gemini-4-hydrogen-high",
+        "fresh_input_tokens": 68731,
+        "cache_read_tokens": 440377,
+        "effective_input_tokens": 112768.7,
+        "raw_total_input_tokens": 509108,
+        "output_tokens": 8346,
+        "tool_calls": 25,
+        "wall_clock_sec": 98.0
+      },
+      "grade": {
+        "passed": true,
+        "checks_passed": 16,
+        "checks_total": 16,
+        "failed_checks": [],
+        "word_open_results": [
+          "OPENED_OK|wins=1|docs=1",
+          "OPENED_OK|wins=1|docs=1"
+        ],
+        "checks": {
+          "wordx_validate_ok": true,
+          "ignorable_ok": true,
+          "citations_valid": true,
+          "macos_word_open_ok": true,
+          "tracked_fig_replaced_sha_match": true,
+          "tracked_anomaly_fixed": true,
+          "tracked_keeps_collaborator_rev_and_comment": true,
+          "clean_exists": true,
+          "clean_wordx_validate_ok": true,
+          "clean_ignorable_ok": true,
+          "clean_citations_valid": true,
+          "clean_macos_word_open_ok": true,
+          "clean_zero_revisions": true,
+          "clean_zero_comments": true,
+          "clean_fig_sha_match": true,
+          "clean_anomaly_text_accepted": true
+        }
+      }
+    },
+    {
+      "arm": "b",
+      "arm_label": "WordX CLI",
+      "task": 4,
+      "telemetry": {
+        "conversation_id": "31500da7-3e32-4181-ab34-a6e2fd029b95",
+        "model": "gemini-4-hydrogen-high",
+        "fresh_input_tokens": 65672,
+        "cache_read_tokens": 515827,
+        "effective_input_tokens": 117254.7,
+        "raw_total_input_tokens": 581499,
+        "output_tokens": 7579,
+        "tool_calls": 22,
+        "wall_clock_sec": 126.0
+      },
+      "grade": {
+        "passed": true,
+        "checks_passed": 15,
+        "checks_total": 15,
+        "failed_checks": [],
+        "word_open_results": [
+          "OPENED_OK|wins=1|docs=1"
+        ],
+        "checks": {
+          "wordx_validate_ok": true,
+          "ignorable_ok": true,
+          "citations_valid": true,
+          "macos_word_open_ok": true,
+          "comments_xml_present": true,
+          "comment_count_eq_3": true,
+          "has_reply_comment": true,
+          "has_baseline_comment": true,
+          "intro_anchored_new_comment": true,
+          "report_json_exists": true,
+          "report_zotero_keys_exact": true,
+          "report_symbol_alpha": true,
+          "report_chinese_summary_exact": true,
+          "report_comment_count_3": true,
+          "report_equations_present": true
+        }
+      }
+    }
+  ]
+}

@@ -39,10 +39,10 @@
 
 <a id="a-look-around"></a>
 <p align="center">
-  <img src="docs/assets/wordx-readme-hero.svg" alt="WordX surgical workflow showcase" width="100%" />
+  <img src="docs/assets/wordx-demo.gif" alt="WordX surgical workflow animated demo" width="100%" />
 </p>
 <p align="center">
-  <sub><code>wordx outline</code>, tracked <code>&lt;m:oMath&gt;</code> edits, offline <code>ADDIN ZOTERO_ITEM</code> injection, and pre-write schema validation — verified on real Microsoft Word.</sub>
+  <sub><code>wordx edit --track</code>, bilingual word-level redline, <code>−54.0%</code> output token benchmark, and zero-dialog macOS Word open · <a href="docs/assets/wordx-promo.mp4">Watch 1080p promo video (.mp4)</a> · <a href="docs/assets/wordx-readme-hero.svg">Static overview (.svg)</a></sub>
 </p>
 
 ---
@@ -53,6 +53,19 @@
 | Surgical by design | Streaming & lean | Academic-grade fidelity | Agent-ready MCP |
 | :--- | :--- | :--- | :--- |
 | Patches UTF-8 byte spans in descending order without full-DOM re-serialization. Keeps `<w:document>` roots, `<mc:AlternateContent>` textboxes, and `mc:Ignorable` namespaces byte-identical. | Streams untouched ZIP parts (images, fonts, themes) via `raw_copy_file`. Single rolling `*.backup_session.docx`, same-FS atomic write, and `9.9 MiB` RSS on a `50 MiB` `.docx`. | Native `<m:oMath>` / `<m:eqArr>` math, read-only Zotero SQLite + `.bib`/`.ris` citations, LCS word-level Track Changes diff, and bilingual Nature / Chinese thesis `SEQ`/`REF` xrefs. | Sandboxed stdio JSON-RPC 2.0 server exposing **50 tools** with `--allow-dir` root confinement, `--toolset` filtering, `--untrusted-fence`, and `--if-match` SHA-256 locks. |
+
+### Benchmark: Legacy OpenXML Skill vs WordX CLI
+
+Controlled 4-task bilingual `.docx` benchmark (`d87f81f`, `gemini-4-hydrogen-high`, identical fixtures and 61 deterministic + macOS Word assertions):
+
+| Metric | Legacy Python / OpenXML Skill | `WordX` CLI (`0.1.0`) | Delta |
+| :--- | ---: | ---: | ---: |
+| **Output tokens** | `71,975` | **`33,086`** | **`−54.0%` (`2.18×` fewer)** |
+| **Fresh (uncached) input tokens** | `306,117` | **`272,686`** | **`−10.9%`** |
+| **Total wall-clock time** | `441.0 s` | **`408.0 s`** | **`−7.5%`** |
+| **Checks & macOS Word open** | `61 / 61` · `5 / 5` clean | **`61 / 61` · `5 / 5` clean** | `100%` (`0` dialogs) |
+
+<sub>Effective cache-weighted input (`fresh + 0.1×cache`): `472.7k` vs `467.6k` (`−1.1%`). Full methodology, caveats, and per-task telemetry in [`benchmarks/2026-12-01/README.md`](benchmarks/2026-12-01/README.md).</sub>
 
 ---
 
