@@ -66,11 +66,12 @@ pub use hyperlinks::{
 };
 pub use layout::{
     HeaderFooterKind, HeaderFooterListReport, HeaderFooterRefInfo, HeaderFooterSlot,
-    NoteNumberFormat, NotePropsSpec, NoteRestart, PageNumberFormat, SectionBreakKind,
-    SectionHeaderFooterInfo, SectionInfo, SectionMargins, SetHeaderFooterResult,
-    SetHeaderFooterSpec, SetNotePropsResult, UnlinkHeaderFooterResult, insert_page_break,
+    NoteNumberFormat, NotePropsSpec, NoteRestart, PageBorderResult, PageBorderSpec,
+    PageBorderStyle, PageNumberFormat, SectionBreakKind, SectionHeaderFooterInfo, SectionInfo,
+    SectionMargins, SetHeaderFooterResult, SetHeaderFooterSpec, SetNotePropsResult,
+    UnlinkHeaderFooterResult, WatermarkResult, WatermarkSpec, apply_watermark, insert_page_break,
     insert_section_break, list_headers_footers, list_sections, set_header_footer, set_note_props,
-    set_section_page_numbers, unlink_header_footer, update_section_layout,
+    set_page_border, set_section_page_numbers, unlink_header_footer, update_section_layout,
     wrap_range_as_landscape_section,
 };
 pub use numbering::{

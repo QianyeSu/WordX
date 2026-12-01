@@ -12,6 +12,7 @@ mod table_cmds;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cite_cmds::{
     cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit, cmd_cite_export_bib,
@@ -19,13 +20,14 @@ use cite_cmds::{
     cmd_cite_search, cmd_cite_search_with_bbt, cmd_cite_sync_preview, cmd_cite_unformat_endnote,
     cmd_cite_upgrade_temp, parse_citation_mode,
 };
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{Shell, generate};
 use commands::{
     CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadView,
     classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
-    cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new, cmd_outline, cmd_read,
-    cmd_stats, cmd_template_fill, cmd_template_inspect, cmd_textbox_list, cmd_textbox_read,
-    cmd_textbox_replace_text, cmd_validate, cmd_validate_with_opts,
+    cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new,
+    cmd_outline, cmd_read, cmd_stats, cmd_template_fill, cmd_template_inspect, cmd_textbox_list,
+    cmd_textbox_read, cmd_textbox_replace_text, cmd_validate, cmd_validate_with_opts,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -47,10 +49,10 @@ use figure_cmds::{
 };
 use format_cmds::{
     cmd_format_break, cmd_format_clear, cmd_format_inspect, cmd_format_landscape,
-    cmd_format_math, cmd_format_page, cmd_format_page_break, cmd_format_page_num,
-    cmd_format_para, cmd_format_preset, cmd_format_sections, cmd_format_style_set,
-    cmd_format_styles, cmd_format_text, cmd_format_toc, cmd_header_footer_list,
-    cmd_header_footer_set, cmd_header_footer_unlink,
+    cmd_format_math, cmd_format_page, cmd_format_page_border, cmd_format_page_break,
+    cmd_format_page_num, cmd_format_para, cmd_format_preset, cmd_format_sections,
+    cmd_format_style_set, cmd_format_styles, cmd_format_text, cmd_format_toc,
+    cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
 };
 use wordx_cite::ZoteroSearchFilter;
 use wordx_review::HeaderFooterSlot;
@@ -74,8 +76,30 @@ use crate::commands::ProfileArg;
     about = "Surgical, zero-dependency Rust CLI for Word (.docx) manuscripts, Zotero/EndNote citations, and OMML math"
 )]
 struct Cli {
+    /// Print unified paragraph/XML diff preview on stdout (or stderr with --json) before committing or during --dry-run
+    #[arg(long, global = true)]
+    diff: bool,
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+}
+
+impl From<CompletionShell> for Shell {
+    fn from(s: CompletionShell) -> Self {
+        match s {
+            CompletionShell::Bash => Shell::Bash,
+            CompletionShell::Zsh => Shell::Zsh,
+            CompletionShell::Fish => Shell::Fish,
+            CompletionShell::Powershell => Shell::PowerShell,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -416,6 +440,16 @@ enum Commands {
     Style {
         #[command(subcommand)]
         action: StyleCmd,
+    },
+    /// Diagnose local wordx environment (Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk)
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate shell completion script for bash, zsh, fish, or powershell
+    Completions {
+        #[arg(value_enum)]
+        shell: CompletionShell,
     },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
@@ -2234,6 +2268,62 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Set, update, or clear a VML header watermark (PowerPlusWaterMarkObject1)
+    Watermark {
+        file: PathBuf,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long, default_value = "C0C0C0")]
+        color: String,
+        #[arg(long, default_value_t = -45, allow_hyphen_values = true)]
+        angle: i32,
+        #[arg(long, default_value = "Times New Roman")]
+        font: String,
+        #[arg(long, default_value_t = 0)]
+        size: u16,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        section: Option<usize>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set or clear <w:pgBorders> page borders on document sections
+    PageBorder {
+        file: PathBuf,
+        #[arg(long, default_value = "single")]
+        style: String,
+        #[arg(long, default_value = "000000")]
+        color: String,
+        #[arg(long, default_value_t = 12)]
+        sz: u32,
+        #[arg(long, default_value_t = 24)]
+        space: u32,
+        #[arg(long)]
+        offset_from: Option<String>,
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        section: Option<usize>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2624,6 +2714,8 @@ enum StyleCmd {
     },
 }
 
+static CLI_DIFF_PREVIEW: AtomicBool = AtomicBool::new(false);
+
 fn make_commit(
     dry_run: bool,
     word_sync: bool,
@@ -2635,7 +2727,15 @@ fn make_commit(
         word_sync,
         session_backup: cfg.session_backup,
         expected_sha256: if_match,
+        diff: CLI_DIFF_PREVIEW.load(Ordering::Relaxed),
     }
+}
+
+pub(crate) fn render_completions(shell: Shell) -> Vec<u8> {
+    let mut cmd = Cli::command();
+    let mut buf = Vec::new();
+    generate(shell, &mut cmd, "wordx", &mut buf);
+    buf
 }
 
 fn main() -> ExitCode {
@@ -2651,6 +2751,7 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
+    CLI_DIFF_PREVIEW.store(cli.diff, Ordering::Relaxed);
     let cfg = WordxConfig::load();
 
     let result = match cli.command {
@@ -3207,6 +3308,60 @@ fn main() -> ExitCode {
                 &font,
                 fix_minus,
                 normalize_sty,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::Watermark {
+                file,
+                text,
+                color,
+                angle,
+                font,
+                size,
+                clear,
+                section,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_watermark(
+                &file,
+                output.as_deref(),
+                text.as_deref(),
+                &color,
+                angle,
+                &font,
+                size,
+                clear,
+                section,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::PageBorder {
+                file,
+                style,
+                color,
+                sz,
+                space,
+                offset_from,
+                clear,
+                section,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_page_border(
+                &file,
+                output.as_deref(),
+                &style,
+                &color,
+                sz,
+                space,
+                offset_from.as_deref(),
+                clear,
+                section,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -4793,6 +4948,14 @@ fn main() -> ExitCode {
                 json,
             ),
         },
+        Commands::Doctor { json } => cmd_doctor(json),
+        Commands::Completions { shell } => {
+            use std::io::Write;
+            let bytes = render_completions(shell.into());
+            std::io::stdout()
+                .write_all(&bytes)
+                .map_err(|e| format!("failed writing completions: {e}"))
+        }
         Commands::Mcp {
             allow_dirs,
             read_only,
@@ -4866,5 +5029,20 @@ fn dispatch_header_footer(
             make_commit(dry_run, word_sync, cfg, if_match),
             json,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_non_empty_shell_completions_for_all_shells() {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+            let bytes = render_completions(shell);
+            let s = String::from_utf8(bytes).unwrap();
+            assert!(!s.trim().is_empty(), "empty completion for {shell:?}");
+            assert!(s.contains("wordx"), "missing 'wordx' in {shell:?} completion");
+        }
     }
 }

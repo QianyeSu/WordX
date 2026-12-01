@@ -144,6 +144,7 @@ pub struct CommitOptions {
     pub word_sync: bool,
     pub session_backup: bool,
     pub expected_sha256: Option<String>,
+    pub diff: bool,
 }
 
 /// Runs the Triple Pre-Write Gate (`DocumentIndex::parse` + `mc:Ignorable` +
@@ -190,6 +191,18 @@ pub fn commit_package(
             cite_rep.errors.len(),
             cite_rep.errors[0].message
         ));
+    }
+
+    if opts.diff {
+        let diff_preview = build_package_diff_preview(input, pkg)?;
+        if !diff_preview.is_empty() {
+            let json_active = std::env::args_os().any(|a| a == "--json");
+            if json_active {
+                eprintln!("{diff_preview}");
+            } else {
+                println!("{diff_preview}");
+            }
+        }
     }
 
     if opts.dry_run {
@@ -3691,6 +3704,7 @@ mod tests {
                 word_sync: false,
                 session_backup: false,
                 expected_sha256: None,
+                diff: false,
             },
             false,
         )
@@ -4303,4 +4317,431 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn dry_run_diff_preview_and_doctor_diagnostics_work() {
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_doctor_diff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.docx");
+
+        apply_new(&path, "blank", "a4", Some("Title One"), Some("Author"), false).unwrap();
+        let mut modified = DocxPackage::open(&path).unwrap();
+        let old_doc = modified.read_part_string("word/document.xml").unwrap();
+        let new_doc = old_doc.replace("Title One", "Title Updated");
+        modified.set_part_string("word/document.xml", &new_doc);
+
+        let diff = build_package_diff_preview(&path, &modified).unwrap();
+        assert!(diff.contains("--- a/sample.docx (word/document.xml paragraphs)"), "diff: {diff}");
+        assert!(diff.contains("-[p0] Title One"), "diff: {diff}");
+        assert!(diff.contains("+[p0] Title Updated"), "diff: {diff}");
+
+        let doc_rep = run_doctor_report();
+        assert!(!doc_rep.version.is_empty());
+        assert_eq!(doc_rep.mcp_tools_count, crate::mcp::tool_definitions().len());
+        assert!(doc_rep.checks.iter().any(|c| c.name == "better_bibtex_rpc"));
+        assert!(doc_rep.checks.iter().any(|c| c.name == "temp_dir" && c.ok));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Builds a unified diff preview comparing disk `input` against in-memory `modified_pkg`.
+pub fn build_package_diff_preview(
+    input: &Path,
+    modified_pkg: &DocxPackage,
+) -> Result<String, String> {
+    let orig = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let label = input
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document.docx");
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut doc_para_diff_emitted = false;
+
+    if let (Ok(old_xml), Ok(new_xml)) = (
+        orig.read_part_string("word/document.xml"),
+        modified_pkg.read_part_string("word/document.xml"),
+    ) {
+        if old_xml != new_xml {
+            if let (Ok(old_idx), Ok(new_idx)) =
+                (DocumentIndex::parse(&old_xml), DocumentIndex::parse(&new_xml))
+            {
+                let old_lines: Vec<String> = old_idx
+                    .paragraphs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| format!("[p{i}] {}", p.final_text))
+                    .collect();
+                let new_lines: Vec<String> = new_idx
+                    .paragraphs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| format!("[p{i}] {}", p.final_text))
+                    .collect();
+                let d = unified_diff_lines(
+                    &old_lines,
+                    &new_lines,
+                    &format!("a/{label} (word/document.xml paragraphs)"),
+                    &format!("b/{label} (word/document.xml paragraphs)"),
+                );
+                if !d.is_empty() {
+                    sections.push(d);
+                    doc_para_diff_emitted = true;
+                }
+            }
+            if !doc_para_diff_emitted {
+                let old_tags = split_xml_lines(&old_xml);
+                let new_tags = split_xml_lines(&new_xml);
+                let d = unified_diff_lines(
+                    &old_tags,
+                    &new_tags,
+                    &format!("a/{label} (word/document.xml)"),
+                    &format!("b/{label} (word/document.xml)"),
+                );
+                if !d.is_empty() {
+                    sections.push(d);
+                }
+            }
+        }
+    }
+
+    let mut parts: BTreeSet<String> = orig.part_names().into_iter().collect();
+    parts.extend(modified_pkg.part_names());
+    for part in parts {
+        if part == "word/document.xml"
+            || !part.ends_with(".xml")
+            || (!part.starts_with("word/header")
+                && !part.starts_with("word/footer")
+                && part != "word/footnotes.xml"
+                && part != "word/endnotes.xml"
+                && part != "word/styles.xml"
+                && part != "word/settings.xml")
+        {
+            continue;
+        }
+        let old_s = orig.read_part_string(&part).unwrap_or_default();
+        let new_s = modified_pkg.read_part_string(&part).unwrap_or_default();
+        if old_s != new_s {
+            let old_tags = split_xml_lines(&old_s);
+            let new_tags = split_xml_lines(&new_s);
+            let d = unified_diff_lines(
+                &old_tags,
+                &new_tags,
+                &format!("a/{label} ({part})"),
+                &format!("b/{label} ({part})"),
+            );
+            if !d.is_empty() {
+                sections.push(d);
+            }
+        }
+    }
+
+    Ok(sections.join("\n"))
+}
+
+fn split_xml_lines(xml: &str) -> Vec<String> {
+    if xml.is_empty() {
+        return Vec::new();
+    }
+    xml.replace("><", ">\n<")
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn unified_diff_lines(
+    old_lines: &[String],
+    new_lines: &[String],
+    old_header: &str,
+    new_header: &str,
+) -> String {
+    if old_lines == new_lines {
+        return String::new();
+    }
+    // Bounded LCS for practical paragraph/XML counts; fallback to simple full hunk if huge.
+    let n = old_lines.len();
+    let m = new_lines.len();
+    let mut ops: Vec<(char, usize, usize)> = Vec::new();
+    if n.saturating_mul(m) <= 250_000 {
+        let mut dp = vec![vec![0u32; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i][j] = if old_lines[i] == new_lines[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            if old_lines[i] == new_lines[j] {
+                ops.push((' ', i, j));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                ops.push(('-', i, j));
+                i += 1;
+            } else {
+                ops.push(('+', i, j));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(('-', i, j));
+            i += 1;
+        }
+        while j < m {
+            ops.push(('+', i, j));
+            j += 1;
+        }
+    } else {
+        for (idx, _) in old_lines.iter().enumerate() {
+            ops.push(('-', idx, 0));
+        }
+        for (idx, _) in new_lines.iter().enumerate() {
+            ops.push(('+', n, idx));
+        }
+    }
+
+    let change_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, _, _))| *kind != ' ')
+        .map(|(k, _)| k)
+        .collect();
+    if change_indices.is_empty() {
+        return String::new();
+    }
+
+    let ctx = 2usize;
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for ci in change_indices {
+        let start = ci.saturating_sub(ctx);
+        let end = (ci + ctx + 1).min(ops.len());
+        if let Some(last) = hunks.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        hunks.push((start, end));
+    }
+
+    let mut out = format!("--- {old_header}\n+++ {new_header}\n");
+    for (hs, he) in hunks {
+        let mut old_start = None;
+        let mut new_start = None;
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        for &(kind, oi, ni) in &ops[hs..he] {
+            if kind != '+' {
+                old_start.get_or_insert(oi + 1);
+                old_count += 1;
+            }
+            if kind != '-' {
+                new_start.get_or_insert(ni + 1);
+                new_count += 1;
+            }
+        }
+        out.push_str(&format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_start.unwrap_or(1),
+            old_count,
+            new_start.unwrap_or(1),
+            new_count
+        ));
+        for &(kind, oi, ni) in &ops[hs..he] {
+            match kind {
+                ' ' => out.push_str(&format!(" {}\n", old_lines[oi])),
+                '-' => out.push_str(&format!("-{}\n", old_lines[oi])),
+                '+' => out.push_str(&format!("+{}\n", new_lines[ni])),
+                _ => {}
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub mcp_tools_count: usize,
+    pub checks: Vec<DoctorCheck>,
+}
+
+fn redact_home_path(raw: &str) -> String {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_str = home.to_string_lossy();
+        if !home_str.is_empty() && raw.starts_with(home_str.as_ref()) {
+            return format!("~{}", &raw[home_str.len()..]);
+        }
+    }
+    raw.to_string()
+}
+
+fn find_binary_in_path(names: &[&str]) -> Option<String> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(redact_home_path(&cand.display().to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Collects local environment diagnostics (`wordx doctor`) without modifying any files
+/// and with bounded 100ms network timeouts.
+pub fn run_doctor_report() -> DoctorReport {
+    let mut checks = Vec::new();
+
+    // 1. Zotero SQLite discovery + read-only check
+    match wordx_cite::zotero_db::discover_zotero_db(None, None) {
+        Ok(cand) => {
+            let disp = redact_home_path(&cand.db_path.display().to_string());
+            match wordx_cite::zotero_db::ZoteroSqliteBackend::open(&cand.db_path, &cand.source) {
+                Ok(_) => checks.push(DoctorCheck {
+                    name: "zotero_sqlite".to_string(),
+                    ok: true,
+                    status: "ok".to_string(),
+                    detail: format!("readable ({disp}, source={})", cand.source),
+                }),
+                Err(err) => checks.push(DoctorCheck {
+                    name: "zotero_sqlite".to_string(),
+                    ok: false,
+                    status: "warn".to_string(),
+                    detail: format!("found at {disp} but open failed: {err}"),
+                }),
+            }
+        }
+        Err(_) => checks.push(DoctorCheck {
+            name: "zotero_sqlite".to_string(),
+            ok: false,
+            status: "not_found".to_string(),
+            detail: "no Zotero zotero.sqlite found in standard profile locations".to_string(),
+        }),
+    }
+
+    // 2. Better BibTeX JSON-RPC endpoint reachability (strict 100ms connect timeout)
+    let bbt_addr: std::net::SocketAddr = ([127, 0, 0, 1], 23119).into();
+    match std::net::TcpStream::connect_timeout(&bbt_addr, std::time::Duration::from_millis(100)) {
+        Ok(_) => checks.push(DoctorCheck {
+            name: "better_bibtex_rpc".to_string(),
+            ok: true,
+            status: "ok".to_string(),
+            detail: format!("reachable at {}", wordx_cite::DEFAULT_BBT_ENDPOINT),
+        }),
+        Err(err) => checks.push(DoctorCheck {
+            name: "better_bibtex_rpc".to_string(),
+            ok: false,
+            status: "offline".to_string(),
+            detail: format!("{} unreachable within 100ms ({err})", wordx_cite::DEFAULT_BBT_ENDPOINT),
+        }),
+    }
+
+    // 3. Microsoft Word / LibreOffice availability
+    let ms_word_available = if cfg!(target_os = "macos") {
+        Path::new("/Applications/Microsoft Word.app").exists()
+    } else {
+        false
+    };
+    checks.push(DoctorCheck {
+        name: "microsoft_word".to_string(),
+        ok: ms_word_available,
+        status: if ms_word_available { "ok" } else { "unavailable" }.to_string(),
+        detail: if ms_word_available {
+            "/Applications/Microsoft Word.app present".to_string()
+        } else if cfg!(target_os = "macos") {
+            "/Applications/Microsoft Word.app not installed".to_string()
+        } else {
+            "macOS AppleScript Word bridge not applicable on this OS".to_string()
+        },
+    });
+
+    let soffice_loc = find_binary_in_path(&["soffice", "libreoffice"]).or_else(|| {
+        if cfg!(target_os = "macos")
+            && Path::new("/Applications/LibreOffice.app/Contents/MacOS/soffice").exists()
+        {
+            Some("/Applications/LibreOffice.app/Contents/MacOS/soffice".to_string())
+        } else {
+            None
+        }
+    });
+    checks.push(DoctorCheck {
+        name: "libreoffice_soffice".to_string(),
+        ok: soffice_loc.is_some(),
+        status: if soffice_loc.is_some() { "ok" } else { "unavailable" }.to_string(),
+        detail: soffice_loc.unwrap_or_else(|| "soffice/libreoffice binary not found".to_string()),
+    });
+
+    // 4. Temp directory writability + RAM disk / CARGO_TARGET_DIR status
+    let tmp = std::env::temp_dir();
+    let probe = tmp.join(format!(".wordx_doctor_probe_{}", std::process::id()));
+    let tmp_ok = std::fs::write(&probe, b"ok").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    checks.push(DoctorCheck {
+        name: "temp_dir".to_string(),
+        ok: tmp_ok,
+        status: if tmp_ok { "ok" } else { "error" }.to_string(),
+        detail: format!(
+            "{} ({})",
+            redact_home_path(&tmp.display().to_string()),
+            if tmp_ok { "writable" } else { "not writable" }
+        ),
+    });
+
+    let target_dir_env = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|v| redact_home_path(&v.to_string_lossy()))
+        .unwrap_or_else(|| "unset".to_string());
+    let tmpdir_env = std::env::var_os("TMPDIR")
+        .map(|v| redact_home_path(&v.to_string_lossy()))
+        .unwrap_or_else(|| "unset".to_string());
+    checks.push(DoctorCheck {
+        name: "ramdisk_env".to_string(),
+        ok: true,
+        status: "info".to_string(),
+        detail: format!("CARGO_TARGET_DIR={target_dir_env}, TMPDIR={tmpdir_env}"),
+    });
+
+    DoctorReport {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        mcp_tools_count: crate::mcp::tool_definitions().len(),
+        checks,
+    }
+}
+
+pub fn cmd_doctor(json_out: bool) -> Result<(), String> {
+    let rep = run_doctor_report();
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "wordx {} ({}/{}) | MCP tools={}",
+            rep.version, rep.os, rep.arch, rep.mcp_tools_count
+        );
+        for c in &rep.checks {
+            println!("  [{:<11}] {:<20} {}", c.status, c.name, c.detail);
+        }
+    }
+    Ok(())
 }

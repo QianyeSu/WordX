@@ -60,9 +60,9 @@ use crate::figure_cmds::{
 };
 use crate::format_cmds::{
     apply_format_break, apply_format_clear, apply_format_landscape, apply_format_math,
-    apply_format_page_break, apply_format_page_num, apply_format_style_set, apply_format_toc,
-    apply_header_footer_list, apply_header_footer_set, apply_header_footer_unlink,
-    build_para_scope, parse_twips_or_length,
+    apply_format_page_border, apply_format_page_break, apply_format_page_num,
+    apply_format_style_set, apply_format_toc, apply_format_watermark, apply_header_footer_list,
+    apply_header_footer_set, apply_header_footer_unlink, build_para_scope, parse_twips_or_length,
 };
 use crate::review_cmds::{
     apply_comments_resolve, apply_diff, apply_review_accept, apply_review_reject,
@@ -257,6 +257,7 @@ fn mcp_commit_opts(args: &Value, cfg: &WordxConfig, dry_run: bool) -> CommitOpti
         word_sync: false,
         session_backup: cfg.session_backup,
         expected_sha256: opt_str(args, "if_match").map(str::to_string),
+        diff: false,
     }
 }
 
@@ -2852,6 +2853,89 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }));
                 }
+                "watermark" => {
+                    let text = opt_str(args, "text");
+                    let color = opt_str(args, "color").unwrap_or("C0C0C0");
+                    let angle = args
+                        .get("angle")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|n| i32::try_from(n).ok())
+                        .unwrap_or(-45);
+                    let font = opt_str(args, "font").unwrap_or("Times New Roman");
+                    let size_pt = opt_str(args, "size")
+                        .and_then(|s| s.trim().trim_end_matches("pt").parse::<u16>().ok())
+                        .or_else(|| {
+                            args.get("size")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|n| u16::try_from(n).ok())
+                        })
+                        .unwrap_or(0);
+                    let clear = opt_bool(args, "clear", false);
+                    let section = opt_usize(args, "section");
+                    let rep = apply_format_watermark(
+                        &mut pkg,
+                        text,
+                        color,
+                        angle,
+                        font,
+                        size_pt,
+                        clear,
+                        section,
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "watermark",
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
+                "page_border" => {
+                    let style = opt_str(args, "style").unwrap_or("single");
+                    let color = opt_str(args, "color").unwrap_or("000000");
+                    let sz = args
+                        .get("sz")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(12);
+                    let space = args
+                        .get("space")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .unwrap_or(24);
+                    let offset_from = opt_str(args, "offset_from");
+                    let clear = opt_bool(args, "clear", false);
+                    let section = opt_usize(args, "section");
+                    let rep = apply_format_page_border(
+                        &mut pkg,
+                        style,
+                        color,
+                        sz,
+                        space,
+                        offset_from,
+                        clear,
+                        section,
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "page_border",
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
                 other => return Err(format!("unknown format_apply target '{other}'")),
             };
 
@@ -4738,7 +4822,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "math"] },
+                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "math", "watermark", "page_border"] },
                     "all": { "type": "boolean" },
                     "include_tables": { "type": "boolean" },
                     "range": { "type": "string" },
@@ -4799,6 +4883,12 @@ fn build_tool_definitions() -> Vec<Value> {
                     "title": { "type": "string" },
                     "fix_minus": { "type": "boolean" },
                     "normalize_sty": { "type": "boolean" },
+                    "text": { "type": "string" },
+                    "angle": { "type": "integer" },
+                    "clear": { "type": "boolean" },
+                    "sz": { "type": "integer", "minimum": 1 },
+                    "space": { "type": "integer", "minimum": 0 },
+                    "offset_from": { "type": "string", "enum": ["page", "text"] },
                     "if_match": { "type": "string" },
                     "dry_run": { "type": "boolean" }
                 }) {
@@ -9473,6 +9563,69 @@ mod tests {
         assert!(!unl_doc.contains("ADDIN ZOTERO_ITEM"));
         assert!(unl_doc.contains("(Zephyr, 2020)"));
         assert!(unl_doc.contains("(Quasar, 2023)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_format_watermark_and_page_border_roundtrip_with_if_match() {
+        assert_eq!(tool_definitions().len(), 49);
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_wm_pb_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wm_pb.docx");
+
+        apply_new(&path, "blank", "a4", Some("WM Test"), Some("Tester"), false).unwrap();
+        let sha0 = sha256_file_hex(&path).unwrap();
+        let p = path.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+
+        let bad_sha = "0".repeat(64);
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p, "target": "watermark", "text": "DRAFT", "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p, "target": "watermark", "text": "CONFIDENTIAL", "color": "C0C0C0", "angle": -45, "if_match": &sha0 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p, "target": "page_border", "style": "double", "color": "1B365D", "sz": 12, "space": 24 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        assert_eq!(resps[0]["result"]["isError"], true);
+        assert_eq!(resps[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let val: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true, "{val:?}");
+
+        let pkg = DocxPackage::open(&path).unwrap();
+        assert!(pkg.read_part_string("word/header1.xml").unwrap().contains("PowerPlusWaterMarkObject1"));
+        assert!(pkg.read_part_string("word/document.xml").unwrap().contains("<w:pgBorders"));
 
         let _ = fs::remove_dir_all(&dir);
     }

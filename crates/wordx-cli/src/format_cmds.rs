@@ -6,14 +6,16 @@ use wordx_pkg::DocxPackage;
 use wordx_review::{
     AlignKind, DocGridKind, FormatPreset, HeaderFooterKind, HeaderFooterListReport,
     HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, MathFormatOptions,
-    MathFormatReport, OrientationKind, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec,
-    ParaScope, ParaSelector, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef,
-    StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult, apply_paragraph_style,
-    clear_direct_formatting, create_or_update_style, format_math, format_para, format_preset,
-    format_text, insert_section_break, insert_toc_field, inspect_formatting, list_headers_footers,
-    list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
-    resolve_style_id, set_header_footer, set_section_page_numbers, unlink_header_footer,
-    update_section_layout, wrap_range_as_landscape_section,
+    MathFormatReport, OrientationKind, PageBorderResult, PageBorderSpec, PageBorderStyle,
+    PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector,
+    SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec,
+    TextFormatSpec, TocKind, UnlinkHeaderFooterResult, WatermarkResult, WatermarkSpec,
+    apply_paragraph_style, apply_watermark, clear_direct_formatting, create_or_update_style,
+    format_math, format_para, format_preset, format_text, insert_section_break, insert_toc_field,
+    inspect_formatting, list_headers_footers, list_sections, list_styles, normalize_color,
+    parse_font_size_pt, parse_length_twips, resolve_style_id, set_header_footer, set_page_border,
+    set_section_page_numbers, unlink_header_footer, update_section_layout,
+    wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 
@@ -1338,6 +1340,216 @@ pub fn cmd_format_math(
             out.report.fonts_inserted,
             out.report.sty_normalized,
             out.report.minus_fixed,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_format_watermark(
+    pkg: &mut DocxPackage,
+    text: Option<&str>,
+    color: &str,
+    angle: i32,
+    font: &str,
+    size_pt: u16,
+    clear: bool,
+    section: Option<usize>,
+) -> Result<WatermarkResult, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg
+        .read_part_string("word/_rels/document.xml.rels")
+        .unwrap_or_else(|_| {
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+        });
+    let ct_xml = pkg
+        .read_part_string("[Content_Types].xml")
+        .map_err(|e| e.to_string())?;
+    let part_names = pkg.part_names();
+    let mut parts = BTreeMap::new();
+    for p in &part_names {
+        if p.starts_with("word/header") && p.ends_with(".xml") {
+            if let Ok(xml) = pkg.read_part_string(p) {
+                parts.insert(p.clone(), xml);
+            }
+        }
+    }
+
+    let spec = WatermarkSpec {
+        text: text.unwrap_or_default().to_string(),
+        color: color.to_string(),
+        angle,
+        font: font.to_string(),
+        size_pt,
+        clear,
+        section,
+    };
+    let res = apply_watermark(
+        &doc_xml,
+        &rels_xml,
+        &ct_xml,
+        &part_names,
+        &parts,
+        &spec,
+    )
+    .map_err(|e| e.to_string())?;
+
+    if let Some(ref updated_doc) = res.updated_doc_xml {
+        pkg.set_part_string("word/document.xml", updated_doc);
+    }
+    for (p, xml) in &res.updated_parts {
+        pkg.set_part_string(p, xml);
+    }
+    if let Some(ref ct) = res.updated_content_types_xml {
+        pkg.set_part_string("[Content_Types].xml", ct);
+    }
+    if let Some(ref rels) = res.updated_rels_xml {
+        pkg.set_part_string("word/_rels/document.xml.rels", rels);
+    }
+
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_watermark(
+    input: &Path,
+    output: Option<&Path>,
+    text: Option<&str>,
+    color: &str,
+    angle: i32,
+    font: &str,
+    size_pt: u16,
+    clear: bool,
+    section: Option<usize>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let report = apply_format_watermark(&mut pkg, text, color, angle, font, size_pt, clear, section)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct WatermarkCliReport {
+        #[serde(flatten)]
+        report: WatermarkResult,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = WatermarkCliReport {
+        report,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} {} watermark across {} section(s) (parts: {}){}",
+            if out.report.cleared { "Cleared" } else { "Applied" },
+            out.report.sections_updated.len(),
+            out.report.updated_header_parts.join(", "),
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_format_page_border(
+    pkg: &mut DocxPackage,
+    style_raw: &str,
+    color: &str,
+    sz: u32,
+    space: u32,
+    offset_from: Option<&str>,
+    clear: bool,
+    section: Option<usize>,
+) -> Result<PageBorderResult, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let style = PageBorderStyle::parse(style_raw).map_err(|e| e.to_string())?;
+    let spec = PageBorderSpec {
+        style,
+        color: color.to_string(),
+        sz,
+        space,
+        offset_from: offset_from.map(str::to_string),
+        clear,
+        section,
+    };
+    let res = set_page_border(&doc_xml, &spec).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_page_border(
+    input: &Path,
+    output: Option<&Path>,
+    style_raw: &str,
+    color: &str,
+    sz: u32,
+    space: u32,
+    offset_from: Option<&str>,
+    clear: bool,
+    section: Option<usize>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let report = apply_format_page_border(
+        &mut pkg,
+        style_raw,
+        color,
+        sz,
+        space,
+        offset_from,
+        clear,
+        section,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct PageBorderCliReport {
+        #[serde(flatten)]
+        report: PageBorderResult,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = PageBorderCliReport {
+        report,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} {} page border across {} section(s){}",
+            if out.report.cleared { "Cleared" } else { "Applied" },
+            out.report.sections_updated.len(),
             out.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
