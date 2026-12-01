@@ -1349,9 +1349,13 @@ fn ensure_part_xmlns(xml: &str, attr_name: &str, uri: &str) -> Result<String, Re
     } else {
         b_end - 1
     };
-    let mut patches = PatchSet::new();
-    patches.insert_at(insert_at, format!(r#" {attr_name}="{uri}""#));
-    Ok(patches.apply(xml)?)
+    let ins = format!(r#" {attr_name}="{uri}""#);
+    let mut out = String::with_capacity(xml.len() + ins.len());
+    out.push_str(&xml[..insert_at]);
+    out.push_str(&ins);
+    out.push_str(&xml[insert_at..]);
+    verify_well_formed_xml(&out)?;
+    Ok(out)
 }
 
 enum ArrayRowMatch {
