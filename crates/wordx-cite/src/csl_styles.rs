@@ -603,7 +603,8 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                 }
             }
             Ok(Event::End(ref e)) => {
-                let ln = local_name(e.name().as_ref());
+                let qname = e.name();
+                let ln = local_name(qname.as_ref());
                 if in_info {
                     if let Some(ref tag) = active_tag {
                         if info_depth == 2 && tag.as_slice() == ln {
