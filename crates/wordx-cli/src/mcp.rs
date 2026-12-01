@@ -314,6 +314,7 @@ impl McpSandbox {
 pub struct McpOptions {
     pub toolsets: Vec<String>,
     pub untrusted_fence: bool,
+    pub no_overwrite: bool,
 }
 
 fn parse_allowed_toolsets(raw: &[String]) -> Result<Option<BTreeSet<String>>, String> {
@@ -411,6 +412,7 @@ pub fn cmd_mcp(
     let opts = McpOptions {
         toolsets: toolsets.to_vec(),
         untrusted_fence,
+        no_overwrite: false,
     };
     let _ = parse_allowed_toolsets(&opts.toolsets)?;
     let sandbox = McpSandbox::new(allow_dirs, read_only)?;
@@ -477,6 +479,8 @@ fn classify_mcp_error(msg: &str) -> McpErrorCode {
     } else if lower.contains("access denied")
         || lower.contains("outside allowed mcp sandbox")
         || lower.contains("--read-only mode")
+        || lower.contains("--no-overwrite")
+        || lower.contains("overwrite=false")
         || lower.contains("parent '..' traversal")
     {
         McpErrorCode::PathDenied
@@ -1031,8 +1035,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         | "wordx_cite_search"
         | "wordx_figure_list"
         | "wordx_format_inspect"
-        | "wordx_review_list"
-        | "wordx_diff" => false,
+        | "wordx_review_list" => false,
         "wordx_math_render" => opt_str(args, "file").is_some(),
         "wordx_cite_list" => opt_str(args, "output").is_some(),
         "wordx_stats" => opt_bool(args, "sync_app_xml", false),
@@ -1109,6 +1112,61 @@ fn collect_sandbox_cross_docs(
         out.push(checked);
     }
     Ok(out)
+}
+
+fn overwrite_denied_message(dest: &Path, server_policy: bool) -> String {
+    if server_policy {
+        format!(
+            "access denied: output '{}' already exists (--no-overwrite prevents overwriting)",
+            dest.display()
+        )
+    } else {
+        format!(
+            "access denied: output '{}' already exists (overwrite=false prevents overwriting)",
+            dest.display()
+        )
+    }
+}
+
+fn check_output_overwrite_policy(
+    name: &str,
+    args: &Value,
+    sandbox: &McpSandbox,
+    opts: &McpOptions,
+) -> Result<(), String> {
+    if opt_bool(args, "dry_run", false) {
+        return Ok(());
+    }
+    if name == "wordx_new" {
+        let overwrite_arg = opt_bool(args, "overwrite", true);
+        if opts.no_overwrite || !overwrite_arg {
+            if let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty()) {
+                let dest = sandbox.check_write_path(Path::new(file_raw))?;
+                if dest.exists() {
+                    return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if !tool_is_mutating(name, args) {
+        return Ok(());
+    }
+    let overwrite_arg = if name == "wordx_meta" && opt_str(args, "action") == Some("style_import") {
+        true
+    } else {
+        opt_bool(args, "overwrite", true)
+    };
+    if !opts.no_overwrite && overwrite_arg {
+        return Ok(());
+    }
+    if let Some(out_raw) = opt_str(args, "output").filter(|s| !s.is_empty()) {
+        let dest = sandbox.check_write_path(Path::new(out_raw))?;
+        if dest.exists() {
+            return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+        }
+    }
+    Ok(())
 }
 
 pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
@@ -1229,6 +1287,8 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                     Err(format!(
                         "MCP server is running in --read-only mode; mutating call to '{name}' is denied"
                     ))
+                } else if let Err(msg) = check_output_overwrite_policy(name, &args, sandbox, opts) {
+                    Err(msg)
                 } else {
                     let out = dispatch_tool(name, &args, sandbox, cfg, &mut doc_cache);
                     invalidate_cache_after_tool(&mut doc_cache, name, &args);
@@ -1322,6 +1382,34 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
+fn parse_mcp_header_line(trimmed: &str) -> Option<(&str, &str)> {
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
+        return None;
+    }
+    let (name, value) = trimmed.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some((name, value.trim()))
+}
+
+fn parse_content_length_value(val: &str, trimmed: &str) -> Result<usize, String> {
+    let content_len = val
+        .parse::<usize>()
+        .map_err(|_| format!("invalid Content-Length header: {trimmed}"))?;
+    if content_len > MAX_MCP_MESSAGE_BYTES {
+        return Err(format!(
+            "MCP Content-Length {content_len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+        ));
+    }
+    Ok(content_len)
+}
+
 fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
     let mut raw_line = Vec::new();
     loop {
@@ -1335,21 +1423,19 @@ fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, S
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(len_val) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            let content_len = len_val
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| format!("invalid Content-Length header: {trimmed}"))?;
-            if content_len > MAX_MCP_MESSAGE_BYTES {
+        if let Some((first_name, first_val)) = parse_mcp_header_line(trimmed) {
+            if raw_line.len() > MAX_HEADER_LINE_BYTES {
                 return Err(format!(
-                    "MCP Content-Length {content_len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                    "MCP message exceeds maximum size of {MAX_HEADER_LINE_BYTES} bytes"
                 ));
             }
-            // Drain remaining headers until blank line
-            let mut header_count = 0usize;
+            let mut content_len = if first_name.eq_ignore_ascii_case("content-length") {
+                Some(parse_content_length_value(first_val, trimmed)?)
+            } else {
+                None
+            };
+            // Read remaining headers until blank line (any header order)
+            let mut header_count = 1usize;
             loop {
                 let hn = read_bounded_line(reader, &mut raw_line, MAX_HEADER_LINE_BYTES)?;
                 if hn == 0 {
@@ -1357,14 +1443,31 @@ fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, S
                 }
                 let hline = std::str::from_utf8(&raw_line)
                     .map_err(|e| format!("MCP UTF-8 header error: {e}"))?;
-                if hline.trim().is_empty() {
+                let htrimmed = hline.trim();
+                if htrimmed.is_empty() {
                     break;
                 }
                 header_count += 1;
                 if header_count > 64 {
                     return Err("MCP message has too many headers".to_string());
                 }
+                let (hname, hval) = parse_mcp_header_line(htrimmed)
+                    .ok_or_else(|| format!("invalid MCP header line: {htrimmed}"))?;
+                if hname.eq_ignore_ascii_case("content-length") {
+                    let parsed = parse_content_length_value(hval, htrimmed)?;
+                    if let Some(prev) = content_len {
+                        if prev != parsed {
+                            return Err(format!(
+                                "conflicting Content-Length headers: {prev} vs {parsed}"
+                            ));
+                        }
+                    }
+                    content_len = Some(parsed);
+                }
             }
+            let Some(content_len) = content_len else {
+                return Err("MCP framed message missing Content-Length header".to_string());
+            };
             let mut buf = vec![0u8; content_len];
             reader
                 .read_exact(&mut buf)
@@ -1448,6 +1551,13 @@ fn parse_view(raw: Option<&str>) -> Result<ReadView, String> {
             "unknown view '{other}' (expected final|original|markup)"
         )),
     }
+}
+
+fn read_text_bom_aware(path: &Path, label: &str) -> Result<String, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
+    wordx_pkg::decode_xml_bytes_to_string(&path.display().to_string(), bytes)
+        .map_err(|e| format!("failed to decode {label} '{}': {e}", path.display()))
 }
 
 fn dispatch_tool(
@@ -2119,12 +2229,7 @@ fn dispatch_tool(
                         .map_err(|e| format!("invalid 'template_data': {e}"))?
                 } else if let Some(data_file) = opt_str(args, "template_data_file") {
                     let df_path = sandbox.check_read_path(Path::new(data_file))?;
-                    let raw = fs::read_to_string(&df_path).map_err(|e| {
-                        format!(
-                            "failed to read template_data_file '{}': {e}",
-                            df_path.display()
-                        )
-                    })?;
+                    let raw = read_text_bom_aware(&df_path, "template_data_file")?;
                     serde_json::from_str(&raw)
                         .map_err(|e| format!("invalid JSON in '{}': {e}", df_path.display()))?
                 } else {
@@ -2819,9 +2924,7 @@ fn dispatch_tool(
                             (Some(inline), None) => (inline.to_string(), None),
                             (None, Some(path_str)) => {
                                 let p = sandbox.check_read_path(Path::new(path_str))?;
-                                let body = fs::read_to_string(&p).map_err(|e| {
-                                    format!("failed to read CSV file {}: {e}", p.display())
-                                })?;
+                                let body = read_text_bom_aware(&p, "CSV file")?;
                                 (body, Some(p))
                             }
                         };
@@ -5698,7 +5801,7 @@ pub fn tool_definitions() -> &'static [Value] {
 }
 
 fn build_tool_definitions() -> Vec<Value> {
-    vec![
+    let mut defs = vec![
         tool_def(
             "wordx_new",
             "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter) or instantiate from a .dotx template (from_dotx).",
@@ -6753,7 +6856,25 @@ fn build_tool_definitions() -> Vec<Value> {
             }),
             &["file", "action"],
         ),
-    ]
+    ];
+    for def in &mut defs {
+        if let Some(props) = def
+            .get_mut("inputSchema")
+            .and_then(|s| s.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+            && props.contains_key("output")
+            && !props.contains_key("overwrite")
+        {
+            props.insert(
+                "overwrite".to_string(),
+                json!({
+                    "type": "boolean",
+                    "description": "Allow overwriting an existing output path (default true; blocked under --no-overwrite)"
+                }),
+            );
+        }
+    }
+    defs
 }
 
 #[cfg(test)]
@@ -6969,6 +7090,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let doc_s = docx_path.display().to_string();
         let reqs = format!(
@@ -7211,6 +7333,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["layout".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let reqs = format!(
@@ -7324,6 +7447,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let reqs = format!(
@@ -7457,6 +7581,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let reqs = format!(
@@ -7612,6 +7737,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let bib_s = bib_path.display().to_string();
@@ -8382,6 +8508,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let reqs = format!(
@@ -8895,6 +9022,7 @@ mod tests {
             &McpOptions {
                 toolsets: Vec::new(),
                 untrusted_fence: true,
+                ..McpOptions::default()
             },
             &cfg,
         )
@@ -9034,6 +9162,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
         let reqs = format!(
@@ -9409,6 +9538,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: true,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -9509,6 +9639,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let bib_s = bib_path.display().to_string();
 
@@ -9613,6 +9744,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -10286,6 +10418,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string(), "review".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -10397,6 +10530,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string(), "review".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -10944,6 +11078,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: true,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -11702,6 +11837,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: true,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -12502,6 +12638,7 @@ mod tests {
         let opts_fenced = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let query_reqs = format!(
             "{}\n{}\n{}\n{}\n",
@@ -13014,6 +13151,7 @@ mod tests {
         let fenced_opts = McpOptions {
             untrusted_fence: true,
             toolsets: Vec::new(),
+            ..McpOptions::default()
         };
         let reqs = format!(
             "{}\n{}\n{}\n{}\n{}\n",
@@ -13334,6 +13472,7 @@ mod tests {
         let opts = McpOptions {
             untrusted_fence: true,
             toolsets: Vec::new(),
+            ..McpOptions::default()
         };
         let cfg = WordxConfig::default();
 
@@ -13472,6 +13611,7 @@ mod tests {
         let opts = McpOptions {
             untrusted_fence: true,
             toolsets: Vec::new(),
+            ..McpOptions::default()
         };
         let cfg = WordxConfig::default();
 
@@ -13671,6 +13811,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let cfg = WordxConfig::default();
         let reqs = format!(
@@ -13924,6 +14065,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let cfg = WordxConfig::default();
         let reqs = format!(
@@ -14895,6 +15037,439 @@ mod tests {
                 .unwrap()
                 .contains("Hidden note")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn encode_utf16_le_with_bom(text: &str) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn mcp_framing_supports_out_of_order_headers_and_newline_json() {
+        let body1 = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let body2 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let body3 = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        let stream = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}\
+             X-Trace: req-2\ncontent-length: {}\nContent-Type: application/json\n\n{}\
+             {}\n",
+            body1.len(),
+            body1,
+            body2.len(),
+            body2,
+            body3,
+        );
+        let mut reader = Cursor::new(stream.as_bytes());
+        assert_eq!(
+            read_next_mcp_message(&mut reader).unwrap().as_deref(),
+            Some(body1)
+        );
+        assert_eq!(
+            read_next_mcp_message(&mut reader).unwrap().as_deref(),
+            Some(body2)
+        );
+        assert_eq!(
+            read_next_mcp_message(&mut reader).unwrap().as_deref(),
+            Some(body3)
+        );
+        assert_eq!(read_next_mcp_message(&mut reader).unwrap(), None);
+
+        // Missing Content-Length in header-framed block fails cleanly.
+        let missing_cl = "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}";
+        let err = read_next_mcp_message(&mut Cursor::new(missing_cl.as_bytes())).unwrap_err();
+        assert!(err.contains("Content-Length"), "got: {err}");
+
+        // First header line > MAX_HEADER_LINE_BYTES (64 KiB) is rejected.
+        let big_ct = format!(
+            "Content-Type: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            "a".repeat(MAX_HEADER_LINE_BYTES + 16)
+        );
+        let ct_err = read_next_mcp_message(&mut Cursor::new(big_ct.as_bytes())).unwrap_err();
+        assert!(ct_err.contains("exceeds maximum"), "got: {ct_err}");
+    }
+
+    fn create_doc_with_para(path: &Path, title: &str, text: &str) {
+        apply_new(path, "blank", "a4", Some(title), Some("Author"), false).unwrap();
+        let mut pkg = DocxPackage::open(path).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+        let (updated, _) = edit_insert_paragraph(
+            &doc_xml,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            text,
+            &EditOptions::default(),
+        )
+        .unwrap();
+        pkg.set_part_string("word/document.xml", &updated);
+        commit_package(&mut pkg, path, path, false, CommitOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn mcp_wordx_diff_readonly_guard_and_output_cache_invalidation() {
+        assert_eq!(tool_definitions().len(), 50);
+        assert!(tool_is_mutating("wordx_diff", &json!({})));
+
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_diff_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let old_doc = dir.join("old.docx");
+        let new_doc = dir.join("new.docx");
+        let out_doc = dir.join("diff_out.docx");
+        create_doc_with_para(&old_doc, "Old", "Original sentence");
+        create_doc_with_para(&new_doc, "New", "Revised sentence");
+
+        // Pre-seed out_doc with different text so cache invalidation can be verified.
+        create_doc_with_para(&out_doc, "Out", "Stale cached marker");
+
+        let old_s = old_doc.display().to_string();
+        let new_s = new_doc.display().to_string();
+        let out_s = out_doc.display().to_string();
+        let cfg = WordxConfig::default();
+
+        // Read-only mode rejects wordx_diff before dispatch.
+        let ro_sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let ro_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_diff",
+                    "arguments": { "old_file": &old_s, "new_file": &new_s, "output": &out_s }
+                }
+            })
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(ro_req.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let ro_resp: Value =
+            serde_json::from_str(String::from_utf8(ro_out).unwrap().trim()).unwrap();
+        assert_eq!(ro_resp["result"]["isError"], true, "{ro_resp}");
+        assert_eq!(
+            ro_resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{ro_resp}"
+        );
+
+        // Read-write mode writes diff and invalidates cached `output`.
+        let rw_sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let rw_reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &out_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "wordx_diff",
+                    "arguments": { "old_file": &old_s, "new_file": &new_s, "output": &out_s }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &out_s } }
+            }),
+        );
+        let mut rw_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(rw_reqs.as_bytes()),
+            &mut rw_out,
+            &rw_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let rw_resps: Vec<Value> = String::from_utf8(rw_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rw_resps.len(), 3);
+        assert_eq!(rw_resps[0]["result"]["isError"], false, "{}", rw_resps[0]);
+        assert_eq!(rw_resps[1]["result"]["isError"], false, "{}", rw_resps[1]);
+        assert_eq!(rw_resps[2]["result"]["isError"], false, "{}", rw_resps[2]);
+        assert!(
+            rw_resps[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Stale cached marker")
+        );
+        assert!(
+            !rw_resps[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Stale cached marker")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_bom_utf16_template_data_file_and_csv_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_bom_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let doc = dir.join("tpl.docx");
+        apply_new(&doc, "blank", "a4", Some("BOM"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&doc).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body><w:p><w:r><w:t>Hello {{name}}</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg, &doc, &doc, false, CommitOptions::default()).unwrap();
+
+        // UTF-16LE BOM template_data_file
+        let tpl_json = dir.join("data_utf16.json");
+        fs::write(
+            &tpl_json,
+            encode_utf16_le_with_bom(r#"{"name":"Ada Lovelace"}"#),
+        )
+        .unwrap();
+
+        // UTF-8 BOM csv_file and UTF-16LE BOM csv_file
+        let csv_utf8_bom = dir.join("table_utf8_bom.csv");
+        let mut utf8_bytes = vec![0xEF, 0xBB, 0xBF];
+        utf8_bytes.extend_from_slice(b"Metric,Score\r\nPrecision,0.98\r\n");
+        fs::write(&csv_utf8_bom, utf8_bytes).unwrap();
+
+        let csv_utf16_bom = dir.join("table_utf16.csv");
+        fs::write(
+            &csv_utf16_bom,
+            encode_utf16_le_with_bom("Item,Value\r\nRecall,0.95\r\n"),
+        )
+        .unwrap();
+
+        let doc_s = doc.display().to_string();
+        let tpl_s = tpl_json.display().to_string();
+        let csv8_s = csv_utf8_bom.display().to_string();
+        let csv16_s = csv_utf16_bom.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &doc_s,
+                        "template_action": "fill",
+                        "template_data_file": &tpl_s
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_table_edit",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "from_csv",
+                        "csv_file": &csv8_s,
+                        "after": "p0",
+                        "has_header": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_table_edit",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "from_csv",
+                        "csv_file": &csv16_s,
+                        "after": "p0",
+                        "has_header": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        for r in &resps {
+            assert_eq!(r["result"]["isError"], false, "{r}");
+        }
+        let read_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(read_txt.contains("Ada Lovelace"), "{read_txt}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_overwrite_false_and_no_overwrite_policy_guard() {
+        assert_eq!(tool_definitions().len(), 50);
+
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_no_overwrite_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("src.docx");
+        let existing_out = dir.join("existing.docx");
+        let fresh_out = dir.join("fresh.docx");
+        create_doc_with_para(&src, "Src", "Hello world");
+
+        let sentinel = b"DO-NOT-CLOBBER-SENTINEL";
+        fs::write(&existing_out, sentinel).unwrap();
+
+        let src_s = src.display().to_string();
+        let existing_s = existing_out.display().to_string();
+        let fresh_s = fresh_out.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // 1. Per-call `overwrite: false` blocks existing `output`, allows new `output`.
+        let reqs_per_call = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &src_s,
+                        "para": "p1",
+                        "old": "world",
+                        "new": "WordX",
+                        "output": &existing_s,
+                        "overwrite": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &src_s,
+                        "para": "p1",
+                        "old": "world",
+                        "new": "WordX",
+                        "output": &fresh_s,
+                        "overwrite": false
+                    }
+                }
+            }),
+        );
+        let mut out1 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs_per_call.as_bytes()),
+            &mut out1,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps1: Vec<Value> = String::from_utf8(out1)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps1.len(), 2);
+        assert_eq!(resps1[0]["result"]["isError"], true, "{}", resps1[0]);
+        assert_eq!(
+            resps1[0]["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{}",
+            resps1[0]
+        );
+        assert_eq!(fs::read(&existing_out).unwrap(), sentinel);
+        assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
+        assert!(fresh_out.exists());
+
+        // 2. Server-level `no_overwrite: true` blocks even if caller passes `overwrite: true`.
+        let no_ow_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let req_server = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &src_s,
+                        "para": "p1",
+                        "old": "world",
+                        "new": "WordX",
+                        "output": &existing_s,
+                        "overwrite": true
+                    }
+                }
+            })
+        );
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req_server.as_bytes()),
+            &mut out2,
+            &sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let resp2: Value = serde_json::from_str(String::from_utf8(out2).unwrap().trim()).unwrap();
+        assert_eq!(resp2["result"]["isError"], true, "{resp2}");
+        assert_eq!(
+            resp2["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{resp2}"
+        );
+        assert_eq!(fs::read(&existing_out).unwrap(), sentinel);
 
         let _ = fs::remove_dir_all(&dir);
     }

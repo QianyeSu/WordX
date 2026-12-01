@@ -43,7 +43,8 @@ fn build_cell_paragraphs_xml(
     };
 
     let mut rebuilt_paras = String::new();
-    for line in text.split('\n') {
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
         let ppr = if let Some(tb_ref) = tb.as_deref_mut() {
             let pid = tb_ref.alloc_id();
             inject_ppr_revision_marker(&tpl.p_pr_xml, "ins", pid, &opts.author, date_iso)
@@ -3406,7 +3407,8 @@ pub fn table_from_csv(
         let mut cells_xml = String::new();
         for cell_val in row {
             let mut paras_xml = String::new();
-            for line in cell_val.split('\n') {
+            for raw_line in cell_val.split('\n') {
+                let line = raw_line.trim_end_matches('\r');
                 if line.is_empty() {
                     paras_xml.push_str("<w:p/>");
                 } else {
@@ -5131,5 +5133,34 @@ mod tests {
                 "After"
             ]
         );
+    }
+
+    #[test]
+    fn crlf_multiline_table_cell_and_csv_strip_carriage_returns_from_wt() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Old</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let opts = EditOptions {
+            track_changes: false,
+            author: "Editor".to_string(),
+            date_iso: None,
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+        };
+        let (updated, _) = table_set_cell(doc, &idx, 0, 0, 0, "Alpha\r\nBeta\r", &opts).unwrap();
+        assert!(!updated.contains('\r'));
+        assert!(updated.contains("<w:t>Alpha</w:t>"));
+        assert!(updated.contains("<w:t>Beta</w:t>"));
+
+        let csv_opts = TableFromCsvOptions::default();
+        let (with_csv, _) =
+            table_from_csv(&updated, "H1,H2\r\n\"C1\r\nC2\",D1\r\n", &csv_opts).unwrap();
+        assert!(!with_csv.contains('\r'));
+        assert!(with_csv.contains("<w:t>C1</w:t>"));
+        assert!(with_csv.contains("<w:t>C2</w:t>"));
     }
 }

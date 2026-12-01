@@ -819,15 +819,20 @@ where
 }
 
 fn build_comment_runs_xml(text: &str) -> String {
-    if !text.contains('\n') {
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    if lines.len() <= 1 {
+        let line = lines.first().copied().unwrap_or("");
         return format!(
             r#"<w:r><w:t{}>{}</w:t></w:r>"#,
-            space_preserve_attr(text),
-            escape_xml_text(text)
+            space_preserve_attr(line),
+            escape_xml_text(line)
         );
     }
     let mut out = String::new();
-    for (idx, line) in text.split('\n').enumerate() {
+    for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
             out.push_str("<w:r><w:br/></w:r>");
         }
@@ -1128,5 +1133,16 @@ mod tests {
         );
         assert_eq!(idx.math_spans.len(), 1);
         assert!(!idx.math_spans[0].wrapped_in_revision);
+    }
+
+    #[test]
+    fn crlf_comment_runs_strip_carriage_returns_from_wt() {
+        let single = build_comment_runs_xml("Single line\r");
+        assert!(!single.contains('\r'));
+        assert!(single.contains("<w:t>Single line</w:t>"));
+
+        let multi = build_comment_runs_xml("Line A\r\nLine B\r");
+        assert!(!multi.contains('\r'));
+        assert!(multi.contains("<w:t>Line A</w:t></w:r><w:r><w:br/></w:r><w:r><w:t>Line B</w:t>"));
     }
 }

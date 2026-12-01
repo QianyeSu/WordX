@@ -1443,8 +1443,70 @@ pub fn build_svg_drawing_xml(
     )
 }
 
+fn find_blip_fill_src_rect_spans(drawing_xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
+    let mut reader = Reader::from_str(drawing_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut blip_fill_depth = 0usize;
+    let mut src_rect_depth = 0usize;
+    let mut src_rect_start = 0usize;
+    let mut spans = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let local = e.local_name();
+                if local.as_ref() == "blipFill" {
+                    blip_fill_depth += 1;
+                } else if blip_fill_depth > 0 && local.as_ref() == "srcRect" {
+                    if src_rect_depth == 0 {
+                        src_rect_start = ev_start;
+                    }
+                    src_rect_depth += 1;
+                }
+            }
+            Event::Empty(ref e) => {
+                if blip_fill_depth > 0
+                    && src_rect_depth == 0
+                    && e.local_name().as_ref() == "srcRect"
+                {
+                    spans.push(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                }
+            }
+            Event::End(ref e) => {
+                let local = e.local_name();
+                if src_rect_depth > 0 && local.as_ref() == "srcRect" {
+                    src_rect_depth -= 1;
+                    if src_rect_depth == 0 {
+                        spans.push(ByteSpan {
+                            start: src_rect_start,
+                            end: ev_end,
+                        });
+                    }
+                } else if blip_fill_depth > 0 && local.as_ref() == "blipFill" {
+                    blip_fill_depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(spans)
+}
+
 /// Replaces `<a:blip ...>` inside an existing figure via `PatchSet` while preserving `<wp:anchor>`
-/// or `<wp:inline>` wrapper attributes, positioning, wrapping, and `<wp:docPr>`.
+/// or `<wp:inline>` wrapper attributes, positioning, wrapping, and `<wp:docPr>`, and stripping
+/// any stale `<a:srcRect .../>` crop element inside `<pic:blipFill>`.
 pub fn replace_figure_media_in_drawing(
     doc_xml: &str,
     figure: &FigureEntry,
@@ -1457,17 +1519,32 @@ pub fn replace_figure_media_in_drawing(
         format!(r#"<a:blip r:embed="{}"/>"#, escape_xml_attr(new_rid))
     };
 
+    let d_slice = figure.drawing_span.slice(doc_xml);
+    let src_rect_rel_spans = find_blip_fill_src_rect_spans(d_slice)?;
+
     let mut patches = PatchSet::new();
     if let Some(blip_span) = figure.blip_span {
         patches.replace(blip_span, new_blip);
+        for rel_sp in src_rect_rel_spans {
+            let abs_sp = ByteSpan {
+                start: figure.drawing_span.start + rel_sp.start,
+                end: figure.drawing_span.start + rel_sp.end,
+            };
+            if abs_sp.end <= blip_span.start || abs_sp.start >= blip_span.end {
+                patches.delete(abs_sp);
+            }
+        }
     } else if let Some(ref old_rid) = figure.blip_rid {
-        let d_slice = figure.drawing_span.slice(doc_xml);
         let old_attr = format!(r#"r:embed="{}""#, escape_xml_attr(old_rid));
         let new_attr = format!(r#"r:embed="{}""#, escape_xml_attr(new_rid));
         if d_slice.contains(&old_attr) {
+            let mut updated_drawing = d_slice.to_string();
+            for rel_sp in src_rect_rel_spans.into_iter().rev() {
+                updated_drawing.replace_range(rel_sp.start..rel_sp.end, "");
+            }
             patches.replace(
                 figure.drawing_span,
-                d_slice.replacen(&old_attr, &new_attr, 1),
+                updated_drawing.replacen(&old_attr, &new_attr, 1),
             );
         } else {
             return Ok(doc_xml.to_string());
@@ -2332,5 +2409,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep_borrowed, rep);
+    }
+
+    #[test]
+    fn replace_figure_media_strips_stale_src_rect_inside_blip_fill() {
+        let base_drawing = build_drawing_xml(
+            "rId4",
+            3_600_000,
+            1_800_000,
+            12,
+            "CroppedFig",
+            Some("Cropped figure"),
+            FigureWrapMode::Inline,
+            FigureHAlign::Center,
+        );
+        // Inject stale <a:srcRect .../> inside <pic:blipFill> before <a:stretch>
+        let cropped_drawing = base_drawing.replacen(
+            "<a:stretch>",
+            r#"<a:srcRect l="15000" t="10000" r="15000" b="20000"/><a:stretch>"#,
+            1,
+        );
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{cropped_drawing}</w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId4" Type="t" Target="media/image1.png"/><Relationship Id="rId8" Type="t" Target="media/image2.png"/></Relationships>"#;
+
+        let figs = list_figures(&doc, Some(rels)).unwrap();
+        assert_eq!(figs.len(), 1);
+        assert!(doc.contains("a:srcRect"));
+
+        let replaced = replace_figure_media_in_drawing(&doc, &figs[0], "rId8", false).unwrap();
+        verify_well_formed_xml(&replaced).unwrap();
+        assert!(!replaced.contains("srcRect"), "got: {replaced}");
+        assert!(replaced.contains(r#"<a:blip r:embed="rId8"/>"#));
+        assert!(replaced.contains("<a:stretch><a:fillRect/></a:stretch>"));
+
+        // Also cover fallback path when blip_span is None and <a:srcRect> uses start/end tags
+        let non_empty_crop = base_drawing.replacen(
+            "<a:stretch>",
+            r#"<a:srcRect l="5000" t="5000"></a:srcRect><a:stretch>"#,
+            1,
+        );
+        let doc_fallback = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{non_empty_crop}</w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
+        let mut fig_manual = list_figures(&doc_fallback, Some(rels)).unwrap().remove(0);
+        fig_manual.blip_span = None;
+        let replaced_fb =
+            replace_figure_media_in_drawing(&doc_fallback, &fig_manual, "rId8", false).unwrap();
+        verify_well_formed_xml(&replaced_fb).unwrap();
+        assert!(!replaced_fb.contains("srcRect"), "got: {replaced_fb}");
+        assert!(replaced_fb.contains(r#"r:embed="rId8""#));
+        assert!(replaced_fb.contains("<a:stretch><a:fillRect/></a:stretch>"));
     }
 }

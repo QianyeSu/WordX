@@ -863,6 +863,262 @@ pub fn lint_document_with_numbering(
         });
     }
 
+    // Word-for-Windows refusal trigger (c): nested <w:sdt> inside <w:sdtContent>.
+    for (para_idx, snippet) in find_nested_sdts_in_xml(xml) {
+        issues.push(LintIssue {
+            code: "WIN_NESTED_SDT".to_string(),
+            severity: LintSeverity::Error,
+            para_idx,
+            message: "word/document.xml: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)".to_string(),
+            snippet,
+        });
+    }
+
+    issues
+}
+
+fn find_nested_sdts_in_xml(xml: &str) -> Vec<(Option<usize>, String)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut hits = Vec::new();
+    let mut fallback_depth = 0usize;
+    let mut sdt_content_depth = 0usize;
+    let mut p_stack: Vec<usize> = Vec::new();
+    let mut next_para_idx = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:p" => {
+                        p_stack.push(next_para_idx);
+                        next_para_idx += 1;
+                    }
+                    "w:sdt" => {
+                        if sdt_content_depth > 0 {
+                            hits.push((
+                                p_stack.last().copied(),
+                                "<w:sdt> nested inside <w:sdtContent>".to_string(),
+                            ));
+                        }
+                    }
+                    "w:sdtContent" => {
+                        sdt_content_depth += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    "w:p" => next_para_idx += 1,
+                    "w:sdt" if sdt_content_depth > 0 => {
+                        hits.push((
+                            p_stack.last().copied(),
+                            "<w:sdt/> nested inside <w:sdtContent>".to_string(),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                } else if fallback_depth == 0 {
+                    match qn.as_ref() {
+                        "w:p" => {
+                            p_stack.pop();
+                        }
+                        "w:sdtContent" => {
+                            sdt_content_depth = sdt_content_depth.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    hits
+}
+
+fn scan_note_pr_presence(xml: &str) -> (bool, bool) {
+    let mut reader = Reader::from_str(xml);
+    let mut fallback_depth = 0usize;
+    let mut has_footnote_pr = false;
+    let mut has_endnote_pr = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                } else if fallback_depth == 0 {
+                    match qn.as_ref() {
+                        "w:footnotePr" => has_footnote_pr = true,
+                        "w:endnotePr" => has_endnote_pr = true,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) if fallback_depth == 0 => match e.name().as_ref() {
+                "w:footnotePr" => has_footnote_pr = true,
+                "w:endnotePr" => has_endnote_pr = true,
+                _ => {}
+            },
+            Ok(Event::End(ref e)) if e.name().as_ref() == "mc:Fallback" => {
+                fallback_depth = fallback_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        if has_footnote_pr && has_endnote_pr {
+            break;
+        }
+    }
+
+    (has_footnote_pr, has_endnote_pr)
+}
+
+fn count_num_pic_bullets(numbering_xml: &str) -> usize {
+    let mut reader = Reader::from_str(numbering_xml);
+    let mut fallback_depth = 0usize;
+    let mut count = 0usize;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                } else if fallback_depth == 0 && qn.as_ref() == "w:numPicBullet" {
+                    count += 1;
+                }
+            }
+            Ok(Event::Empty(ref e))
+                if fallback_depth == 0 && e.name().as_ref() == "w:numPicBullet" =>
+            {
+                count += 1;
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == "mc:Fallback" => {
+                fallback_depth = fallback_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    count
+}
+
+fn has_mark_as_final_true(custom_xml: &str) -> bool {
+    let Ok((props, _)) = crate::meta::parse_custom_properties(custom_xml) else {
+        return false;
+    };
+    props
+        .get("_MarkAsFinal")
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+}
+
+/// Detects OOXML structural triggers that cause Microsoft Word for Windows to refuse
+/// opening the document:
+/// - `<w:footnotePr>` / `<w:endnotePr>` when `word/footnotes.xml` / `word/endnotes.xml` is missing.
+/// - `_MarkAsFinal=true` in `docProps/custom.xml` combined with `>= 2` `<w:numPicBullet>`
+///   elements in `word/numbering.xml`.
+/// - Nested `<w:sdt>` inside `<w:sdtContent>` (checked on `extra_story_parts`, and on
+///   `doc_xml` when `check_doc_nested_sdt` is `true`).
+pub fn lint_word_windows_refusal_parts(
+    package_parts: &[String],
+    doc_xml: &str,
+    settings_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    custom_xml: Option<&str>,
+    extra_story_parts: &[(&str, &str)],
+    check_doc_nested_sdt: bool,
+) -> Vec<LintIssue> {
+    let mut issues = Vec::new();
+
+    let has_footnotes_part = package_parts.iter().any(|p| p == "word/footnotes.xml");
+    let has_endnotes_part = package_parts.iter().any(|p| p == "word/endnotes.xml");
+
+    for (part_name, xml) in std::iter::once(("word/document.xml", doc_xml))
+        .chain(settings_xml.map(|s| ("word/settings.xml", s)))
+    {
+        let (has_fn_pr, has_en_pr) = scan_note_pr_presence(xml);
+        if has_fn_pr && !has_footnotes_part {
+            issues.push(LintIssue {
+                code: "WIN_MISSING_NOTES_PART".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: None,
+                message: format!(
+                    "{part_name} declares <w:footnotePr> but word/footnotes.xml is missing from the package (Word for Windows refuses to open)"
+                ),
+                snippet: "<w:footnotePr>".to_string(),
+            });
+        }
+        if has_en_pr && !has_endnotes_part {
+            issues.push(LintIssue {
+                code: "WIN_MISSING_NOTES_PART".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: None,
+                message: format!(
+                    "{part_name} declares <w:endnotePr> but word/endnotes.xml is missing from the package (Word for Windows refuses to open)"
+                ),
+                snippet: "<w:endnotePr>".to_string(),
+            });
+        }
+    }
+
+    if let (Some(cxml), Some(nxml)) = (custom_xml, numbering_xml) {
+        if has_mark_as_final_true(cxml) {
+            let pic_bullets = count_num_pic_bullets(nxml);
+            if pic_bullets >= 2 {
+                issues.push(LintIssue {
+                    code: "WIN_MARK_FINAL_PIC_BULLET".to_string(),
+                    severity: LintSeverity::Error,
+                    para_idx: None,
+                    message: format!(
+                        "docProps/custom.xml sets _MarkAsFinal=true alongside {pic_bullets} <w:numPicBullet> elements in word/numbering.xml (Word for Windows refuses to open)"
+                    ),
+                    snippet: format!("_MarkAsFinal=true, numPicBullet={pic_bullets}"),
+                });
+            }
+        }
+    }
+
+    let doc_iter = check_doc_nested_sdt.then_some(("word/document.xml", doc_xml));
+    for (part_name, xml) in doc_iter
+        .into_iter()
+        .chain(extra_story_parts.iter().copied())
+    {
+        for (para_idx, snippet) in find_nested_sdts_in_xml(xml) {
+            issues.push(LintIssue {
+                code: "WIN_NESTED_SDT".to_string(),
+                severity: LintSeverity::Error,
+                para_idx,
+                message: format!(
+                    "{part_name}: nested <w:sdt> inside <w:sdtContent> (Word for Windows refuses to open)"
+                ),
+                snippet,
+            });
+        }
+    }
+
     issues
 }
 
@@ -3702,5 +3958,142 @@ mod tests {
             )),
             "{clean_issues:?}"
         );
+    }
+
+    #[test]
+    fn word_for_windows_refusal_triggers_are_flagged_and_clean_counterparts_pass() {
+        // 1. Trigger (c) via lint_document: nested <w:sdt> inside <w:sdtContent>
+        let nested_sdt_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr><w:sdtContent>"#,
+            r#"<w:p><w:sdt><w:sdtPr><w:id w:val="2"/></w:sdtPr><w:sdtContent><w:r><w:t>Inner</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+            r#"</w:sdtContent></w:sdt>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let nested_idx = DocumentIndex::parse(nested_sdt_doc).unwrap();
+        let doc_issues = lint_document(nested_sdt_doc, &nested_idx, LintProfile::General);
+        let sdt_hits: Vec<_> = doc_issues
+            .iter()
+            .filter(|i| i.code == "WIN_NESTED_SDT")
+            .collect();
+        assert_eq!(sdt_hits.len(), 1, "{doc_issues:?}");
+        assert_eq!(sdt_hits[0].severity, LintSeverity::Error);
+        assert_eq!(sdt_hits[0].para_idx, Some(0));
+
+        // Sibling (non-nested) <w:sdt> elements must not trigger WIN_NESTED_SDT.
+        let sibling_sdt_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>First</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+            r#"<w:sdt><w:sdtPr><w:id w:val="2"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Second</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let sibling_idx = DocumentIndex::parse(sibling_sdt_doc).unwrap();
+        assert!(
+            lint_document(sibling_sdt_doc, &sibling_idx, LintProfile::General)
+                .iter()
+                .all(|i| i.code != "WIN_NESTED_SDT")
+        );
+
+        // 2. Trigger (a), (b), and (c) via lint_word_windows_refusal_parts
+        let doc_with_endnote_pr = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:endnotePr><w:numFmt w:val="lowerRoman"/></w:endnotePr></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let settings_with_fn_pr = concat!(
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:footnotePr><w:numFmt w:val="decimal"/></w:footnotePr>"#,
+            r#"</w:settings>"#,
+        );
+        let custom_mark_final = concat!(
+            r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" "#,
+            r#"xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#,
+            r#"</Properties>"#,
+        );
+        let numbering_two_pic_bullets = concat!(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:numPicBullet w:numPicBulletId="0"/><w:numPicBullet w:numPicBulletId="1"/>"#,
+            r#"</w:numbering>"#,
+        );
+        let header_nested_sdt = concat!(
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:sdt><w:sdtContent><w:sdt><w:sdtContent><w:p><w:r><w:t>H</w:t></w:r></w:p></w:sdtContent></w:sdt></w:sdtContent></w:sdt>"#,
+            r#"</w:hdr>"#,
+        );
+        let parts_missing_notes = vec![
+            "word/document.xml".to_string(),
+            "word/settings.xml".to_string(),
+            "word/numbering.xml".to_string(),
+            "docProps/custom.xml".to_string(),
+            "word/header1.xml".to_string(),
+        ];
+
+        let triggers = lint_word_windows_refusal_parts(
+            &parts_missing_notes,
+            doc_with_endnote_pr,
+            Some(settings_with_fn_pr),
+            Some(numbering_two_pic_bullets),
+            Some(custom_mark_final),
+            &[("word/header1.xml", header_nested_sdt)],
+            true,
+        );
+        assert_eq!(
+            triggers
+                .iter()
+                .filter(|i| i.code == "WIN_MISSING_NOTES_PART")
+                .count(),
+            2,
+            "{triggers:?}"
+        );
+        assert_eq!(
+            triggers
+                .iter()
+                .filter(|i| i.code == "WIN_MARK_FINAL_PIC_BULLET")
+                .count(),
+            1,
+            "{triggers:?}"
+        );
+        assert_eq!(
+            triggers
+                .iter()
+                .filter(|i| i.code == "WIN_NESTED_SDT")
+                .count(),
+            1,
+            "{triggers:?}"
+        );
+
+        // Clean counterparts: notes parts present, only 1 numPicBullet, _MarkAsFinal=false, no nested SDT.
+        let mut parts_with_notes = parts_missing_notes;
+        parts_with_notes.push("word/footnotes.xml".to_string());
+        parts_with_notes.push("word/endnotes.xml".to_string());
+        let numbering_one_pic_bullet = concat!(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:numPicBullet w:numPicBulletId="0"/>"#,
+            r#"</w:numbering>"#,
+        );
+        let clean = lint_word_windows_refusal_parts(
+            &parts_with_notes,
+            doc_with_endnote_pr,
+            Some(settings_with_fn_pr),
+            Some(numbering_one_pic_bullet),
+            Some(custom_mark_final),
+            &[],
+            true,
+        );
+        assert!(clean.is_empty(), "{clean:?}");
+
+        let custom_not_final = custom_mark_final.replace(">true<", ">false<");
+        let clean_not_final = lint_word_windows_refusal_parts(
+            &parts_with_notes,
+            doc_with_endnote_pr,
+            Some(settings_with_fn_pr),
+            Some(numbering_two_pic_bullets),
+            Some(&custom_not_final),
+            &[],
+            true,
+        );
+        assert!(clean_not_final.is_empty(), "{clean_not_final:?}");
     }
 }
