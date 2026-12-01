@@ -19,7 +19,10 @@ fn is_nor_attr_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
         .find(|a| a.key.as_ref() == b"m:val")
         .map_or(true, |a| {
             let v = String::from_utf8_lossy(&a.value);
-            !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
         })
 }
 
@@ -227,7 +230,10 @@ fn render_matrix_rows_into(matrix_node: &Node, out: &mut String) {
             out.push_str(r" \\ ");
         }
         first_row = false;
-        if let Node::Elem { children: cells, .. } = mr {
+        if let Node::Elem {
+            children: cells, ..
+        } = mr
+        {
             let mut first_cell = true;
             for cell in cells
                 .iter()
@@ -306,8 +312,7 @@ fn eq_arr_has_numbering_marker(e_lines: &[&Node]) -> bool {
             .filter(|n| !matches!(n, Node::Text(t) if t.is_empty()))
             .collect();
         non_empty.windows(2).any(|w| {
-            run_ends_with_hash(w[0])
-                && matches!(w[1], Node::Elem { name, .. } if name == "m:d")
+            run_ends_with_hash(w[0]) && matches!(w[1], Node::Elem { name, .. } if name == "m:d")
         })
     })
 }
@@ -418,12 +423,16 @@ fn render_nary(node: &Node, out: &mut String) {
     let sub = if sub_hidden {
         String::new()
     } else {
-        find_child(node, "m:sub").map(render_node).unwrap_or_default()
+        find_child(node, "m:sub")
+            .map(render_node)
+            .unwrap_or_default()
     };
     let sup = if sup_hidden {
         String::new()
     } else {
-        find_child(node, "m:sup").map(render_node).unwrap_or_default()
+        find_child(node, "m:sup")
+            .map(render_node)
+            .unwrap_or_default()
     };
     out.push_str(cmd);
     if !sub.is_empty() {
@@ -505,8 +514,8 @@ fn render_into(node: &Node, out: &mut String) {
     match node {
         Node::Text(t) => out.push_str(t),
         Node::Elem { name, children, .. } => match name.as_str() {
-            "m:oMathPara" | "m:oMath" | "m:e" | "m:num" | "m:den" | "m:sub" | "m:sup"
-            | "m:deg" | "m:lim" => {
+            "m:oMathPara" | "m:oMath" | "m:e" | "m:num" | "m:den" | "m:sub" | "m:sup" | "m:deg"
+            | "m:lim" => {
                 for c in children {
                     render_into(c, out);
                 }
@@ -547,7 +556,9 @@ fn render_into(node: &Node, out: &mut String) {
                 if let Some(base) = find_child(node, "m:e") {
                     render_into(base, out);
                 }
-                let sup = find_child(node, "m:sup").map(render_node).unwrap_or_default();
+                let sup = find_child(node, "m:sup")
+                    .map(render_node)
+                    .unwrap_or_default();
                 if sup == "'" {
                     out.push('\'');
                 } else {
@@ -559,7 +570,9 @@ fn render_into(node: &Node, out: &mut String) {
                 if let Some(base) = find_child(node, "m:e") {
                     render_into(base, out);
                 }
-                let sub = find_child(node, "m:sub").map(render_node).unwrap_or_default();
+                let sub = find_child(node, "m:sub")
+                    .map(render_node)
+                    .unwrap_or_default();
                 out.push('_');
                 push_wrapped(&sub, out);
             }
@@ -567,8 +580,12 @@ fn render_into(node: &Node, out: &mut String) {
                 if let Some(base) = find_child(node, "m:e") {
                     render_into(base, out);
                 }
-                let sub = find_child(node, "m:sub").map(render_node).unwrap_or_default();
-                let sup = find_child(node, "m:sup").map(render_node).unwrap_or_default();
+                let sub = find_child(node, "m:sub")
+                    .map(render_node)
+                    .unwrap_or_default();
+                let sup = find_child(node, "m:sup")
+                    .map(render_node)
+                    .unwrap_or_default();
                 out.push('_');
                 push_wrapped(&sub, out);
                 out.push('^');
@@ -604,7 +621,11 @@ fn render_into(node: &Node, out: &mut String) {
                     .and_then(|p| find_child(p, "m:pos"))
                     .and_then(|c| attr_val(c, "m:val"))
                     .unwrap_or("top");
-                out.push_str(if pos == "bot" { r"\underline{" } else { r"\bar{" });
+                out.push_str(if pos == "bot" {
+                    r"\underline{"
+                } else {
+                    r"\bar{"
+                });
                 if let Some(base) = find_child(node, "m:e") {
                     render_into(base, out);
                 }
@@ -652,10 +673,9 @@ fn render_into(node: &Node, out: &mut String) {
                 out.push('}');
             }
             "m:eqArr" => render_eq_arr(children, out),
-            "m:rPr" | "m:sSupPr" | "m:sSubPr" | "m:sSubSupPr" | "m:fPr" | "m:dPr"
-            | "m:eqArrPr" | "m:ctrlPr" | "w:rPr" | "m:oMathParaPr" | "m:naryPr"
-            | "m:limLowPr" | "m:limUppPr" | "m:mPr" | "m:accPr" | "m:barPr"
-            | "m:radPr" | "m:groupChrPr" => {}
+            "m:rPr" | "m:sSupPr" | "m:sSubPr" | "m:sSubSupPr" | "m:fPr" | "m:dPr" | "m:eqArrPr"
+            | "m:ctrlPr" | "w:rPr" | "m:oMathParaPr" | "m:naryPr" | "m:limLowPr" | "m:limUppPr"
+            | "m:mPr" | "m:accPr" | "m:barPr" | "m:radPr" | "m:groupChrPr" => {}
             _ => {
                 for c in children {
                     render_into(c, out);
@@ -703,20 +723,27 @@ mod tests {
         assert!(int_s.starts_with(r"\int_0^1 "), "got: {int_s}");
         assert!(int_s.contains("f(x)"));
 
-        let mat = compile_latex_to_omml(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", true).unwrap();
+        let mat =
+            compile_latex_to_omml(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", true).unwrap();
         assert_eq!(
             extract_readable_math(&mat),
             r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}"
         );
 
-        let cases = compile_latex_to_omml(r"\begin{cases} x^2 & x>0 \\ 0 & x\le 0 \end{cases}", true).unwrap();
+        let cases =
+            compile_latex_to_omml(r"\begin{cases} x^2 & x>0 \\ 0 & x\le 0 \end{cases}", true)
+                .unwrap();
         let cases_s = extract_readable_math(&cases);
-        assert!(cases_s.starts_with(r"\begin{cases}") && cases_s.ends_with(r"\end{cases}"), "got: {cases_s}");
+        assert!(
+            cases_s.starts_with(r"\begin{cases}") && cases_s.ends_with(r"\end{cases}"),
+            "got: {cases_s}"
+        );
 
         let lim = compile_latex_to_omml(r"\lim_{x\to 0} f(x)", false).unwrap();
         assert_eq!(extract_readable_math(&lim), r"\lim_{x→0}f(x)");
 
-        let acc = compile_latex_to_omml(r"\vec{v} + \tilde{y} + \dot{x} + \ddot{x}", false).unwrap();
+        let acc =
+            compile_latex_to_omml(r"\vec{v} + \tilde{y} + \dot{x} + \ddot{x}", false).unwrap();
         assert_eq!(
             extract_readable_math(&acc),
             r"\vec{v}+\tilde{y}+\dot{x}+\ddot{x}"
@@ -758,11 +785,9 @@ mod tests {
 
     #[test]
     fn extracts_aligned_overbrace_underbrace_binom_and_normal_text() {
-        let aligned = compile_latex_to_omml(
-            r"\begin{aligned} a &= b + 1 \\ c &= d \end{aligned}",
-            true,
-        )
-        .unwrap();
+        let aligned =
+            compile_latex_to_omml(r"\begin{aligned} a &= b + 1 \\ c &= d \end{aligned}", true)
+                .unwrap();
         assert_eq!(
             extract_readable_math(&aligned),
             r"\begin{aligned} a&=b+1 \\ c&=d \end{aligned}"
@@ -775,7 +800,10 @@ mod tests {
 
         let multi_numbered = r#"<m:oMathPara><m:oMath><m:eqArr><m:e><m:r><m:t>a=1</m:t></m:r><m:r><m:t>#</m:t></m:r><m:d><m:e><m:r><m:t>1</m:t></m:r></m:e></m:d></m:e><m:e><m:r><m:t>b=2</m:t></m:r></m:e></m:eqArr></m:oMath></m:oMathPara>"#;
         let multi_num_s = extract_readable_math(multi_numbered);
-        assert!(!multi_num_s.contains(r"\begin{aligned}"), "got: {multi_num_s}");
+        assert!(
+            !multi_num_s.contains(r"\begin{aligned}"),
+            "got: {multi_num_s}"
+        );
         assert!(multi_num_s.contains(" ; "), "got: {multi_num_s}");
 
         let ob = compile_latex_to_omml(r"\overbrace{a+b}^{n}", false).unwrap();

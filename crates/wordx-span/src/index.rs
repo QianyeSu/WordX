@@ -1015,7 +1015,9 @@ fn is_on_off_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == b"w:val" {
             let v = attr.value.trim_ascii();
-            return !(v == b"0" || v.eq_ignore_ascii_case(b"false") || v.eq_ignore_ascii_case(b"off"));
+            return !(v == b"0"
+                || v.eq_ignore_ascii_case(b"false")
+                || v.eq_ignore_ascii_case(b"off"));
         }
     }
     true
@@ -1158,10 +1160,7 @@ impl DocumentIndex {
                             let k = attr.key.as_ref();
                             let v = attr_str(&attr);
                             if let Some(prefix) = k.strip_prefix(b"xmlns:") {
-                                namespaces.push((
-                                    bytes_to_string(prefix),
-                                    v,
-                                ));
+                                namespaces.push((bytes_to_string(prefix), v));
                             } else if k == b"xmlns" {
                                 namespaces.push((String::new(), v));
                             } else if k == b"mc:Ignorable" {
@@ -1229,7 +1228,8 @@ impl DocumentIndex {
                                 .and_then(|ac| ac.host_para_idx)
                                 .or_else(|| p_stack.last().map(|p| p.index));
                             let tb_idx = textboxes.len();
-                            let choice_txbx_span = wps_info.map(|(s, _)| ByteSpan { start: s, end: s });
+                            let choice_txbx_span =
+                                wps_info.map(|(s, _)| ByteSpan { start: s, end: s });
                             let fallback_textbox_span = if is_vml_standalone {
                                 v_start.map(|s| ByteSpan { start: s, end: s })
                             } else {
@@ -1420,9 +1420,7 @@ impl DocumentIndex {
                             pr_change_depth += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
-                        b"w:sectPrChange"
-                        | b"w:tblPrChange"
-                        | b"w:tcPrChange"
+                        b"w:sectPrChange" | b"w:tblPrChange" | b"w:tcPrChange"
                         | b"w:trPrChange" => {
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
@@ -1928,12 +1926,8 @@ impl DocumentIndex {
                             revision_stats.tbl_grid_change_count += 1;
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
-                        b"w:rPrChange"
-                        | b"w:pPrChange"
-                        | b"w:sectPrChange"
-                        | b"w:tblPrChange"
-                        | b"w:tcPrChange"
-                        | b"w:trPrChange" => {
+                        b"w:rPrChange" | b"w:pPrChange" | b"w:sectPrChange" | b"w:tblPrChange"
+                        | b"w:tcPrChange" | b"w:trPrChange" => {
                             record_revision_attrs(e, &mut seen_rev_ids, &mut revision_stats);
                         }
                         b"w:vanish" | b"w:webHidden" => {
@@ -2145,12 +2139,7 @@ impl DocumentIndex {
                         continue;
                     }
                     if fallback_depth > 0 {
-                        fb_tracker.handle_end(
-                            qname,
-                            ev_end,
-                            &mut ac_stack,
-                            &mut textboxes,
-                        );
+                        fb_tracker.handle_end(qname, ev_end, &mut ac_stack, &mut textboxes);
                         continue;
                     }
 
@@ -2577,10 +2566,30 @@ mod tests {
         assert_eq!(tb0.name.as_deref(), Some("Box Alpha"));
         assert_eq!(tb0.host_para_idx, Some(0));
         assert!(tb0.alternate_content_span.is_some());
-        assert!(tb0.choice_txbx_span.unwrap().slice(doc).starts_with("<wps:txbx>"));
-        assert!(tb0.choice_content_span.unwrap().slice(doc).starts_with("<w:txbxContent>"));
-        assert!(tb0.fallback_textbox_span.unwrap().slice(doc).starts_with("<v:textbox>"));
-        assert!(tb0.fallback_content_span.unwrap().slice(doc).starts_with("<w:txbxContent>"));
+        assert!(
+            tb0.choice_txbx_span
+                .unwrap()
+                .slice(doc)
+                .starts_with("<wps:txbx>")
+        );
+        assert!(
+            tb0.choice_content_span
+                .unwrap()
+                .slice(doc)
+                .starts_with("<w:txbxContent>")
+        );
+        assert!(
+            tb0.fallback_textbox_span
+                .unwrap()
+                .slice(doc)
+                .starts_with("<v:textbox>")
+        );
+        assert!(
+            tb0.fallback_content_span
+                .unwrap()
+                .slice(doc)
+                .starts_with("<w:txbxContent>")
+        );
         assert_eq!(tb0.paragraphs.len(), 2);
         assert_eq!(tb0.text, "Line 1\nLine 2");
         assert_eq!(tb0.fallback_para_spans.len(), 2);
@@ -2623,7 +2632,10 @@ mod tests {
         assert_eq!(idx.revision_stats.max_id, 15);
         assert_eq!(idx.revision_stats.authors, vec!["Alice", "Bob"]);
         assert_eq!(idx.revision_stats.duplicate_rev_ids, vec!["14"]);
-        assert_eq!(idx.revision_stats.unpaired_move_markers, vec!["moveToRangeStart:15"]);
+        assert_eq!(
+            idx.revision_stats.unpaired_move_markers,
+            vec!["moveToRangeStart:15"]
+        );
         assert_eq!(idx.paragraphs[0].original_text, "Moved source.");
         assert_eq!(idx.paragraphs[0].final_text, "");
         assert_eq!(idx.paragraphs[1].original_text, "");
@@ -2742,7 +2754,10 @@ mod tests {
         );
         let idx = DocumentIndex::parse(doc).unwrap();
         assert_eq!(idx.paragraphs.len(), 1);
-        assert_eq!(idx.paragraphs[0].final_text, "非\u{2011}断行α ± 1Δ\u{2011}T");
+        assert_eq!(
+            idx.paragraphs[0].final_text,
+            "非\u{2011}断行α ± 1Δ\u{2011}T"
+        );
         assert_eq!(idx.paragraphs[0].original_text, "非\u{2011}断行α ± 1β");
     }
 

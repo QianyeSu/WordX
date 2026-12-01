@@ -835,7 +835,9 @@ where
 
 /// Scans `parts` (`(part_name, xml)`) for duplicate `<wp:docPr id="..."/>` identifiers
 /// outside `<mc:Fallback>` blocks.
-pub fn find_duplicate_docpr_ids(parts: &[(&str, &str)]) -> Result<Vec<DocPrDuplicate>, ReviewError> {
+pub fn find_duplicate_docpr_ids(
+    parts: &[(&str, &str)],
+) -> Result<Vec<DocPrDuplicate>, ReviewError> {
     let mut occurrences: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for &(part_name, xml) in parts {
@@ -924,7 +926,9 @@ pub fn fix_duplicate_docpr_ids_in_parts(
                 .map_err(|e| ReviewError::Xml(e.to_string()))?
             {
                 Event::Eof => break,
-                Event::Start(ref e) | Event::Empty(ref e) if e.local_name().as_ref() == b"docPr" => {
+                Event::Start(ref e) | Event::Empty(ref e)
+                    if e.local_name().as_ref() == b"docPr" =>
+                {
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == b"id" {
                             let id = crate::bytes_to_cow_str(&attr.value).trim().to_string();
@@ -1428,8 +1432,7 @@ pub fn audit_package_security(
                                 (rel.rel_type.to_string(), rel.target.to_string()),
                             );
                         if is_image_rel_type(rel.rel_type) {
-                            flagged_tracking_rels
-                                .insert((owner_part.clone(), rel.id.to_string()));
+                            flagged_tracking_rels.insert((owner_part.clone(), rel.id.to_string()));
                             findings.push(SecurityFinding {
                                 kind: SecurityThreatKind::ExternalTrackingLink,
                                 part: rels_path.to_string(),
@@ -1502,8 +1505,7 @@ pub fn audit_package_security(
                         for attr in e.attributes().flatten() {
                             let key_bytes = attr.key.as_ref();
                             let is_rlink = key_bytes == b"r:link";
-                            if !is_rlink
-                                && !matches!(key_bytes, b"r:embed" | b"r:id" | b"o:relid")
+                            if !is_rlink && !matches!(key_bytes, b"r:embed" | b"r:id" | b"o:relid")
                             {
                                 continue;
                             }
@@ -1619,33 +1621,31 @@ pub fn strip_security_rels_in_xml(
         None
     };
 
-    let mut record_removal = |kind: u8, id: String, rel_type: &str| {
-        match kind {
-            1 => out.removed_template_rels += 1,
-            2 => {
-                out.removed_tracking_rels += 1;
-                if !id.is_empty() {
-                    out.removed_tracking_rids.insert(id);
-                }
+    let mut record_removal = |kind: u8, id: String, rel_type: &str| match kind {
+        1 => out.removed_template_rels += 1,
+        2 => {
+            out.removed_tracking_rels += 1;
+            if !id.is_empty() {
+                out.removed_tracking_rids.insert(id);
             }
-            3 => {
-                out.removed_dangerous_rels += 1;
-                if !id.is_empty() {
-                    if is_image_rel_type(rel_type) {
-                        out.removed_tracking_rids.insert(id);
-                    } else if is_hyperlink_rel_type(rel_type) {
-                        out.removed_hyperlink_rids.insert(id);
-                    }
-                }
-            }
-            4 => {
-                out.removed_macro_rels += 1;
-                if !id.is_empty() {
-                    out.removed_control_rids.insert(id);
-                }
-            }
-            _ => {}
         }
+        3 => {
+            out.removed_dangerous_rels += 1;
+            if !id.is_empty() {
+                if is_image_rel_type(rel_type) {
+                    out.removed_tracking_rids.insert(id);
+                } else if is_hyperlink_rel_type(rel_type) {
+                    out.removed_hyperlink_rids.insert(id);
+                }
+            }
+        }
+        4 => {
+            out.removed_macro_rels += 1;
+            if !id.is_empty() {
+                out.removed_control_rids.insert(id);
+            }
+        }
+        _ => {}
     };
 
     loop {
@@ -2021,11 +2021,9 @@ mod tests {
         );
         let hdr = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Logo"/></wp:inline></w:drawing></w:r></w:p></w:hdr>"#;
 
-        let dups = find_duplicate_docpr_ids(&[
-            ("word/document.xml", doc),
-            ("word/header1.xml", hdr),
-        ])
-        .unwrap();
+        let dups =
+            find_duplicate_docpr_ids(&[("word/document.xml", doc), ("word/header1.xml", hdr)])
+                .unwrap();
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].id, "1");
         assert_eq!(dups[0].count, 3);

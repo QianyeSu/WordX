@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 use wordx_omml::{MathFormatOptions, MathFormatReport, normalize_omml_xml};
 use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr};
 
+use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
 use crate::sanitize::resolve_rel_target;
-use crate::ReviewError;
 
 /// Parses a font size in points (`12`, `10.5`, `12pt`) or standard Chinese
 /// typographic names (`初号`..`小六`) into Word half-points (`sz` = `pt * 2`).
@@ -525,7 +525,10 @@ struct XmlChildElem {
     raw_xml: String,
 }
 
-fn parse_direct_children(container_xml: &str, outer_tag: &str) -> Result<Vec<XmlChildElem>, ReviewError> {
+fn parse_direct_children(
+    container_xml: &str,
+    outer_tag: &str,
+) -> Result<Vec<XmlChildElem>, ReviewError> {
     let mut reader = Reader::from_str(container_xml);
     reader.config_mut().trim_text(false);
     let mut children = Vec::new();
@@ -536,7 +539,9 @@ fn parse_direct_children(container_xml: &str, outer_tag: &str) -> Result<Vec<Xml
 
     loop {
         let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
         let ev_end = reader.buffer_position() as usize;
 
         match ev {
@@ -904,7 +909,9 @@ fn scan_para_formatting(
     let mut run_color: Option<String> = None;
 
     loop {
-        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => match e.name().as_ref() {
@@ -1051,7 +1058,9 @@ fn find_sect_pr_spans(doc_xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
 
     loop {
         let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
@@ -1204,7 +1213,9 @@ pub fn format_text(
 
         loop {
             let ev_start = reader.buffer_position() as usize;
-            let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+            let ev = reader
+                .read_event()
+                .map_err(|e| ReviewError::Xml(e.to_string()))?;
             let ev_end = reader.buffer_position() as usize;
 
             match ev {
@@ -1214,7 +1225,9 @@ pub fn format_text(
                     b"w:pPr" if p_depth == 1 => ppr_depth += 1,
                     b"m:oMath" | b"m:oMathPara" => math_depth += 1,
                     b"w:del" if p_depth == 1 && ppr_depth == 0 => del_depth += 1,
-                    b"w:r" if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
+                    b"w:r"
+                        if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 =>
+                    {
                         cur_run = Some(RunScan {
                             open_tag_end: base + ev_end,
                             rpr_span: None,
@@ -1331,10 +1344,8 @@ pub fn format_text(
                                 && r.has_wt
                                 && (complex_field_depth == 0 || after_separate)
                             {
-                                let existing_rpr = r
-                                    .rpr_span
-                                    .map(|sp| sp.slice(doc_xml))
-                                    .unwrap_or("<w:rPr/>");
+                                let existing_rpr =
+                                    r.rpr_span.map(|sp| sp.slice(doc_xml)).unwrap_or("<w:rPr/>");
                                 let new_rpr = patch_rpr_xml(existing_rpr, spec)?;
                                 if r.rpr_span.is_none() && new_rpr == "<w:rPr></w:rPr>" {
                                     // Clearing absent attributes should not insert empty <w:rPr>.
@@ -1370,7 +1381,10 @@ pub fn format_text(
     ))
 }
 
-pub(crate) fn patch_rpr_xml(existing_rpr: &str, spec: &TextFormatSpec) -> Result<String, ReviewError> {
+pub(crate) fn patch_rpr_xml(
+    existing_rpr: &str,
+    spec: &TextFormatSpec,
+) -> Result<String, ReviewError> {
     let mut children = parse_direct_children(existing_rpr, "w:rPr")?;
     let is_super = children.iter().any(|c| {
         c.name == "w:vertAlign"
@@ -1401,7 +1415,11 @@ pub(crate) fn patch_rpr_xml(existing_rpr: &str, spec: &TextFormatSpec) -> Result
 
     if let Some(pt) = spec.size_pt {
         let hp = pt_to_half_pt(pt).to_string();
-        upsert_rpr_child(&mut children, "w:sz", vec![("w:val".to_string(), hp.clone())]);
+        upsert_rpr_child(
+            &mut children,
+            "w:sz",
+            vec![("w:val".to_string(), hp.clone())],
+        );
         upsert_rpr_child(&mut children, "w:szCs", vec![("w:val".to_string(), hp)]);
     }
 
@@ -1596,7 +1614,9 @@ fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, Re
         set_on_off(&mut children, "w:suppressLineNumbers", sln);
     }
 
-    if spec.line_spacing.is_some() || spec.space_before_pt.is_some() || spec.space_after_pt.is_some()
+    if spec.line_spacing.is_some()
+        || spec.space_before_pt.is_some()
+        || spec.space_after_pt.is_some()
     {
         let mut attrs = children
             .iter()
@@ -1716,7 +1736,10 @@ fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, Re
 }
 
 /// Surgically updates `<w:sectPr>` page size, orientation, margins, and line numbering.
-pub fn format_page(doc_xml: &str, spec: &PageLayoutSpec) -> Result<(String, FormatReport), ReviewError> {
+pub fn format_page(
+    doc_xml: &str,
+    spec: &PageLayoutSpec,
+) -> Result<(String, FormatReport), ReviewError> {
     let spans = find_sect_pr_spans(doc_xml)?;
     if spans.is_empty() {
         return Err(ReviewError::Edit(
@@ -1741,7 +1764,10 @@ pub fn format_page(doc_xml: &str, spec: &PageLayoutSpec) -> Result<(String, Form
     ))
 }
 
-pub(crate) fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> Result<String, ReviewError> {
+pub(crate) fn patch_sect_pr_xml(
+    existing_sect: &str,
+    spec: &PageLayoutSpec,
+) -> Result<String, ReviewError> {
     let open_tag = existing_sect
         .find('>')
         .map(|i| existing_sect[..=i].to_string())
@@ -1865,8 +1891,7 @@ pub(crate) fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> R
         }
         if let Some(space) = spec.col_space_twips {
             upsert_attr(&mut attrs, "w:space", &space.to_string());
-        } else if spec.columns.is_some_and(|c| c > 1)
-            && !attrs.iter().any(|(k, _)| k == "w:space")
+        } else if spec.columns.is_some_and(|c| c > 1) && !attrs.iter().any(|(k, _)| k == "w:space")
         {
             // Default 0.5 in (720 twips) inter-column gutter when adding multi-column layout.
             upsert_attr(&mut attrs, "w:space", "720");
@@ -1943,7 +1968,8 @@ pub(crate) fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> R
             let usable_h = pg_h.saturating_sub(mar_top.saturating_add(mar_bottom));
             if usable_h == 0 {
                 return Err(ReviewError::Edit(
-                    "usable page height is zero; check page size and top/bottom margins".to_string(),
+                    "usable page height is zero; check page size and top/bottom margins"
+                        .to_string(),
                 ));
             }
             Some(((usable_h as f64) / (lines as f64)).round().max(1.0) as u32)
@@ -1985,9 +2011,7 @@ pub(crate) fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> R
                 .iter()
                 .find(|(k, _)| k == "w:type")
                 .map(|(_, v)| v.as_str());
-            if char_space.is_some()
-                && matches!(cur_type, None | Some("default") | Some("lines"))
-            {
+            if char_space.is_some() && matches!(cur_type, None | Some("default") | Some("lines")) {
                 upsert_attr(&mut attrs, "w:type", DocGridKind::LinesAndChars.as_w_val());
             } else if line_pitch.is_some() && matches!(cur_type, None | Some("default")) {
                 upsert_attr(&mut attrs, "w:type", DocGridKind::Lines.as_w_val());
@@ -2013,7 +2037,10 @@ pub(crate) fn patch_sect_pr_xml(existing_sect: &str, spec: &PageLayoutSpec) -> R
 }
 
 /// Applies an opinionated, lossless academic typography preset.
-pub fn format_preset(doc_xml: &str, preset: FormatPreset) -> Result<(String, FormatReport), ReviewError> {
+pub fn format_preset(
+    doc_xml: &str,
+    preset: FormatPreset,
+) -> Result<(String, FormatReport), ReviewError> {
     let (text_spec, para_spec, page_spec) = match preset {
         FormatPreset::NatureManuscript => (
             TextFormatSpec {
@@ -2200,7 +2227,9 @@ fn font_utf8<'a>(bytes: &'a [u8], ctx: &str) -> Result<&'a str, ReviewError> {
     std::str::from_utf8(bytes).map_err(|e| ReviewError::Xml(format!("invalid UTF-8 in {ctx}: {e}")))
 }
 
-fn parse_font_rels_targets(rels_xml: &str) -> Result<BTreeMap<String, (String, bool)>, ReviewError> {
+fn parse_font_rels_targets(
+    rels_xml: &str,
+) -> Result<BTreeMap<String, (String, bool)>, ReviewError> {
     let mut map = BTreeMap::new();
     let mut reader = Reader::from_str(rels_xml);
     reader.config_mut().trim_text(false);
@@ -2369,14 +2398,15 @@ pub fn audit_font_table(
                 let mut font_name = String::new();
                 for attr in e.attributes().flatten() {
                     if font_local_name(attr.key.as_ref()) == b"name" {
-                        font_name = font_utf8(&attr.value, "w:font w:name")?
-                            .trim()
-                            .to_string();
+                        font_name = font_utf8(&attr.value, "w:font w:name")?.trim().to_string();
                     }
                 }
                 if !font_name.is_empty() {
-                    let used_in_document = doc_used.iter().any(|u| u.eq_ignore_ascii_case(&font_name));
-                    let used_in_styles = styles_used.iter().any(|u| u.eq_ignore_ascii_case(&font_name));
+                    let used_in_document =
+                        doc_used.iter().any(|u| u.eq_ignore_ascii_case(&font_name));
+                    let used_in_styles = styles_used
+                        .iter()
+                        .any(|u| u.eq_ignore_ascii_case(&font_name));
                     let entry = FontTableEntry {
                         name: font_name,
                         alt_name: None,
@@ -2399,28 +2429,32 @@ pub fn audit_font_table(
                     b"altName" => {
                         for attr in e.attributes().flatten() {
                             if font_local_name(attr.key.as_ref()) == b"val" {
-                                entry.alt_name = Some(font_utf8(&attr.value, "w:altName")?.trim().to_string());
+                                entry.alt_name =
+                                    Some(font_utf8(&attr.value, "w:altName")?.trim().to_string());
                             }
                         }
                     }
                     b"charset" => {
                         for attr in e.attributes().flatten() {
                             if font_local_name(attr.key.as_ref()) == b"val" {
-                                entry.charset = Some(font_utf8(&attr.value, "w:charset")?.trim().to_string());
+                                entry.charset =
+                                    Some(font_utf8(&attr.value, "w:charset")?.trim().to_string());
                             }
                         }
                     }
                     b"family" => {
                         for attr in e.attributes().flatten() {
                             if font_local_name(attr.key.as_ref()) == b"val" {
-                                entry.family = Some(font_utf8(&attr.value, "w:family")?.trim().to_string());
+                                entry.family =
+                                    Some(font_utf8(&attr.value, "w:family")?.trim().to_string());
                             }
                         }
                     }
                     b"pitch" => {
                         for attr in e.attributes().flatten() {
                             if font_local_name(attr.key.as_ref()) == b"val" {
-                                entry.pitch = Some(font_utf8(&attr.value, "w:pitch")?.trim().to_string());
+                                entry.pitch =
+                                    Some(font_utf8(&attr.value, "w:pitch")?.trim().to_string());
                             }
                         }
                     }
@@ -2440,7 +2474,8 @@ pub fn audit_font_table(
                             if ak == b"r:id" || aln == b"id" {
                                 rel_id = font_utf8(&attr.value, "embed r:id")?.trim().to_string();
                             } else if aln == b"fontKey" {
-                                font_key = Some(font_utf8(&attr.value, "w:fontKey")?.trim().to_string());
+                                font_key =
+                                    Some(font_utf8(&attr.value, "w:fontKey")?.trim().to_string());
                             } else if aln == b"subsetted" {
                                 let v = font_utf8(&attr.value, "w:subsetted")?.trim();
                                 subsetted = v == "1" || v.eq_ignore_ascii_case("true");
@@ -2487,9 +2522,7 @@ pub fn audit_font_table(
         .collect();
     let unembedded_non_standard_fonts: Vec<String> = used_all
         .iter()
-        .filter(|f| {
-            !is_safe_standard_font(f) && !embedded_set.contains(&f.to_ascii_lowercase())
-        })
+        .filter(|f| !is_safe_standard_font(f) && !embedded_set.contains(&f.to_ascii_lowercase()))
         .cloned()
         .collect();
 
@@ -2699,7 +2732,10 @@ mod tests {
         )
         .unwrap();
         let idx2 = DocumentIndex::parse(&single).unwrap();
-        let pg2 = inspect_formatting(&single, &idx2, None).unwrap().page_layout.unwrap();
+        let pg2 = inspect_formatting(&single, &idx2, None)
+            .unwrap()
+            .page_layout
+            .unwrap();
         assert_eq!(pg2.columns, Some(1));
         assert_eq!(pg2.col_space_twips, Some(425));
         assert_eq!(pg2.col_sep, None);

@@ -55,7 +55,8 @@ pub trait WordBridge {
     fn is_live(&self) -> bool;
     fn save_and_close(&self, doc_path: &Path) -> Result<bool, BridgeError>;
     fn reopen(&self, doc_path: &Path) -> Result<(), BridgeError>;
-    fn locate_phrase(&self, doc_path: &Path, phrase: &str) -> Result<Option<PageLine>, BridgeError>;
+    fn locate_phrase(&self, doc_path: &Path, phrase: &str)
+    -> Result<Option<PageLine>, BridgeError>;
     fn export_pdf(&self, doc_path: &Path, out_pdf: &Path) -> Result<(), BridgeError>;
     fn sync_fields(&self, doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError>;
 }
@@ -87,7 +88,10 @@ impl Drop for TempDirGuard {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
@@ -120,11 +124,12 @@ pub(crate) fn run_command_with_timeout(
 /// Probes whether a local Zotero Desktop Connector HTTP server is listening on `127.0.0.1:<port>`.
 pub fn probe_zotero_connector(port: u16) -> Result<(), BridgeError> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).map_err(|e| {
-        BridgeError::NotAvailable(format!(
-            "cannot reach Zotero Connector on 127.0.0.1:{port} ({e})"
-        ))
-    })?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(1200)).map_err(|e| {
+            BridgeError::NotAvailable(format!(
+                "cannot reach Zotero Connector on 127.0.0.1:{port} ({e})"
+            ))
+        })?;
     stream.set_read_timeout(Some(Duration::from_millis(1500)))?;
     stream.set_write_timeout(Some(Duration::from_millis(1500)))?;
 
@@ -452,7 +457,8 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf);
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
             let _ = stream.flush();
         });
         probe_zotero_connector(live_port).unwrap();

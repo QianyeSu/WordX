@@ -46,7 +46,9 @@ fn attr_is_on(e: &BytesStart<'_>) -> bool {
     for a in e.attributes().flatten() {
         let k = a.key.as_ref();
         if k == b"w:val" || k == b"m:val" {
-            let v = String::from_utf8_lossy(&a.value).trim().to_ascii_lowercase();
+            let v = String::from_utf8_lossy(&a.value)
+                .trim()
+                .to_ascii_lowercase();
             return !matches!(v.as_str(), "0" | "false" | "off");
         }
     }
@@ -59,13 +61,9 @@ fn collect_non_cambria_fonts(e: &BytesStart<'_>, skip_east_asia: bool) -> Vec<St
         let k = a.key.as_ref();
         let is_font_attr = matches!(
             k,
-            b"w:ascii"
-                | b"w:hAnsi"
-                | b"w:cs"
-                | b"w:asciiTheme"
-                | b"w:hAnsiTheme"
-                | b"w:csTheme"
-        ) || (!skip_east_asia && matches!(k, b"w:eastAsia" | b"w:eastAsiaTheme"));
+            b"w:ascii" | b"w:hAnsi" | b"w:cs" | b"w:asciiTheme" | b"w:hAnsiTheme" | b"w:csTheme"
+        ) || (!skip_east_asia
+            && matches!(k, b"w:eastAsia" | b"w:eastAsiaTheme"));
         if !is_font_attr {
             continue;
         }
@@ -197,7 +195,9 @@ pub fn lint_omml(omml_xml: &str) -> Vec<OmmlIssue> {
                     if text.contains('/') {
                         issues.push(OmmlIssue {
                             code: "OMML001".to_string(),
-                            message: "slash '/' found inside <m:t>; use stacked <m:f> fraction instead".to_string(),
+                            message:
+                                "slash '/' found inside <m:t>; use stacked <m:f> fraction instead"
+                                    .to_string(),
                             snippet: text.clone(),
                         });
                     }
@@ -246,8 +246,12 @@ fn rfonts_matches_target(e: &BytesStart<'_>, target_font: &str, skip_east_asia: 
             _ => {}
         }
     }
-    ascii.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(target_font))
-        && hansi.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(target_font))
+    ascii
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case(target_font))
+        && hansi
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case(target_font))
 }
 
 fn is_plain_math_token(s: &str) -> bool {
@@ -733,13 +737,7 @@ pub fn normalize_omml_xml(
                                 && mr.in_mrpr
                                 && let Some((start, val)) = mr.open_sty.take()
                             {
-                                mr.sty_span = Some((
-                                    ByteSpan {
-                                        start,
-                                        end: ev_end,
-                                    },
-                                    val,
-                                ));
+                                mr.sty_span = Some((ByteSpan { start, end: ev_end }, val));
                             }
                         }
                         b"w:rPr" => {
@@ -791,7 +789,10 @@ pub fn normalize_omml_xml(
                                 } else {
                                     patches.insert_at(
                                         ctrl.open_tag_end,
-                                        format!("<w:rPr>{}</w:rPr>", canonical_rfonts_xml(target_font)),
+                                        format!(
+                                            "<w:rPr>{}</w:rPr>",
+                                            canonical_rfonts_xml(target_font)
+                                        ),
                                     );
                                     rep.fonts_inserted += 1;
                                 }
@@ -799,34 +800,32 @@ pub fn normalize_omml_xml(
                         }
                         b"m:r" => {
                             if let Some(mr) = cur_mr.take() {
-                                let desired_sty: Option<&'static str> = if opts.normalize_sty
-                                    && !mr.has_nor
-                                    && mr.sty_span.is_none()
-                                {
-                                    if let Some(wrpr) = mr.wrpr.as_ref() {
-                                        if wrpr.has_bold
-                                            && !wrpr.bold_off
-                                            && wrpr.has_italic
-                                            && !wrpr.italic_off
-                                        {
-                                            Some("bi")
-                                        } else if wrpr.has_bold && !wrpr.bold_off {
-                                            Some("b")
-                                        } else if wrpr.italic_off
-                                            || is_plain_math_token(&mr.mt_text)
-                                        {
+                                let desired_sty: Option<&'static str> =
+                                    if opts.normalize_sty && !mr.has_nor && mr.sty_span.is_none() {
+                                        if let Some(wrpr) = mr.wrpr.as_ref() {
+                                            if wrpr.has_bold
+                                                && !wrpr.bold_off
+                                                && wrpr.has_italic
+                                                && !wrpr.italic_off
+                                            {
+                                                Some("bi")
+                                            } else if wrpr.has_bold && !wrpr.bold_off {
+                                                Some("b")
+                                            } else if wrpr.italic_off
+                                                || is_plain_math_token(&mr.mt_text)
+                                            {
+                                                Some("p")
+                                            } else {
+                                                None
+                                            }
+                                        } else if is_plain_math_token(&mr.mt_text) {
                                             Some("p")
                                         } else {
                                             None
                                         }
-                                    } else if is_plain_math_token(&mr.mt_text) {
-                                        Some("p")
                                     } else {
                                         None
-                                    }
-                                } else {
-                                    None
-                                };
+                                    };
 
                                 let rfonts = canonical_rfonts_xml(target_font);
                                 match (mr.mrpr_empty_span, mr.mrpr_after_end, mr.wrpr.as_ref()) {
@@ -882,7 +881,8 @@ pub fn normalize_omml_xml(
                                     (None, Some(after_mrpr), wrpr_opt) => {
                                         if let Some((span, cur_val)) = mr.sty_span.as_ref() {
                                             if opts.normalize_sty
-                                                && let Some(norm) = normalize_sty_val(cur_val.as_deref())
+                                                && let Some(norm) =
+                                                    normalize_sty_val(cur_val.as_deref())
                                             {
                                                 patches.replace(
                                                     *span,
@@ -894,7 +894,10 @@ pub fn normalize_omml_xml(
                                             && let Some(end_mrpr) = mr.mrpr_end_tag_start
                                         {
                                             let pos = mr.mrpr_post_sty_pos.unwrap_or(end_mrpr);
-                                            patches.insert_at(pos, format!(r#"<m:sty m:val="{sty}"/>"#));
+                                            patches.insert_at(
+                                                pos,
+                                                format!(r#"<m:sty m:val="{sty}"/>"#),
+                                            );
                                             rep.sty_normalized += 1;
                                         }
                                         if let Some(wrpr) = wrpr_opt {
@@ -911,7 +914,8 @@ pub fn normalize_omml_xml(
 
                                 if opts.fix_minus && !mr.has_nor {
                                     for (span, minus_cnt) in &mr.mt_text_spans {
-                                        let fixed = xml[span.start..span.end].replace('-', "\u{2212}");
+                                        let fixed =
+                                            xml[span.start..span.end].replace('-', "\u{2212}");
                                         patches.replace(*span, fixed);
                                         rep.minus_fixed += *minus_cnt;
                                     }
@@ -951,7 +955,11 @@ mod tests {
         let issues = lint_omml(bad);
         assert_eq!(issues.iter().filter(|i| i.code == "OMML002").count(), 2);
         assert_eq!(issues.iter().filter(|i| i.code == "OMML003").count(), 1);
-        assert!(issues.iter().any(|i| i.code == "OMML003" && i.snippet == "a-b"));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "OMML003" && i.snippet == "a-b")
+        );
     }
 
     #[test]
@@ -987,7 +995,11 @@ mod tests {
         assert!(updated.contains("<m:t>x\u{2212}y</m:t>"));
         assert!(updated.contains(r#"<m:rPr><m:sty m:val="p"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/></w:rPr><m:t>−1</m:t>"#));
         assert!(updated.contains(r#"<m:rPr><m:sty m:val="b"/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Cambria Math"/><w:b/></w:rPr><m:t>A</m:t>"#));
-        assert!(lint_omml(&updated).is_empty(), "unexpected issues: {:?}", lint_omml(&updated));
+        assert!(
+            lint_omml(&updated).is_empty(),
+            "unexpected issues: {:?}",
+            lint_omml(&updated)
+        );
 
         // Second pass must be a clean 0-patch no-op.
         let (updated2, rep2) = normalize_omml_xml(&updated, &opts).unwrap();

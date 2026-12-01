@@ -9,10 +9,10 @@ use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::CiteError;
 use crate::backend::{
     BibEntry, CitationBackend, CitationInsertMode, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
 };
-use crate::CiteError;
 
 /// Result of cross-platform Zotero database path discovery.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,20 +100,18 @@ const CJK_INSTITUTIONAL_SUFFIXES: &[&str] = &[
 const CJK_INSTITUTIONAL_EXACT: &[&str] = &["联合国", "新华社", "党中央", "最高法", "最高检"];
 
 const CJK_COMPOUND_SURNAMES: &[&str] = &[
-    "欧阳", "太史", "端木", "上官", "司马", "东方", "独孤", "南宫", "万俟", "闻人",
-    "夏侯", "诸葛", "尉迟", "公羊", "赫连", "澹台", "皇甫", "宗政", "濮阳", "公冶",
-    "太叔", "申屠", "公孙", "慕容", "仲孙", "钟离", "长孙", "宇文", "司徒", "鲜于",
-    "司空", "闾丘", "子车", "亓官", "司寇", "巫马", "公西", "颛孙", "壤驷", "公良",
-    "漆雕", "乐正", "宰父", "谷梁", "拓跋", "夹谷", "轩辕", "令狐", "段干", "百里",
-    "呼延", "东郭", "南门", "羊舌", "微生", "公户", "公玉", "公仪", "梁丘", "公仲",
-    "公上", "公门", "公山", "公坚", "左丘", "公伯", "西门", "公祖", "第五", "公乘",
-    "贯丘", "公皙", "南荣", "东里", "东宫", "仲长", "子书", "子桑", "即墨", "达奚",
-    "褚师", "淳于", "单于", "孟孙", "叔孙", "季孙",
-    "歐陽", "司馬", "東方", "獨孤", "南宮", "萬俟", "聞人", "諸葛", "尉遲", "赫連",
-    "澹臺", "濮陽", "申屠", "公孫", "鐘離", "鍾離", "長孫", "鮮于", "閭丘", "子車",
-    "司寇", "巫馬", "顓孫", "壤駟", "漆雕", "樂正", "穀梁", "軒轅", "段幹", "東郭",
-    "南門", "梁丘", "左丘", "西門", "公乘", "貫丘", "東里", "東宮", "仲長", "子書",
-    "達奚", "褚師", "淳于", "單于", "孟孫", "叔孫", "季孫",
+    "欧阳", "太史", "端木", "上官", "司马", "东方", "独孤", "南宫", "万俟", "闻人", "夏侯", "诸葛",
+    "尉迟", "公羊", "赫连", "澹台", "皇甫", "宗政", "濮阳", "公冶", "太叔", "申屠", "公孙", "慕容",
+    "仲孙", "钟离", "长孙", "宇文", "司徒", "鲜于", "司空", "闾丘", "子车", "亓官", "司寇", "巫马",
+    "公西", "颛孙", "壤驷", "公良", "漆雕", "乐正", "宰父", "谷梁", "拓跋", "夹谷", "轩辕", "令狐",
+    "段干", "百里", "呼延", "东郭", "南门", "羊舌", "微生", "公户", "公玉", "公仪", "梁丘", "公仲",
+    "公上", "公门", "公山", "公坚", "左丘", "公伯", "西门", "公祖", "第五", "公乘", "贯丘", "公皙",
+    "南荣", "东里", "东宫", "仲长", "子书", "子桑", "即墨", "达奚", "褚师", "淳于", "单于", "孟孙",
+    "叔孙", "季孙", "歐陽", "司馬", "東方", "獨孤", "南宮", "萬俟", "聞人", "諸葛", "尉遲", "赫連",
+    "澹臺", "濮陽", "申屠", "公孫", "鐘離", "鍾離", "長孫", "鮮于", "閭丘", "子車", "司寇", "巫馬",
+    "顓孫", "壤駟", "漆雕", "樂正", "穀梁", "軒轅", "段幹", "東郭", "南門", "梁丘", "左丘", "西門",
+    "公乘", "貫丘", "東里", "東宮", "仲長", "子書", "達奚", "褚師", "淳于", "單于", "孟孫", "叔孫",
+    "季孫",
 ];
 
 fn is_cjk_han(c: char) -> bool {
@@ -538,15 +536,9 @@ fn build_sqlite_ro_uri(path: &Path, immutable: bool) -> String {
     encoded.push_str("file://");
     for byte in normalized.as_bytes() {
         match *byte {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'/'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'~'
-            | b':' => encoded.push(*byte as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                encoded.push(*byte as char)
+            }
             _ => encoded.push_str(&format!("%{:02X}", byte)),
         }
     }
@@ -564,8 +556,9 @@ pub fn open_zotero_readonly(path: &Path) -> Result<(Connection, bool), CiteError
         return Err(CiteError::ZoteroDbNotFound(path.display().to_string()));
     }
 
-    let flags =
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
 
     let uri_ro = build_sqlite_ro_uri(path, false);
     if let Ok(conn) = Connection::open_with_flags(&uri_ro, flags) {
@@ -1382,7 +1375,10 @@ impl ZoteroSqliteBackend {
                 for row in field_rows {
                     let (item_id, name, val_str) = row?;
                     if !val_str.is_empty() {
-                        fields_by_id.entry(item_id).or_default().insert(name, val_str);
+                        fields_by_id
+                            .entry(item_id)
+                            .or_default()
+                            .insert(name, val_str);
                     }
                 }
             }
@@ -1622,10 +1618,12 @@ impl CitationBackend for ZoteroSqliteBackend {
             CitationInsertMode::Placeholder => {
                 ZoteroPlaceholderBackend.render_citation_xml(entries, display_label, mode)
             }
-            CitationInsertMode::EndnoteTemp => crate::backend::EndnoteTempBuilder::build_temp_xml_styled(
-                entries,
-                &wordx_span::RunStyle::default(),
-            ),
+            CitationInsertMode::EndnoteTemp => {
+                crate::backend::EndnoteTempBuilder::build_temp_xml_styled(
+                    entries,
+                    &wordx_span::RunStyle::default(),
+                )
+            }
         }
     }
 }
@@ -1753,7 +1751,10 @@ fn apply_extra_metadata_to_csl(csl: &mut Map<String, Value>, meta: &ZoteroExtraM
             "original-date" => {
                 if let Some(y_str) = extract_year(v) {
                     if let Ok(y_num) = y_str.parse::<i64>() {
-                        csl.insert("original-date".to_string(), json!({ "date-parts": [[y_num]] }));
+                        csl.insert(
+                            "original-date".to_string(),
+                            json!({ "date-parts": [[y_num]] }),
+                        );
                         continue;
                     }
                 }
@@ -1929,11 +1930,7 @@ fn sqlite_val_to_nonempty_string(val: rusqlite::types::Value) -> Option<String> 
         rusqlite::types::Value::Real(f) => f.to_string(),
         _ => return None,
     };
-    if s.trim().is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.trim().is_empty() { None } else { Some(s) }
 }
 
 fn insert_opt_str(map: &mut Map<String, Value>, key: &str, val: Option<&String>) {
@@ -2196,7 +2193,10 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
                     ins_item.execute(params![idx, 1, mdate, key]).unwrap();
                     let v_base = idx * 10;
                     ins_val
-                        .execute(params![v_base + 1, format!("Background paper number {idx}")])
+                        .execute(params![
+                            v_base + 1,
+                            format!("Background paper number {idx}")
+                        ])
                         .unwrap();
                     ins_val.execute(params![v_base + 2, "2022"]).unwrap();
                     ins_data.execute(params![idx, 1, v_base + 1]).unwrap();
@@ -2218,7 +2218,9 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
                 ins_val.execute(params![30002, "2024"]).unwrap();
                 ins_data.execute(params![2001, 1, 30001]).unwrap();
                 ins_data.execute(params![2001, 2, 30002]).unwrap();
-                ins_creator.execute(params![2001, "Hans", "Müller"]).unwrap();
+                ins_creator
+                    .execute(params![2001, "Hans", "Müller"])
+                    .unwrap();
                 ins_ic.execute(params![2001, 2001]).unwrap();
 
                 // 2002: decoy without literal % or _ ("500Xgrowth", "axb")
@@ -2464,10 +2466,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             Some("10.48550/arXiv.2401.12345")
         );
         assert_eq!(extra_hits[0].csl_json["PMID"].as_str(), Some("99887766"));
-        assert_eq!(
-            extra_hits[0].csl_json["PMCID"].as_str(),
-            Some("PMC5544332")
-        );
+        assert_eq!(extra_hits[0].csl_json["PMCID"].as_str(), Some("PMC5544332"));
         assert_eq!(extra_hits[0].csl_json["arXiv"].as_str(), Some("2401.12345"));
         assert_eq!(
             extra_hits[0].csl_json["citation-key"].as_str(),
@@ -2541,11 +2540,17 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         // Immutable fallback mode (?mode=ro&immutable=1) works cleanly on read-only DB
         let imm_uri = format!(
             "file:{}?mode=ro&immutable=1",
-            db_file.display().to_string().replace('?', "%3F").replace('#', "%23")
+            db_file
+                .display()
+                .to_string()
+                .replace('?', "%3F")
+                .replace('#', "%23")
         );
         let imm_conn = Connection::open_with_flags(
             imm_uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .unwrap();
         assert!(
@@ -2627,19 +2632,32 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
 
                 conn.execute(
                     "INSERT INTO items VALUES (?1, 1, '2026-01-01', ?2, ?3)",
-                    params![i, format!("2026-01-01T{:02}:{:02}:00Z", (i / 60) % 24, i % 60), key],
+                    params![
+                        i,
+                        format!("2026-01-01T{:02}:{:02}:00Z", (i / 60) % 24, i % 60),
+                        key
+                    ],
                 )
                 .unwrap();
 
                 let v_title = i * 10 + 1;
                 let v_date = i * 10 + 2;
                 let v_doi = i * 10 + 3;
-                conn.execute("INSERT INTO itemDataValues VALUES (?1, ?2)", params![v_title, title])
-                    .unwrap();
-                conn.execute("INSERT INTO itemDataValues VALUES (?1, ?2)", params![v_date, date])
-                    .unwrap();
-                conn.execute("INSERT INTO itemDataValues VALUES (?1, ?2)", params![v_doi, doi])
-                    .unwrap();
+                conn.execute(
+                    "INSERT INTO itemDataValues VALUES (?1, ?2)",
+                    params![v_title, title],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO itemDataValues VALUES (?1, ?2)",
+                    params![v_date, date],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO itemDataValues VALUES (?1, ?2)",
+                    params![v_doi, doi],
+                )
+                .unwrap();
                 conn.execute(
                     "INSERT INTO itemData VALUES (?1, 1, ?2), (?1, 2, ?3), (?1, 4, ?4)",
                     params![i, v_title, v_date, v_doi],
@@ -2665,11 +2683,8 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
                     params![i, given, family],
                 )
                 .unwrap();
-                conn.execute(
-                    "INSERT INTO itemCreators VALUES (?1, ?1, 1, 0)",
-                    params![i],
-                )
-                .unwrap();
+                conn.execute("INSERT INTO itemCreators VALUES (?1, ?1, 1, 0)", params![i])
+                    .unwrap();
                 if i <= 10 {
                     conn.execute("INSERT INTO collectionItems VALUES (1, ?1)", params![i])
                         .unwrap();
@@ -2704,7 +2719,9 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             "doi:10.1000/BATCH.0649".to_string(),
             "10.9999/EXTRA-77".to_string(),
         ];
-        let matched = backend.lookup_entries_by_keys_and_dois(&many_keys, &dois).unwrap();
+        let matched = backend
+            .lookup_entries_by_keys_and_dois(&many_keys, &dois)
+            .unwrap();
         let matched_keys: HashSet<&str> = matched.iter().map(|e| e.key.as_str()).collect();
         assert!(matched_keys.contains("ITEM0042"));
         assert!(matched_keys.contains("ITEM0077"));
@@ -2730,11 +2747,18 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert_eq!(targeted.len(), 1);
         assert_eq!(targeted[0].key, "ITEM0042");
 
-        let rep_full = crate::audit::audit_citations_in_parts(&parts, Some(custom_xml), Some(&all), None).unwrap();
-        let rep_fast = crate::audit::audit_citations_in_parts(&parts, Some(custom_xml), Some(&targeted), None).unwrap();
+        let rep_full =
+            crate::audit::audit_citations_in_parts(&parts, Some(custom_xml), Some(&all), None)
+                .unwrap();
+        let rep_fast =
+            crate::audit::audit_citations_in_parts(&parts, Some(custom_xml), Some(&targeted), None)
+                .unwrap();
         assert_eq!(rep_fast.missing_items, rep_full.missing_items);
         assert_eq!(rep_fast.stale_items, rep_full.stale_items);
-        assert_eq!(rep_fast.duplicate_citation_ids, rep_full.duplicate_citation_ids);
+        assert_eq!(
+            rep_fast.duplicate_citation_ids,
+            rep_full.duplicate_citation_ids
+        );
         assert_eq!(rep_fast.is_clean, rep_full.is_clean);
         assert_eq!(rep_fast.missing_items.len(), 1);
         assert_eq!(rep_fast.stale_items.len(), 1);
@@ -2796,8 +2820,14 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         let backend = ZoteroSqliteBackend::open(&db_file, "test").unwrap();
         let cjk_entry = &backend.get_by_keys(&["CJK00001"]).unwrap()[0];
         assert_eq!(cjk_entry.first_author, "张三");
-        assert_eq!(cjk_entry.csl_json["author"][0], json!({ "literal": "张三" }));
-        assert_eq!(cjk_entry.csl_json["author"][1], json!({ "literal": "欧阳明" }));
+        assert_eq!(
+            cjk_entry.csl_json["author"][0],
+            json!({ "literal": "张三" })
+        );
+        assert_eq!(
+            cjk_entry.csl_json["author"][1],
+            json!({ "literal": "欧阳明" })
+        );
         assert_eq!(
             cjk_entry.csl_json["author"][2],
             json!({ "family": "李", "given": "四" })

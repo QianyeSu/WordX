@@ -395,9 +395,7 @@ fn hash_token_u64(tok: &str) -> u64 {
 fn para_hash(p: &ParagraphSpan) -> u64 {
     let mut h = DefaultHasher::new();
     p.final_text.hash(&mut h);
-    let flags = (p.has_math as u8)
-        | ((p.has_citations as u8) << 1)
-        | ((p.has_drawings as u8) << 2);
+    let flags = (p.has_math as u8) | ((p.has_citations as u8) << 1) | ((p.has_drawings as u8) << 2);
     flags.hash(&mut h);
     h.finish()
 }
@@ -502,10 +500,7 @@ fn align_paragraphs(old_p: &[&ParagraphSpan], new_p: &[&ParagraphSpan]) -> Vec<A
 
         let mut prev_i = 0usize;
         let mut prev_j = 0usize;
-        for (ai, aj) in anchors
-            .into_iter()
-            .chain(std::iter::once((mid_m, mid_n)))
-        {
+        for (ai, aj) in anchors.into_iter().chain(std::iter::once((mid_m, mid_n))) {
             if ai > prev_i || aj > prev_j {
                 align_gap(
                     old_p,
@@ -532,10 +527,7 @@ fn align_paragraphs(old_p: &[&ParagraphSpan], new_p: &[&ParagraphSpan]) -> Vec<A
     ops
 }
 
-fn compute_exact_lcs_anchors(
-    a: &[&ParagraphSpan],
-    b: &[&ParagraphSpan],
-) -> Vec<(usize, usize)> {
+fn compute_exact_lcs_anchors(a: &[&ParagraphSpan], b: &[&ParagraphSpan]) -> Vec<(usize, usize)> {
     let m = a.len();
     let n = b.len();
     if m == 0 || n == 0 {
@@ -698,18 +690,7 @@ fn lcs_anchors_rec(
             let mut prev_b = b_lo;
             for (ai, aj) in lis {
                 if ai > prev_a && aj > prev_b {
-                    lcs_anchors_rec(
-                        a,
-                        b,
-                        hash_a,
-                        hash_b,
-                        prev_a,
-                        ai,
-                        prev_b,
-                        aj,
-                        depth + 1,
-                        out,
-                    );
+                    lcs_anchors_rec(a, b, hash_a, hash_b, prev_a, ai, prev_b, aj, depth + 1, out);
                 }
                 out.push((ai, aj));
                 prev_a = ai + 1;
@@ -949,7 +930,15 @@ fn diff_paragraph_pair(
     if old_clusters.len() == new_clusters.len() {
         for (oc, nc) in old_clusters.iter().zip(new_clusters.iter()) {
             if oc.combined_text != nc.combined_text {
-                patch_cluster_diff(old_doc_xml, oc, Some(nc), &nc.combined_text, patches, tb, report)?;
+                patch_cluster_diff(
+                    old_doc_xml,
+                    oc,
+                    Some(nc),
+                    &nc.combined_text,
+                    patches,
+                    tb,
+                    report,
+                )?;
                 changed = true;
             }
         }
@@ -988,7 +977,15 @@ fn diff_paragraph_pair(
         let oc = &old_clusters[idx];
         let nc = &new_clusters[idx];
         if oc.combined_text != nc.combined_text {
-            patch_cluster_diff(old_doc_xml, oc, Some(nc), &nc.combined_text, patches, tb, report)?;
+            patch_cluster_diff(
+                old_doc_xml,
+                oc,
+                Some(nc),
+                &nc.combined_text,
+                patches,
+                tb,
+                report,
+            )?;
             changed = true;
         }
     }
@@ -1160,10 +1157,7 @@ fn patch_cluster_diff(
 
     let old_offsets = compute_run_offsets(&old_cluster.runs);
     let new_offsets = new_cluster.map(|nc| compute_run_offsets(&nc.runs));
-    let fallback_rpr = old_cluster
-        .runs
-        .first()
-        .and_then(|r| r.rpr_xml.as_deref());
+    let fallback_rpr = old_cluster.runs.first().and_then(|r| r.rpr_xml.as_deref());
 
     let mut rebuilt = String::new();
     let ins_wrapper = &old_cluster.ins_wrapper;
@@ -2047,7 +2041,11 @@ fn build_inserted_paragraph_xml(
                 if p_depth != 1 {
                     continue;
                 }
-                if qn.as_ref() == b"w:pPr" && protected_depth == 0 && del_depth == 0 && hyperlink_depth == 0 {
+                if qn.as_ref() == b"w:pPr"
+                    && protected_depth == 0
+                    && del_depth == 0
+                    && hyperlink_depth == 0
+                {
                     ppr_depth += 1;
                     continue;
                 }
@@ -2263,7 +2261,7 @@ fn build_inserted_paragraph_xml(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accept::{accept_all_revisions, reject_revisions, RevisionFilter};
+    use crate::accept::{RevisionFilter, accept_all_revisions, reject_revisions};
     use wordx_cite::validate_citations;
 
     fn wrap_doc(body: &str) -> String {
@@ -2608,10 +2606,7 @@ mod tests {
 
     #[test]
     fn cjk_tokenization_and_word_diff_reuse_unchanged_characters() {
-        assert_eq!(
-            tokenize_for_diff("ModelA模式"),
-            vec!["ModelA", "模", "式"]
-        );
+        assert_eq!(tokenize_for_diff("ModelA模式"), vec!["ModelA", "模", "式"]);
         let old_s = "实验样本处理流程在高温条件下表现稳定";
         let new_s = "高温条件下实验样本处理流程显著优化稳定";
         let spans = compute_word_diff(old_s, new_s);

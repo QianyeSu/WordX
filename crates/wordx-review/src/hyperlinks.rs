@@ -4,8 +4,8 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text,
-    extract_editable_clusters, space_preserve_attr, verify_well_formed_xml,
+    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text, extract_editable_clusters,
+    space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::ReviewError;
@@ -395,9 +395,7 @@ fn parse_rels_map(rels_xml: &str) -> Result<HashMap<String, RelEntry>, ReviewErr
                         let val = attr
                             .unescape_value()
                             .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| {
-                                String::from_utf8_lossy(&attr.value).into_owned()
-                            });
+                            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
                         match attr.key.as_ref() {
                             b"Id" => id = Some(val),
                             b"Target" => target = Some(val),
@@ -491,7 +489,9 @@ fn append_external_hyperlink_rel(
     ))
 }
 
-fn extract_hyperlink_attrs(e: &quick_xml::events::BytesStart<'_>) -> (Option<String>, Option<String>) {
+fn extract_hyperlink_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> (Option<String>, Option<String>) {
     let mut r_id = None;
     let mut anchor = None;
     for attr in e.attributes().flatten() {
@@ -508,7 +508,10 @@ fn extract_hyperlink_attrs(e: &quick_xml::events::BytesStart<'_>) -> (Option<Str
     (r_id, anchor)
 }
 
-fn collect_hyperlink_spans(doc_xml: &str, para_span: ByteSpan) -> Result<Vec<ByteSpan>, ReviewError> {
+fn collect_hyperlink_spans(
+    doc_xml: &str,
+    para_span: ByteSpan,
+) -> Result<Vec<ByteSpan>, ReviewError> {
     let base = para_span.start;
     let p_xml = para_span.slice(doc_xml);
     let mut reader = Reader::from_str(p_xml);
@@ -645,15 +648,15 @@ mod tests {
         assert_eq!(res.target_text, "ESGF portal");
         verify_well_formed_xml(&res.updated_doc_xml).unwrap();
         verify_well_formed_xml(&res.updated_rels_xml).unwrap();
-        assert!(res
-            .updated_rels_xml
-            .contains(r#"Id="rId2""#));
-        assert!(res
-            .updated_rels_xml
-            .contains(r#"Target="https://esgf-node.llnl.gov/" TargetMode="External""#));
-        assert!(res
-            .updated_doc_xml
-            .contains(r#"<w:hyperlink r:id="rId2"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/>"#));
+        assert!(res.updated_rels_xml.contains(r#"Id="rId2""#));
+        assert!(
+            res.updated_rels_xml
+                .contains(r#"Target="https://esgf-node.llnl.gov/" TargetMode="External""#)
+        );
+        assert!(
+            res.updated_doc_xml
+                .contains(r#"<w:hyperlink r:id="rId2"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/>"#)
+        );
 
         let idx = DocumentIndex::parse(&res.updated_doc_xml).unwrap();
         assert_eq!(
@@ -672,7 +675,9 @@ mod tests {
         assert!(validate_hyperlinks(&res.updated_doc_xml, &res.updated_rels_xml).is_empty());
 
         // Broken hyperlink check: missing rId99
-        let broken_doc = res.updated_doc_xml.replace(r#"r:id="rId2""#, r#"r:id="rId99""#);
+        let broken_doc = res
+            .updated_doc_xml
+            .replace(r#"r:id="rId2""#, r#"r:id="rId99""#);
         let broken = validate_hyperlinks(&broken_doc, &res.updated_rels_xml);
         assert_eq!(broken.len(), 1);
         assert_eq!(broken[0].r_id, "rId99");

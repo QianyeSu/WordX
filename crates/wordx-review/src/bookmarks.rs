@@ -4,8 +4,8 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text,
-    extract_editable_clusters, space_preserve_attr,
+    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text, extract_editable_clusters,
+    space_preserve_attr,
 };
 
 use crate::ReviewError;
@@ -278,9 +278,9 @@ pub fn add_bookmark(
     } else {
         let p_xml = para.span.slice(doc_xml);
         if let Some(rel_close) = p_xml.rfind("</w:p>") {
-            let start_offset = para.p_pr_end.unwrap_or_else(|| {
-                para.span.start + p_xml.find('>').map(|i| i + 1).unwrap_or(0)
-            });
+            let start_offset = para
+                .p_pr_end
+                .unwrap_or_else(|| para.span.start + p_xml.find('>').map(|i| i + 1).unwrap_or(0));
             let end_offset = para.span.start + rel_close;
             if start_offset == end_offset {
                 patches.insert_at(
@@ -744,7 +744,11 @@ mod tests {
         let deleted = delete_bookmark(&added.updated_doc_xml, Some("SecResults"), None).unwrap();
         assert_eq!(deleted.removed_starts, 1);
         assert_eq!(deleted.removed_ends, 1);
-        assert!(list_bookmarks(&deleted.updated_doc_xml, false).unwrap().is_empty());
+        assert!(
+            list_bookmarks(&deleted.updated_doc_xml, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

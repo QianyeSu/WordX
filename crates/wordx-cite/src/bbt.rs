@@ -264,15 +264,30 @@ fn normalize_bbt_search_item(raw: &Value) -> Result<Map<String, Value>, CiteErro
         if let Some(creators) = obj.get("creators").and_then(|v| v.as_array()) {
             let mut authors = Vec::new();
             for c in creators {
-                let ctype = c.get("creatorType").and_then(|v| v.as_str()).unwrap_or("author");
+                let ctype = c
+                    .get("creatorType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("author");
                 if ctype != "author" {
                     continue;
                 }
-                if let Some(name) = c.get("name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                if let Some(name) = c
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
                     authors.push(json!({ "literal": name.trim() }));
                 } else {
-                    let fam = c.get("lastName").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    let giv = c.get("firstName").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let fam = c
+                        .get("lastName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let giv = c
+                        .get("firstName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
                     if !fam.is_empty() && !giv.is_empty() {
                         authors.push(json!({ "family": fam, "given": giv }));
                     } else if !fam.is_empty() {
@@ -365,7 +380,9 @@ mod tests {
                             "result": csl.to_string()
                         })
                     }
-                    _ => json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "method not found" } }),
+                    _ => {
+                        json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "method not found" } })
+                    }
                 };
                 let resp_body = resp_val.to_string();
                 let http = format!(
@@ -391,7 +408,9 @@ mod tests {
         assert_eq!(hits[0].first_author, "Smith");
         assert_eq!(hits[0].year, "2024");
 
-        let resolved = client.resolve_citekeys(&["@Taylor2023", "Smith2024"]).unwrap();
+        let resolved = client
+            .resolve_citekeys(&["@Taylor2023", "Smith2024"])
+            .unwrap();
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0].key, "Taylor2023");
         assert_eq!(resolved[1].key, "Smith2024");

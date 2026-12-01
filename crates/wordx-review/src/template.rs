@@ -491,9 +491,7 @@ fn parse_template_rich_markup(input: &str) -> Vec<RichPiece> {
 
     while i < chars.len() {
         let c = chars[i];
-        if c == '\\'
-            && i + 1 < chars.len()
-            && matches!(chars[i + 1], '$' | '*' | '^' | '~' | '\\')
+        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '*' | '^' | '~' | '\\')
         {
             plain.push(chars[i + 1]);
             i += 2;
@@ -621,7 +619,8 @@ fn merge_rpr_with_inline(
         if let (Some(rpr_start), Some(rpr_end)) = (built.find("<w:rPr>"), built.find("</w:rPr>")) {
             let mut inner = built[rpr_start..rpr_end + "</w:rPr>".len()].to_string();
             if vert_align == Some("subscript") && !inner.contains("<w:vertAlign") {
-                inner = inner.replacen("</w:rPr>", r#"<w:vertAlign w:val="subscript"/></w:rPr>"#, 1);
+                inner =
+                    inner.replacen("</w:rPr>", r#"<w:vertAlign w:val="subscript"/></w:rPr>"#, 1);
             }
             return inner;
         }
@@ -634,19 +633,34 @@ fn merge_rpr_with_inline(
         raw.to_string()
     };
     if bold && !out.contains("<w:b") {
-        let pos = ["<w:i", "<w:color", "<w:sz", "<w:highlight", "<w:u", "<w:vertAlign", "</w:rPr>"]
-            .iter()
-            .filter_map(|tag| out.find(tag))
-            .min()
-            .unwrap_or_else(|| out.rfind("</w:rPr>").unwrap_or(out.len()));
+        let pos = [
+            "<w:i",
+            "<w:color",
+            "<w:sz",
+            "<w:highlight",
+            "<w:u",
+            "<w:vertAlign",
+            "</w:rPr>",
+        ]
+        .iter()
+        .filter_map(|tag| out.find(tag))
+        .min()
+        .unwrap_or_else(|| out.rfind("</w:rPr>").unwrap_or(out.len()));
         out.insert_str(pos, "<w:b/><w:bCs/>");
     }
     if italic && !out.contains("<w:i/") && !out.contains("<w:i ") {
-        let pos = ["<w:color", "<w:sz", "<w:highlight", "<w:u", "<w:vertAlign", "</w:rPr>"]
-            .iter()
-            .filter_map(|tag| out.find(tag))
-            .min()
-            .unwrap_or_else(|| out.rfind("</w:rPr>").unwrap_or(out.len()));
+        let pos = [
+            "<w:color",
+            "<w:sz",
+            "<w:highlight",
+            "<w:u",
+            "<w:vertAlign",
+            "</w:rPr>",
+        ]
+        .iter()
+        .filter_map(|tag| out.find(tag))
+        .min()
+        .unwrap_or_else(|| out.rfind("</w:rPr>").unwrap_or(out.len()));
         out.insert_str(pos, "<w:i/><w:iCs/>");
     }
     if let Some(va) = vert_align {
@@ -710,7 +724,8 @@ fn compile_template_replacement_xml(
                 if text.is_empty() {
                     continue;
                 }
-                let merged_rpr = merge_rpr_with_inline(base_rpr, default_style, bold, italic, vert_align);
+                let merged_rpr =
+                    merge_rpr_with_inline(base_rpr, default_style, bold, italic, vert_align);
                 let rpr_opt = if merged_rpr.is_empty() {
                     None
                 } else {
@@ -720,8 +735,9 @@ fn compile_template_replacement_xml(
             }
             RichPiece::Math { latex, display } => {
                 flush_runs(&mut buffered_runs, &mut out, &mut tb)?;
-                let omml = compile_latex_to_omml(&latex, display)
-                    .map_err(|e| ReviewError::Edit(format!("invalid template math '{latex}': {e}")))?;
+                let omml = compile_latex_to_omml(&latex, display).map_err(|e| {
+                    ReviewError::Edit(format!("invalid template math '{latex}': {e}"))
+                })?;
                 let issues = lint_omml(&omml);
                 if !issues.is_empty() {
                     return Err(ReviewError::Edit(format!(
@@ -786,9 +802,10 @@ fn first_matching_rpr<'a>(
     let last_idx = run_offsets
         .iter()
         .rposition(|(s, e)| *e > m_start && *s < m_end)?;
-    cluster.runs[first_idx].rpr_xml.as_deref().or_else(|| {
-        (first_idx..=last_idx).find_map(|i| cluster.runs[i].rpr_xml.as_deref())
-    })
+    cluster.runs[first_idx]
+        .rpr_xml
+        .as_deref()
+        .or_else(|| (first_idx..=last_idx).find_map(|i| cluster.runs[i].rpr_xml.as_deref()))
 }
 
 fn resolve_data_key<'a>(data: &'a TemplateValue, key: &str) -> Option<&'a TemplateValue> {
@@ -891,8 +908,8 @@ fn patch_cluster_segments(
             if let Some(ins) = &cluster.ins_wrapper {
                 let at_ins_start = prefix.is_empty()
                     && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
-                let at_ins_end =
-                    suffix.is_empty() && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
+                let at_ins_end = suffix.is_empty()
+                    && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
                 let patch_start = if at_ins_start {
                     ins.ins_span.start
                 } else {
@@ -946,8 +963,8 @@ fn patch_cluster_segments(
             if mid_xml.contains("<m:oMath") {
                 let at_ins_start = prefix.is_empty()
                     && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
-                let at_ins_end =
-                    suffix.is_empty() && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
+                let at_ins_end = suffix.is_empty()
+                    && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
                 let patch_start = if at_ins_start {
                     ins.ins_span.start
                 } else {
@@ -1011,7 +1028,8 @@ fn patch_cluster_segments(
     if let Some(ins) = &cluster.ins_wrapper {
         if let Some(tb_ref) = tb.as_deref_mut() {
             for seg in segments {
-                let seg_before = emit_cluster_slice(cluster, &run_offsets, cursor, seg.m_start, false);
+                let seg_before =
+                    emit_cluster_slice(cluster, &run_offsets, cursor, seg.m_start, false);
                 if !seg_before.is_empty() {
                     rebuilt.push_str(&seg_before);
                 }
@@ -1047,7 +1065,8 @@ fn patch_cluster_segments(
                 let trim_pos = rebuilt.len() - ins.open_tag.len();
                 rebuilt.truncate(trim_pos);
             }
-            let patch_start = if first_run.run_span.start == ins.ins_span.start + ins.open_tag.len() {
+            let patch_start = if first_run.run_span.start == ins.ins_span.start + ins.open_tag.len()
+            {
                 ins.ins_span.start
             } else {
                 first_run.run_span.start
@@ -1230,10 +1249,8 @@ fn strip_section_tags_from_row(
             let segs: Vec<ReplacedSegment> = tokens
                 .into_iter()
                 .filter(|t| {
-                    matches!(
-                        t.kind,
-                        TemplateVarKind::Array | TemplateVarKind::SectionEnd
-                    ) && t.name == section_name
+                    matches!(t.kind, TemplateVarKind::Array | TemplateVarKind::SectionEnd)
+                        && t.name == section_name
                 })
                 .map(|t| ReplacedSegment {
                     m_start: t.m_start,
@@ -1392,9 +1409,7 @@ fn detect_array_row_match(
                         }
                         TemplateVarKind::Scalar => {
                             if let Some((prefix, _)) = t.name.split_once('.') {
-                                if resolve_data_key(data, prefix)
-                                    .is_some_and(|v| v.is_array())
-                                {
+                                if resolve_data_key(data, prefix).is_some_and(|v| v.is_array()) {
                                     dot_arrays.insert(prefix.to_string());
                                 }
                             }
@@ -1559,8 +1574,7 @@ fn fill_single_part(
                 ArrayRowMatch::DotPrefix(k) => (k, false),
             };
 
-            let Some(arr_val) =
-                resolve_data_key(data, &arr_key).and_then(TemplateValue::as_array)
+            let Some(arr_val) = resolve_data_key(data, &arr_key).and_then(TemplateValue::as_array)
             else {
                 missing_keys.insert(arr_key);
                 continue;
@@ -1669,9 +1683,15 @@ pub fn fill_templates_in_parts(
     let mut modified_parts = Vec::new();
 
     for &(part_name, xml) in parts {
-        if let Some(updated) =
-            fill_single_part(part_name, xml, data, opts, &date_iso, &mut report, &mut missing_keys)?
-        {
+        if let Some(updated) = fill_single_part(
+            part_name,
+            xml,
+            data,
+            opts,
+            &date_iso,
+            &mut report,
+            &mut missing_keys,
+        )? {
             report.parts_modified.push(part_name.to_string());
             modified_parts.push((part_name.to_string(), updated));
         }
@@ -1863,7 +1883,10 @@ mod tests {
             r#"<w:p><w:r><w:t>{{hdr_eq}}</w:t></w:r></w:p></w:hdr>"#
         );
         let data = tv_obj(vec![
-            ("summary", tv_str("We find **strong scaling** following $x^2$.")),
+            (
+                "summary",
+                tv_str("We find **strong scaling** following $x^2$."),
+            ),
             ("hdr_eq", tv_str("Model $y = ax + b$")),
         ]);
         let opts = TemplateFillOptions {
@@ -1886,7 +1909,9 @@ mod tests {
 
         for (part, xml) in &modified {
             assert!(
-                xml.contains(r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#),
+                xml.contains(
+                    r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#
+                ),
                 "missing xmlns:m on {part}: {xml}"
             );
             assert!(xml.contains("<m:oMath>"), "missing <m:oMath> on {part}");

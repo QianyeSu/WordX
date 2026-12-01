@@ -270,13 +270,13 @@ pub fn sdt_set(
     ))
 }
 
-fn resolve_sdt<'a>(items: &'a [ParsedSdt], selector: &SdtSelector) -> Result<&'a ParsedSdt, ReviewError> {
+fn resolve_sdt<'a>(
+    items: &'a [ParsedSdt],
+    selector: &SdtSelector,
+) -> Result<&'a ParsedSdt, ReviewError> {
     match selector {
         SdtSelector::Index(i) => items.get(*i).ok_or_else(|| {
-            ReviewError::Edit(format!(
-                "SDT index {i} out of range (0..{})",
-                items.len()
-            ))
+            ReviewError::Edit(format!("SDT index {i} out of range (0..{})", items.len()))
         }),
         SdtSelector::Id(id) => items
             .iter()
@@ -351,7 +351,10 @@ fn parse_sdts(xml: &str) -> Result<Vec<ParsedSdt>, ReviewError> {
                         next_para_idx += 1;
                         para_stack.push(p_idx);
                         if let Some(top) = stack.last_mut() {
-                            if top.content_depth > 0 && !top.text.is_empty() && !top.text.ends_with('\n') {
+                            if top.content_depth > 0
+                                && !top.text.is_empty()
+                                && !top.text.ends_with('\n')
+                            {
                                 top.text.push('\n');
                             }
                         }
@@ -730,11 +733,7 @@ fn build_inline_runs_xml(text: &str, rpr_xml: &str) -> String {
     out
 }
 
-fn build_block_paras_xml(
-    text: &str,
-    p_pr_xml: &str,
-    run_style: &wordx_span::RunStyle,
-) -> String {
+fn build_block_paras_xml(text: &str, p_pr_xml: &str, run_style: &wordx_span::RunStyle) -> String {
     let mut out = String::new();
     for line in text.split('\n') {
         let run_xml = if line.is_empty() {
@@ -784,12 +783,19 @@ mod tests {
         assert_eq!(detail.para_idx, Some(0));
 
         // Update inline SDT preserving <w:sdtPr> (including dataBinding) and <w:rPr>
-        let (u1, rep1) =
-            sdt_set(doc, &SdtSelector::Alias("PaperTitle".into()), "Final Title", false).unwrap();
+        let (u1, rep1) = sdt_set(
+            doc,
+            &SdtSelector::Alias("PaperTitle".into()),
+            "Final Title",
+            false,
+        )
+        .unwrap();
         assert_eq!(rep1.previous_text, "Draft Title");
         assert_eq!(rep1.new_text, "Final Title");
         assert!(u1.contains(r#"<w:dataBinding w:xpath="/root/title"/>"#));
-        assert!(u1.contains(r#"<w:rPr><w:b/><w:color w:val="1F4E79"/></w:rPr><w:t>Final Title</w:t>"#));
+        assert!(
+            u1.contains(r#"<w:rPr><w:b/><w:color w:val="1F4E79"/></w:rPr><w:t>Final Title</w:t>"#)
+        );
 
         // Locked SDT must refuse without force
         let err_locked =
@@ -797,13 +803,11 @@ mod tests {
         assert!(err_locked.to_string().contains("locked"));
 
         // Citation SDT must refuse without force
-        let err_cite =
-            sdt_set(&u1, &SdtSelector::Index(2), "Overwrite", false).unwrap_err();
+        let err_cite = sdt_set(&u1, &SdtSelector::Index(2), "Overwrite", false).unwrap_err();
         assert!(err_cite.to_string().contains("citation"));
 
         // Force update on locked block-level SDT preserves <w:pPr> and <w:sdtPr>
-        let (u2, rep2) =
-            sdt_set(&u1, &SdtSelector::Id("102".into()), "Forced Edit", true).unwrap();
+        let (u2, rep2) = sdt_set(&u1, &SdtSelector::Id("102".into()), "Forced Edit", true).unwrap();
         assert!(rep2.forced);
         assert!(u2.contains(r#"<w:pPr><w:pStyle w:val="BodyText"/></w:pPr>"#));
         assert!(u2.contains("Forced Edit"));

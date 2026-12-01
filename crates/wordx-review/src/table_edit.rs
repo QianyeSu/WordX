@@ -152,8 +152,8 @@ fn build_cloned_row_xml(
             // Do not clone nested <w:tbl> into newly appended/inserted rows; replace cloned cell
             // body after <w:tcPr> cleanly while leaving template_row untouched in doc_xml.
             let tc_slice = cell.span.slice(doc_xml);
-            let tc_open_end = cell.span.start
-                + tc_slice.find('>').map(|i| i + 1).unwrap_or(tc_slice.len());
+            let tc_open_end =
+                cell.span.start + tc_slice.find('>').map(|i| i + 1).unwrap_or(tc_slice.len());
             let body_start = cell.tc_pr_end.unwrap_or(tc_open_end);
             let body_end = cell.span.end.saturating_sub("</w:tc>".len());
             if tc_slice.ends_with("</w:tc>") && body_start <= body_end {
@@ -576,8 +576,7 @@ pub fn table_delete_row_tracked(
                 let first = cluster.runs.first().unwrap();
                 let last = cluster.runs.last().unwrap();
                 if let Some(ins) = &cluster.ins_wrapper {
-                    let at_start =
-                        first.run_span.start == ins.ins_span.start + ins.open_tag.len();
+                    let at_start = first.run_span.start == ins.ins_span.start + ins.open_tag.len();
                     let at_end = last.run_span.end + "</w:ins>".len() == ins.ins_span.end;
                     let s = if at_start {
                         ins.ins_span.start
@@ -749,10 +748,7 @@ pub fn table_convert_to_text(
     let is_structural_marker = |qname: &[u8]| -> bool {
         matches!(
             qname,
-            b"w:commentRangeStart"
-                | b"w:commentRangeEnd"
-                | b"w:bookmarkStart"
-                | b"w:bookmarkEnd"
+            b"w:commentRangeStart" | b"w:commentRangeEnd" | b"w:bookmarkStart" | b"w:bookmarkEnd"
         )
     };
 
@@ -1124,10 +1120,7 @@ fn patch_borders_container(
                     .strip_suffix("/>")
                     .map(str::trim_end)
                     .unwrap_or(open_str);
-                patches.replace(
-                    pr.full_span,
-                    format!("{prefix}>{borders_xml}</{tag_name}>"),
-                );
+                patches.replace(pr.full_span, format!("{prefix}>{borders_xml}</{tag_name}>"));
             } else if let Some(offset) = pr.insert_before_child.or(pr.close_start) {
                 patches.insert_at(offset, borders_xml);
             }
@@ -1266,7 +1259,11 @@ pub fn table_style_preset(
                         cur_tr_pr_span = None;
                         in_tr_pr = false;
                     }
-                    b"w:trPr" if cur_row_idx.is_some() && cur_cell.is_none() && cur_tr_pr_span.is_none() => {
+                    b"w:trPr"
+                        if cur_row_idx.is_some()
+                            && cur_cell.is_none()
+                            && cur_tr_pr_span.is_none() =>
+                    {
                         in_tr_pr = true;
                         cur_tr_pr_start = base + ev_start;
                     }
@@ -1341,7 +1338,11 @@ pub fn table_style_preset(
                             }
                         }
                     }
-                    b"w:trPr" if cur_row_idx.is_some() && cur_cell.is_none() && cur_tr_pr_span.is_none() => {
+                    b"w:trPr"
+                        if cur_row_idx.is_some()
+                            && cur_cell.is_none()
+                            && cur_tr_pr_span.is_none() =>
+                    {
                         cur_tr_pr_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
@@ -1460,7 +1461,9 @@ pub fn table_style_preset(
     }
 
     let tbl_insert_offset = tbl_open_end.ok_or_else(|| {
-        ReviewError::Edit(format!("failed to locate <w:tbl> opening tag for table {table_idx}"))
+        ReviewError::Edit(format!(
+            "failed to locate <w:tbl> opening tag for table {table_idx}"
+        ))
     })?;
 
     let mut patches = PatchSet::new();
@@ -2098,7 +2101,9 @@ fn extract_tbl_and_row_prs(
                         in_tr_pr = false;
                         in_tc = false;
                     }
-                    b"w:trPr" if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() => {
+                    b"w:trPr"
+                        if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() =>
+                    {
                         in_tr_pr = true;
                         tr_pr_start = base + ev_start;
                     }
@@ -2119,7 +2124,9 @@ fn extract_tbl_and_row_prs(
                             end: base + ev_end,
                         });
                     }
-                    b"w:trPr" if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() => {
+                    b"w:trPr"
+                        if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() =>
+                    {
                         cur_tr_pr_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
@@ -2169,9 +2176,8 @@ fn extract_tbl_and_row_prs(
         }
     }
 
-    let open_end = tbl_open_end.ok_or_else(|| {
-        ReviewError::Edit("failed to locate <w:tbl> opening tag".to_string())
-    })?;
+    let open_end = tbl_open_end
+        .ok_or_else(|| ReviewError::Edit("failed to locate <w:tbl> opening tag".to_string()))?;
     Ok((open_end, tbl_pr_span, row_prs))
 }
 
@@ -2383,7 +2389,12 @@ pub fn table_set_props(
                 );
             }
             let mar_xml = render_pr_container("w:tblCellMar", &mar_children);
-            upsert_ranked_child(&mut tbl_children, "w:tblCellMar", mar_xml, tbl_pr_child_rank);
+            upsert_ranked_child(
+                &mut tbl_children,
+                "w:tblCellMar",
+                mar_xml,
+                tbl_pr_child_rank,
+            );
         }
 
         let tbl_pr_xml = render_pr_container("w:tblPr", &tbl_children);
@@ -2946,24 +2957,12 @@ pub fn table_set_formula(
             }
             values.iter().sum::<f64>() / (values.len() as f64)
         }
-        FormulaFunc::Min => values
-            .iter()
-            .copied()
-            .reduce(f64::min)
-            .ok_or_else(|| {
-                ReviewError::Edit(format!(
-                    "formula '{expr}' found no numeric cells for MIN"
-                ))
-            })?,
-        FormulaFunc::Max => values
-            .iter()
-            .copied()
-            .reduce(f64::max)
-            .ok_or_else(|| {
-                ReviewError::Edit(format!(
-                    "formula '{expr}' found no numeric cells for MAX"
-                ))
-            })?,
+        FormulaFunc::Min => values.iter().copied().reduce(f64::min).ok_or_else(|| {
+            ReviewError::Edit(format!("formula '{expr}' found no numeric cells for MIN"))
+        })?,
+        FormulaFunc::Max => values.iter().copied().reduce(f64::max).ok_or_else(|| {
+            ReviewError::Edit(format!("formula '{expr}' found no numeric cells for MAX"))
+        })?,
     };
 
     let norm_expr = format!("={}({})", func.as_str(), norm_args.join(","));
@@ -3107,9 +3106,7 @@ fn escape_rfc4180_field(field: &str, delimiter: char) -> String {
     out
 }
 
-fn extract_normalized_table_matrix(
-    rows: &[TableRowSpan],
-) -> (Vec<Vec<String>>, usize, bool) {
+fn extract_normalized_table_matrix(rows: &[TableRowSpan]) -> (Vec<Vec<String>>, usize, bool) {
     let num_cols = rows
         .iter()
         .map(|r| r.cells.iter().map(|c| c.grid_span.max(1)).sum::<usize>())
@@ -3400,8 +3397,8 @@ pub fn table_from_csv(
         } else {
             "<w:trPr><w:cantSplit/></w:trPr>"
         };
-        let tc_borders = preset_cell_borders_xml(effective_preset, r_idx, num_rows, false)
-            .unwrap_or_default();
+        let tc_borders =
+            preset_cell_borders_xml(effective_preset, r_idx, num_rows, false).unwrap_or_default();
         let is_header_row = opts.has_header && r_idx == 0;
 
         let mut cells_xml = String::new();
@@ -3546,7 +3543,8 @@ pub fn table_merge_cells(
     let mut patches = PatchSet::new();
     for (offset_r, intersecting) in per_row_cells.iter().enumerate() {
         let lead = intersecting[0];
-        let (tc_open_tag, tc_pr_span, mut tc_pr_children) = extract_cell_tc_pr_children(doc_xml, lead)?;
+        let (tc_open_tag, tc_pr_span, mut tc_pr_children) =
+            extract_cell_tc_pr_children(doc_xml, lead)?;
 
         // Sum dxa widths across horizontally merged cells if present.
         let mut width_sum = 0u32;
@@ -3656,7 +3654,10 @@ pub fn table_merge_cells(
         };
 
         let tc_pr_xml = render_tc_pr(&tc_pr_children);
-        patches.replace(lead.span, format!("{tc_open_tag}{tc_pr_xml}{paras_xml}</w:tc>"));
+        patches.replace(
+            lead.span,
+            format!("{tc_open_tag}{tc_pr_xml}{paras_xml}</w:tc>"),
+        );
 
         for extra in &intersecting[1..] {
             patches.delete(extra.span);
@@ -3783,7 +3784,8 @@ pub fn table_split_cell(
         };
 
         let span = cell.grid_span.max(1);
-        let (tc_open_tag, tc_pr_span, mut tc_pr_children) = extract_cell_tc_pr_children(doc_xml, cell)?;
+        let (tc_open_tag, tc_pr_span, mut tc_pr_children) =
+            extract_cell_tc_pr_children(doc_xml, cell)?;
         let orig_w = parse_tc_w_dxa(&tc_pr_children);
 
         tc_pr_children.retain(|(n, _)| n != "w:gridSpan" && n != "w:vMerge");
@@ -4465,7 +4467,11 @@ mod tests {
         let rows_s = parse_table_structure(&split, idx_s.tables[0].span).unwrap();
         assert_eq!(rows_s[0].cells.len(), 3);
         assert_eq!(rows_s[1].cells.len(), 3);
-        assert!(rows_s.iter().all(|r| r.cells.iter().all(|c| c.grid_span == 1 && c.v_merge.is_none())));
+        assert!(rows_s.iter().all(|r| {
+            r.cells
+                .iter()
+                .all(|c| c.grid_span == 1 && c.v_merge.is_none())
+        }));
     }
 
     #[test]
@@ -4719,8 +4725,7 @@ mod tests {
             r#"</w:tbl></w:body></w:document>"#
         );
 
-        let (apa_doc, apa_rep) =
-            table_style_preset(doc, 0, TablePreset::Apa, true, true).unwrap();
+        let (apa_doc, apa_rep) = table_style_preset(doc, 0, TablePreset::Apa, true, true).unwrap();
         assert_eq!(apa_rep.action, "table_style_apa");
         assert!(apa_doc.contains(r#"<w:top w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#));
         assert!(apa_doc.contains(r#"<w:insideV w:val="none"/>"#));
@@ -4728,14 +4733,20 @@ mod tests {
         let (ieee_doc, ieee_rep) =
             table_style_preset(doc, 0, TablePreset::Ieee, true, true).unwrap();
         assert_eq!(ieee_rep.action, "table_style_ieee");
-        assert!(ieee_doc.contains(r#"<w:top w:val="double" w:sz="4" w:space="0" w:color="auto"/>"#));
-        assert!(ieee_doc.contains(r#"<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#));
+        assert!(
+            ieee_doc.contains(r#"<w:top w:val="double" w:sz="4" w:space="0" w:color="auto"/>"#)
+        );
+        assert!(
+            ieee_doc.contains(r#"<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#)
+        );
 
         // Transitioning from three-line/ieee to Grid replaces leftover w:val="none" cell borders.
         let (grid_doc, grid_rep) =
             table_style_preset(&ieee_doc, 0, TablePreset::Grid, false, true).unwrap();
         assert_eq!(grid_rep.action, "table_style_grid");
-        assert!(grid_doc.contains(r#"<w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#));
+        assert!(
+            grid_doc.contains(r#"<w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#)
+        );
         assert!(!grid_doc.contains(r#"<w:left w:val="none"/>"#));
 
         // Props: table-level --h-align center + --preset three-line + margins -> strict CT_TblPr order.
@@ -4775,14 +4786,30 @@ mod tests {
         .unwrap();
         let idx = DocumentIndex::parse(&cell_aligned).unwrap();
         let rows = parse_table_structure(&cell_aligned, idx.tables[0].span).unwrap();
-        assert!(!rows[0].cells[1].span.slice(&cell_aligned).contains(r#"<w:jc w:val="right"/>"#));
-        assert!(rows[1].cells[1].span.slice(&cell_aligned).contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#));
-        assert!(rows[2].cells[1].span.slice(&cell_aligned).contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#));
+        assert!(
+            !rows[0].cells[1]
+                .span
+                .slice(&cell_aligned)
+                .contains(r#"<w:jc w:val="right"/>"#)
+        );
+        assert!(
+            rows[1].cells[1]
+                .span
+                .slice(&cell_aligned)
+                .contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#)
+        );
+        assert!(
+            rows[2].cells[1]
+                .span
+                .slice(&cell_aligned)
+                .contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#)
+        );
     }
 
     #[test]
     fn table_set_formula_evaluates_directions_ranges_gridspan_and_nested_tables() {
-        let inner_tbl = r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>999</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let inner_tbl =
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>999</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
         let doc = format!(
             concat!(
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
@@ -4880,14 +4907,19 @@ mod tests {
         assert!(doc_with_tbl.contains("<w:tblHeader/>"));
         assert!(doc_with_tbl.contains(r#"<w:top w:val="single" w:sz="12""#));
         assert!(doc_with_tbl.contains(r#"<w:bottom w:val="single" w:sz="6""#));
-        assert!(doc_with_tbl.find("Results Section").unwrap() < doc_with_tbl.find("<w:tbl>").unwrap());
+        assert!(
+            doc_with_tbl.find("Results Section").unwrap() < doc_with_tbl.find("<w:tbl>").unwrap()
+        );
         assert!(doc_with_tbl.find("</w:tbl>").unwrap() < doc_with_tbl.find("<w:sectPr>").unwrap());
 
         // Export back as CSV, TSV, MD, JSON and verify exact lossless RFC-4180 roundtrip.
         let exp_csv = table_export(&doc_with_tbl, 0, TableExportFormat::Csv).unwrap();
         assert_eq!(exp_csv.rows, 3);
         assert_eq!(exp_csv.cols, 3);
-        assert_eq!(exp_csv.matrix[0], vec!["Metric, Unit", "Quote \"Test\"", "中文列"]);
+        assert_eq!(
+            exp_csv.matrix[0],
+            vec!["Metric, Unit", "Quote \"Test\"", "中文列"]
+        );
         assert_eq!(exp_csv.matrix[1], vec!["Line1\nLine2", "42", "气候模型"]);
         assert_eq!(exp_csv.matrix[2], vec!["Alpha", "3.14", ""]);
         assert!(exp_csv.content.contains("\"Metric, Unit\""));
@@ -4898,10 +4930,17 @@ mod tests {
         assert_eq!(parsed_back, exp_csv.matrix);
 
         let exp_tsv = table_export(&doc_with_tbl, 0, TableExportFormat::Tsv).unwrap();
-        assert_eq!(parse_delimited_csv(&exp_tsv.content, '\t').unwrap(), exp_csv.matrix);
+        assert_eq!(
+            parse_delimited_csv(&exp_tsv.content, '\t').unwrap(),
+            exp_csv.matrix
+        );
 
         let exp_md = table_export(&doc_with_tbl, 0, TableExportFormat::Md).unwrap();
-        assert!(exp_md.content.contains("| Metric, Unit | Quote \"Test\" | 中文列 |"));
+        assert!(
+            exp_md
+                .content
+                .contains("| Metric, Unit | Quote \"Test\" | 中文列 |")
+        );
         assert!(exp_md.content.contains("Line1<br>Line2"));
 
         let exp_json = table_export(&doc_with_tbl, 0, TableExportFormat::Json).unwrap();
@@ -4978,10 +5017,16 @@ mod tests {
         // Rejecting all revisions deletes both newly inserted rows cleanly!
         let idx_ins = DocumentIndex::parse(&inserted).unwrap();
         let revs = crate::accept::list_revisions(&inserted, &idx_ins);
-        assert!(revs.iter().any(|r| r.kind == "ins" && r.author == "Reviewer"));
+        assert!(
+            revs.iter()
+                .any(|r| r.kind == "ins" && r.author == "Reviewer")
+        );
         let (rejected_ins, _) = crate::accept::reject_all_revisions(&inserted, &idx_ins).unwrap();
-        let rows_after_reject =
-            parse_table_structure(&rejected_ins, DocumentIndex::parse(&rejected_ins).unwrap().tables[0].span).unwrap();
+        let rows_after_reject = parse_table_structure(
+            &rejected_ins,
+            DocumentIndex::parse(&rejected_ins).unwrap().tables[0].span,
+        )
+        .unwrap();
         assert_eq!(rows_after_reject.len(), 2);
         assert_eq!(rows_after_reject[1].cells[0].text, "Alpha");
 
@@ -4989,8 +5034,11 @@ mod tests {
         let (accepted_ins, _) = crate::accept::accept_all_revisions(&inserted, &idx_ins).unwrap();
         assert!(!accepted_ins.contains("<w:ins"));
         assert!(accepted_ins.contains("<w:cantSplit/>"));
-        let rows_after_accept =
-            parse_table_structure(&accepted_ins, DocumentIndex::parse(&accepted_ins).unwrap().tables[0].span).unwrap();
+        let rows_after_accept = parse_table_structure(
+            &accepted_ins,
+            DocumentIndex::parse(&accepted_ins).unwrap().tables[0].span,
+        )
+        .unwrap();
         assert_eq!(rows_after_accept.len(), 4);
         assert_eq!(rows_after_accept[1].cells[0].text, "Gamma");
         assert_eq!(rows_after_accept[3].cells[0].text, "Beta");
@@ -5011,8 +5059,11 @@ mod tests {
         let (restored, _) = crate::accept::reject_all_revisions(&deleted_tr, &idx_del).unwrap();
         assert!(!restored.contains("<w:del"));
         assert!(!restored.contains("<w:delText"));
-        let rows_restored =
-            parse_table_structure(&restored, DocumentIndex::parse(&restored).unwrap().tables[0].span).unwrap();
+        let rows_restored = parse_table_structure(
+            &restored,
+            DocumentIndex::parse(&restored).unwrap().tables[0].span,
+        )
+        .unwrap();
         assert_eq!(rows_restored.len(), 2);
         assert_eq!(rows_restored[1].cells[0].text, "Alpha");
         assert_eq!(rows_restored[1].cells[1].text, "1.0");
@@ -5021,8 +5072,11 @@ mod tests {
         let (accepted_del, _) = crate::accept::accept_all_revisions(&deleted_tr, &idx_del).unwrap();
         assert!(!accepted_del.contains("Alpha"));
         assert!(!accepted_del.contains("<w:del"));
-        let rows_deleted =
-            parse_table_structure(&accepted_del, DocumentIndex::parse(&accepted_del).unwrap().tables[0].span).unwrap();
+        let rows_deleted = parse_table_structure(
+            &accepted_del,
+            DocumentIndex::parse(&accepted_del).unwrap().tables[0].span,
+        )
+        .unwrap();
         assert_eq!(rows_deleted.len(), 1);
         assert_eq!(rows_deleted[0].cells[0].text, "Metric");
     }
@@ -5059,10 +5113,22 @@ mod tests {
 
         let out_idx = DocumentIndex::parse(&converted).unwrap();
         assert_eq!(out_idx.tables.len(), 0);
-        let texts: Vec<&str> = out_idx.paragraphs.iter().map(|p| p.final_text.as_str()).collect();
+        let texts: Vec<&str> = out_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .collect();
         assert_eq!(
             texts,
-            vec!["Before", "Cell 1", "Math: ", "OuterBefore", "NestedCell", "Final", "After"]
+            vec![
+                "Before",
+                "Cell 1",
+                "Math: ",
+                "OuterBefore",
+                "NestedCell",
+                "Final",
+                "After"
+            ]
         );
     }
 }

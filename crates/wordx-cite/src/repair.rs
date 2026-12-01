@@ -377,8 +377,12 @@ pub fn repair_citations_in_parts(
         }
     }
 
-    let (updated_custom_xml, custom_xml_created, prefs_repaired) =
-        repair_zotero_prefs(custom_xml, has_zotero_fields, has_bib_field, &mut report.warnings)?;
+    let (updated_custom_xml, custom_xml_created, prefs_repaired) = repair_zotero_prefs(
+        custom_xml,
+        has_zotero_fields,
+        has_bib_field,
+        &mut report.warnings,
+    )?;
     report.prefs_repaired = prefs_repaired;
 
     let updated_parts: Vec<(String, String)> = parts
@@ -447,7 +451,8 @@ pub fn sanitize_zotero_json_rtf_escapes(raw: &str) -> (String, usize) {
                 '\\' | '"' | '/' | 'b' | 'f' | 'r' | 't' => true,
                 'n' => !rest_from_next.starts_with("nosupersub"),
                 'u' => {
-                    bytes.len() >= i + 6 && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
+                    bytes.len() >= i + 6
+                        && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
                 }
                 _ => false,
             };
@@ -534,11 +539,7 @@ fn resolve_display_normalization(
         .filter(|s| !s.trim().is_empty());
 
     if let Some(fmt_disp) = formatted_stripped {
-        return (
-            Some(fmt_disp),
-            "formattedCitation".to_string(),
-            true,
-        );
+        return (Some(fmt_disp), "formattedCitation".to_string(), true);
     }
 
     if let Some(items) = payload.get("citationItems").and_then(|v| v.as_array()) {
@@ -548,11 +549,7 @@ fn resolve_display_normalization(
         }
     }
 
-    (
-        Some("[Citation]".to_string()),
-        "fallback".to_string(),
-        true,
-    )
+    (Some("[Citation]".to_string()), "fallback".to_string(), true)
 }
 
 fn strip_rtf_to_plain(raw: &str) -> String {
@@ -607,10 +604,12 @@ fn collect_all_zotero_pref_props(xml: &str) -> Result<(Vec<PrefPropChunk>, i64),
 
     loop {
         let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| wordx_span::SpanError::XmlParse {
-            offset: ev_start,
-            detail: e.to_string(),
-        })?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| wordx_span::SpanError::XmlParse {
+                offset: ev_start,
+                detail: e.to_string(),
+            })?;
         let ev_end = reader.buffer_position() as usize;
 
         match ev {
@@ -792,12 +791,12 @@ fn repair_zotero_prefs(
             let chunks = chunk_zotero_pref(&synced_pref);
             let new_chunk_count = chunks.len();
             let new_props = render_property_elements(&chunks, max_other_pid + 1);
-            let close_idx = xml.rfind("</Properties>").ok_or_else(|| {
-                wordx_span::SpanError::XmlParse {
-                    offset: xml.len(),
-                    detail: "missing </Properties> in docProps/custom.xml".into(),
-                }
-            })?;
+            let close_idx =
+                xml.rfind("</Properties>")
+                    .ok_or_else(|| wordx_span::SpanError::XmlParse {
+                        offset: xml.len(),
+                        detail: "missing </Properties> in docProps/custom.xml".into(),
+                    })?;
 
             let mut patches = PatchSet::new();
             for e in &entries {
@@ -1237,8 +1236,7 @@ mod tests {
         let e1 = sample_entry("K1", "Smith", "2020");
         let e2 = sample_entry("K2", "Frierson", "2013");
 
-        let valid_field =
-            ZoteroLiveBuilder::build_field_xml("valid001", &[e1], "1", true).unwrap();
+        let valid_field = ZoteroLiveBuilder::build_field_xml("valid001", &[e1], "1", true).unwrap();
         let broken_field = ZoteroLiveBuilder::build_field_xml("brok0002", &[e2], "2", true)
             .unwrap()
             .replace(r"\\super", r"\super")
@@ -1286,7 +1284,9 @@ mod tests {
 
         // Oversized (>255 char) and unindexed ZOTERO_PREF chunk with hasBibliography="0"
         let long_pref = default_zotero_pref_xml(
-            Some("http://www.zotero.org/styles/nature-with-very-long-identifier-padding-to-exceed-two-hundred-fifty-five-characters-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+            Some(
+                "http://www.zotero.org/styles/nature-with-very-long-identifier-padding-to-exceed-two-hundred-fifty-five-characters-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            ),
             "sess-long",
         );
         assert!(long_pref.chars().count() > 255);
@@ -1341,7 +1341,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(audit.is_clean, "expected clean audit after repair: {audit:?}");
+        assert!(
+            audit.is_clean,
+            "expected clean audit after repair: {audit:?}"
+        );
     }
 
     #[test]
@@ -1360,10 +1363,22 @@ mod tests {
 
         let res = repair_citations_in_parts(&[("word/document.xml", &doc)], None).unwrap();
         assert_eq!(res.report.endnote_fields_repaired.len(), 2);
-        assert_eq!(res.report.endnote_fields_repaired[0].kind, "missing_separate_and_end");
-        assert_eq!(res.report.endnote_fields_repaired[0].display_text, "(Smith, 2020)");
-        assert_eq!(res.report.endnote_fields_repaired[1].kind, "missing_separate");
-        assert_eq!(res.report.endnote_fields_repaired[1].display_text, "(Taylor, 2022)");
+        assert_eq!(
+            res.report.endnote_fields_repaired[0].kind,
+            "missing_separate_and_end"
+        );
+        assert_eq!(
+            res.report.endnote_fields_repaired[0].display_text,
+            "(Smith, 2020)"
+        );
+        assert_eq!(
+            res.report.endnote_fields_repaired[1].kind,
+            "missing_separate"
+        );
+        assert_eq!(
+            res.report.endnote_fields_repaired[1].display_text,
+            "(Taylor, 2022)"
+        );
         assert!(res.updated_custom_xml.is_none());
 
         let repaired_doc = &res.updated_parts[0].1;

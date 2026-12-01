@@ -293,8 +293,9 @@ pub fn list_numbered_paragraphs(
                             if let Some(num_id) = num_id_opt.filter(|&id| id > 0) {
                                 let ilvl = ilvl_opt.unwrap_or(0);
                                 let abs_id = lookup.num_to_abstract.get(&num_id).copied();
-                                let num_fmt = abs_id
-                                    .and_then(|aid| lookup.abstract_lvl_fmt.get(&(aid, ilvl)).cloned());
+                                let num_fmt = abs_id.and_then(|aid| {
+                                    lookup.abstract_lvl_fmt.get(&(aid, ilvl)).cloned()
+                                });
                                 let text = index
                                     .paragraphs
                                     .get(idx)
@@ -379,7 +380,10 @@ pub fn ensure_numbering_in_rels(rels_xml: &str) -> Result<(String, bool), Review
                                 }
                             }
                             b"Type" if v == NUMBERING_REL_TYPE => is_numbering = true,
-                            b"Target" if v.trim_start_matches('/') == "word/numbering.xml" || v == "numbering.xml" => {
+                            b"Target"
+                                if v.trim_start_matches('/') == "word/numbering.xml"
+                                    || v == "numbering.xml" =>
+                            {
                                 is_numbering = true;
                             }
                             _ => {}
@@ -462,7 +466,9 @@ pub(crate) fn upsert_numbering_definition(
     start_override: Option<u64>,
 ) -> Result<(String, u64, u64), ReviewError> {
     let override_xml = start_override
-        .map(|s| format!(r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="{s}"/></w:lvlOverride>"#))
+        .map(|s| {
+            format!(r#"<w:lvlOverride w:ilvl="0"><w:startOverride w:val="{s}"/></w:lvlOverride>"#)
+        })
         .unwrap_or_default();
 
     let Some(xml) = existing_numbering_xml else {
@@ -559,8 +565,9 @@ pub(crate) fn upsert_numbering_definition(
             format!("{open_prefix}>{abs_xml}{num_xml}</w:numbering>"),
         );
     } else {
-        let close_pos = close_offset
-            .ok_or_else(|| ReviewError::Xml("missing </w:numbering> in word/numbering.xml".into()))?;
+        let close_pos = close_offset.ok_or_else(|| {
+            ReviewError::Xml("missing </w:numbering> in word/numbering.xml".into())
+        })?;
         if let Some(num_pos) = first_num_start {
             // Preserve CT_Numbering schema order: all <w:abstractNum> precede all <w:num>.
             patches.insert_at(num_pos, abs_xml);
@@ -634,8 +641,9 @@ fn append_num_override_in_numbering(
     if let Some((span, open_prefix)) = empty_root {
         patches.replace(span, format!("{open_prefix}>{num_xml}</w:numbering>"));
     } else {
-        let close_pos = close_offset
-            .ok_or_else(|| ReviewError::Xml("missing </w:numbering> in word/numbering.xml".into()))?;
+        let close_pos = close_offset.ok_or_else(|| {
+            ReviewError::Xml("missing </w:numbering> in word/numbering.xml".into())
+        })?;
         patches.insert_at(close_pos, num_xml);
     }
 
@@ -727,7 +735,12 @@ pub fn add_list_items_with_opts(
         let p = resolve_paragraph(&index, sel)?;
         let p_xml = p.span.slice(doc_xml);
         let tpl = extract_para_style_template(p_xml);
-        (p.span.end, p.index + 1, tpl.run_style, find_para_num_id(p_xml))
+        (
+            p.span.end,
+            p.index + 1,
+            tpl.run_style,
+            find_para_num_id(p_xml),
+        )
     } else {
         let off = doc_xml
             .rfind("<w:sectPr")
@@ -742,7 +755,9 @@ pub fn add_list_items_with_opts(
         list_opts.start
     };
 
-    let (updated_numbering_xml, abstract_num_id, num_id) = if let Some(target_num_id) = list_opts.num_id {
+    let (updated_numbering_xml, abstract_num_id, num_id) = if let Some(target_num_id) =
+        list_opts.num_id
+    {
         let nxml = numbering_xml.ok_or_else(|| {
             ReviewError::Edit(format!(
                 "cannot reference numId={target_num_id}: document has no word/numbering.xml"
@@ -926,7 +941,13 @@ pub fn restart_list_range(
                         if let (Some(st), Some(val)) =
                             (num_id_open_start.take(), pending_open_val.take())
                         {
-                            found_targets.push((ByteSpan { start: st, end: ev_end }, val));
+                            found_targets.push((
+                                ByteSpan {
+                                    start: st,
+                                    end: ev_end,
+                                },
+                                val,
+                            ));
                         }
                     }
                     b"w:numPr" => {
@@ -1045,7 +1066,10 @@ fn read_attr_u64_unescaped(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) ->
 fn parse_on_off_attr(e: &quick_xml::events::BytesStart<'_>) -> bool {
     match read_attr_unescaped(e, b"w:val") {
         None => true,
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        ),
     }
 }
 
@@ -1063,10 +1087,8 @@ pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionM
     let mut lvl_depth = 0usize;
     let mut in_lvl_rpr = false;
 
-    let record_rpr = |qn: &[u8],
-                      e: &quick_xml::events::BytesStart<'_>,
-                      lvl: &mut NumberingLvlInfo| {
-        match qn {
+    let record_rpr =
+        |qn: &[u8], e: &quick_xml::events::BytesStart<'_>, lvl: &mut NumberingLvlInfo| match qn {
             b"w:rFonts" => {
                 if let Some(f) = read_attr_unescaped(e, b"w:ascii")
                     .or_else(|| read_attr_unescaped(e, b"w:hAnsi"))
@@ -1101,8 +1123,7 @@ pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionM
             b"w:b" => lvl.bold = Some(parse_on_off_attr(e)),
             b"w:i" => lvl.italic = Some(parse_on_off_attr(e)),
             _ => {}
-        }
-    };
+        };
 
     loop {
         match reader.read_event() {
@@ -1148,8 +1169,8 @@ pub fn inspect_numbering_map(numbering_xml: &str) -> Result<NumberingInspectionM
                         cur_num_id = read_attr_u64_unescaped(e, b"w:numId");
                     }
                     b"w:lvlOverride" if cur_num_id.is_some() => {
-                        cur_override_ilvl =
-                            read_attr_u64_unescaped(e, b"w:ilvl").and_then(|v| u8::try_from(v).ok());
+                        cur_override_ilvl = read_attr_u64_unescaped(e, b"w:ilvl")
+                            .and_then(|v| u8::try_from(v).ok());
                     }
                     b"w:abstractNumId" => {
                         if let (Some(nid), Some(abs)) =
@@ -1345,7 +1366,9 @@ pub fn sync_heading_numbering_fonts(
                     styles_cat
                         .as_ref()
                         .map(|c| c.is_heading_style(sid))
-                        .unwrap_or_else(|| crate::stats::infer_heading_level_from_name(sid).is_some())
+                        .unwrap_or_else(|| {
+                            crate::stats::infer_heading_level_from_name(sid).is_some()
+                        })
                 });
 
             if !is_heading {
@@ -1574,10 +1597,14 @@ mod tests {
         assert_eq!(res1.abstract_num_id, 0);
         assert_eq!(res1.items_inserted, 3);
         assert_eq!(res1.first_para_idx, 1);
-        assert!(res1.updated_numbering_xml.contains(r#"<w:lvlText w:val="%1.%2"/>"#));
-        assert!(res1
-            .updated_content_types_xml
-            .contains(r#"PartName="/word/numbering.xml""#));
+        assert!(
+            res1.updated_numbering_xml
+                .contains(r#"<w:lvlText w:val="%1.%2"/>"#)
+        );
+        assert!(
+            res1.updated_content_types_xml
+                .contains(r#"PartName="/word/numbering.xml""#)
+        );
         assert!(res1.updated_rels_xml.contains(r#"Target="numbering.xml""#));
 
         // Append a second list (Bullet) reusing existing numbering.xml, content_types, and rels idempotently
@@ -1601,7 +1628,9 @@ mod tests {
         assert_eq!(res2.abstract_num_id, 1);
         // Verify all <w:abstractNum> precede <w:num> in updated numbering.xml
         assert!(
-            res2.updated_numbering_xml.rfind("</w:abstractNum>").unwrap()
+            res2.updated_numbering_xml
+                .rfind("</w:abstractNum>")
+                .unwrap()
                 < res2.updated_numbering_xml.find("<w:num ").unwrap()
         );
         // Registration is idempotent
@@ -1751,9 +1780,11 @@ mod tests {
                 .contains(r#"<w:num w:numId="3"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride></w:num>"#)
         );
 
-        let listed =
-            list_numbered_paragraphs(&rebound.updated_doc_xml, Some(&rebound.updated_numbering_xml))
-                .unwrap();
+        let listed = list_numbered_paragraphs(
+            &rebound.updated_doc_xml,
+            Some(&rebound.updated_numbering_xml),
+        )
+        .unwrap();
         assert_eq!(listed.len(), 5);
         assert_eq!(listed[0].num_id, 1); // p1
         assert_eq!(listed[1].num_id, 3); // p2 (rebound)

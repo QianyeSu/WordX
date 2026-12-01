@@ -5,8 +5,8 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{ByteSpan, DocumentIndex, PatchSet, verify_well_formed_xml};
 
-use crate::stats::is_cjk_ideograph;
 use crate::ReviewError;
+use crate::stats::is_cjk_ideograph;
 
 /// Warning or structural hazard detected during simulated or actual revision acceptance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,7 +190,15 @@ pub fn summarize_revisions(
         }
 
         let (ins, del, mf, mt, fmt, add_w, del_w) = match e.kind.as_str() {
-            "ins" => (1usize, 0usize, 0usize, 0usize, 0usize, count_revision_words(&e.text), 0usize),
+            "ins" => (
+                1usize,
+                0usize,
+                0usize,
+                0usize,
+                0usize,
+                count_revision_words(&e.text),
+                0usize,
+            ),
             "del" => (0, 1, 0, 0, 0, 0, count_revision_words(&e.text)),
             "moveFrom" => (0, 0, 1, 0, 0, 0, 0),
             "moveTo" => (0, 0, 0, 1, 0, 0, 0),
@@ -351,7 +359,9 @@ pub fn format_revision_summary_markdown(report: &RevisionSummaryReport) -> Strin
 
     if !report.hotspots.is_empty() {
         out.push_str("\n## Paragraph Hotspots\n\n");
-        out.push_str("| Location | Revisions | Ins | Del | Moves | Format | Net Words | Authors |\n");
+        out.push_str(
+            "| Location | Revisions | Ins | Del | Moves | Format | Net Words | Authors |\n",
+        );
         out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
         for h in &report.hotspots {
             let np = if h.net_words > 0 { "+" } else { "" };
@@ -663,8 +673,9 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                     if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                         prop_snapshot_depth -= 1;
                         if prop_snapshot_depth == 0 {
-                            if let Some(pos) =
-                                rev_stack.iter().rposition(|r| r.kind == RevKind::PropChange)
+                            if let Some(pos) = rev_stack
+                                .iter()
+                                .rposition(|r| r.kind == RevKind::PropChange)
                             {
                                 rev_stack.remove(pos);
                             }
@@ -796,13 +807,18 @@ fn accept_revisions_impl(
     let ancestor_deleting = |stack: &[RevFrame]| -> bool {
         stack.iter().any(|f| {
             f.matched
-                && matches!(f.kind, RevKind::Del | RevKind::MoveFrom | RevKind::PropChange)
+                && matches!(
+                    f.kind,
+                    RevKind::Del | RevKind::MoveFrom | RevKind::PropChange
+                )
         })
     };
 
     loop {
         let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
         let ev_end = reader.buffer_position() as usize;
 
         match ev {
@@ -840,7 +856,10 @@ fn accept_revisions_impl(
                 }
 
                 if let Some(tr) = tr_stack.last_mut() {
-                    if tr.tr_pr_depth.is_none() && depth == tr.tr_depth + 1 && qn.as_ref() == b"w:trPr" {
+                    if tr.tr_pr_depth.is_none()
+                        && depth == tr.tr_depth + 1
+                        && qn.as_ref() == b"w:trPr"
+                    {
                         tr.tr_pr_depth = Some(depth);
                         tr.tr_pr_span_start = Some(ev_start);
                         continue;
@@ -1036,8 +1055,9 @@ fn accept_revisions_impl(
                     if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                         prop_snapshot_depth -= 1;
                         if prop_snapshot_depth == 0 {
-                            if let Some(pos) =
-                                rev_stack.iter().rposition(|f| f.kind == RevKind::PropChange)
+                            if let Some(pos) = rev_stack
+                                .iter()
+                                .rposition(|f| f.kind == RevKind::PropChange)
                             {
                                 let frame = rev_stack.remove(pos);
                                 if frame.matched && !frame.ancestor_deleting {
@@ -1240,7 +1260,9 @@ pub fn reject_revisions(
 
     loop {
         let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
         let ev_end = reader.buffer_position() as usize;
 
         match ev {
@@ -1556,17 +1578,23 @@ pub fn reject_revisions(
                     if PROP_CHANGE_TAGS.contains(&qn.as_ref()) {
                         prop_snapshot_depth -= 1;
                         if prop_snapshot_depth == 0 {
-                            if let Some(pos) =
-                                rev_stack.iter().rposition(|f| f.kind == RevKind::PropChange)
+                            if let Some(pos) = rev_stack
+                                .iter()
+                                .rposition(|f| f.kind == RevKind::PropChange)
                             {
                                 let frame = rev_stack.remove(pos);
                                 if frame.matched && !frame.ancestor_deleting {
                                     let inner_xml = &doc_xml[frame.open_span.end..ev_start];
-                                    let restored = enclosing_pr_tag_for_change(qn.as_ref()).and_then(|pt| {
-                                        let snap = extract_snapshot_pr(inner_xml, pt)?;
-                                        let (ps, _) = pr_stack.iter().rev().find(|(_, t)| *t == pt).copied()?;
-                                        Some((ps, pt, snap))
-                                    });
+                                    let restored = enclosing_pr_tag_for_change(qn.as_ref())
+                                        .and_then(|pt| {
+                                            let snap = extract_snapshot_pr(inner_xml, pt)?;
+                                            let (ps, _) = pr_stack
+                                                .iter()
+                                                .rev()
+                                                .find(|(_, t)| *t == pt)
+                                                .copied()?;
+                                            Some((ps, pt, snap))
+                                        });
                                     if let Some((ps, pt, snap)) = restored {
                                         if let Some(pe) = find_matching_pr_end(doc_xml, ps, pt) {
                                             pr_replacements.push((
@@ -1852,7 +1880,10 @@ fn guard_ins_slice(ins_slice: &str, id: &str) -> Result<(), ReviewError> {
     let mut reader = Reader::from_str(ins_slice);
     reader.config_mut().trim_text(false);
     loop {
-        match reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))? {
+        match reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?
+        {
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => match e.name().as_ref() {
                 b"m:oMath" | b"m:oMathPara" => {
@@ -1869,7 +1900,10 @@ fn guard_ins_slice(ins_slice: &str, id: &str) -> Result<(), ReviewError> {
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"w:val" {
                             let v = String::from_utf8_lossy(&attr.value);
-                            if v.contains("ZOTERO") || v.contains("MENDELEY") || v.contains("CITATION") {
+                            if v.contains("ZOTERO")
+                                || v.contains("MENDELEY")
+                                || v.contains("CITATION")
+                            {
                                 return Err(ReviewError::Edit(format!(
                                     "refusing to reject <w:ins> id='{id}' because it contains protected citation SDT"
                                 )));
@@ -1916,9 +1950,7 @@ fn audit_post_revision_hazards(
                 hazards.push(AcceptHazard {
                     code: "H001".to_string(),
                     para_idx: Some(p.index),
-                    message: format!(
-                        "possible orphan <m:oMath> remaining after {verb} revisions"
-                    ),
+                    message: format!("possible orphan <m:oMath> remaining after {verb} revisions"),
                     snippet: p.span.slice(updated).chars().take(120).collect(),
                 });
             }
@@ -1955,7 +1987,9 @@ fn audit_post_revision_hazards(
         hazards.push(AcceptHazard {
             code: "H005".to_string(),
             para_idx: None,
-            message: format!("unpaired move range marker '{unpaired}' remaining after {verb} revisions"),
+            message: format!(
+                "unpaired move range marker '{unpaired}' remaining after {verb} revisions"
+            ),
             snippet: unpaired.clone(),
         });
     }
@@ -1979,7 +2013,9 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
 
     loop {
         let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
         let ev_end = reader.buffer_position() as usize;
 
         match ev {
@@ -1992,8 +2028,10 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
                     run_has_other_content = false;
                     comment_ref_span = None;
                 }
-                b"w:t" | b"w:delText" | b"w:instrText" | b"w:fldChar" | b"w:drawing"
-                | b"w:sym" | b"w:tab" | b"w:br" if in_run => {
+                b"w:t" | b"w:delText" | b"w:instrText" | b"w:fldChar" | b"w:drawing" | b"w:sym"
+                | b"w:tab" | b"w:br"
+                    if in_run =>
+                {
                     run_has_other_content = true;
                 }
                 _ => {}
@@ -2021,9 +2059,7 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
                     }
                     stripped += 1;
                 }
-                b"w:t" | b"w:fldChar" | b"w:drawing" | b"w:sym" | b"w:tab" | b"w:br"
-                    if in_run =>
-                {
+                b"w:t" | b"w:fldChar" | b"w:drawing" | b"w:sym" | b"w:tab" | b"w:br" if in_run => {
                     run_has_other_content = true;
                 }
                 _ => {}
@@ -2053,8 +2089,7 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
 pub fn strip_comment_entries_from_rels(rels_xml: &str) -> Result<String, ReviewError> {
     strip_empty_tags_matching(rels_xml, b"Relationship", |attrs| {
         attrs.iter().any(|(k, v)| {
-            (k == "Target" && v.contains("comments"))
-                || (k == "Type" && v.ends_with("/comments"))
+            (k == "Target" && v.contains("comments")) || (k == "Type" && v.ends_with("/comments"))
         })
     })
 }
@@ -2078,7 +2113,9 @@ where
 
     loop {
         let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
         let ev_end = reader.buffer_position() as usize;
 
         match ev {
@@ -2424,7 +2461,12 @@ mod tests {
         assert_eq!(idx2.revision_stats.del_count, 0);
         assert_eq!(idx2.paragraphs[0].final_text, "The old value.");
         assert_eq!(idx2.paragraphs[2].final_text, "Keep 1");
-        assert!(idx2.math_spans[0].span.slice(&rejected).contains("<m:oMath>"));
+        assert!(
+            idx2.math_spans[0]
+                .span
+                .slice(&rejected)
+                .contains("<m:oMath>")
+        );
         assert!(validate_citations(&rejected, &idx2).is_ok());
     }
 
@@ -2757,8 +2799,12 @@ mod tests {
         assert!(!cleaned_xml.contains(r#"w:val="0070c0""#));
         assert!(cleaned_xml.contains("<w:b/>"));
         assert!(cleaned_xml.contains(r#"<w:rStyle w:val="Hyperlink"/>"#));
-        assert!(cleaned_xml.contains(r#"<w:hyperlink><w:r><w:rPr><w:color w:val="0000FF"/></w:rPr>"#));
-        assert!(cleaned_xml.contains(r#"<mc:Fallback><w:r><w:rPr><w:color w:val="C00000"/></w:rPr>"#));
+        assert!(
+            cleaned_xml.contains(r#"<w:hyperlink><w:r><w:rPr><w:color w:val="0000FF"/></w:rPr>"#)
+        );
+        assert!(
+            cleaned_xml.contains(r#"<mc:Fallback><w:r><w:rPr><w:color w:val="C00000"/></w:rPr>"#)
+        );
         assert!(cleaned_xml.contains(r#"<w:color w:val="1B365D"/>"#));
         verify_well_formed_xml(&cleaned_xml).unwrap();
     }

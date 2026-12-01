@@ -263,7 +263,11 @@ end timeout"#
         launch_services_open(&abs)
     }
 
-    fn locate_phrase(&self, doc_path: &Path, phrase: &str) -> Result<Option<PageLine>, BridgeError> {
+    fn locate_phrase(
+        &self,
+        doc_path: &Path,
+        phrase: &str,
+    ) -> Result<Option<PageLine>, BridgeError> {
         let raw_abs = absolutize_path(doc_path);
         let abs = fs::canonicalize(&raw_abs).unwrap_or_else(|_| raw_abs.clone());
         let doc_name = abs
@@ -274,7 +278,9 @@ end timeout"#
         let find_block = applescript_find_doc_block(&abs, &raw_abs, doc_name);
 
         // Open via LaunchServices first if Word isn't running or doesn't have it open.
-        if !self.is_live() || !wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_millis(400)) {
+        if !self.is_live()
+            || !wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_millis(400))
+        {
             launch_services_open(&abs)?;
             let _ = wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_secs(4));
         }
@@ -351,13 +357,22 @@ end timeout"#
             let abs_doc = fs::canonicalize(&raw_abs).unwrap_or_else(|_| raw_abs.clone());
             if let Some(doc_name) = abs_doc.file_name().and_then(|n| n.to_str()) {
                 let was_already_open = self.is_live()
-                    && wait_until_doc_open(&abs_doc, &raw_abs, doc_name, Duration::from_millis(300));
+                    && wait_until_doc_open(
+                        &abs_doc,
+                        &raw_abs,
+                        doc_name,
+                        Duration::from_millis(300),
+                    );
                 if !was_already_open {
                     if let Err(e) = launch_services_open(&abs_doc) {
                         word_err = Some(e.to_string());
                     } else {
-                        let _ =
-                            wait_until_doc_open(&abs_doc, &raw_abs, doc_name, Duration::from_secs(4));
+                        let _ = wait_until_doc_open(
+                            &abs_doc,
+                            &raw_abs,
+                            doc_name,
+                            Duration::from_secs(4),
+                        );
                     }
                 }
 
@@ -391,7 +406,8 @@ end timeout"#
 
                         match run_osascript(&script) {
                             Ok(out) => {
-                                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                let stdout =
+                                    String::from_utf8_lossy(&out.stdout).trim().to_string();
                                 if out.status.success() && stdout == "OK" && tmp_pdf.exists() {
                                     move_file_cross_fs(&tmp_pdf, out_pdf)?;
                                     return Ok(());
@@ -444,8 +460,8 @@ end timeout"#
             .and_then(|n| n.to_str())
             .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?;
 
-        let was_already_open =
-            self.is_live() && wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_millis(300));
+        let was_already_open = self.is_live()
+            && wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_millis(300));
         if !was_already_open {
             launch_services_open(&abs)?;
             let _ = wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_secs(4));
@@ -524,7 +540,9 @@ end timeout"#
 
         let out = run_osascript(&script)?;
         if !out.status.success() {
-            let stderr = std::str::from_utf8(&out.stderr).unwrap_or("osascript failed").trim();
+            let stderr = std::str::from_utf8(&out.stderr)
+                .unwrap_or("osascript failed")
+                .trim();
             return Err(BridgeError::Automation(stderr.to_string()));
         }
         let stdout = std::str::from_utf8(&out.stdout)
@@ -545,9 +563,15 @@ end timeout"#
                     fields_updated,
                     zotero_running: None,
                     notes: if was_already_open {
-                        vec!["Updated fields and saved already-open Microsoft Word document".to_string()]
+                        vec![
+                            "Updated fields and saved already-open Microsoft Word document"
+                                .to_string(),
+                        ]
                     } else {
-                        vec!["Opened document in Microsoft Word, updated fields, saved, and closed".to_string()]
+                        vec![
+                            "Opened document in Microsoft Word, updated fields, saved, and closed"
+                                .to_string(),
+                        ]
                     },
                 });
             }
@@ -597,10 +621,22 @@ mod tests {
             Path::new("/tmp/a/manuscript.docx"),
             Path::new("/tmp/b/out.pdf"),
         );
-        assert!(cands.iter().any(|p| p.parent() == Some(Path::new("/tmp/b"))));
-        assert!(cands.iter().any(|p| p.parent() == Some(Path::new("/tmp/a"))));
-        assert!(cands
-            .iter()
-            .all(|p| p.file_name().unwrap().to_str().unwrap().starts_with("wordx-tmp-")));
+        assert!(
+            cands
+                .iter()
+                .any(|p| p.parent() == Some(Path::new("/tmp/b")))
+        );
+        assert!(
+            cands
+                .iter()
+                .any(|p| p.parent() == Some(Path::new("/tmp/a")))
+        );
+        assert!(cands.iter().all(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("wordx-tmp-")
+        }));
     }
 }

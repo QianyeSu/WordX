@@ -75,8 +75,12 @@ pub fn cmd_figure_list(path: &Path, json_out: bool) -> Result<(), String> {
             media_target: f.media_target,
             name: f.name,
             descr: f.descr,
-            width_cm: f.cx_emu.map(|cx| ((cx as f64 / 360_000.0) * 100.0).round() / 100.0),
-            height_cm: f.cy_emu.map(|cy| ((cy as f64 / 360_000.0) * 100.0).round() / 100.0),
+            width_cm: f
+                .cx_emu
+                .map(|cx| ((cx as f64 / 360_000.0) * 100.0).round() / 100.0),
+            height_cm: f
+                .cy_emu
+                .map(|cy| ((cy as f64 / 360_000.0) * 100.0).round() / 100.0),
             cx_emu: f.cx_emu,
             cy_emu: f.cy_emu,
             is_floating: f.is_floating,
@@ -117,8 +121,8 @@ pub fn apply_figure_replace(
     width_cm: Option<f64>,
     height_cm: Option<f64>,
 ) -> Result<FigureActionReport, String> {
-    let image_bytes =
-        fs::read(image_path).map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
+    let image_bytes = fs::read(image_path)
+        .map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
     let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
 
     let mut batch = pkg
@@ -188,8 +192,7 @@ pub fn apply_figure_replace(
         .is_some_and(|e| e.eq_ignore_ascii_case(info.format.ext()));
 
     let (media_path, used_rid, updated_doc_after_rid, rels_latest) =
-        if rid_use_count == 1 && same_ext && fig.media_target.is_some() && fig.blip_rid.is_some()
-        {
+        if rid_use_count == 1 && same_ext && fig.media_target.is_some() && fig.blip_rid.is_some() {
             let mpath = fig.media_target.clone().unwrap();
             let rid = fig.blip_rid.clone().unwrap();
             pkg.set_part_bytes(&mpath, image_bytes);
@@ -213,8 +216,8 @@ pub fn apply_figure_replace(
         };
 
     // Re-locate figure using already-loaded/updated rels XML to update extents without re-opening ZIP
-    let figs_after = list_figures(&updated_doc_after_rid, Some(&rels_latest))
-        .map_err(|e| e.to_string())?;
+    let figs_after =
+        list_figures(&updated_doc_after_rid, Some(&rels_latest)).map_err(|e| e.to_string())?;
     let fig_after = figs_after
         .get(figure_idx)
         .ok_or_else(|| "figure index disappeared after rId update".to_string())?;
@@ -231,10 +234,14 @@ pub fn apply_figure_replace(
         cx_emu,
         cy_emu,
         is_floating: fig_after.is_floating,
-        wrap_mode: fig_after
-            .wrap_mode
-            .clone()
-            .unwrap_or_else(|| if fig_after.is_floating { "anchor" } else { "inline" }.to_string()),
+        wrap_mode: fig_after.wrap_mode.clone().unwrap_or_else(|| {
+            if fig_after.is_floating {
+                "anchor"
+            } else {
+                "inline"
+            }
+            .to_string()
+        }),
         h_align: None,
         dry_run: false,
         destination: None,
@@ -279,8 +286,8 @@ pub fn apply_figure_insert_with_opts(
     wrap: FigureWrapMode,
     h_align: FigureHAlign,
 ) -> Result<FigureActionReport, String> {
-    let image_bytes =
-        fs::read(image_path).map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
+    let image_bytes = fs::read(image_path)
+        .map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
     let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
 
     let names = pkg.part_names();
@@ -405,9 +412,12 @@ pub fn parse_renumber_rule(
             if trimmed.is_empty() {
                 continue;
             }
-            let (a, b) = trimmed.split_once("->").or_else(|| trimmed.split_once(':')).ok_or_else(|| {
-                format!("invalid map entry '{trimmed}' (expected OLD->NEW, e.g. 3->4,4->3)")
-            })?;
+            let (a, b) = trimmed
+                .split_once("->")
+                .or_else(|| trimmed.split_once(':'))
+                .ok_or_else(|| {
+                    format!("invalid map entry '{trimmed}' (expected OLD->NEW, e.g. 3->4,4->3)")
+                })?;
             let old_n = a
                 .trim()
                 .parse::<usize>()
@@ -513,16 +523,7 @@ pub fn cmd_figure_insert(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let mut rep = apply_figure_insert_with_opts(
-        &mut pkg,
-        image_path,
-        para,
-        anchor,
-        width_cm,
-        height_cm,
-        caption,
-        descr,
-        wrap,
-        h_align,
+        &mut pkg, image_path, para, anchor, width_cm, height_cm, caption, descr, wrap, h_align,
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
     rep.dry_run = commit.dry_run;
@@ -625,8 +626,8 @@ pub(crate) fn apply_cross_docs_renumber(
         let sib_xml = sib_pkg
             .read_part_string("word/document.xml")
             .map_err(|e| e.to_string())?;
-        let (updated, rep) =
-            renumber_cross_doc_mentions(&sib_xml, label, old_to_new, opts).map_err(|e| e.to_string())?;
+        let (updated, rep) = renumber_cross_doc_mentions(&sib_xml, label, old_to_new, opts)
+            .map_err(|e| e.to_string())?;
         let changed = rep.replacements > 0 || rep.native_xrefs_updated > 0;
         let save_rep = if changed {
             sib_pkg.set_part_string("word/document.xml", &updated);
@@ -765,7 +766,10 @@ pub(crate) fn build_xref_opts(
     };
     Ok(XrefOptions {
         numbering: mode,
-        chapter: chapter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        chapter: chapter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         custom_label: custom_label
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -820,7 +824,15 @@ pub fn cmd_figure_sync(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_figure_sync(&mut pkg, scope, numbering, chapter, custom_label, track, author)?;
+    let rep = apply_figure_sync(
+        &mut pkg,
+        scope,
+        numbering,
+        chapter,
+        custom_label,
+        track,
+        author,
+    )?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
     let cross_reports = if cross_docs.is_empty() {
         Vec::new()
@@ -913,7 +925,9 @@ pub fn apply_figure_reorder(
     let order_vec = parse_label_list(order_spec);
     let delete_vec = parse_label_list(delete_spec);
     if order_vec.is_empty() && delete_vec.is_empty() {
-        return Err("specify at least one of --order <comma-list> or --delete <comma-list>".to_string());
+        return Err(
+            "specify at least one of --order <comma-list> or --delete <comma-list>".to_string(),
+        );
     }
     let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
     let new_order = if order_vec.is_empty() {
@@ -1053,8 +1067,8 @@ pub fn apply_figure_link(
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) =
-        link_figure_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts).map_err(|e| e.to_string())?;
+    let (updated, rep) = link_figure_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     enable_update_fields_in_settings(pkg)?;
     Ok(rep)
@@ -1158,10 +1172,7 @@ pub fn cmd_xref_sync(
             rep.broken_refs.len()
         );
         for d in &rep.broken_refs {
-            println!(
-                "  [BROKEN] p{}: '{}' ({})",
-                d.para_index, d.text, d.reason
-            );
+            println!("  [BROKEN] p{}: '{}' ({})", d.para_index, d.text, d.reason);
         }
     }
     Ok(())
@@ -1339,10 +1350,8 @@ mod tests {
 
     #[test]
     fn insert_floating_anchor_and_replace_preserving_anchor_in_landscape_section() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_figure_anchor_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_figure_anchor_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1363,7 +1372,9 @@ mod tests {
         )
         .unwrap();
 
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",

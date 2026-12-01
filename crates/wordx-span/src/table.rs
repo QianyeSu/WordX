@@ -127,7 +127,11 @@ pub fn parse_table_structure(
                         cur_para_spans.clear();
                         cur_cell_text.clear();
                     }
-                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                    b"w:tcPr"
+                        if cur_cell_start.is_some()
+                            && cur_tc_pr_end.is_none()
+                            && para_depth == 0 =>
+                    {
                         in_tc_pr = true;
                     }
                     b"w:gridSpan" if in_tc_pr => {
@@ -183,7 +187,11 @@ pub fn parse_table_structure(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                    b"w:tcPr"
+                        if cur_cell_start.is_some()
+                            && cur_tc_pr_end.is_none()
+                            && para_depth == 0 =>
+                    {
                         cur_tc_pr_end = Some(base + ev_end);
                     }
                     b"w:gridSpan" if in_tc_pr => {
@@ -255,7 +263,11 @@ pub fn parse_table_structure(
                 match qn.as_ref() {
                     b"w:t" => in_wt = false,
                     b"w:del" => del_depth = del_depth.saturating_sub(1),
-                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                    b"w:tcPr"
+                        if cur_cell_start.is_some()
+                            && cur_tc_pr_end.is_none()
+                            && para_depth == 0 =>
+                    {
                         in_tc_pr = false;
                         cur_tc_pr_end = Some(base + ev_end);
                     }

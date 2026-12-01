@@ -80,7 +80,10 @@ pub fn compile_inline_xml(
     let mut out = String::new();
     let mut buffered_runs = String::new();
 
-    let flush_runs = |buf: &mut String, out: &mut String, track: &mut Option<&mut TrackChangeBuilder>| -> Result<(), ReviewError> {
+    let flush_runs = |buf: &mut String,
+                      out: &mut String,
+                      track: &mut Option<&mut TrackChangeBuilder>|
+     -> Result<(), ReviewError> {
         if buf.is_empty() {
             return Ok(());
         }
@@ -306,7 +309,10 @@ mod tests {
             Some(&mut tb),
         )
         .unwrap();
-        assert_eq!(xml.matches(r#"<w:vertAlign w:val="subscript"/>"#).count(), 3);
+        assert_eq!(
+            xml.matches(r#"<w:vertAlign w:val="subscript"/>"#).count(),
+            3
+        );
         assert!(xml.contains("<w:t>2</w:t>"));
         assert!(xml.contains("<w:t>2.5</w:t>"));
         assert!(xml.contains("<w:t>1.5-2.0</w:t>"));

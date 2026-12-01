@@ -104,10 +104,12 @@ impl DocumentStats {
         loop {
             buf.clear();
             let ev_pos = reader.buffer_position() as usize;
-            let event = reader.read_event_into(&mut buf).map_err(|e| SpanError::XmlParse {
-                offset: ev_pos,
-                detail: e.to_string(),
-            })?;
+            let event = reader
+                .read_event_into(&mut buf)
+                .map_err(|e| SpanError::XmlParse {
+                    offset: ev_pos,
+                    detail: e.to_string(),
+                })?;
 
             match event {
                 Event::Eof => break,
@@ -652,7 +654,10 @@ mod tests {
         assert_eq!(stats.namespaces_count, idx.namespaces.len());
         assert_eq!(stats.mc_ignorable_count, idx.mc_ignorable.len());
         assert_eq!(stats.ignorable_ok, idx.ignorable_ok);
-        assert_eq!(stats.missing_ignorable_prefixes, idx.missing_ignorable_prefixes);
+        assert_eq!(
+            stats.missing_ignorable_prefixes,
+            idx.missing_ignorable_prefixes
+        );
         assert_eq!(stats.paragraphs, idx.paragraphs.len());
         assert_eq!(stats.tables, idx.tables.len());
         assert_eq!(stats.drawings, idx.drawing_count);

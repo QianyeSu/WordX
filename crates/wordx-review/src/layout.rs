@@ -589,7 +589,10 @@ pub fn insert_page_break(doc_xml: &str, after_para: &ParaSelector) -> Result<Str
     Ok(patches.apply(doc_xml)?)
 }
 
-pub(crate) fn build_typed_sect_pr(base_sect_xml: &str, sect_type: Option<&str>) -> Result<String, ReviewError> {
+pub(crate) fn build_typed_sect_pr(
+    base_sect_xml: &str,
+    sect_type: Option<&str>,
+) -> Result<String, ReviewError> {
     let (open_tag, mut children) = parse_sect_children(base_sect_xml)?;
     if let Some(ty) = sect_type {
         upsert_sect_child(
@@ -921,15 +924,23 @@ impl HeaderFooterSlot {
 
     pub fn rel_type(self) -> &'static str {
         match self {
-            Self::Header => "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header",
-            Self::Footer => "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer",
+            Self::Header => {
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
+            }
+            Self::Footer => {
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"
+            }
         }
     }
 
     pub fn content_type(self) -> &'static str {
         match self {
-            Self::Header => "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
-            Self::Footer => "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml",
+            Self::Header => {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"
+            }
+            Self::Footer => {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"
+            }
         }
     }
 }
@@ -1062,8 +1073,9 @@ fn parse_doc_rels_map(rels_xml: &str) -> Result<(BTreeMap<String, String>, usize
                         .unwrap_or_default();
                     match attr.key.as_ref() {
                         b"Id" => {
-                            if let Some(num) =
-                                val.strip_prefix("rId").and_then(|s| s.parse::<usize>().ok())
+                            if let Some(num) = val
+                                .strip_prefix("rId")
+                                .and_then(|s| s.parse::<usize>().ok())
                             {
                                 max_id = max_id.max(num);
                             }
@@ -1412,7 +1424,10 @@ fn build_header_footer_paragraphs_xml(spec: &SetHeaderFooterSpec) -> String {
     out
 }
 
-fn wrap_new_header_footer_xml(slot: HeaderFooterSlot, paras_xml: &str) -> Result<String, ReviewError> {
+fn wrap_new_header_footer_xml(
+    slot: HeaderFooterSlot,
+    paras_xml: &str,
+) -> Result<String, ReviewError> {
     let root = slot.root_tag();
     let xml = format!(
         concat!(
@@ -1542,9 +1557,7 @@ pub fn list_headers_footers(
                     let r_id = attr_str(&c.attrs, "r:id").unwrap_or("").to_string();
                     let target = rels_map.get(&r_id).cloned();
                     let part_path = target.as_deref().map(resolve_word_part_path);
-                    let share_key = part_path
-                        .clone()
-                        .unwrap_or_else(|| format!("rid:{r_id}"));
+                    let share_key = part_path.clone().unwrap_or_else(|| format!("rid:{r_id}"));
                     part_or_rid_sections
                         .entry(share_key)
                         .or_default()
@@ -1564,8 +1577,7 @@ pub fn list_headers_footers(
     }
 
     let mut sections = Vec::with_capacity(per_section_raw.len());
-    for (sec_idx, (is_body_trailing, title_pg, raw_refs)) in
-        per_section_raw.into_iter().enumerate()
+    for (sec_idx, (is_body_trailing, title_pg, raw_refs)) in per_section_raw.into_iter().enumerate()
     {
         let mut headers = Vec::new();
         let mut footers = Vec::new();
@@ -1654,54 +1666,61 @@ pub fn set_header_footer(
 
     let existing_ref_rid = children
         .iter()
-        .find(|c| c.name == slot.ref_tag() && attr_str(&c.attrs, "w:type") == Some(kind.as_w_type()))
+        .find(|c| {
+            c.name == slot.ref_tag() && attr_str(&c.attrs, "w:type") == Some(kind.as_w_type())
+        })
         .and_then(|c| attr_str(&c.attrs, "r:id").map(str::to_string));
 
     let paras_xml = build_header_footer_paragraphs_xml(spec);
 
-    let (r_id, part_path, created_new_part, updated_part_xml, updated_rels_xml, updated_content_types_xml) =
-        if let Some(ref rid) = existing_ref_rid {
-            let part_path = rels_map
-                .get(rid)
-                .map(|t| resolve_word_part_path(t))
-                .ok_or_else(|| {
-                    ReviewError::Edit(format!(
-                        "section {section_idx} references missing relationship '{rid}'"
-                    ))
-                })?;
-            let updated_part = if let Some(prev_xml) = part_contents.get(&part_path) {
-                replace_header_footer_part_body(prev_xml, slot, &paras_xml)?
-            } else {
-                wrap_new_header_footer_xml(slot, &paras_xml)?
-            };
-            let (ct_out, ct_changed) =
-                ensure_hf_in_content_types(content_types_xml, &part_path, slot.content_type())?;
-            (
-                rid.clone(),
-                part_path,
-                false,
-                updated_part,
-                None,
-                if ct_changed { Some(ct_out) } else { None },
-            )
+    let (
+        r_id,
+        part_path,
+        created_new_part,
+        updated_part_xml,
+        updated_rels_xml,
+        updated_content_types_xml,
+    ) = if let Some(ref rid) = existing_ref_rid {
+        let part_path = rels_map
+            .get(rid)
+            .map(|t| resolve_word_part_path(t))
+            .ok_or_else(|| {
+                ReviewError::Edit(format!(
+                    "section {section_idx} references missing relationship '{rid}'"
+                ))
+            })?;
+        let updated_part = if let Some(prev_xml) = part_contents.get(&part_path) {
+            replace_header_footer_part_body(prev_xml, slot, &paras_xml)?
         } else {
-            let (rel_target, full_path) =
-                allocate_next_hf_part_name(slot, existing_part_names, &rels_map);
-            let (rels_out, new_rid) =
-                append_hf_relationship(rels_xml, slot.rel_type(), &rel_target)?;
-            let (ct_out, ct_changed) =
-                ensure_hf_in_content_types(content_types_xml, &full_path, slot.content_type())?;
-            let new_part_xml = wrap_new_header_footer_xml(slot, &paras_xml)?;
-            upsert_sect_hf_ref(&mut children, slot, kind, &new_rid);
-            (
-                new_rid,
-                full_path,
-                true,
-                new_part_xml,
-                Some(rels_out),
-                if ct_changed { Some(ct_out) } else { None },
-            )
+            wrap_new_header_footer_xml(slot, &paras_xml)?
         };
+        let (ct_out, ct_changed) =
+            ensure_hf_in_content_types(content_types_xml, &part_path, slot.content_type())?;
+        (
+            rid.clone(),
+            part_path,
+            false,
+            updated_part,
+            None,
+            if ct_changed { Some(ct_out) } else { None },
+        )
+    } else {
+        let (rel_target, full_path) =
+            allocate_next_hf_part_name(slot, existing_part_names, &rels_map);
+        let (rels_out, new_rid) = append_hf_relationship(rels_xml, slot.rel_type(), &rel_target)?;
+        let (ct_out, ct_changed) =
+            ensure_hf_in_content_types(content_types_xml, &full_path, slot.content_type())?;
+        let new_part_xml = wrap_new_header_footer_xml(slot, &paras_xml)?;
+        upsert_sect_hf_ref(&mut children, slot, kind, &new_rid);
+        (
+            new_rid,
+            full_path,
+            true,
+            new_part_xml,
+            Some(rels_out),
+            if ct_changed { Some(ct_out) } else { None },
+        )
+    };
 
     let want_title_pg = match spec.title_pg {
         Some(tp) => Some(tp),
@@ -1732,9 +1751,8 @@ pub fn set_header_footer(
     } else {
         None
     };
-    let even_and_odd_enabled = settings_has_even_and_odd(
-        updated_settings_xml.as_deref().or(settings_xml),
-    );
+    let even_and_odd_enabled =
+        settings_has_even_and_odd(updated_settings_xml.as_deref().or(settings_xml));
 
     Ok(SetHeaderFooterResult {
         section_idx,
@@ -2067,7 +2085,10 @@ fn build_note_pr_xml(
     };
 
     if let Some(fmt) = spec.num_fmt {
-        upsert("w:numFmt", format!(r#"<w:numFmt w:val="{}"/>"#, fmt.as_w_val()));
+        upsert(
+            "w:numFmt",
+            format!(r#"<w:numFmt w:val="{}"/>"#, fmt.as_w_val()),
+        );
     }
     if let Some(start) = spec.num_start {
         upsert("w:numStart", format!(r#"<w:numStart w:val="{start}"/>"#));
@@ -2507,7 +2528,9 @@ fn wrap_new_watermark_header_xml(watermark_para_xml: &str) -> Result<String, Rev
     Ok(xml)
 }
 
-fn find_watermark_para_spans(hdr_xml: &str) -> Result<(Option<ByteSpan>, Option<ByteSpan>, Vec<ByteSpan>, bool), ReviewError> {
+fn find_watermark_para_spans(
+    hdr_xml: &str,
+) -> Result<(Option<ByteSpan>, Option<ByteSpan>, Vec<ByteSpan>, bool), ReviewError> {
     let mut reader = Reader::from_str(hdr_xml);
     reader.config_mut().trim_text(false);
     let mut depth = 0usize;
@@ -2519,13 +2542,18 @@ fn find_watermark_para_spans(hdr_xml: &str) -> Result<(Option<ByteSpan>, Option<
 
     loop {
         let ev_start = reader.buffer_position() as usize;
-        let ev = reader.read_event().map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
                 if depth == 0 && e.name().as_ref() == b"w:hdr" {
-                    root_open = Some(ByteSpan { start: ev_start, end: ev_end });
+                    root_open = Some(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
                 } else if depth == 1 {
                     let nb = e.name();
                     if nb.as_ref() == b"w:p" {
@@ -2539,9 +2567,14 @@ fn find_watermark_para_spans(hdr_xml: &str) -> Result<(Option<ByteSpan>, Option<
             }
             Event::Empty(ref e) => {
                 if depth == 0 && e.name().as_ref() == b"w:hdr" {
-                    root_empty = Some(ByteSpan { start: ev_start, end: ev_end });
+                    root_empty = Some(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
                     break;
-                } else if depth == 1 && (e.name().as_ref() == b"w:p" || e.name().as_ref() == b"w:tbl") {
+                } else if depth == 1
+                    && (e.name().as_ref() == b"w:p" || e.name().as_ref() == b"w:tbl")
+                {
                     total_blocks += 1;
                 }
             }
@@ -2550,8 +2583,13 @@ fn find_watermark_para_spans(hdr_xml: &str) -> Result<(Option<ByteSpan>, Option<
                 if depth == 1 && e.name().as_ref() == b"w:p" {
                     if let Some(ps) = cur_p_start.take() {
                         let slice = &hdr_xml[ps..ev_end];
-                        if slice.contains("PowerPlusWaterMarkObject") || slice.contains("WaterMarkObject") {
-                            wm_spans.push(ByteSpan { start: ps, end: ev_end });
+                        if slice.contains("PowerPlusWaterMarkObject")
+                            || slice.contains("WaterMarkObject")
+                        {
+                            wm_spans.push(ByteSpan {
+                                start: ps,
+                                end: ev_end,
+                            });
                         }
                     }
                 }
@@ -2577,7 +2615,11 @@ fn upsert_watermark_in_header_xml(
         let Some(wm) = watermark_para_xml else {
             return Ok(None);
         };
-        let mut open = sp.slice(hdr_xml).trim_end_matches("/>").trim_end().to_string();
+        let mut open = sp
+            .slice(hdr_xml)
+            .trim_end_matches("/>")
+            .trim_end()
+            .to_string();
         if !open.contains("xmlns:v=") {
             open.push_str(r#" xmlns:v="urn:schemas-microsoft-com:vml""#);
         }
@@ -2725,7 +2767,9 @@ pub fn apply_watermark(
 
         let existing_default_rid = children
             .iter()
-            .find(|c| c.name == "w:headerReference" && attr_str(&c.attrs, "w:type") == Some("default"))
+            .find(|c| {
+                c.name == "w:headerReference" && attr_str(&c.attrs, "w:type") == Some("default")
+            })
             .and_then(|c| attr_str(&c.attrs, "r:id").map(str::to_string));
 
         let wm = wm_para_xml.as_deref().expect("checked non-clear");
@@ -2819,7 +2863,10 @@ pub fn apply_watermark(
 }
 
 /// Sets or clears `<w:pgBorders>` on target section(s) in strict ECMA-376 `CT_SectPr` rank order.
-pub fn set_page_border(doc_xml: &str, spec: &PageBorderSpec) -> Result<PageBorderResult, ReviewError> {
+pub fn set_page_border(
+    doc_xml: &str,
+    spec: &PageBorderSpec,
+) -> Result<PageBorderResult, ReviewError> {
     if !spec.clear {
         if spec.sz == 0 || spec.sz > 96 {
             return Err(ReviewError::Edit(format!(
@@ -2842,7 +2889,12 @@ pub fn set_page_border(doc_xml: &str, spec: &PageBorderSpec) -> Result<PageBorde
     } else {
         crate::format::normalize_color(&spec.color)?
     };
-    let offset_from = match spec.offset_from.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let offset_from = match spec
+        .offset_from
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         None | Some("") | Some("page") => "page",
         Some("text") => "text",
         Some(other) => {
@@ -3034,7 +3086,10 @@ mod tests {
 
         // 1. Set default header on single section with STYLEREF + alignment.
         let mut parts = BTreeMap::new();
-        let mut part_names = vec!["word/document.xml".to_string(), "word/settings.xml".to_string()];
+        let mut part_names = vec![
+            "word/document.xml".to_string(),
+            "word/settings.xml".to_string(),
+        ];
         let r1 = set_header_footer(
             doc_no_hdr,
             rels_xml,
@@ -3102,7 +3157,10 @@ mod tests {
         assert_ne!(unlinked.new_r_id, r1.r_id);
         let rels2 = unlinked.updated_rels_xml.unwrap();
         let ct2 = unlinked.updated_content_types_xml.unwrap();
-        parts.insert(unlinked.new_part_path.clone(), unlinked.new_part_xml.clone());
+        parts.insert(
+            unlinked.new_part_path.clone(),
+            unlinked.new_part_xml.clone(),
+        );
         part_names.push(unlinked.new_part_path.clone());
 
         // 4. Edit section 1 header after unlink and verify section 0's header1.xml is unchanged.
@@ -3127,10 +3185,22 @@ mod tests {
         assert_eq!(r2.part_path, "word/header2.xml");
         parts.insert(r2.part_path.clone(), r2.updated_part_xml.clone());
 
-        let list2 = list_headers_footers(&r2.updated_doc_xml, Some(&rels2), Some(settings_xml), &parts).unwrap();
+        let list2 = list_headers_footers(
+            &r2.updated_doc_xml,
+            Some(&rels2),
+            Some(settings_xml),
+            &parts,
+        )
+        .unwrap();
         assert!(!list2.sections[0].headers[0].shared);
         assert!(!list2.sections[1].headers[0].shared);
-        assert!(list2.sections[0].headers[0].text_preview.as_deref().unwrap().contains("Running"));
+        assert!(
+            list2.sections[0].headers[0]
+                .text_preview
+                .as_deref()
+                .unwrap()
+                .contains("Running")
+        );
         assert_eq!(
             list2.sections[1].headers[0].text_preview.as_deref(),
             Some("Landscape Table Section")
@@ -3247,7 +3317,10 @@ mod tests {
             SectionBreakKind::Even,
         )
         .unwrap();
-        assert_eq!(list_sections(&d_even).unwrap()[1].section_type.as_deref(), Some("evenPage"));
+        assert_eq!(
+            list_sections(&d_even).unwrap()[1].section_type.as_deref(),
+            Some("evenPage")
+        );
 
         let d_odd = insert_section_break(
             doc,
@@ -3255,7 +3328,10 @@ mod tests {
             SectionBreakKind::Odd,
         )
         .unwrap();
-        assert_eq!(list_sections(&d_odd).unwrap()[1].section_type.as_deref(), Some("oddPage"));
+        assert_eq!(
+            list_sections(&d_odd).unwrap()[1].section_type.as_deref(),
+            Some("oddPage")
+        );
 
         let d_next = insert_section_break(
             doc,
@@ -3263,7 +3339,10 @@ mod tests {
             SectionBreakKind::NextPage,
         )
         .unwrap();
-        assert_eq!(list_sections(&d_next).unwrap()[1].section_type.as_deref(), Some("nextPage"));
+        assert_eq!(
+            list_sections(&d_next).unwrap()[1].section_type.as_deref(),
+            Some("nextPage")
+        );
 
         let d_page = insert_section_break(
             doc,
@@ -3302,7 +3381,10 @@ mod tests {
         let d1 = sec_res.updated_doc_xml.as_deref().unwrap();
         let body_sect = &d1[d1.rfind("<w:sectPr>").unwrap()..];
         assert!(body_sect.contains(r#"<w:footnotePr><w:numFmt w:val="lowerRoman"/><w:numStart w:val="1"/><w:numRestart w:val="eachSect"/></w:footnotePr>"#));
-        assert!(body_sect.find("<w:headerReference").unwrap() < body_sect.find("<w:footnotePr>").unwrap());
+        assert!(
+            body_sect.find("<w:headerReference").unwrap()
+                < body_sect.find("<w:footnotePr>").unwrap()
+        );
         assert!(body_sect.find("<w:footnotePr>").unwrap() < body_sect.find("<w:type").unwrap());
 
         // Settings update preserves existing <w:pos> and separator refs while honoring CT_Settings order.
@@ -3397,8 +3479,18 @@ mod tests {
         assert!(hdr1.contains(r#"xmlns:v="urn:schemas-microsoft-com:vml""#));
         assert!(hdr1.contains(r#"xmlns:o="urn:schemas-microsoft-com:office:office""#));
         assert!(doc1.find("<w:headerReference").unwrap() < doc1.find("<w:pgSz").unwrap());
-        assert!(wm1.updated_rels_xml.as_deref().unwrap().contains("header1.xml"));
-        assert!(wm1.updated_content_types_xml.as_deref().unwrap().contains("/word/header1.xml"));
+        assert!(
+            wm1.updated_rels_xml
+                .as_deref()
+                .unwrap()
+                .contains("header1.xml")
+        );
+        assert!(
+            wm1.updated_content_types_xml
+                .as_deref()
+                .unwrap()
+                .contains("/word/header1.xml")
+        );
 
         // 2. Existing header text is preserved when updating watermark, then cleared cleanly
         let existing_hdr = concat!(
@@ -3411,7 +3503,10 @@ mod tests {
             doc1,
             wm1.updated_rels_xml.as_deref().unwrap(),
             wm1.updated_content_types_xml.as_deref().unwrap(),
-            &["word/document.xml".to_string(), "word/header1.xml".to_string()],
+            &[
+                "word/document.xml".to_string(),
+                "word/header1.xml".to_string(),
+            ],
             &parts2,
             &WatermarkSpec {
                 text: "DRAFT v2".to_string(),
@@ -3433,7 +3528,10 @@ mod tests {
             doc1,
             wm1.updated_rels_xml.as_deref().unwrap(),
             wm1.updated_content_types_xml.as_deref().unwrap(),
-            &["word/document.xml".to_string(), "word/header1.xml".to_string()],
+            &[
+                "word/document.xml".to_string(),
+                "word/header1.xml".to_string(),
+            ],
             &wm2.updated_parts,
             &WatermarkSpec {
                 text: String::new(),
@@ -3466,7 +3564,9 @@ mod tests {
         .unwrap();
         let d_pb = &pb_set.updated_doc_xml;
         assert!(d_pb.contains(r#"<w:pgBorders w:offsetFrom="page">"#));
-        assert!(d_pb.contains(r#"<w:top w:val="double" w:sz="12" w:space="24" w:color="1B365D"/>"#));
+        assert!(
+            d_pb.contains(r#"<w:top w:val="double" w:sz="12" w:space="24" w:color="1B365D"/>"#)
+        );
         assert!(d_pb.find("<w:pgMar").unwrap() < d_pb.find("<w:pgBorders").unwrap());
         assert!(d_pb.find("<w:pgBorders").unwrap() < d_pb.find("<w:docGrid").unwrap());
 

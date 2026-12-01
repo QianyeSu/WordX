@@ -30,9 +30,7 @@ pub fn cmd_search(
 ) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let part_path = resolve_part_path(part);
-    let doc_bytes = pkg
-        .read_part_bytes(&part_path)
-        .map_err(|e| e.to_string())?;
+    let doc_bytes = pkg.read_part_bytes(&part_path).map_err(|e| e.to_string())?;
 
     let all_hits = search_paragraphs_streaming(&doc_bytes, pattern, use_regex, view)?;
     let paginated = limit.is_some() || offset.is_some() || max_chars.is_some();
@@ -152,7 +150,11 @@ pub fn cmd_edit_replace(
         track_changes: track,
         author: author.to_string(),
         date_iso: None,
-        mode: if plain { RichMode::Plain } else { RichMode::Markup },
+        mode: if plain {
+            RichMode::Plain
+        } else {
+            RichMode::Markup
+        },
         allow_citation_delete: false,
         word_diff,
     };
@@ -220,13 +222,17 @@ pub fn cmd_edit_insert(
         track_changes: track,
         author: author.to_string(),
         date_iso: None,
-        mode: if plain { RichMode::Plain } else { RichMode::Markup },
+        mode: if plain {
+            RichMode::Plain
+        } else {
+            RichMode::Markup
+        },
         allow_citation_delete: false,
         word_diff: true,
     };
 
-    let (updated, rep) =
-        edit_insert_paragraph(&doc_xml, &idx, &selector, before, text, &opts).map_err(|e| e.to_string())?;
+    let (updated, rep) = edit_insert_paragraph(&doc_xml, &idx, &selector, before, text, &opts)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
 
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
@@ -432,10 +438,12 @@ pub fn cmd_table_read(path: &Path, table_idx: usize, format: ReadFormat) -> Resu
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let tbl = idx
-        .tables
-        .get(table_idx)
-        .ok_or_else(|| format!("table index {table_idx} out of range (0..{})", idx.tables.len()))?;
+    let tbl = idx.tables.get(table_idx).ok_or_else(|| {
+        format!(
+            "table index {table_idx} out of range (0..{})",
+            idx.tables.len()
+        )
+    })?;
     let rows = parse_table_structure(&doc_xml, tbl.span).map_err(|e| e.to_string())?;
 
     match format {
@@ -452,8 +460,17 @@ pub fn cmd_table_read(path: &Path, table_idx: usize, format: ReadFormat) -> Resu
                     .iter()
                     .enumerate()
                     .map(|(c_i, c)| {
-                        let nested_tag = if c.has_nested_table { " [nested table]" } else { "" };
-                        format!("[r{}c{}] {}{nested_tag}", r.row_idx, c_i, c.text.replace('\n', " / "))
+                        let nested_tag = if c.has_nested_table {
+                            " [nested table]"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "[r{}c{}] {}{nested_tag}",
+                            r.row_idx,
+                            c_i,
+                            c.text.replace('\n', " / ")
+                        )
                     })
                     .collect();
                 println!("| {} |", cells.join(" | "));
@@ -486,14 +503,17 @@ pub fn cmd_table_set_cell(
         track_changes: track,
         author: author.to_string(),
         date_iso: None,
-        mode: if markup { RichMode::Markup } else { RichMode::Plain },
+        mode: if markup {
+            RichMode::Markup
+        } else {
+            RichMode::Plain
+        },
         allow_citation_delete: false,
         word_diff: true,
     };
 
-    let (updated, _) =
-        table_set_cell(&doc_xml, &idx, table_idx, row_idx, col_idx, text, &opts)
-            .map_err(|e| e.to_string())?;
+    let (updated, _) = table_set_cell(&doc_xml, &idx, table_idx, row_idx, col_idx, text, &opts)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
 
     if let Some(sr) = commit_package(&mut pkg, input, dest, track, commit)? {
@@ -530,7 +550,11 @@ pub fn cmd_table_append_row(
         track_changes: track,
         author: author.to_string(),
         date_iso: None,
-        mode: if markup { RichMode::Markup } else { RichMode::Plain },
+        mode: if markup {
+            RichMode::Markup
+        } else {
+            RichMode::Plain
+        },
         allow_citation_delete: false,
         word_diff: true,
     };
@@ -658,7 +682,8 @@ pub fn cmd_review_accept_all(
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
-    let (accepted_xml, mut rep) = accept_all_revisions(&doc_xml, &idx).map_err(|e| e.to_string())?;
+    let (accepted_xml, mut rep) =
+        accept_all_revisions(&doc_xml, &idx).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &accepted_xml);
 
     if strip_comments {
@@ -672,7 +697,11 @@ pub fn cmd_review_accept_all(
             serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
         );
     } else {
-        let prefix = if save_rep.is_some() { "[OK]" } else { "[DRY-RUN]" };
+        let prefix = if save_rep.is_some() {
+            "[OK]"
+        } else {
+            "[DRY-RUN]"
+        };
         println!(
             "{prefix} Accepted {} <w:ins>, removed {} <w:del>, {} prop changes, {} comment markers; hazards={}",
             rep.ins_unwrapped,
@@ -767,7 +796,9 @@ pub fn apply_comments_add_with_range(
         .map(|s| {
             let is_para_token = s.starts_with("id:")
                 || s.starts_with("bm:")
-                || (s.starts_with('p') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit()))
+                || (s.starts_with('p')
+                    && s.len() > 1
+                    && s[1..].chars().all(|c| c.is_ascii_digit()))
                 || s.chars().all(|c| c.is_ascii_digit());
             if is_para_token {
                 ParaSelector::from_args(Some(s), None).map_err(|e| e.to_string())
@@ -833,8 +864,7 @@ pub fn apply_comments_add_with_range(
         let ct = pkg
             .read_part_string("[Content_Types].xml")
             .map_err(|e| e.to_string())?;
-        let (ct2, changed) =
-            ensure_comments_in_content_types(&ct).map_err(|e| e.to_string())?;
+        let (ct2, changed) = ensure_comments_in_content_types(&ct).map_err(|e| e.to_string())?;
         if changed {
             pkg.set_part_string("[Content_Types].xml", &ct2);
         }
@@ -888,7 +918,9 @@ pub fn cmd_comments_add(
         para_id_hex: res.para_id_hex.clone(),
         anchored_text: res.anchored_text.clone(),
         dry_run: save_rep.is_none(),
-        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|s| s.destination.display().to_string()),
     };
 
     if json_out {
@@ -993,7 +1025,9 @@ pub fn cmd_comments_delete(
         reparented_ids: res.reparented_ids,
         removed_doc_markers: res.removed_doc_markers,
         dry_run: save_rep.is_none(),
-        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|s| s.destination.display().to_string()),
     };
 
     if json_out {

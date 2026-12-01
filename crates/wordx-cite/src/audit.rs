@@ -448,7 +448,8 @@ pub fn audit_citations_in_parts(
             let touches_internal_rev = contains_revision_tag(slice);
             if field.in_revision || touches_internal_rev {
                 let manager = kind.manager_name();
-                let reason = revision_overlap_reason(manager, field.in_revision, touches_internal_rev);
+                let reason =
+                    revision_overlap_reason(manager, field.in_revision, touches_internal_rev);
                 track_changes_hazards.push(AuditTrackHazard {
                     part: part_name.to_string(),
                     kind,
@@ -470,8 +471,7 @@ pub fn audit_citations_in_parts(
                 vec![false; index.sdt_citation_spans.len()]
             };
 
-            for (sdt_span, in_enclosing_rev) in
-                index.sdt_citation_spans.iter().zip(enclosing_revs)
+            for (sdt_span, in_enclosing_rev) in index.sdt_citation_spans.iter().zip(enclosing_revs)
             {
                 total_citations += 1;
                 let slice = sdt_span.slice(xml);
@@ -483,7 +483,8 @@ pub fn audit_citations_in_parts(
                         .position(|p| p.span.start <= sdt_span.start && sdt_span.end <= p.span.end);
                     let kind = CitationKind::MendeleySdt;
                     let manager = kind.manager_name();
-                    let reason = revision_overlap_reason(manager, in_enclosing_rev, touches_internal_rev);
+                    let reason =
+                        revision_overlap_reason(manager, in_enclosing_rev, touches_internal_rev);
                     track_changes_hazards.push(AuditTrackHazard {
                         part: part_name.to_string(),
                         kind,
@@ -727,9 +728,10 @@ fn is_author_list_paragraph(
     if !has_short_sup {
         return false;
     }
-    if runs.iter().any(|r| {
-        r.is_superscript && r.text.chars().any(|c| matches!(c, '*' | '†' | '‡' | '§'))
-    }) {
+    if runs
+        .iter()
+        .any(|r| r.is_superscript && r.text.chars().any(|c| matches!(c, '*' | '†' | '‡' | '§')))
+    {
         return true;
     }
     let mut name_like_sup = false;
@@ -774,7 +776,10 @@ fn is_unit_or_exponent_context(sup: &str, preceding_raw: &str) -> bool {
     if sup.starts_with(['−', '-', '+', '°']) {
         return true;
     }
-    if sup.chars().any(|c| matches!(c, '*' | '†' | '‡' | '§' | '#')) {
+    if sup
+        .chars()
+        .any(|c| matches!(c, '*' | '†' | '‡' | '§' | '#'))
+    {
         return true;
     }
     if is_ordinal_superscript(sup, preceding_raw) {
@@ -790,7 +795,10 @@ fn is_unit_or_exponent_context(sup: &str, preceding_raw: &str) -> bool {
                     c.is_whitespace() || c.is_ascii_digit() || matches!(c, '(' | '[' | '/' | '·')
                 })
                 .map_or(0, |idx| {
-                    let ch_len = preceding_raw[idx..].chars().next().map_or(1, char::len_utf8);
+                    let ch_len = preceding_raw[idx..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
                     idx + ch_len
                 });
             let trailing_unit = &preceding_raw[token_start..];
@@ -815,7 +823,16 @@ fn is_missing_citation_placeholder(sup: &str) -> bool {
     let lower = sup.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "xx" | "xxx" | "??" | "?" | "[?]" | "[xx]" | "[xxx]" | "[cite]" | "[ref]" | "cite?" | "ref?"
+        "xx" | "xxx"
+            | "??"
+            | "?"
+            | "[?]"
+            | "[xx]"
+            | "[xxx]"
+            | "[cite]"
+            | "[ref]"
+            | "cite?"
+            | "ref?"
     ) || lower.starts_with("cite:")
         || lower.starts_with("ref:")
 }
@@ -831,7 +848,10 @@ fn is_naked_numeric_citation(sup: &str) -> bool {
     let has_digit = inner.chars().any(|c| c.is_ascii_digit());
     let valid_chars = inner.chars().all(|c| {
         c.is_ascii_digit()
-            || matches!(c, ',' | ';' | ' ' | '-' | '\u{2013}' | '\u{2014}' | '\u{2212}')
+            || matches!(
+                c,
+                ',' | ';' | ' ' | '-' | '\u{2013}' | '\u{2014}' | '\u{2212}'
+            )
     });
     has_digit && valid_chars && !inner.chars().all(|c| c == '0')
 }
@@ -936,8 +956,9 @@ pub fn scan_superscript_findings_in_part(
                             para_id: para_id.clone(),
                             text: sup_trim.to_string(),
                             snippet: make_para_snippet(trimmed_para, sup_trim),
-                            reason: "missing-citation superscript placeholder outside dynamic field"
-                                .to_string(),
+                            reason:
+                                "missing-citation superscript placeholder outside dynamic field"
+                                    .to_string(),
                         });
                     } else if is_naked_numeric_citation(sup_trim) {
                         findings.push(SuperscriptFinding {
@@ -1255,18 +1276,15 @@ impl DuplicateWorkTracker {
         if item_key.is_empty() {
             return;
         }
-        let field_label = location
-            .citation_id
-            .clone()
-            .unwrap_or_else(|| {
-                format!(
-                    "{}#{}",
-                    location.part,
-                    location
-                        .field_index
-                        .map_or_else(|| "?".to_string(), |i| i.to_string())
-                )
-            });
+        let field_label = location.citation_id.clone().unwrap_or_else(|| {
+            format!(
+                "{}#{}",
+                location.part,
+                location
+                    .field_index
+                    .map_or_else(|| "?".to_string(), |i| i.to_string())
+            )
+        });
         if let Some(raw_doi) = doi {
             let norm = normalize_doi_value(raw_doi);
             if !norm.is_empty() {
@@ -1447,11 +1465,7 @@ impl MetadataHygieneTracker {
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty());
-                if !has_given
-                    && !has_literal
-                    && !has_name
-                    && is_unsplit_cjk_personal_name(family)
-                {
+                if !has_given && !has_literal && !has_name && is_unsplit_cjk_personal_name(family) {
                     let entry = self
                         .cjk_creators
                         .entry((
@@ -1639,12 +1653,14 @@ fn inspect_zotero_citation_items(
 
         match matched {
             None => {
-                let entry = missing_map.entry(identity).or_insert_with(|| MissingCitedItem {
-                    key: primary_key.to_string(),
-                    uri: primary_uri.to_string(),
-                    title: embedded_title.clone(),
-                    locations: Vec::new(),
-                });
+                let entry = missing_map
+                    .entry(identity)
+                    .or_insert_with(|| MissingCitedItem {
+                        key: primary_key.to_string(),
+                        uri: primary_uri.to_string(),
+                        title: embedded_title.clone(),
+                        locations: Vec::new(),
+                    });
                 if entry.title.is_none() && embedded_title.is_some() {
                     entry.title = embedded_title;
                 }
@@ -1679,18 +1695,19 @@ fn inspect_zotero_citation_items(
                 }
 
                 if !reasons.is_empty() {
-                    let stale = stale_map
-                        .entry(lib_entry.key.clone())
-                        .or_insert_with(|| StaleCitedItem {
-                            key: lib_entry.key.clone(),
-                            uri: lib_entry.uri.clone(),
-                            embedded_title: embedded_title.clone(),
-                            library_title: lib_entry.title.clone(),
-                            embedded_year: embedded_year.clone(),
-                            library_year: lib_entry.year.clone(),
-                            reasons: Vec::new(),
-                            locations: Vec::new(),
-                        });
+                    let stale =
+                        stale_map
+                            .entry(lib_entry.key.clone())
+                            .or_insert_with(|| StaleCitedItem {
+                                key: lib_entry.key.clone(),
+                                uri: lib_entry.uri.clone(),
+                                embedded_title: embedded_title.clone(),
+                                library_title: lib_entry.title.clone(),
+                                embedded_year: embedded_year.clone(),
+                                library_year: lib_entry.year.clone(),
+                                reasons: Vec::new(),
+                                locations: Vec::new(),
+                            });
                     for r in reasons {
                         if !stale.reasons.contains(&r) {
                             stale.reasons.push(r);
@@ -1780,22 +1797,20 @@ fn collect_sdt_enclosing_revisions(xml: &str, sdt_spans: &[ByteSpan]) -> Vec<boo
         let pos = reader.buffer_position() as usize;
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => {
-                match e.name().as_ref() {
-                    b"w:ins" => ins_depth += 1,
-                    b"w:del" => del_depth += 1,
-                    b"w:sdt" => {
-                        if let Some(&idx) = start_to_idx.get(&pos) {
-                            out[idx] = ins_depth > 0 || del_depth > 0;
-                            seen.insert(idx);
-                            if seen.len() == sdt_spans.len() {
-                                break;
-                            }
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"w:ins" => ins_depth += 1,
+                b"w:del" => del_depth += 1,
+                b"w:sdt" => {
+                    if let Some(&idx) = start_to_idx.get(&pos) {
+                        out[idx] = ins_depth > 0 || del_depth > 0;
+                        seen.insert(idx);
+                        if seen.len() == sdt_spans.len() {
+                            break;
                         }
                     }
-                    _ => {}
                 }
-            }
+                _ => {}
+            },
             Ok(Event::Empty(ref e)) => {
                 if e.name().as_ref() == b"w:sdt" {
                     if let Some(&idx) = start_to_idx.get(&pos) {
@@ -1875,7 +1890,8 @@ mod tests {
     #[test]
     fn audit_clean_document_with_matching_library_and_prefs() {
         let e1 = make_entry("KEY00001", "Adaptive Mesh Dynamics", "2020", 1);
-        let f1 = ZoteroLiveBuilder::build_field_xml("citA1111", &[e1.clone()], "(1)", false).unwrap();
+        let f1 =
+            ZoteroLiveBuilder::build_field_xml("citA1111", &[e1.clone()], "(1)", false).unwrap();
         let bib = crate::backend::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
         let doc = wrap_doc(&format!("<w:body><w:p>{f1}</w:p><w:p>{bib}</w:p></w:body>"));
 
@@ -1913,7 +1929,8 @@ mod tests {
         let lib_e1 = make_entry("KEY00001", "Updated Title", "2020", 1);
         let uncited_e = make_entry("UNCIT003", "Uncited Paper", "2023", 3);
 
-        let f_doc = ZoteroLiveBuilder::build_field_xml("dupID123", &[old_e1], "(1)", false).unwrap();
+        let f_doc =
+            ZoteroLiveBuilder::build_field_xml("dupID123", &[old_e1], "(1)", false).unwrap();
         let f_note =
             ZoteroLiveBuilder::build_field_xml("dupID123", &[missing_e], "(2)", false).unwrap();
 
@@ -1937,7 +1954,10 @@ mod tests {
         // Force hasBibliography="1" with no ADDIN ZOTERO_BIBL field to trigger mismatch
         let custom_bad = custom
             .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
-            .replace("hasBibliography=&quot;0&quot;", "hasBibliography=&quot;1&quot;");
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
 
         let lib = vec![lib_e1, uncited_e];
         let rep = audit_citations_in_parts(
@@ -2035,7 +2055,8 @@ mod tests {
         assert_eq!(leaks[0].para_idx, Some(4));
         assert_eq!(leaks[0].text, "this phrase leaked ");
 
-        let audit_rep = audit_citations_in_parts(&[("word/document.xml", doc)], None, None, None).unwrap();
+        let audit_rep =
+            audit_citations_in_parts(&[("word/document.xml", doc)], None, None, None).unwrap();
         assert_eq!(audit_rep.naked_superscripts.len(), 3);
         assert!(!audit_rep.is_clean);
     }
@@ -2095,10 +2116,18 @@ mod tests {
         let (custom, _) = ensure_zotero_prefs(None, None, "sess_dup").unwrap();
         let custom_bib = custom
             .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
-            .replace("hasBibliography=&quot;0&quot;", "hasBibliography=&quot;1&quot;");
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
 
-        let rep = audit_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom_bib), None, None)
-            .unwrap();
+        let rep = audit_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            Some(&custom_bib),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!rep.is_clean);
         assert_eq!(rep.duplicate_bibliography_works.len(), 2);
         assert_eq!(rep.issue_count, 2);
@@ -2116,7 +2145,10 @@ mod tests {
             .iter()
             .find(|d| d.canonical_reason == "same_title_and_year")
             .unwrap();
-        assert_eq!(by_ty.normalized_match, "arctic amplification dynamics::2023");
+        assert_eq!(
+            by_ty.normalized_match,
+            "arctic amplification dynamics::2023"
+        );
         assert_eq!(by_ty.item_keys, vec!["TTLKEY11", "TTLKEY22"]);
         assert_eq!(by_ty.field_ids, vec!["cidT1", "cidT2"]);
     }
@@ -2143,9 +2175,8 @@ mod tests {
         );
         clean_pdf_prose.csl_json["author"] = json!([{ "literal": "李四" }]);
 
-        let f1 =
-            ZoteroLiveBuilder::build_field_xml("cidCjk1", &[dirty_cited.clone()], "(1)", true)
-                .unwrap();
+        let f1 = ZoteroLiveBuilder::build_field_xml("cidCjk1", &[dirty_cited.clone()], "(1)", true)
+            .unwrap();
         let f2 = ZoteroLiveBuilder::build_field_xml(
             "cidClean1",
             &[clean_pdf_prose.clone()],
@@ -2154,12 +2185,17 @@ mod tests {
         )
         .unwrap();
         let bib = crate::backend::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
-        let doc = wrap_doc(&format!("<w:body><w:p>{f1}{f2}</w:p><w:p>{bib}</w:p></w:body>"));
+        let doc = wrap_doc(&format!(
+            "<w:body><w:p>{f1}{f2}</w:p><w:p>{bib}</w:p></w:body>"
+        ));
 
         let (custom, _) = ensure_zotero_prefs(None, None, "sess_hygiene").unwrap();
         let custom_bib = custom
             .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
-            .replace("hasBibliography=&quot;0&quot;", "hasBibliography=&quot;1&quot;");
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
 
         let library = vec![dirty_cited, dirty_lib, clean_pdf_prose];
         let rep = audit_citations_in_parts(

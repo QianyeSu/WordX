@@ -163,7 +163,10 @@ fn read_attr_val(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<St
 
 fn attr_is_truthy(e: &quick_xml::events::BytesStart<'_>) -> bool {
     match read_attr_val(e, b"w:val") {
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        ),
         None => true,
     }
 }
@@ -172,7 +175,13 @@ fn is_monospace_font(font: &str) -> bool {
     let f = font.trim().to_ascii_lowercase();
     matches!(
         f.as_str(),
-        "consolas" | "courier new" | "courier" | "menlo" | "monaco" | "fira code" | "jetbrains mono"
+        "consolas"
+            | "courier new"
+            | "courier"
+            | "menlo"
+            | "monaco"
+            | "fira code"
+            | "jetbrains mono"
     )
 }
 
@@ -276,7 +285,11 @@ struct ExportCtx<'a, P: MergePackageRead> {
 
 impl<P: MergePackageRead> ExportCtx<'_, P> {
     fn resolve_or_extract_image(&mut self, rid: &str, alt: &str) -> Result<String, ReviewError> {
-        let alt_clean = if alt.trim().is_empty() { "image" } else { alt.trim() };
+        let alt_clean = if alt.trim().is_empty() {
+            "image"
+        } else {
+            alt.trim()
+        };
         let Some(rel) = self.rels_map.get(rid) else {
             return Ok(format!("![{alt_clean}]({rid})"));
         };
@@ -444,8 +457,8 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         b"w:b" if in_rpr => cur_rpr.bold = attr_is_truthy(e),
                         b"w:i" if in_rpr => cur_rpr.italic = attr_is_truthy(e),
                         b"w:rFonts" if in_rpr => {
-                            if let Some(f) =
-                                read_attr_val(e, b"w:ascii").or_else(|| read_attr_val(e, b"w:hAnsi"))
+                            if let Some(f) = read_attr_val(e, b"w:ascii")
+                                .or_else(|| read_attr_val(e, b"w:hAnsi"))
                             {
                                 if is_monospace_font(&f) {
                                     cur_rpr.code = true;
@@ -493,7 +506,9 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             }
                         }
                         b"w:footnoteReference" if in_run => {
-                            if let Some(id) = read_attr_val(e, b"w:id").and_then(|s| s.parse::<u64>().ok()) {
+                            if let Some(id) =
+                                read_attr_val(e, b"w:id").and_then(|s| s.parse::<u64>().ok())
+                            {
                                 if id > 0 {
                                     self.referenced_footnotes.insert(id);
                                     out.push_str(&format!("[^{id}]"));
@@ -502,7 +517,9 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             }
                         }
                         b"w:endnoteReference" if in_run => {
-                            if let Some(id) = read_attr_val(e, b"w:id").and_then(|s| s.parse::<u64>().ok()) {
+                            if let Some(id) =
+                                read_attr_val(e, b"w:id").and_then(|s| s.parse::<u64>().ok())
+                            {
                                 if id > 0 {
                                     self.referenced_endnotes.insert(id);
                                     out.push_str(&format!("[^e{id}]"));
@@ -530,8 +547,8 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         b"w:b" if in_rpr => cur_rpr.bold = attr_is_truthy(e),
                         b"w:i" if in_rpr => cur_rpr.italic = attr_is_truthy(e),
                         b"w:rFonts" if in_rpr => {
-                            if let Some(f) =
-                                read_attr_val(e, b"w:ascii").or_else(|| read_attr_val(e, b"w:hAnsi"))
+                            if let Some(f) = read_attr_val(e, b"w:ascii")
+                                .or_else(|| read_attr_val(e, b"w:hAnsi"))
                             {
                                 if is_monospace_font(&f) {
                                     cur_rpr.code = true;
@@ -571,7 +588,9 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             }
                         }
                         b"w:footnoteReference" if in_run => {
-                            if let Some(id) = read_attr_val(e, b"w:id").and_then(|s| s.parse::<u64>().ok()) {
+                            if let Some(id) =
+                                read_attr_val(e, b"w:id").and_then(|s| s.parse::<u64>().ok())
+                            {
                                 if id > 0 {
                                     self.referenced_footnotes.insert(id);
                                     out.push_str(&format!("[^{id}]"));
@@ -580,7 +599,9 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             }
                         }
                         b"w:endnoteReference" if in_run => {
-                            if let Some(id) = read_attr_val(e, b"w:id").and_then(|s| s.parse::<u64>().ok()) {
+                            if let Some(id) =
+                                read_attr_val(e, b"w:id").and_then(|s| s.parse::<u64>().ok())
+                            {
                                 if id > 0 {
                                     self.referenced_endnotes.insert(id);
                                     out.push_str(&format!("[^e{id}]"));
@@ -596,7 +617,8 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         b"w:br" | b"w:cr" if in_run => {
                             let is_page = read_attr_val(e, b"w:type")
                                 .is_some_and(|t| t.eq_ignore_ascii_case("page"));
-                            if !is_page && (del_depth == 0 || self.opts.view != MarkdownView::Final) {
+                            if !is_page && (del_depth == 0 || self.opts.view != MarkdownView::Final)
+                            {
                                 out.push_str("  \n");
                             }
                         }
@@ -715,7 +737,8 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                             drawing_depth -= 1;
                             if drawing_depth == 0 {
                                 if let Some(rid) = pending_img_rid.take() {
-                                    let img_md = self.resolve_or_extract_image(&rid, &pending_alt)?;
+                                    let img_md =
+                                        self.resolve_or_extract_image(&rid, &pending_alt)?;
                                     out.push_str(&img_md);
                                     only_display_math = false;
                                 }
@@ -750,7 +773,10 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                 .or_else(|| infer_heading_level_from_name(sid))
         });
         if let Some(lvl) = inline_lvl.or(style_lvl) {
-            return Ok(Some(ExportBlock::Heading(lvl.clamp(1, 6), trimmed.to_string())));
+            return Ok(Some(ExportBlock::Heading(
+                lvl.clamp(1, 6),
+                trimmed.to_string(),
+            )));
         }
 
         if let Some(nid) = num_id.filter(|&id| id > 0) {
@@ -1103,12 +1129,27 @@ pub fn export_markdown<P: MergePackageRead>(
 
 #[derive(Debug, Clone)]
 enum MdBlock {
-    Heading { level: u8, text: String },
-    DisplayMath { latex: String },
-    CodeBlock { lines: Vec<String> },
-    ListItem { ordered: bool, level: u8, text: String },
-    Table { rows: Vec<Vec<String>> },
-    Paragraph { text: String },
+    Heading {
+        level: u8,
+        text: String,
+    },
+    DisplayMath {
+        latex: String,
+    },
+    CodeBlock {
+        lines: Vec<String>,
+    },
+    ListItem {
+        ordered: bool,
+        level: u8,
+        text: String,
+    },
+    Table {
+        rows: Vec<Vec<String>>,
+    },
+    Paragraph {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1199,7 +1240,8 @@ fn parse_md_blocks(input: &str) -> Vec<MdBlock> {
         }
 
         // GFM Pipe Table (header row + | --- | separator)
-        if trimmed.starts_with('|') && i + 1 < lines.len() && is_pipe_separator(lines[i + 1].trim()) {
+        if trimmed.starts_with('|') && i + 1 < lines.len() && is_pipe_separator(lines[i + 1].trim())
+        {
             let mut rows = Vec::new();
             rows.push(split_pipe_row(trimmed));
             i += 2; // skip separator line
@@ -1237,7 +1279,9 @@ fn parse_md_blocks(input: &str) -> Vec<MdBlock> {
                 || nt.starts_with("$$")
                 || parse_atx_heading(nt).is_some()
                 || parse_list_line(next).is_some()
-                || (nt.starts_with('|') && i + 1 < lines.len() && is_pipe_separator(lines[i + 1].trim()))
+                || (nt.starts_with('|')
+                    && i + 1 < lines.len()
+                    && is_pipe_separator(lines[i + 1].trim()))
             {
                 break;
             }
@@ -1313,7 +1357,10 @@ fn parse_list_line(line: &str) -> Option<(bool, u8, &str)> {
     let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0 {
         let after_digits = &rest[digits..];
-        if let Some(after_dot) = after_digits.strip_prefix(". ").or_else(|| after_digits.strip_prefix(") ")) {
+        if let Some(after_dot) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+        {
             return Some((true, level, after_dot.trim()));
         }
     }
@@ -1341,7 +1388,10 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
 
     while i < chars.len() {
         let c = chars[i];
-        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '*' | '^' | '~' | '`' | '[' | ']' | '\\') {
+        if c == '\\'
+            && i + 1 < chars.len()
+            && matches!(chars[i + 1], '$' | '*' | '^' | '~' | '`' | '[' | ']' | '\\')
+        {
             plain.push(chars[i + 1]);
             i += 2;
             continue;
@@ -1378,8 +1428,9 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                     if let Some(close_paren) = find_closing(&chars[after_b + 1..], ')') {
                         flush(&mut plain, &mut out);
                         let label: String = chars[i + 1..i + 1 + close_bracket].iter().collect();
-                        let url: String =
-                            chars[after_b + 1..after_b + 1 + close_paren].iter().collect();
+                        let url: String = chars[after_b + 1..after_b + 1 + close_paren]
+                            .iter()
+                            .collect();
                         out.push(MdInline::Link { label, url });
                         i = after_b + 1 + close_paren + 1;
                         continue;
@@ -1534,18 +1585,20 @@ fn compile_md_inline_to_ooxml(
     let mut out = String::new();
     let mut buf = String::new();
 
-    let flush_buf =
-        |buf: &mut String, out: &mut String, track: &mut Option<&mut TrackChangeBuilder>| -> Result<(), ReviewError> {
-            if buf.is_empty() {
-                return Ok(());
-            }
-            match track.as_deref_mut() {
-                Some(tb) => out.push_str(&tb.wrap_insertion(buf)?),
-                None => out.push_str(buf),
-            }
-            buf.clear();
-            Ok(())
-        };
+    let flush_buf = |buf: &mut String,
+                     out: &mut String,
+                     track: &mut Option<&mut TrackChangeBuilder>|
+     -> Result<(), ReviewError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match track.as_deref_mut() {
+            Some(tb) => out.push_str(&tb.wrap_insertion(buf)?),
+            None => out.push_str(buf),
+        }
+        buf.clear();
+        Ok(())
+    };
 
     for piece in pieces {
         match piece {
@@ -1571,11 +1624,8 @@ fn compile_md_inline_to_ooxml(
                 if sub {
                     rb.east_asia_font = None;
                     let mut rpr = rb.build_rpr_xml();
-                    rpr = rpr.replacen(
-                        "</w:rPr>",
-                        r#"<w:vertAlign w:val="subscript"/></w:rPr>"#,
-                        1,
-                    );
+                    rpr =
+                        rpr.replacen("</w:rPr>", r#"<w:vertAlign w:val="subscript"/></w:rPr>"#, 1);
                     let sp = space_preserve_attr(&text);
                     let esc = escape_xml_text(&text);
                     buf.push_str(&format!("<w:r>{rpr}<w:t{sp}>{esc}</w:t></w:r>"));
@@ -1585,8 +1635,9 @@ fn compile_md_inline_to_ooxml(
             }
             MdInline::Math(latex) => {
                 flush_buf(&mut buf, &mut out, &mut track)?;
-                let omml = compile_latex_to_omml(&latex, false)
-                    .map_err(|e| ReviewError::Edit(format!("invalid inline math '{latex}': {e}")))?;
+                let omml = compile_latex_to_omml(&latex, false).map_err(|e| {
+                    ReviewError::Edit(format!("invalid inline math '{latex}': {e}"))
+                })?;
                 let issues = lint_omml(&omml);
                 if !issues.is_empty() {
                     return Err(ReviewError::Edit(format!(
@@ -1678,7 +1729,11 @@ fn ensure_doc_xmlns(doc_xml: &str, attr_name: &str, uri: &str) -> Result<String,
     if tag.contains(&format!("{attr_name}=")) {
         return Ok(doc_xml.to_string());
     }
-    let insert_at = if tag.ends_with("/>") { b_end - 2 } else { b_end - 1 };
+    let insert_at = if tag.ends_with("/>") {
+        b_end - 2
+    } else {
+        b_end - 1
+    };
     let ins = format!(r#" {attr_name}="{uri}""#);
     let mut out = String::with_capacity(doc_xml.len() + ins.len());
     out.push_str(&doc_xml[..insert_at]);
@@ -1796,7 +1851,10 @@ fn append_markdown_core(
     let max_rid = if let Some(ref rels) = cur_rels {
         parse_rels(rels)?
             .iter()
-            .filter_map(|r| r.id.strip_prefix("rId").and_then(|s| s.parse::<usize>().ok()))
+            .filter_map(|r| {
+                r.id.strip_prefix("rId")
+                    .and_then(|s| s.parse::<usize>().ok())
+            })
             .max()
             .unwrap_or(0)
     } else {
@@ -1855,8 +1913,9 @@ fn append_markdown_core(
             MdBlock::DisplayMath { latex } => {
                 math_blocks_inserted += 1;
                 paragraphs_inserted += 1;
-                let omml = compile_latex_to_omml(&latex, true)
-                    .map_err(|e| ReviewError::Edit(format!("invalid display math '{latex}': {e}")))?;
+                let omml = compile_latex_to_omml(&latex, true).map_err(|e| {
+                    ReviewError::Edit(format!("invalid display math '{latex}': {e}"))
+                })?;
                 let issues = lint_omml(&omml);
                 if !issues.is_empty() {
                     return Err(ReviewError::Edit(format!(
@@ -2219,7 +2278,11 @@ mod tests {
         assert!(exported_final.markdown.contains("**energy**"));
         assert!(exported_final.markdown.contains("*mass*"));
         assert!(exported_final.markdown.contains("`code`"));
-        assert!(exported_final.markdown.contains("[docs](https://example.org)"));
+        assert!(
+            exported_final
+                .markdown
+                .contains("[docs](https://example.org)")
+        );
         assert!(exported_final.markdown.contains("- First item"));
         assert!(exported_final.markdown.contains("  - Nested bullet"));
         assert!(exported_final.markdown.contains("1. Ordered one"));

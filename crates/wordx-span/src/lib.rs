@@ -194,12 +194,21 @@ mod tests {
         assert_eq!(idx.paragraphs[0].para_id.as_deref(), Some("1A2B3C4D"));
         assert!(idx.paragraphs[2].in_textbox);
         assert_eq!(idx.paragraphs[2].final_text, "Box Text");
-        assert!(!hdr[..].is_empty() && idx.paragraphs.iter().all(|p| p.final_text != "Fallback Duplicate"));
+        assert!(
+            !hdr[..].is_empty()
+                && idx
+                    .paragraphs
+                    .iter()
+                    .all(|p| p.final_text != "Fallback Duplicate")
+        );
         assert_eq!(idx.bookmarks.len(), 1);
         assert_eq!(idx.bookmarks[0].name, "HdrMark");
 
         let mut patches = PatchSet::new();
-        patches.replace(idx.paragraphs[0].span, r#"<w:p w14:paraId="1A2B3C4D"><w:r><w:t>Updated Header</w:t></w:r></w:p>"#);
+        patches.replace(
+            idx.paragraphs[0].span,
+            r#"<w:p w14:paraId="1A2B3C4D"><w:r><w:t>Updated Header</w:t></w:r></w:p>"#,
+        );
         let updated = patches.apply(hdr).unwrap();
         assert!(updated.contains("Updated Header"));
     }
@@ -223,7 +232,11 @@ mod tests {
         assert_eq!(idx.fields.len(), 2);
         assert!(idx.fields[0].balanced);
         assert!(!idx.fields[1].balanced);
-        let kinds: Vec<&str> = idx.orphan_fld_chars.iter().map(|o| o.kind.as_str()).collect();
+        let kinds: Vec<&str> = idx
+            .orphan_fld_chars
+            .iter()
+            .map(|o| o.kind.as_str())
+            .collect();
         assert_eq!(
             kinds,
             vec![

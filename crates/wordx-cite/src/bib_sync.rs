@@ -10,7 +10,9 @@ use wordx_span::{
 };
 
 use crate::CiteError;
-use crate::backend::{BibEntry, CitationItemSpec, ResolvedCitationItem, resolved_item_to_citation_item};
+use crate::backend::{
+    BibEntry, CitationItemSpec, ResolvedCitationItem, resolved_item_to_citation_item,
+};
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
 use crate::validate::validate_citations;
 use crate::zotero_db::{normalize_doi_value, parse_zotero_extra};
@@ -327,7 +329,10 @@ pub fn mutate_zotero_citation_items_with_specs(
         .and_then(|p| p.get("formattedCitation"))
         .and_then(|v| v.as_str())
         .is_some_and(|s| s.contains(r"\super"))
-        || field.full_span.slice(doc_xml).contains(r#"w:val="superscript""#);
+        || field
+            .full_span
+            .slice(doc_xml)
+            .contains(r#"w:val="superscript""#);
 
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("citationItems".to_string(), Value::Array(items.clone()));
@@ -738,12 +743,10 @@ pub fn merge_zotero_citation_fields_in_parts(
                             break;
                         }
                         if let Ok(num) = sel.parse::<usize>() {
-                            if part
-                                .index
-                                .fields
-                                .iter()
-                                .any(|f| f.index == num && classify_instr(&f.instr_text) != CitationKind::ZoteroItem)
-                            {
+                            if part.index.fields.iter().any(|f| {
+                                f.index == num
+                                    && classify_instr(&f.instr_text) != CitationKind::ZoteroItem
+                            }) {
                                 hit_non_zotero = true;
                             }
                         }
@@ -924,7 +927,11 @@ pub fn merge_zotero_citation_fields_in_parts(
                 .and_then(|p| p.get("formattedCitation"))
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| s.contains(r"\super"))
-                || first.field.full_span.slice(&part.xml).contains(r#"w:val="superscript""#);
+                || first
+                    .field
+                    .full_span
+                    .slice(&part.xml)
+                    .contains(r#"w:val="superscript""#);
 
             update_payload_properties(&mut new_payload, &first.field.display_text, is_superscript);
             let run_style = extract_field_run_style(first.field.full_span.slice(&part.xml));
@@ -1186,12 +1193,13 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                     if !field.balanced {
                         return Err(CiteError::UnbalancedField(field.index));
                     }
-                    let json_str = extract_zotero_json_slice(&field.instr_text).ok_or_else(|| {
-                        CiteError::BibParse(format!(
-                            "Zotero field {} missing CSL_CITATION JSON payload",
-                            field.index
-                        ))
-                    })?;
+                    let json_str =
+                        extract_zotero_json_slice(&field.instr_text).ok_or_else(|| {
+                            CiteError::BibParse(format!(
+                                "Zotero field {} missing CSL_CITATION JSON payload",
+                                field.index
+                            ))
+                        })?;
                     let payload: Value = serde_json::from_str(json_str)?;
                     let items = payload
                         .get("citationItems")
@@ -1462,7 +1470,8 @@ fn apply_spec_to_citation_item(item: &mut Value, spec: &CitationItemSpec) {
         } else {
             obj.insert("locator".to_string(), json!(trimmed));
             if spec.label.is_none() {
-                obj.entry("label".to_string()).or_insert_with(|| json!("page"));
+                obj.entry("label".to_string())
+                    .or_insert_with(|| json!("page"));
             }
         }
     }
@@ -1566,7 +1575,11 @@ fn extract_item_keys(items: &[Value]) -> Vec<String> {
 
 fn canonical_item_key(item: &Value) -> String {
     if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
-        if let Some(first_uri) = uris.iter().find_map(|u| u.as_str()).filter(|s| !s.is_empty()) {
+        if let Some(first_uri) = uris
+            .iter()
+            .find_map(|u| u.as_str())
+            .filter(|s| !s.is_empty())
+        {
             return first_uri.to_string();
         }
     }
@@ -1980,7 +1993,11 @@ fn format_bib_authors(authors: &[ParsedAuthor], style: PreviewCiteStyle) -> Stri
                 match list.len() {
                     1 => list[0].clone(),
                     2 => format!("{} and {}", list[0], list[1]),
-                    _ => format!("{}, and {}", list[..list.len() - 1].join(", "), list[list.len() - 1]),
+                    _ => format!(
+                        "{}, and {}",
+                        list[..list.len() - 1].join(", "),
+                        list[list.len() - 1]
+                    ),
                 }
             }
         }
@@ -1991,7 +2008,11 @@ fn format_bib_authors(authors: &[ParsedAuthor], style: PreviewCiteStyle) -> Stri
             } else if list.len() == 2 {
                 format!("{} & {}", list[0], list[1])
             } else if list.len() > 2 {
-                format!("{}, & {}", list[..list.len() - 1].join(", "), list[list.len() - 1])
+                format!(
+                    "{}, & {}",
+                    list[..list.len() - 1].join(", "),
+                    list[list.len() - 1]
+                )
             } else {
                 list[0].clone()
             }
@@ -2002,7 +2023,11 @@ fn format_bib_authors(authors: &[ParsedAuthor], style: PreviewCiteStyle) -> Stri
             match list.len() {
                 1 => list[0].clone(),
                 2 => format!("{}, & {}", list[0], list[1]),
-                _ => format!("{}, & {}", list[..list.len() - 1].join(", "), list[list.len() - 1]),
+                _ => format!(
+                    "{}, & {}",
+                    list[..list.len() - 1].join(", "),
+                    list[list.len() - 1]
+                ),
             }
         }
     }
@@ -2216,7 +2241,11 @@ fn extract_year_label(item: &Value) -> String {
     "n.d.".to_string()
 }
 
-pub(crate) fn update_payload_properties(payload: &mut Value, display_text: &str, superscript: bool) {
+pub(crate) fn update_payload_properties(
+    payload: &mut Value,
+    display_text: &str,
+    superscript: bool,
+) {
     let formatted = if superscript {
         format!(r"\super {display_text}\nosupersub{{}}")
     } else {
@@ -2441,7 +2470,11 @@ pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
                             if saw_separate {
                                 saw_visible_display_run = true;
                             }
-                            if cur_has_rpr && (cur_found_any_font || cur_found_size || cur_style.color.is_some()) {
+                            if cur_has_rpr
+                                && (cur_found_any_font
+                                    || cur_found_size
+                                    || cur_style.color.is_some())
+                            {
                                 let finalized = finalize_cur_style(
                                     cur_style.clone(),
                                     cur_found_any_font,
@@ -2560,7 +2593,9 @@ fn strip_ppr_change(ppr_xml: &str) -> String {
     if patches.is_empty() {
         ppr_xml.to_string()
     } else {
-        patches.apply(ppr_xml).unwrap_or_else(|_| ppr_xml.to_string())
+        patches
+            .apply(ppr_xml)
+            .unwrap_or_else(|_| ppr_xml.to_string())
     }
 }
 
@@ -2811,11 +2846,7 @@ fn parse_rfonts(
     }
 }
 
-fn parse_sz(
-    e: &quick_xml::events::BytesStart<'_>,
-    style: &mut RunStyle,
-    found_size: &mut bool,
-) {
+fn parse_sz(e: &quick_xml::events::BytesStart<'_>, style: &mut RunStyle, found_size: &mut bool) {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == b"w:val" {
             if let Ok(v) = String::from_utf8_lossy(&attr.value).parse::<u16>() {
@@ -3096,7 +3127,11 @@ mod tests {
             key: key.to_string(),
             uri: format!("http://zotero.org/users/999/items/{key}"),
             title: title.to_string(),
-            first_author: authors.first().map(|a| a.0).unwrap_or("Unknown").to_string(),
+            first_author: authors
+                .first()
+                .map(|a| a.0)
+                .unwrap_or("Unknown")
+                .to_string(),
             year: year.to_string(),
             csl_json: json!({
                 "id": key,
@@ -3156,13 +3191,8 @@ mod tests {
             false,
         )
         .unwrap();
-        let f3 = ZoteroLiveBuilder::build_field_xml(
-            "cid3",
-            &[e1.clone(), e3.clone()],
-            "?",
-            false,
-        )
-        .unwrap();
+        let f3 = ZoteroLiveBuilder::build_field_xml("cid3", &[e1.clone(), e3.clone()], "?", false)
+            .unwrap();
         let bib = build_zotero_bib_field_xml(&RunStyle::default());
 
         let doc = format!(
@@ -3205,7 +3235,12 @@ mod tests {
         assert_eq!(i_idx.fields[0].display_text, "[1]");
         assert_eq!(i_idx.fields[1].display_text, "[1]\u{2013}[3]");
         assert_eq!(i_idx.fields[2].display_text, "[1], [3]");
-        assert!(!i_idx.fields[0].full_span.slice(&ieee_doc).contains("superscript"));
+        assert!(
+            !i_idx.fields[0]
+                .full_span
+                .slice(&ieee_doc)
+                .contains("superscript")
+        );
         assert!(ieee_doc.contains("vol. 82"));
     }
 
@@ -3298,7 +3333,10 @@ mod tests {
         assert_eq!(gbt_ay_rep.bib_entries_updated, 5);
         let g_idx = DocumentIndex::parse(&gbt_ay_doc).unwrap();
         assert!(validate_citations(&gbt_ay_doc, &g_idx).is_ok());
-        assert_eq!(g_idx.fields[0].display_text, "(张三, 李四, 2024; 王五 等, 2023)");
+        assert_eq!(
+            g_idx.fields[0].display_text,
+            "(张三, 李四, 2024; 王五 等, 2023)"
+        );
         assert!(gbt_ay_doc.contains("[D]"));
         assert!(gbt_ay_doc.contains("[EB/OL]"));
         assert!(gbt_ay_doc.contains("[R]"));
@@ -3327,7 +3365,8 @@ mod tests {
         let e2 = sample_entry("K2", &["Hu"], "2018");
 
         let f1 = ZoteroLiveBuilder::build_field_xml("cid1", &[e1], "1", true).unwrap();
-        let f2 = ZoteroLiveBuilder::build_field_xml("cid2", &[e1_dup_doi, e2], "1,2", true).unwrap();
+        let f2 =
+            ZoteroLiveBuilder::build_field_xml("cid2", &[e1_dup_doi, e2], "1,2", true).unwrap();
         let f_other = ZoteroLiveBuilder::build_field_xml(
             "cid3",
             &[sample_entry("K3", &["Lee"], "2020")],
@@ -3519,16 +3558,25 @@ mod tests {
         assert_eq!(rep.bib_entries_updated, 2);
         // Must preserve <w:pStyle w:val="Bibliography"/> + hanging indent on every bibliography paragraph,
         // NOT duplicate <w:pPrChange> onto newly emitted paragraphs, and inject <w:snapToGrid w:val="0"/>.
-        assert_eq!(updated.matches(r#"<w:pStyle w:val="Bibliography"/>"#).count(), 2);
+        assert_eq!(
+            updated
+                .matches(r#"<w:pStyle w:val="Bibliography"/>"#)
+                .count(),
+            2
+        );
         assert_eq!(updated.matches(r#"<w:ind w:hanging="420"/>"#).count(), 2);
         assert_eq!(updated.matches(r#"<w:snapToGrid w:val="0"/>"#).count(), 2);
         assert_eq!(updated.matches("<w:pPrChange").count(), 1);
         // Visible display run uses 21 half-pt (10.5pt) from display run, NOT 15 half-pt superscript begin run!
         assert!(updated.contains(r#"<w:sz w:val="21"/>"#));
         assert!(!updated.contains(r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="SimSun" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="15"/>"#));
-        assert!(updated.contains("Experimental sample stability analysis[J]. Acta Physica Sinica, 2024, 73(4): 100-108."));
+        assert!(updated.contains(
+            "Experimental sample stability analysis[J]. Acta Physica Sinica, 2024, 73(4): 100-108."
+        ));
         assert!(updated.contains("Zhang San, Li Si."));
-        assert!(updated.contains("[2] SMITH A. Adaptive Solver Convergence[J]. Journal of Computing, 2023, 12(2): 45-58."));
+        assert!(updated.contains(
+            "[2] SMITH A. Adaptive Solver Convergence[J]. Journal of Computing, 2023, 12(2): 45-58."
+        ));
 
         let idx = DocumentIndex::parse(&updated).unwrap();
         assert!(validate_citations(&updated, &idx).is_ok());

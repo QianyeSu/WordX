@@ -11,8 +11,7 @@ use crate::sanitize::{MetadataReport, inspect_metadata};
 const CUSTOM_PROPS_FMTID: &str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}";
 const CORE_PROPS_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
-const CORE_PROPS_CONTENT_TYPE: &str =
-    "application/vnd.openxmlformats-package.core-properties+xml";
+const CORE_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-package.core-properties+xml";
 const APP_PROPS_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties";
 const APP_PROPS_CONTENT_TYPE: &str =
@@ -361,8 +360,9 @@ fn upsert_custom_xml(
                         match attr.key.as_ref() {
                             b"name" => name = crate::bytes_to_string(&attr.value),
                             b"pid" => {
-                                if let Ok(v) =
-                                    std::str::from_utf8(&attr.value).unwrap_or("").parse::<i64>()
+                                if let Ok(v) = std::str::from_utf8(&attr.value)
+                                    .unwrap_or("")
+                                    .parse::<i64>()
                                 {
                                     max_pid = max_pid.max(v);
                                 }
@@ -389,8 +389,9 @@ fn upsert_custom_xml(
                         match attr.key.as_ref() {
                             b"name" => name = crate::bytes_to_string(&attr.value),
                             b"pid" => {
-                                if let Ok(v) =
-                                    std::str::from_utf8(&attr.value).unwrap_or("").parse::<i64>()
+                                if let Ok(v) = std::str::from_utf8(&attr.value)
+                                    .unwrap_or("")
+                                    .parse::<i64>()
                                 {
                                     max_pid = max_pid.max(v);
                                 }
@@ -403,7 +404,9 @@ fn upsert_custom_xml(
                     } else if !name.is_empty() {
                         let open = format!(
                             "{}>",
-                            custom_xml[ev_start..ev_end].trim_end_matches("/>").trim_end()
+                            custom_xml[ev_start..ev_end]
+                                .trim_end_matches("/>")
+                                .trim_end()
                         );
                         existing.insert(
                             name,
@@ -804,9 +807,15 @@ mod tests {
         assert!(ct_out.contains("/docProps/app.xml"));
 
         let got = inspect_full_metadata(Some(core), Some(app), Some(custom)).unwrap();
-        assert_eq!(got.core_app.title.as_deref(), Some("Adaptive Solver Benchmark"));
+        assert_eq!(
+            got.core_app.title.as_deref(),
+            Some("Adaptive Solver Benchmark")
+        );
         assert_eq!(got.core_app.creator.as_deref(), Some("Lead Author"));
-        assert_eq!(got.core_app.keywords.as_deref(), Some("climate, circulation"));
+        assert_eq!(
+            got.core_app.keywords.as_deref(),
+            Some("climate, circulation")
+        );
         assert_eq!(got.core_app.company.as_deref(), Some("Ocean Institute"));
         assert_eq!(got.custom.get("GrantID").map(String::as_str), Some("G-999"));
         assert_eq!(

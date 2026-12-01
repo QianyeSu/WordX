@@ -93,7 +93,11 @@ pub fn cmd_review_accept(
             serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
         );
     } else {
-        let prefix = if save_rep.is_some() { "[OK]" } else { "[DRY-RUN]" };
+        let prefix = if save_rep.is_some() {
+            "[OK]"
+        } else {
+            "[DRY-RUN]"
+        };
         println!(
             "{prefix} Accepted {} <w:ins>, removed {} <w:del>, {} prop changes; hazards={}",
             rep.ins_unwrapped,
@@ -169,7 +173,11 @@ pub fn cmd_review_reject(
             serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
         );
     } else {
-        let prefix = if save_rep.is_some() { "[OK]" } else { "[DRY-RUN]" };
+        let prefix = if save_rep.is_some() {
+            "[OK]"
+        } else {
+            "[DRY-RUN]"
+        };
         println!(
             "{prefix} Rejected {} <w:ins> (removed), restored {} <w:del>, {} prop changes; hazards={}",
             rep.ins_removed,
@@ -308,7 +316,9 @@ pub fn cmd_comments_resolve(
         done,
         changed,
         dry_run: save_rep.is_none(),
-        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|s| s.destination.display().to_string()),
     };
 
     if json_out {
@@ -422,7 +432,13 @@ pub fn cmd_review_summary(
 ) -> Result<(), String> {
     let fmt = format_raw
         .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| if json_out { "json".to_string() } else { "md".to_string() });
+        .unwrap_or_else(|| {
+            if json_out {
+                "json".to_string()
+            } else {
+                "md".to_string()
+            }
+        });
     if !matches!(fmt.as_str(), "md" | "markdown" | "json") {
         return Err(format!(
             "unknown review summary format '{fmt}' (expected md|json)"
@@ -646,8 +662,7 @@ pub fn apply_review_export_clean(
         let idx = DocumentIndex::parse(&current).map_err(|e| format!("{part}: {e}"))?;
         let (accepted, acc_rep) =
             accept_all_revisions(&current, &idx).map_err(|e| format!("{part}: {e}"))?;
-        let acc_count =
-            acc_rep.ins_unwrapped + acc_rep.del_removed + acc_rep.prop_changes_removed;
+        let acc_count = acc_rep.ins_unwrapped + acc_rep.del_removed + acc_rep.prop_changes_removed;
         if acc_count > 0 || accepted != current {
             current = accepted;
             part_modified = true;
@@ -656,8 +671,8 @@ pub fn apply_review_export_clean(
         report.hazards.extend(acc_rep.hazards);
 
         if opts.strip_comments && part != "word/document.xml" {
-            let (no_comments, c_cnt) = strip_comments_from_document_xml(&current)
-                .map_err(|e| format!("{part}: {e}"))?;
+            let (no_comments, c_cnt) =
+                strip_comments_from_document_xml(&current).map_err(|e| format!("{part}: {e}"))?;
             if c_cnt > 0 || no_comments != current {
                 current = no_comments;
                 report.comments_stripped += c_cnt;
@@ -772,16 +787,22 @@ mod tests {
 
     #[test]
     fn export_clean_preserves_source_cleans_all_parts_and_validates() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_export_clean_cli_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_export_clean_cli_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let tracked = dir.join("tracked.docx");
         let clean = dir.join("clean.docx");
-        apply_new(&tracked, "nature", "a4", Some("Manuscript"), Some("Author"), false).unwrap();
+        apply_new(
+            &tracked,
+            "nature",
+            "a4",
+            Some("Manuscript"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
 
         let entry = wordx_cite::BibEntry {
             key: "SMITH2024".to_string(),
@@ -854,7 +875,14 @@ mod tests {
                 r#"</w:settings>"#,
             ),
         );
-        commit_package(&mut pkg, &tracked, &tracked, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg,
+            &tracked,
+            &tracked,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
         let src_sha_before = sha256_file_hex(&tracked).unwrap();
 
         // Guard: output == source must fail cleanly.

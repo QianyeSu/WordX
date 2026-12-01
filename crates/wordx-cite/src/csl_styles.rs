@@ -297,7 +297,11 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
                 "zh-CN",
                 "numeric",
                 PreviewCiteStyle::Gbt7714Numeric,
-                &["gbt7714", "chinese-gb7714-2015-numeric", "gb-t-7714-numeric"],
+                &[
+                    "gbt7714",
+                    "chinese-gb7714-2015-numeric",
+                    "gb-t-7714-numeric",
+                ],
             ),
             catalog_entry(
                 "gbt7714-author-year",
@@ -508,8 +512,9 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                                     match local_name(a.key.as_ref()) {
                                         b"rel" => {
                                             if let Ok(v) = a.unescape_value() {
-                                                rel_is_parent =
-                                                    v.trim().eq_ignore_ascii_case("independent-parent");
+                                                rel_is_parent = v
+                                                    .trim()
+                                                    .eq_ignore_ascii_case("independent-parent");
                                             }
                                         }
                                         b"href" => {
@@ -861,8 +866,7 @@ fn infer_preview_style(
     default_locale: Option<&str>,
 ) -> PreviewCiteStyle {
     let low = slug.to_ascii_lowercase();
-    let is_zh = default_locale
-        .is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"))
+    let is_zh = default_locale.is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"))
         || low.contains("gb7714")
         || low.contains("gbt7714")
         || low.contains("gb-t-7714");
@@ -939,9 +943,15 @@ pub fn resolve_journal_style(
         if matches_alias {
             let inst = find_installed_match(&installed, entry);
             return Ok(ResolvedJournalStyle {
-                style_uri: inst.map(|s| s.id.clone()).unwrap_or_else(|| entry.style_uri.clone()),
-                slug: inst.map(|s| s.slug.clone()).unwrap_or_else(|| entry.slug.clone()),
-                title: inst.map(|s| s.title.clone()).unwrap_or_else(|| entry.title.clone()),
+                style_uri: inst
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| entry.style_uri.clone()),
+                slug: inst
+                    .map(|s| s.slug.clone())
+                    .unwrap_or_else(|| entry.slug.clone()),
+                title: inst
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| entry.title.clone()),
                 default_locale: inst
                     .and_then(|s| s.default_locale.clone())
                     .unwrap_or_else(|| entry.default_locale.clone()),
@@ -1050,7 +1060,10 @@ pub fn get_csl_style_info(
             || entry.style_uri.eq_ignore_ascii_case(&low)
             || entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&low))
         {
-            return Ok(alias_to_csl_info(entry, find_installed_match(&installed, entry)));
+            return Ok(alias_to_csl_info(
+                entry,
+                find_installed_match(&installed, entry),
+            ));
         }
     }
 
@@ -1159,7 +1172,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("wordx_csl_{tag}_{}_{}", std::process::id(), nanos));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_csl_{tag}_{}_{}", std::process::id(), nanos));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1184,7 +1198,10 @@ mod tests {
             r#"<citation><unclosed_tag_after_info>"#,
         );
         let info = parse_csl_style_header(xml, None).unwrap();
-        assert_eq!(info.id, "http://www.zotero.org/styles/chinese-gb7714-2015-numeric");
+        assert_eq!(
+            info.id,
+            "http://www.zotero.org/styles/chinese-gb7714-2015-numeric"
+        );
         assert_eq!(info.slug, "chinese-gb7714-2015-numeric");
         assert_eq!(info.title_short.as_deref(), Some("GB/T 7714-2015"));
         assert_eq!(info.citation_format.as_deref(), Some("numeric"));
@@ -1193,7 +1210,10 @@ mod tests {
         assert_eq!(info.issn.as_deref(), Some("1000-0001"));
         assert_eq!(info.eissn.as_deref(), Some("2000-0002"));
         assert_eq!(info.fields, vec!["generic-base".to_string()]);
-        assert!(info.builtin_aliases.contains(&"gbt7714-numeric".to_string()));
+        assert!(
+            info.builtin_aliases
+                .contains(&"gbt7714-numeric".to_string())
+        );
     }
 
     #[test]
@@ -1254,7 +1274,11 @@ mod tests {
         .unwrap();
 
         let bad_csl = src_dir.join("broken.csl");
-        fs::write(&bad_csl, "<style><info><id>missing-title</id></info></style>").unwrap();
+        fs::write(
+            &bad_csl,
+            "<style><info><id>missing-title</id></info></style>",
+        )
+        .unwrap();
         assert!(install_csl_style(&bad_csl, Some(&styles_dir), false).is_err());
 
         // Dry-run install does not write
@@ -1275,10 +1299,20 @@ mod tests {
 
         let builtins = list_csl_styles(Some(&styles_dir), None, true).unwrap();
         assert_eq!(builtins.styles.len(), 20);
-        assert!(builtins.styles.iter().any(|s| s.slug == "nature" && s.installed));
+        assert!(
+            builtins
+                .styles
+                .iter()
+                .any(|s| s.slug == "nature" && s.installed)
+        );
 
         let search_res = search_csl_styles("climate", Some(&styles_dir)).unwrap();
-        assert!(search_res.matches.iter().any(|m| m.slug == "journal-of-climate" && m.installed));
+        assert!(
+            search_res
+                .matches
+                .iter()
+                .any(|m| m.slug == "journal-of-climate" && m.installed)
+        );
 
         let info_j = get_csl_style_info("jclim", Some(&styles_dir)).unwrap();
         assert!(info_j.installed);

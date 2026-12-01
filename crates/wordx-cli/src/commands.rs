@@ -22,14 +22,14 @@ use wordx_review::{
     LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
     MergeReport, ReviewError, RichMode, SecurityAuditReport, StatsOptions, StatsView,
     TemplateFillOptions, TemplateFillReport, TemplateInspectReport, TemplateValue,
-    TextboxReplaceReport, TextboxSelector, audit_media_references, audit_package_security, compute_document_stats,
-    extract_inline_outline_lvl, fill_templates_in_parts, find_duplicate_docpr_ids,
-    infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
-    lint_font_table_parts, lint_submission_package_parts,
-    list_textboxes, merge_packages, parse_comments, parse_comments_full,
-    parse_styles_heading_levels, read_textbox, replace_textbox_text,
-    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_comments_from_document_xml, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
+    TextboxReplaceReport, TextboxSelector, audit_media_references, audit_package_security,
+    compute_document_stats, extract_inline_outline_lvl, fill_templates_in_parts,
+    find_duplicate_docpr_ids, infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
+    lint_font_table_parts, lint_submission_package_parts, list_textboxes, merge_packages,
+    parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
+    replace_textbox_text, strip_comment_entries_from_content_types,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml, sync_app_xml_stats,
+    validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, index::decode_w_sym_elem,
@@ -318,7 +318,10 @@ pub struct InspectReport {
 fn package_part_summary(pkg: &DocxPackage) -> (String, usize, usize, usize) {
     let sha256 = pkg.sha256_hex();
     let parts = pkg.part_names();
-    let media_count = parts.iter().filter(|p| p.starts_with("word/media/")).count();
+    let media_count = parts
+        .iter()
+        .filter(|p| p.starts_with("word/media/"))
+        .count();
     let headers_footers_count = parts
         .iter()
         .filter(|p| p.starts_with("word/header") || p.starts_with("word/footer"))
@@ -464,7 +467,10 @@ pub fn cmd_inspect(path: &Path, fast: bool, json_out: bool) -> Result<(), String
         );
         println!(
             "Review: {} <w:ins>, {} <w:del> (max_id={}), {} comments",
-            report.revisions_ins, report.revisions_del, report.revision_max_id, report.comments_count
+            report.revisions_ins,
+            report.revisions_del,
+            report.revision_max_id,
+            report.comments_count
         );
         if report.fast {
             println!(
@@ -531,7 +537,9 @@ pub fn paginate_items<T: Serialize>(
     let mut has_more = false;
 
     for item in all_items.into_iter().skip(offset) {
-        let item_bytes = serde_json::to_string(&item).map(|s| s.len() + 1).unwrap_or(0);
+        let item_bytes = serde_json::to_string(&item)
+            .map(|s| s.len() + 1)
+            .unwrap_or(0);
         if !items.is_empty() && (items.len() >= eff_limit || bytes_used + item_bytes > max_bytes) {
             has_more = true;
             break;
@@ -824,7 +832,10 @@ pub struct StatsCliReport {
     pub destination: Option<String>,
 }
 
-pub fn build_stats_report(pkg: &DocxPackage, opts: &StatsOptions) -> Result<DocStatsReport, String> {
+pub fn build_stats_report(
+    pkg: &DocxPackage,
+    opts: &StatsOptions,
+) -> Result<DocStatsReport, String> {
     let batch = pkg
         .read_parts_batch_strings(&[
             "word/document.xml",
@@ -973,11 +984,7 @@ pub fn cmd_outline(path: &Path, part: Option<&str>, json_out: bool) -> Result<()
     } else {
         println!(
             "Outline ({}) — {} section(s), {} paragraph(s), {} table(s), {} figure(s):",
-            rep.part,
-            rep.section_count,
-            rep.total_paragraphs,
-            rep.total_tables,
-            rep.total_figures
+            rep.part, rep.section_count, rep.total_paragraphs, rep.total_tables, rep.total_figures
         );
         for h in &rep.headings {
             let indent = "  ".repeat(usize::from(h.level.saturating_sub(1)));
@@ -1482,18 +1489,32 @@ pub fn render_paragraph_compact(para_xml: &str, view: ReadView) -> String {
                                         if keys.is_empty() {
                                             format!("[@zot|{}]", field_disp.trim())
                                         } else {
-                                            format!("[@zot:{}|{}]", keys.join(","), field_disp.trim())
+                                            format!(
+                                                "[@zot:{}|{}]",
+                                                keys.join(","),
+                                                field_disp.trim()
+                                            )
                                         }
                                     }
                                     CitationKind::ZoteroBibl => "[@zot:BIBLIOGRAPHY]".to_string(),
-                                    CitationKind::EndNoteCite => format!("[@en|{}]", field_disp.trim()),
-                                    CitationKind::EndNoteReflist => "[@en:BIBLIOGRAPHY]".to_string(),
+                                    CitationKind::EndNoteCite => {
+                                        format!("[@en|{}]", field_disp.trim())
+                                    }
+                                    CitationKind::EndNoteReflist => {
+                                        "[@en:BIBLIOGRAPHY]".to_string()
+                                    }
                                     CitationKind::MendeleyLegacy | CitationKind::MendeleySdt => {
                                         format!("[@mendeley|{}]", field_disp.trim())
                                     }
-                                    CitationKind::NoteExpressRef => format!("[@ne|{}]", field_disp.trim()),
-                                    CitationKind::NoteExpressBib => "[@ne:BIBLIOGRAPHY]".to_string(),
-                                    CitationKind::WordBuiltIn => format!("[@cite|{}]", field_disp.trim()),
+                                    CitationKind::NoteExpressRef => {
+                                        format!("[@ne|{}]", field_disp.trim())
+                                    }
+                                    CitationKind::NoteExpressBib => {
+                                        "[@ne:BIBLIOGRAPHY]".to_string()
+                                    }
+                                    CitationKind::WordBuiltIn => {
+                                        format!("[@cite|{}]", field_disp.trim())
+                                    }
                                     CitationKind::OtherField => field_disp.clone(),
                                 };
                                 out.push_str(&marker);
@@ -1579,7 +1600,8 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
                             b"Extension" => {
-                                ext = Some(String::from_utf8_lossy(&attr.value).to_ascii_lowercase());
+                                ext =
+                                    Some(String::from_utf8_lossy(&attr.value).to_ascii_lowercase());
                             }
                             b"ContentType" => {
                                 ctype = Some(String::from_utf8_lossy(&attr.value).into_owned());
@@ -1710,9 +1732,7 @@ fn check_element_attrs(
                 Ok(_) => errors.push(format!(
                     "{part_name}: invalid w14:paraId='{val}' (must be in 00000001..7FFFFFFF)"
                 )),
-                Err(_) => errors.push(format!(
-                    "{part_name}: non-hex w14:paraId='{val}'"
-                )),
+                Err(_) => errors.push(format!("{part_name}: non-hex w14:paraId='{val}'")),
             }
         }
 
@@ -1723,9 +1743,7 @@ fn check_element_attrs(
                 ));
             }
             if is_rev && key == b"w:id" && !seen_rev_ids.insert(val.to_string()) {
-                errors.push(format!(
-                    "{part_name}: duplicate revision w:id='{val}'"
-                ));
+                errors.push(format!("{part_name}: duplicate revision w:id='{val}'"));
             }
         }
     }
@@ -1804,14 +1822,15 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         .filter(|p| p.ends_with(".xml") || p.ends_with(".rels"))
         .map(String::as_str)
         .collect();
-    let mut raw_parts = pkg.read_parts_batch(&batch_targets).map_err(|e| e.to_string())?;
+    let mut raw_parts = pkg
+        .read_parts_batch(&batch_targets)
+        .map_err(|e| e.to_string())?;
 
     let doc_bytes = raw_parts
         .remove("word/document.xml")
         .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
-    let doc_xml = String::from_utf8(doc_bytes).map_err(|e| {
-        format!("UTF-8 decode error in part 'word/document.xml': {e}")
-    })?;
+    let doc_xml = String::from_utf8(doc_bytes)
+        .map_err(|e| format!("UTF-8 decode error in part 'word/document.xml': {e}"))?;
 
     let mut decoded_parts: BTreeMap<String, String> = BTreeMap::new();
     let mut utf8_errors: BTreeMap<String, String> = BTreeMap::new();
@@ -1837,7 +1856,9 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
     } else if let Some(ct_xml) = decoded_parts.get("[Content_Types].xml") {
         validate_content_types(ct_xml, &pkg, &mut part_errors);
     } else if let Some(err) = utf8_errors.get("[Content_Types].xml") {
-        part_errors.push(format!("[Content_Types].xml: unreadable UTF-8/ZIP part: {err}"));
+        part_errors.push(format!(
+            "[Content_Types].xml: unreadable UTF-8/ZIP part: {err}"
+        ));
     }
 
     let doc_rels_xml = if let Some(s) = decoded_parts.get("word/_rels/document.xml.rels") {
@@ -1876,7 +1897,11 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
     validate_para_ids_and_doc_invariants(
         "word/document.xml",
         &doc_xml,
-        Some(declared_rels.as_ref().unwrap_or(&std::collections::HashSet::new())),
+        Some(
+            declared_rels
+                .as_ref()
+                .unwrap_or(&std::collections::HashSet::new()),
+        ),
         &mut part_errors,
     );
 
@@ -2017,11 +2042,14 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
     } else {
         Vec::new()
     };
-    let (unused_media_parts, unused_media_bytes) =
-        match audit_media_references(&media_parts, &xml_refs_no_ct, &rels_refs) {
-            Ok(audit) => {
-                if !audit.unused_media_parts.is_empty() {
-                    warnings.push(ValidateWarning {
+    let (unused_media_parts, unused_media_bytes) = match audit_media_references(
+        &media_parts,
+        &xml_refs_no_ct,
+        &rels_refs,
+    ) {
+        Ok(audit) => {
+            if !audit.unused_media_parts.is_empty() {
+                warnings.push(ValidateWarning {
                         kind: "unused_media".to_string(),
                         message: format!(
                             "{} unreferenced word/media/* file(s) ({} bytes); run `wordx sanitize --prune-unused-media` to remove",
@@ -2031,11 +2059,11 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                         parts: audit.unused_media_parts.clone(),
                         bytes: Some(audit.unused_media_bytes),
                     });
-                }
-                (audit.unused_media_parts, audit.unused_media_bytes)
             }
-            Err(_) => (Vec::new(), 0),
-        };
+            (audit.unused_media_parts, audit.unused_media_bytes)
+        }
+        Err(_) => (Vec::new(), 0),
+    };
     let unused_media_count = unused_media_parts.len();
     let security_audit = audit_package_security(&part_names, &xml_refs_all, &rels_refs)
         .map_err(|e| e.to_string())?;
@@ -2173,7 +2201,10 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
     }
 }
 
-pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<LintIssue>, String> {
+pub fn build_lint_issues(
+    pkg: &DocxPackage,
+    profile: LintProfile,
+) -> Result<Vec<LintIssue>, String> {
     let part_names: &[&str] = if profile == LintProfile::Submission {
         &[
             "word/document.xml",
@@ -2212,7 +2243,9 @@ pub fn build_lint_issues(pkg: &DocxPackage, profile: LintProfile) -> Result<Vec<
     let pkg_parts = pkg.part_names();
     issues.extend(lint_font_table_parts(
         batch.get("word/fontTable.xml").map(String::as_str),
-        batch.get("word/_rels/fontTable.xml.rels").map(String::as_str),
+        batch
+            .get("word/_rels/fontTable.xml.rels")
+            .map(String::as_str),
         doc_xml,
         batch.get("word/styles.xml").map(String::as_str),
         &pkg_parts,
@@ -2311,11 +2344,7 @@ pub struct TemplateFillCliReport {
     pub destination: Option<String>,
 }
 
-pub fn cmd_template_inspect(
-    path: &Path,
-    include_sdt: bool,
-    json_out: bool,
-) -> Result<(), String> {
+pub fn cmd_template_inspect(path: &Path, include_sdt: bool, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let rep = apply_template_inspect(&pkg, include_sdt)?;
 
@@ -2342,7 +2371,10 @@ pub fn cmd_template_inspect(
             );
         }
         for w in &rep.warnings {
-            println!("  [WARN] {} (p{}, {}): {}", w.part, w.para_idx, w.kind, w.message);
+            println!(
+                "  [WARN] {} (p{}, {}): {}",
+                w.part, w.para_idx, w.kind, w.message
+            );
         }
     }
     Ok(())
@@ -2361,8 +2393,12 @@ pub fn cmd_template_fill(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    let raw_data = std::fs::read_to_string(data_path)
-        .map_err(|e| format!("failed to read template data '{}': {e}", data_path.display()))?;
+    let raw_data = std::fs::read_to_string(data_path).map_err(|e| {
+        format!(
+            "failed to read template data '{}': {e}",
+            data_path.display()
+        )
+    })?;
     let data: TemplateValue = serde_json::from_str(&raw_data)
         .map_err(|e| format!("invalid template JSON '{}': {e}", data_path.display()))?;
 
@@ -2382,7 +2418,9 @@ pub fn cmd_template_fill(
     let out = TemplateFillCliReport {
         report: rep,
         dry_run: save_rep.is_none(),
-        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|s| s.destination.display().to_string()),
     };
 
     if json_out {
@@ -2433,7 +2471,11 @@ pub fn cmd_lint(
     } else if issues.is_empty() {
         println!("[OK] No lint issues found under {:?} profile.", profile);
     } else {
-        println!("Found {} lint issue(s) under {:?} profile:", issues.len(), profile);
+        println!(
+            "Found {} lint issue(s) under {:?} profile:",
+            issues.len(),
+            profile
+        );
         for issue in &issues {
             let loc = issue
                 .para_idx
@@ -2537,8 +2579,9 @@ fn collect_docx_in_dir(root: &Path, recursive: bool) -> Result<Vec<PathBuf>, Str
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| format!("failed reading directory '{}': {e}", dir.display()))?;
         for entry in entries {
-            let entry = entry
-                .map_err(|e| format!("failed reading directory entry in '{}': {e}", dir.display()))?;
+            let entry = entry.map_err(|e| {
+                format!("failed reading directory entry in '{}': {e}", dir.display())
+            })?;
             let path = entry.path();
             if path.is_dir() {
                 if recursive {
@@ -2752,10 +2795,7 @@ pub fn cmd_check_dir(
                     f.lint_warnings
                 );
             } else {
-                println!(
-                    "  [OK] {} (lint_warn={})",
-                    f.path, f.lint_warnings
-                );
+                println!("  [OK] {} (lint_warn={})", f.path, f.lint_warnings);
             }
         }
     }
@@ -2775,11 +2815,7 @@ pub fn cmd_check_dir(
     }
 }
 
-pub fn cmd_comments_list(
-    path: &Path,
-    unresolved_only: bool,
-    json_out: bool,
-) -> Result<(), String> {
+pub fn cmd_comments_list(path: &Path, unresolved_only: bool, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let mut items = if pkg.has_part("word/comments.xml") {
         let batch = pkg
@@ -2852,7 +2888,11 @@ pub fn detect_package_citations(pkg: &DocxPackage) -> Result<Vec<DetectedCitatio
         ])
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    for part_name in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+    for part_name in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
         let Some(xml) = batch.get(part_name) else {
             continue;
         };
@@ -2901,7 +2941,10 @@ pub fn parse_unlink_scope(kinds_raw: &str) -> Result<UnlinkScope, String> {
     }
 }
 
-pub fn apply_cite_unlink(pkg: &mut DocxPackage, scope: UnlinkScope) -> Result<UnlinkReport, String> {
+pub fn apply_cite_unlink(
+    pkg: &mut DocxPackage,
+    scope: UnlinkScope,
+) -> Result<UnlinkReport, String> {
     let batch = pkg
         .read_parts_batch_strings(&[
             "word/document.xml",
@@ -2913,7 +2956,11 @@ pub fn apply_cite_unlink(pkg: &mut DocxPackage, scope: UnlinkScope) -> Result<Un
         fields_unlinked: 0,
         sdt_unlinked: 0,
     };
-    for part_name in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+    for part_name in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
         let Some(xml) = batch.get(part_name) else {
             continue;
         };
@@ -3006,7 +3053,8 @@ pub fn cmd_locate(
                 .paragraphs
                 .get(pidx)
                 .ok_or_else(|| format!("paragraph p{pidx} out of range"))?;
-            let rendered = render_paragraph_compact(para_span.span.slice(&doc_xml), ReadView::Final);
+            let rendered =
+                render_paragraph_compact(para_span.span.slice(&doc_xml), ReadView::Final);
             let snippet: String = rendered.trim().chars().take(48).collect();
             if snippet.is_empty() {
                 return Err(format!("paragraph p{pidx} has no visible text to locate"));
@@ -3036,7 +3084,10 @@ pub fn cmd_locate(
     } else if let (Some(page), Some(line)) = (rep.page, rep.line) {
         println!("Page {}, Line {} (query: \"{}\")", page, line, rep.query);
     } else {
-        println!("Phrase not found in Word document (query: \"{}\").", rep.query);
+        println!(
+            "Phrase not found in Word document (query: \"{}\").",
+            rep.query
+        );
     }
     Ok(())
 }
@@ -3145,11 +3196,7 @@ pub fn cmd_new_with_opts(
 // Textboxes (<wps:txbx> / <v:textbox> / <w:txbxContent>)
 // ---------------------------------------------------------------------------
 
-pub fn cmd_textbox_list(
-    path: &Path,
-    part: Option<&str>,
-    json_out: bool,
-) -> Result<(), String> {
+pub fn cmd_textbox_list(path: &Path, part: Option<&str>, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let part_path = resolve_part_path(part);
     let doc_xml = pkg
@@ -3240,9 +3287,7 @@ pub fn apply_textbox_replace(
     replace_all: bool,
     opts: &EditOptions,
 ) -> Result<TextboxReplaceReport, String> {
-    let doc_xml = pkg
-        .read_part_string(part_path)
-        .map_err(|e| e.to_string())?;
+    let doc_xml = pkg.read_part_string(part_path).map_err(|e| e.to_string())?;
     let doc_idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
     let (updated, rep) = replace_textbox_text(
         &doc_xml,
@@ -3313,13 +3358,7 @@ pub fn cmd_textbox_replace_text(
 
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_textbox_replace(
-        &mut pkg,
-        &part_path,
-        &selector,
-        old_text,
-        new_text,
-        all,
-        &opts,
+        &mut pkg, &part_path, &selector, old_text, new_text, all, &opts,
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
@@ -3514,7 +3553,9 @@ mod tests {
         let dir = std::env::temp_dir().join("wordx_cmd_validate_test");
         let _ = std::fs::create_dir_all(&dir);
         let p = dir.join("bad.docx");
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -3543,15 +3584,23 @@ mod tests {
         assert!(!rep.ok);
         let joined = rep.part_errors.join("\n");
         assert!(joined.contains("invalid .rels ContentType"), "{joined}");
-        assert!(joined.contains("missing <Override PartName=\"/word/document.xml\""), "{joined}");
+        assert!(
+            joined.contains("missing <Override PartName=\"/word/document.xml\""),
+            "{joined}"
+        );
         assert!(joined.contains("invalid w14:paraId='A0000001'"), "{joined}");
         assert!(joined.contains("duplicate revision w:id='1'"), "{joined}");
-        assert!(joined.contains("missing relationship Id 'rId99'"), "{joined}");
+        assert!(
+            joined.contains("missing relationship Id 'rId99'"),
+            "{joined}"
+        );
     }
 
     #[test]
     fn outline_detects_en_cn_headings_styles_and_section_counts() {
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "word/styles.xml",
@@ -3630,7 +3679,8 @@ mod tests {
         assert_eq!(old_hits.len(), 1);
         assert_eq!(old_hits[0].text, "old  alpha");
 
-        let markup_hits = search_paragraphs(doc_xml, &idx, r"\{\+new\+\}", true, ReadView::Markup).unwrap();
+        let markup_hits =
+            search_paragraphs(doc_xml, &idx, r"\{\+new\+\}", true, ReadView::Markup).unwrap();
         assert_eq!(markup_hits.len(), 1);
         assert!(markup_hits[0].text.contains("{-old -}{+new+}"));
 
@@ -3654,14 +3704,14 @@ mod tests {
 
     #[test]
     fn validate_detects_duplicate_zip_entries_duplicate_docpr_and_unused_media_warning() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cmd_validate_issue19_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_cmd_validate_issue19_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
 
         // 1. Unused media alone stays ok=true and emits unused_media warning.
         let warn_path = dir.join("unused_media.docx");
@@ -3691,10 +3741,17 @@ mod tests {
         .unwrap();
 
         let warn_rep = build_validate_report(&warn_path).unwrap();
-        assert!(warn_rep.ok, "unused media alone should remain ok=true: {:?}", warn_rep.part_errors);
+        assert!(
+            warn_rep.ok,
+            "unused media alone should remain ok=true: {:?}",
+            warn_rep.part_errors
+        );
         assert_eq!(warn_rep.unused_media_count, 1);
         assert_eq!(warn_rep.unused_media_bytes, 200);
-        assert_eq!(warn_rep.unused_media_parts, vec!["word/media/orphan.png".to_string()]);
+        assert_eq!(
+            warn_rep.unused_media_parts,
+            vec!["word/media/orphan.png".to_string()]
+        );
         assert_eq!(warn_rep.warnings.len(), 1);
         assert_eq!(warn_rep.warnings[0].kind, "unused_media");
 
@@ -3732,25 +3789,31 @@ mod tests {
         let bad_rep = build_validate_report(&bad_path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!bad_rep.ok);
-        assert_eq!(bad_rep.duplicate_zip_entries, vec!["word/media/dup.png".to_string()]);
+        assert_eq!(
+            bad_rep.duplicate_zip_entries,
+            vec!["word/media/dup.png".to_string()]
+        );
         assert_eq!(bad_rep.duplicate_docpr_ids.len(), 1);
         assert_eq!(bad_rep.duplicate_docpr_ids[0].id, "7");
         let joined = bad_rep.part_errors.join("\n");
-        assert!(joined.contains("duplicate ZIP entry 'word/media/dup.png'"), "{joined}");
+        assert!(
+            joined.contains("duplicate ZIP entry 'word/media/dup.png'"),
+            "{joined}"
+        );
         assert!(joined.contains("duplicate wp:docPr id='7'"), "{joined}");
     }
 
     #[test]
     fn validate_report_flags_broken_and_duplicate_bookmarks() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_validate_bookmarks_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_validate_bookmarks_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("broken_bookmarks.docx");
 
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -3818,7 +3881,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("stats.docx");
 
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -3964,7 +4029,11 @@ mod tests {
             assert_eq!(rep.paper, paper);
 
             let val = build_validate_report(&path).unwrap();
-            assert!(val.ok, "validate failed for {preset}: {:?}", val.part_errors);
+            assert!(
+                val.ok,
+                "validate failed for {preset}: {:?}",
+                val.part_errors
+            );
 
             let pkg = DocxPackage::open(&path).unwrap();
             let issues = build_lint_issues(&pkg, LintProfile::Academic).unwrap();
@@ -4076,7 +4145,10 @@ mod tests {
         assert_eq!(rendered[2], "");
         assert_eq!(rendered[3], "STANDALONE_VML");
         let joined = rendered.join("\n");
-        assert!(!joined.contains("FALLBACK_TOKEN"), "Fallback leaked: {joined}");
+        assert!(
+            !joined.contains("FALLBACK_TOKEN"),
+            "Fallback leaked: {joined}"
+        );
     }
 
     #[test]
@@ -4234,7 +4306,10 @@ mod tests {
         assert_eq!(val.duplicate_docpr_ids.len(), 1);
         assert_eq!(val.duplicate_docpr_ids[0].id, "7");
         assert_eq!(val.unused_media_count, 1);
-        assert_eq!(val.unused_media_parts, vec!["word/media/unused.png".to_string()]);
+        assert_eq!(
+            val.unused_media_parts,
+            vec!["word/media/unused.png".to_string()]
+        );
 
         let reopened = DocxPackage::open(&path).unwrap();
         let stats = build_stats_report(
@@ -4315,16 +4390,21 @@ mod tests {
 
     #[test]
     fn presets_have_zero_naked_superscripts_and_cli_lint_audit_catch_them() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cli_naked_sup_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wordx_cli_naked_sup_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
         for preset in ["nature", "academic-zh", "academic-en"] {
             let p = dir.join(format!("{preset}.docx"));
-            apply_new(&p, preset, "a4", Some("Preset Title"), Some("Author"), false).unwrap();
+            apply_new(
+                &p,
+                preset,
+                "a4",
+                Some("Preset Title"),
+                Some("Author"),
+                false,
+            )
+            .unwrap();
             let pkg = DocxPackage::open(&p).unwrap();
             for profile in [LintProfile::Nature, LintProfile::Submission] {
                 let issues = build_lint_issues(&pkg, profile).unwrap();
@@ -4370,16 +4450,21 @@ mod tests {
 
     #[test]
     fn presets_have_zero_acronym_or_symbol_lint_and_cli_catches_acr_sym() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cli_acr_sym_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wordx_cli_acr_sym_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
         for preset in ["nature", "academic-en", "academic-zh"] {
             let p = dir.join(format!("{preset}.docx"));
-            apply_new(&p, preset, "a4", Some("Preset Title"), Some("Author"), false).unwrap();
+            apply_new(
+                &p,
+                preset,
+                "a4",
+                Some("Preset Title"),
+                Some("Author"),
+                false,
+            )
+            .unwrap();
             let pkg = DocxPackage::open(&p).unwrap();
             for profile in [
                 LintProfile::Academic,
@@ -4417,9 +4502,18 @@ mod tests {
             LintProfile::Submission,
         ] {
             let issues = build_lint_issues(&reopened, profile).unwrap();
-            assert!(issues.iter().any(|i| i.code == "ACR001"), "{profile:?}: {issues:?}");
-            assert!(issues.iter().any(|i| i.code == "ACR002"), "{profile:?}: {issues:?}");
-            assert!(issues.iter().any(|i| i.code == "SYM001"), "{profile:?}: {issues:?}");
+            assert!(
+                issues.iter().any(|i| i.code == "ACR001"),
+                "{profile:?}: {issues:?}"
+            );
+            assert!(
+                issues.iter().any(|i| i.code == "ACR002"),
+                "{profile:?}: {issues:?}"
+            );
+            assert!(
+                issues.iter().any(|i| i.code == "SYM001"),
+                "{profile:?}: {issues:?}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -4427,8 +4521,14 @@ mod tests {
 
     #[test]
     fn semantic_exit_code_classification_and_check_dir_work() {
-        assert_eq!(classify_error_exit_code("I/O error: not found"), EXIT_RUNTIME_ERROR);
-        assert_eq!(classify_error_exit_code("document validation failed"), EXIT_VALIDATION_OR_LINT_FAIL);
+        assert_eq!(
+            classify_error_exit_code("I/O error: not found"),
+            EXIT_RUNTIME_ERROR
+        );
+        assert_eq!(
+            classify_error_exit_code("document validation failed"),
+            EXIT_VALIDATION_OR_LINT_FAIL
+        );
         assert_eq!(
             classify_error_exit_code("lint threshold exceeded (Warning): 0 error(s), 1 warning(s)"),
             EXIT_VALIDATION_OR_LINT_FAIL
@@ -4438,7 +4538,9 @@ mod tests {
             EXIT_VALIDATION_OR_LINT_FAIL
         );
         assert_eq!(
-            classify_error_exit_code("concurrent modification detected (expected sha256 'a', actual 'b')"),
+            classify_error_exit_code(
+                "concurrent modification detected (expected sha256 'a', actual 'b')"
+            ),
             EXIT_SHA256_CONFLICT
         );
 
@@ -4461,8 +4563,24 @@ mod tests {
         let clean_doc = dir.join("clean.docx");
         let lock_doc = dir.join("~$clean.docx");
         let warn_doc = sub.join("warn.docx");
-        apply_new(&clean_doc, "blank", "a4", Some("Clean"), Some("Author"), false).unwrap();
-        apply_new(&warn_doc, "blank", "a4", Some("Warn"), Some("Author"), false).unwrap();
+        apply_new(
+            &clean_doc,
+            "blank",
+            "a4",
+            Some("Clean"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
+        apply_new(
+            &warn_doc,
+            "blank",
+            "a4",
+            Some("Warn"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         std::fs::write(&lock_doc, b"not-a-valid-zip-lock-file").unwrap();
 
         let mut pkg = DocxPackage::open(&warn_doc).unwrap();
@@ -4475,7 +4593,14 @@ mod tests {
                 r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
             ),
         );
-        commit_package(&mut pkg, &warn_doc, &warn_doc, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg,
+            &warn_doc,
+            &warn_doc,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
 
         // Non-recursive skips lock file & nested dir
         let shallow = run_check_dir_report(
@@ -4529,7 +4654,15 @@ mod tests {
         let path = dir.join("tpl.docx");
         let data_path = dir.join("vars.json");
 
-        apply_new(&path, "blank", "a4", Some("Template"), Some("Tester"), false).unwrap();
+        apply_new(
+            &path,
+            "blank",
+            "a4",
+            Some("Template"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
         let mut pkg = DocxPackage::open(&path).unwrap();
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
@@ -4624,42 +4757,75 @@ mod tests {
 
         let opened = DocxPackage::open(&path).unwrap();
         let synced_doc = opened.read_part_string("word/document.xml").unwrap();
-        assert!(DocumentIndex::parse(&synced_doc).unwrap().paragraphs[0].final_text.contains("See page 2"));
+        assert!(
+            DocumentIndex::parse(&synced_doc).unwrap().paragraphs[0]
+                .final_text
+                .contains("See page 2")
+        );
         let issues = build_lint_issues(&opened, LintProfile::Academic).unwrap();
-        assert!(issues.iter().any(|i| i.code == "XREF001" && i.message.contains("_DeadBm")));
-        assert!(issues.iter().any(|i| i.code == "XREF002" && i.message.contains("Table 1")));
-        assert!(!issues.iter().any(|i| i.code == "XREF002" && i.message.contains("Figure 1")));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "XREF001" && i.message.contains("_DeadBm"))
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "XREF002" && i.message.contains("Table 1"))
+        );
+        assert!(
+            !issues
+                .iter()
+                .any(|i| i.code == "XREF002" && i.message.contains("Figure 1"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn dry_run_diff_preview_and_doctor_diagnostics_work() {
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_doctor_diff_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_cmd_doctor_diff_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sample.docx");
 
-        apply_new(&path, "blank", "a4", Some("Title One"), Some("Author"), false).unwrap();
+        apply_new(
+            &path,
+            "blank",
+            "a4",
+            Some("Title One"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         let mut modified = DocxPackage::open(&path).unwrap();
         let old_doc = modified.read_part_string("word/document.xml").unwrap();
         let new_doc = old_doc.replace("Title One", "Title Updated");
         modified.set_part_string("word/document.xml", &new_doc);
 
         let diff = build_package_diff_preview(&path, &modified).unwrap();
-        assert!(diff.contains("--- a/sample.docx (word/document.xml paragraphs)"), "diff: {diff}");
+        assert!(
+            diff.contains("--- a/sample.docx (word/document.xml paragraphs)"),
+            "diff: {diff}"
+        );
         assert!(diff.contains("-[p0] Title One"), "diff: {diff}");
         assert!(diff.contains("+[p0] Title Updated"), "diff: {diff}");
 
         let doc_rep = run_doctor_report();
         assert!(!doc_rep.version.is_empty());
-        assert_eq!(doc_rep.mcp_tools_count, crate::mcp::tool_definitions().len());
+        assert_eq!(
+            doc_rep.mcp_tools_count,
+            crate::mcp::tool_definitions().len()
+        );
         assert!(doc_rep.checks.iter().any(|c| c.name == "better_bibtex_rpc"));
         assert!(doc_rep.checks.iter().any(|c| c.name == "temp_dir" && c.ok));
         if let Ok(home) = std::env::var("HOME") {
             let trimmed_home = home.trim_end_matches(['/', '\\']);
             if !trimmed_home.is_empty() {
-                let sample = format!("prefs.js ({trimmed_home}/Library/Application Support/Zotero/prefs.js)");
+                let sample = format!(
+                    "prefs.js ({trimmed_home}/Library/Application Support/Zotero/prefs.js)"
+                );
                 let redacted = redact_home_path(&sample);
                 assert!(!redacted.contains(trimmed_home), "redacted: {redacted}");
                 assert!(redacted.contains("~/Library/Application Support/Zotero/prefs.js"));
@@ -4697,9 +4863,10 @@ pub fn build_package_diff_preview(
         modified_pkg.read_part_string("word/document.xml"),
     ) {
         if old_xml != new_xml {
-            if let (Ok(old_idx), Ok(new_idx)) =
-                (DocumentIndex::parse(&old_xml), DocumentIndex::parse(&new_xml))
-            {
+            if let (Ok(old_idx), Ok(new_idx)) = (
+                DocumentIndex::parse(&old_xml),
+                DocumentIndex::parse(&new_xml),
+            ) {
                 let old_lines: Vec<String> = old_idx
                     .paragraphs
                     .iter()
@@ -4987,7 +5154,10 @@ pub fn run_doctor_report() -> DoctorReport {
             name: "better_bibtex_rpc".to_string(),
             ok: false,
             status: "offline".to_string(),
-            detail: format!("{} unreachable within 100ms ({err})", wordx_cite::DEFAULT_BBT_ENDPOINT),
+            detail: format!(
+                "{} unreachable within 100ms ({err})",
+                wordx_cite::DEFAULT_BBT_ENDPOINT
+            ),
         }),
     }
 
@@ -5000,7 +5170,12 @@ pub fn run_doctor_report() -> DoctorReport {
     checks.push(DoctorCheck {
         name: "microsoft_word".to_string(),
         ok: ms_word_available,
-        status: if ms_word_available { "ok" } else { "unavailable" }.to_string(),
+        status: if ms_word_available {
+            "ok"
+        } else {
+            "unavailable"
+        }
+        .to_string(),
         detail: if ms_word_available {
             "/Applications/Microsoft Word.app present".to_string()
         } else if cfg!(target_os = "macos") {
@@ -5022,7 +5197,12 @@ pub fn run_doctor_report() -> DoctorReport {
     checks.push(DoctorCheck {
         name: "libreoffice_soffice".to_string(),
         ok: soffice_loc.is_some(),
-        status: if soffice_loc.is_some() { "ok" } else { "unavailable" }.to_string(),
+        status: if soffice_loc.is_some() {
+            "ok"
+        } else {
+            "unavailable"
+        }
+        .to_string(),
         detail: soffice_loc.unwrap_or_else(|| "soffice/libreoffice binary not found".to_string()),
     });
 

@@ -25,7 +25,10 @@ impl UnlinkScope {
                 CitationKind::EndNoteCite | CitationKind::EndNoteReflist
             ),
             Self::Mendeley => {
-                matches!(kind, CitationKind::MendeleyLegacy | CitationKind::MendeleySdt)
+                matches!(
+                    kind,
+                    CitationKind::MendeleyLegacy | CitationKind::MendeleySdt
+                )
             }
             Self::NoteExpress => matches!(
                 kind,

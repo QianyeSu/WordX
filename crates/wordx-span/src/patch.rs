@@ -152,7 +152,9 @@ fn check_root_ignorable(root_open_tag: &str) -> Result<(), SpanError> {
                         ignorable_raw = Some(
                             std::str::from_utf8(&attr.value)
                                 .map(str::to_owned)
-                                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned()),
+                                .unwrap_or_else(|_| {
+                                    String::from_utf8_lossy(&attr.value).into_owned()
+                                }),
                         );
                     }
                 }
@@ -265,8 +267,16 @@ mod tests {
         let bad_doc = r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" mc:Ignorable="w14 w99"><w:body><w:p><w:r><w:t>a</w:t></w:r></w:p></w:body></w:document>"#;
         let pos = bad_doc.find(">a<").unwrap() + 1;
         let mut bad_patch = PatchSet::new();
-        bad_patch.replace(ByteSpan { start: pos, end: pos + 1 }, "b");
+        bad_patch.replace(
+            ByteSpan {
+                start: pos,
+                end: pos + 1,
+            },
+            "b",
+        );
         let err = bad_patch.apply(bad_doc).unwrap_err();
-        assert!(matches!(err, SpanError::IgnorableNamespacesMissing(ref m) if m.contains("w14") && m.contains("w99")));
+        assert!(
+            matches!(err, SpanError::IgnorableNamespacesMissing(ref m) if m.contains("w14") && m.contains("w99"))
+        );
     }
 }

@@ -100,17 +100,34 @@ fn starts_with_command(s: &str, cmd: &str) -> bool {
     let Some(rest) = after_slash.strip_prefix(cmd) else {
         return false;
     };
-    !rest
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic())
+    !rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
 }
 
 fn is_nary_stop_command(s: &str) -> bool {
     for cmd in [
-        "right", "end", "approx", "equiv", "neq", "ne", "leq", "le", "geq", "ge", "sim",
-        "propto", "to", "rightarrow", "leftarrow", "leftrightarrow", "Rightarrow", "iff",
-        "implies", "in", "notin", "subset", "subseteq",
+        "right",
+        "end",
+        "approx",
+        "equiv",
+        "neq",
+        "ne",
+        "leq",
+        "le",
+        "geq",
+        "ge",
+        "sim",
+        "propto",
+        "to",
+        "rightarrow",
+        "leftarrow",
+        "leftrightarrow",
+        "Rightarrow",
+        "iff",
+        "implies",
+        "in",
+        "notin",
+        "subset",
+        "subseteq",
     ] {
         if starts_with_command(s, cmd) {
             return true;
@@ -555,8 +572,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let mapped = if ch == '-' { '−' } else { ch };
                 let style = if mapped.is_ascii_digit()
-                    || matches!(mapped, '+' | '−' | '=' | ',' | '.' | '(' | ')' | '[' | ']' | '|')
-                {
+                    || matches!(
+                        mapped,
+                        '+' | '−' | '=' | ',' | '.' | '(' | ')' | '[' | ']' | '|'
+                    ) {
                     MathRunStyle::Plain
                 } else {
                     MathRunStyle::Italic
@@ -1292,21 +1311,19 @@ fn emit_seq_into(items: &[Expr], out: &mut String) {
     let mut acc_style: Option<MathRunStyle> = None;
     let mut pending_aln = false;
 
-    let flush = |out: &mut String,
-                 text: &mut String,
-                 st: &mut Option<MathRunStyle>,
-                 aln: &mut bool| {
-        if !text.is_empty() {
-            out.push_str(&emit_run_styled_with_aln(
-                text,
-                st.unwrap_or(MathRunStyle::Italic),
-                *aln,
-            ));
-            text.clear();
-            *st = None;
-            *aln = false;
-        }
-    };
+    let flush =
+        |out: &mut String, text: &mut String, st: &mut Option<MathRunStyle>, aln: &mut bool| {
+            if !text.is_empty() {
+                out.push_str(&emit_run_styled_with_aln(
+                    text,
+                    st.unwrap_or(MathRunStyle::Italic),
+                    *aln,
+                ));
+                text.clear();
+                *st = None;
+                *aln = false;
+            }
+        };
 
     let flush_empty_aln = |out: &mut String, aln: &mut bool| {
         if *aln {
@@ -1726,21 +1743,26 @@ mod tests {
             (r"\bigcap_{i=1}^n B_i", "⋂"),
         ] {
             let xml = compile_latex_to_omml(latex, false).unwrap();
-            assert!(xml.contains(&format!(r#"<m:chr m:val="{chr}"/>"#)), "{latex} => {xml}");
+            assert!(
+                xml.contains(&format!(r#"<m:chr m:val="{chr}"/>"#)),
+                "{latex} => {xml}"
+            );
             assert!(lint_omml(&xml).is_empty());
         }
     }
 
     #[test]
     fn compiles_matrices_and_piecewise_cases() {
-        let pmat = compile_latex_to_omml(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", true).unwrap();
+        let pmat =
+            compile_latex_to_omml(r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}", true).unwrap();
         assert!(pmat.contains(r#"<m:begChr m:val="("/>"#));
         assert!(pmat.contains(r#"<m:endChr m:val=")"/>"#));
         assert!(pmat.contains(r#"<m:count m:val="2"/>"#));
         assert!(pmat.contains("<m:mr>"));
         assert!(lint_omml(&pmat).is_empty());
 
-        let bmat = compile_latex_to_omml(r"\begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix}", false).unwrap();
+        let bmat =
+            compile_latex_to_omml(r"\begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix}", false).unwrap();
         assert!(bmat.contains(r#"<m:begChr m:val="["/>"#));
         assert!(bmat.contains(r#"<m:endChr m:val="]"/>"#));
 
@@ -1787,13 +1809,21 @@ mod tests {
         assert!(nth.contains("<m:deg>"));
         assert!(nth.contains("<m:t>3</m:t>"));
 
-        let asym = compile_latex_to_omml(r"\left. \frac{df}{dx} \right|_{x=0} + \left\lVert u \right\rVert", false).unwrap();
+        let asym = compile_latex_to_omml(
+            r"\left. \frac{df}{dx} \right|_{x=0} + \left\lVert u \right\rVert",
+            false,
+        )
+        .unwrap();
         assert!(asym.contains(r#"<m:begChr m:val=""/>"#));
         assert!(asym.contains(r#"<m:endChr m:val="|"/>"#));
         assert!(asym.contains(r#"<m:begChr m:val="‖"/>"#));
         assert!(asym.contains(r#"<m:endChr m:val="‖"/>"#));
 
-        let alpha = compile_latex_to_omml(r"\mathbb{R} + \mathcal{L} + \mathbf{A} + \boldsymbol{\beta}", false).unwrap();
+        let alpha = compile_latex_to_omml(
+            r"\mathbb{R} + \mathcal{L} + \mathbf{A} + \boldsymbol{\beta}",
+            false,
+        )
+        .unwrap();
         assert!(alpha.contains("ℝ"));
         assert!(alpha.contains("ℒ"));
         assert!(alpha.contains(r#"<m:sty m:val="b"/>"#));
@@ -1803,11 +1833,9 @@ mod tests {
 
     #[test]
     fn compiles_aligned_array_overbrace_xrightarrow_binom_and_recursive_styles() {
-        let aligned = compile_latex_to_omml(
-            r"\begin{aligned} a &= b + 1 \\ c &= d \end{aligned}",
-            true,
-        )
-        .unwrap();
+        let aligned =
+            compile_latex_to_omml(r"\begin{aligned} a &= b + 1 \\ c &= d \end{aligned}", true)
+                .unwrap();
         assert!(aligned.contains("<m:eqArr>"));
         assert!(aligned.contains(r#"<m:rPr><m:sty m:val="p"/><m:aln/></m:rPr>"#));
         assert!(!aligned.contains("<m:e><m:aln/>"));

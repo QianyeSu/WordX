@@ -149,7 +149,8 @@ fn parse_svg_info(bytes: &[u8]) -> Result<Option<ImageInfo>, ReviewError> {
                     for attr in e.attributes().flatten() {
                         match attr.key.local_name().as_ref() {
                             b"width" => {
-                                width_px = parse_svg_length_px(&crate::bytes_to_cow_str(&attr.value))
+                                width_px =
+                                    parse_svg_length_px(&crate::bytes_to_cow_str(&attr.value))
                             }
                             b"height" => {
                                 height_px =
@@ -1220,7 +1221,8 @@ pub fn append_image_relationship(
                     for attr in e.attributes().flatten() {
                         if attr.key.as_ref() == b"Id" {
                             if let Ok(val) = std::str::from_utf8(&attr.value) {
-                                if let Some(num) = val.strip_prefix("rId").and_then(|s| s.parse().ok())
+                                if let Some(num) =
+                                    val.strip_prefix("rId").and_then(|s| s.parse().ok())
                                 {
                                     max_id = max_id.max(num);
                                 }
@@ -1282,8 +1284,9 @@ pub fn next_doc_pr_id_across_parts(xml_parts: &[&str]) -> u64 {
                     if e.local_name().as_ref() == b"docPr" {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"id" {
-                                if let Ok(id) =
-                                    std::str::from_utf8(&attr.value).unwrap_or("").parse::<u64>()
+                                if let Ok(id) = std::str::from_utf8(&attr.value)
+                                    .unwrap_or("")
+                                    .parse::<u64>()
                                 {
                                     max_id = max_id.max(id);
                                 }
@@ -1386,14 +1389,7 @@ pub fn build_drawing_xml(
     let esc_rid = escape_xml_attr(rid);
     let blip_xml = format!(r#"<a:blip r:embed="{esc_rid}"/>"#);
     build_drawing_with_blip_xml(
-        &blip_xml,
-        cx_emu,
-        cy_emu,
-        doc_pr_id,
-        name,
-        descr,
-        wrap,
-        h_align,
+        &blip_xml, cx_emu, cy_emu, doc_pr_id, name, descr, wrap, h_align,
     )
 }
 
@@ -1435,14 +1431,7 @@ pub fn build_svg_drawing_xml_with_wrap(
 ) -> String {
     let blip_xml = build_svg_blip_xml(png_rid, svg_rid);
     build_drawing_with_blip_xml(
-        &blip_xml,
-        cx_emu,
-        cy_emu,
-        doc_pr_id,
-        name,
-        descr,
-        wrap,
-        h_align,
+        &blip_xml, cx_emu, cy_emu, doc_pr_id, name, descr, wrap, h_align,
     )
 }
 
@@ -1493,7 +1482,10 @@ pub fn replace_figure_media_in_drawing(
         let old_attr = format!(r#"r:embed="{}""#, escape_xml_attr(old_rid));
         let new_attr = format!(r#"r:embed="{}""#, escape_xml_attr(new_rid));
         if d_slice.contains(&old_attr) {
-            patches.replace(figure.drawing_span, d_slice.replacen(&old_attr, &new_attr, 1));
+            patches.replace(
+                figure.drawing_span,
+                d_slice.replacen(&old_attr, &new_attr, 1),
+            );
         } else {
             return Ok(doc_xml.to_string());
         }
@@ -1670,8 +1662,20 @@ pub fn renumber_figures(
                     if let Some(prev) = hay[..full.start()].chars().next_back() {
                         if matches!(
                             prev,
-                            '试' | '企' | '意' | '妄' | '贪' | '力' | '宏' | '蓝' | '地'
-                                | '拼' | '构' | '抠' | '截' | '草' | '版'
+                            '试' | '企'
+                                | '意'
+                                | '妄'
+                                | '贪'
+                                | '力'
+                                | '宏'
+                                | '蓝'
+                                | '地'
+                                | '拼'
+                                | '构'
+                                | '抠'
+                                | '截'
+                                | '草'
+                                | '版'
                         ) {
                             continue;
                         }
@@ -1763,10 +1767,8 @@ pub fn renumber_figures(
                     );
                     xml.push_str(&tb.wrap_insertion(&ins_run)?);
                     if let Some(ref ins) = cluster.ins_wrapper {
-                        let reopen = crate::track::reopen_ins_tag_with_id(
-                            &ins.open_tag,
-                            tb.alloc_id(),
-                        );
+                        let reopen =
+                            crate::track::reopen_ins_tag_with_id(&ins.open_tag, tb.alloc_id());
                         xml.push_str(&reopen);
                         last_reopen = Some(reopen);
                     }
@@ -1873,14 +1875,18 @@ mod tests {
 
         let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Intro.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
         let drawing = build_inline_drawing_xml(&rid, 3_600_000, 1_800_000, 1, "Fig1", Some("desc"));
-        let (doc2, p_idx) = insert_figure_paragraph(doc, &drawing, Some("Figure 1 | Test."), Some(0)).unwrap();
+        let (doc2, p_idx) =
+            insert_figure_paragraph(doc, &drawing, Some("Figure 1 | Test."), Some(0)).unwrap();
         assert_eq!(p_idx, 1);
         verify_well_formed_xml(&doc2).unwrap();
 
         let figs = list_figures(&doc2, Some(&rels2)).unwrap();
         assert_eq!(figs.len(), 1);
         assert_eq!(figs[0].blip_rid.as_deref(), Some("rId4"));
-        assert_eq!(figs[0].media_target.as_deref(), Some("word/media/image1.png"));
+        assert_eq!(
+            figs[0].media_target.as_deref(),
+            Some("word/media/image1.png")
+        );
         assert_eq!(figs[0].cx_emu, Some(3_600_000));
 
         let doc3 = patch_drawing_dimensions(&doc2, &figs[0], 5_000_000, 2_500_000).unwrap();
@@ -1908,8 +1914,7 @@ mod tests {
         let mut swap = HashMap::new();
         swap.insert(4, 5);
         swap.insert(5, 4);
-        let (swapped, srep) =
-            renumber_figures(&out, &RenumberRule::Map(swap), &opts).unwrap();
+        let (swapped, srep) = renumber_figures(&out, &RenumberRule::Map(swap), &opts).unwrap();
         assert_eq!(srep.replacements, 2);
         assert!(swapped.contains("Fig. 5 and Figure 4a"));
     }
@@ -1931,14 +1936,27 @@ mod tests {
         assert_eq!(info_cm.height_px, 189);
 
         // Unsupported formats return clear actionable errors instructing PNG/JPEG/SVG conversion
-        let tiff_err = read_image_info(b"II*\x00\x08\x00\x00\x00").unwrap_err().to_string();
-        assert!(tiff_err.contains("TIFF") && tiff_err.contains("PNG, JPEG, or SVG"), "got: {tiff_err}");
-        let webp_err = read_image_info(b"RIFF\x24\x00\x00\x00WEBP").unwrap_err().to_string();
-        assert!(webp_err.contains("WebP") && webp_err.contains("PNG, JPEG, or SVG"), "got: {webp_err}");
+        let tiff_err = read_image_info(b"II*\x00\x08\x00\x00\x00")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            tiff_err.contains("TIFF") && tiff_err.contains("PNG, JPEG, or SVG"),
+            "got: {tiff_err}"
+        );
+        let webp_err = read_image_info(b"RIFF\x24\x00\x00\x00WEBP")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            webp_err.contains("WebP") && webp_err.contains("PNG, JPEG, or SVG"),
+            "got: {webp_err}"
+        );
         let heic_err = read_image_info(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heicmif1")
             .unwrap_err()
             .to_string();
-        assert!(heic_err.contains("HEIC") && heic_err.contains("PNG, JPEG, or SVG"), "got: {heic_err}");
+        assert!(
+            heic_err.contains("HEIC") && heic_err.contains("PNG, JPEG, or SVG"),
+            "got: {heic_err}"
+        );
 
         // Content type + SVG+PNG fallback drawing + SVG-only drawing
         let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
@@ -1963,14 +1981,16 @@ mod tests {
             r#"<asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId5"/>"#
         ));
 
-        let drawing_only = build_svg_drawing_xml(None, "rId5", 3_600_000, 1_800_000, 2, "SvgOnly", None);
+        let drawing_only =
+            build_svg_drawing_xml(None, "rId5", 3_600_000, 1_800_000, 2, "SvgOnly", None);
         verify_well_formed_xml(&drawing_only).unwrap();
         assert!(drawing_only.contains(r#"<a:blip r:embed="rId5">"#));
         assert!(drawing_only.contains(r#"<asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rId5"/>"#));
 
         let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Intro.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
         let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId4" Type="t" Target="media/image1.png"/><Relationship Id="rId5" Type="t" Target="media/image2.svg"/></Relationships>"#;
-        let (doc2, _) = insert_figure_paragraph(doc, &drawing_fb, Some("Fig. 1 | Vector."), Some(0)).unwrap();
+        let (doc2, _) =
+            insert_figure_paragraph(doc, &drawing_fb, Some("Fig. 1 | Vector."), Some(0)).unwrap();
         verify_well_formed_xml(&doc2).unwrap();
         let figs = list_figures(&doc2, Some(rels)).unwrap();
         assert_eq!(figs.len(), 1);
@@ -1998,19 +2018,61 @@ mod tests {
         assert_eq!(rep.replacements, 1);
         assert_eq!(rep.paragraphs_modified, 1);
         let idx = DocumentIndex::parse(&out).unwrap();
-        assert_eq!(idx.paragraphs[0].final_text, "No figure mentions here at all, 2024.");
-        assert_eq!(idx.paragraphs[1].final_text, "See Fig. 5b and Extended Data Fig. 2.");
+        assert_eq!(
+            idx.paragraphs[0].final_text,
+            "No figure mentions here at all, 2024."
+        );
+        assert_eq!(
+            idx.paragraphs[1].final_text,
+            "See Fig. 5b and Extended Data Fig. 2."
+        );
     }
 
     #[test]
     fn builds_floating_anchor_drawings_with_ecma376_order_and_wrap_modes() {
         let cases = [
-            (FigureWrapMode::Inline, FigureHAlign::Center, false, "inline", "<wp:inline"),
-            (FigureWrapMode::TopBottom, FigureHAlign::Center, true, "top-bottom", "<wp:wrapTopAndBottom/>"),
-            (FigureWrapMode::Square, FigureHAlign::Left, true, "square", r#"<wp:wrapSquare wrapText="bothSides"/>"#),
-            (FigureWrapMode::Tight, FigureHAlign::Right, true, "tight", r#"<wp:wrapTight wrapText="bothSides">"#),
-            (FigureWrapMode::Behind, FigureHAlign::Left, true, "behind", r#"behindDoc="1""#),
-            (FigureWrapMode::InFront, FigureHAlign::Right, true, "in-front", r#"behindDoc="0""#),
+            (
+                FigureWrapMode::Inline,
+                FigureHAlign::Center,
+                false,
+                "inline",
+                "<wp:inline",
+            ),
+            (
+                FigureWrapMode::TopBottom,
+                FigureHAlign::Center,
+                true,
+                "top-bottom",
+                "<wp:wrapTopAndBottom/>",
+            ),
+            (
+                FigureWrapMode::Square,
+                FigureHAlign::Left,
+                true,
+                "square",
+                r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+            ),
+            (
+                FigureWrapMode::Tight,
+                FigureHAlign::Right,
+                true,
+                "tight",
+                r#"<wp:wrapTight wrapText="bothSides">"#,
+            ),
+            (
+                FigureWrapMode::Behind,
+                FigureHAlign::Left,
+                true,
+                "behind",
+                r#"behindDoc="1""#,
+            ),
+            (
+                FigureWrapMode::InFront,
+                FigureHAlign::Right,
+                true,
+                "in-front",
+                r#"behindDoc="0""#,
+            ),
         ];
 
         for (wrap, align, expected_floating, expected_mode, expected_token) in cases {
@@ -2025,7 +2087,10 @@ mod tests {
                 align,
             );
             verify_well_formed_xml(&drawing).unwrap();
-            assert!(drawing.contains(expected_token), "mode={expected_mode}: {drawing}");
+            assert!(
+                drawing.contains(expected_token),
+                "mode={expected_mode}: {drawing}"
+            );
 
             if expected_floating {
                 assert!(drawing.contains("<wp:anchor "));
@@ -2081,7 +2146,11 @@ mod tests {
             FigureWrapMode::Behind,
             FigureHAlign::Right,
         );
-        drawing = drawing.replacen("<wp:posOffset>0</wp:posOffset>", "<wp:posOffset>123456</wp:posOffset>", 1);
+        drawing = drawing.replacen(
+            "<wp:posOffset>0</wp:posOffset>",
+            "<wp:posOffset>123456</wp:posOffset>",
+            1,
+        );
         let doc = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r>{drawing}</w:r></w:p><w:sectPr/></w:body></w:document>"#
         );
@@ -2093,7 +2162,8 @@ mod tests {
         // Replace PNG anchor with SVG -> anchor + behindDoc + posOffset preserved!
         let doc_svg = replace_figure_media_in_drawing(&doc, &figs[0], "rId9", true).unwrap();
         let figs_svg = list_figures(&doc_svg, Some(rels)).unwrap();
-        let doc_svg_resized = patch_drawing_dimensions(&doc_svg, &figs_svg[0], 4_000_000, 2_000_000).unwrap();
+        let doc_svg_resized =
+            patch_drawing_dimensions(&doc_svg, &figs_svg[0], 4_000_000, 2_000_000).unwrap();
         verify_well_formed_xml(&doc_svg_resized).unwrap();
         assert!(doc_svg_resized.contains(r#"<wp:anchor "#));
         assert!(doc_svg_resized.contains(r#"behindDoc="1""#));
@@ -2103,7 +2173,9 @@ mod tests {
 
         // Replace SVG anchor back with raster JPEG -> asvg:svgBlip cleanly stripped, anchor preserved!
         let figs_before_jpg = list_figures(&doc_svg_resized, Some(rels)).unwrap();
-        let doc_jpg = replace_figure_media_in_drawing(&doc_svg_resized, &figs_before_jpg[0], "rId10", false).unwrap();
+        let doc_jpg =
+            replace_figure_media_in_drawing(&doc_svg_resized, &figs_before_jpg[0], "rId10", false)
+                .unwrap();
         verify_well_formed_xml(&doc_jpg).unwrap();
         assert!(doc_jpg.contains(r#"<wp:anchor "#));
         assert!(doc_jpg.contains(r#"<wp:posOffset>123456</wp:posOffset>"#));
@@ -2180,7 +2252,8 @@ mod tests {
         assert_eq!((jpg_meta.width_px, jpg_meta.height_px), (1200, 600));
         assert!(!jpg_meta.has_alpha);
 
-        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"/>"#.to_vec();
+        let svg_bytes =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"/>"#.to_vec();
 
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,

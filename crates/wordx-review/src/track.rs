@@ -61,7 +61,11 @@ pub struct TrackChangeBuilder {
 }
 
 impl TrackChangeBuilder {
-    pub fn new(author: impl Into<String>, date_iso: impl Into<String>, max_existing_id: u64) -> Self {
+    pub fn new(
+        author: impl Into<String>,
+        date_iso: impl Into<String>,
+        max_existing_id: u64,
+    ) -> Self {
         Self {
             author: author.into(),
             date_iso: date_iso.into(),

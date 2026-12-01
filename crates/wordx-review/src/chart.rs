@@ -349,7 +349,9 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                         para_depth += 1;
                     } else if ln == b"chart" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"r:id" || local_name(attr.key.as_ref()) == b"id" {
+                            if attr.key.as_ref() == b"r:id"
+                                || local_name(attr.key.as_ref()) == b"id"
+                            {
                                 let rid = utf8_str(&attr.value, "c:chart r:id")?.to_string();
                                 if let Some((_, target)) = doc_rels_map.get(&rid) {
                                     if pkg.has_part(target) && seen_parts.insert(target.clone()) {
@@ -367,7 +369,9 @@ fn discover_charts<P: MergePackageRead>(pkg: &P) -> Result<Vec<DiscoveredChart>,
                         next_para += 1;
                     } else if ln == b"chart" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"r:id" || local_name(attr.key.as_ref()) == b"id" {
+                            if attr.key.as_ref() == b"r:id"
+                                || local_name(attr.key.as_ref()) == b"id"
+                            {
                                 let rid = utf8_str(&attr.value, "c:chart r:id")?.to_string();
                                 if let Some((_, target)) = doc_rels_map.get(&rid) {
                                     if pkg.has_part(target) && seen_parts.insert(target.clone()) {
@@ -717,7 +721,10 @@ fn parse_rich_preservation(rich_xml: &str) -> Result<ParsedRichBlock, ReviewErro
     })
 }
 
-fn parse_cache_container(fragment: &str, base_offset: usize) -> Result<Option<ParsedCacheBlock>, ReviewError> {
+fn parse_cache_container(
+    fragment: &str,
+    base_offset: usize,
+) -> Result<Option<ParsedCacheBlock>, ReviewError> {
     let mut reader = Reader::from_str(fragment);
     reader.config_mut().trim_text(false);
 
@@ -1004,19 +1011,14 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                     let ln_str = utf8_str(&ln, "plotArea child")?;
                     if PLOT_CHART_TYPES.contains(&ln_str) {
                         chart_types.push(ln_str.to_string());
-                    } else if matches!(
-                        ln.as_slice(),
-                        b"catAx" | b"valAx" | b"dateAx" | b"serAx"
-                    ) {
+                    } else if matches!(ln.as_slice(), b"catAx" | b"valAx" | b"dateAx" | b"serAx") {
                         in_axis = Some((ln_str.to_string(), ev_start));
                         axis_id = None;
                         axis_pos = None;
                         axis_title_start = None;
                         axis_title = None;
                     }
-                } else if in_axis.is_some()
-                    && elem_stack.len() == plot_depth + 2
-                    && ln == b"title"
+                } else if in_axis.is_some() && elem_stack.len() == plot_depth + 2 && ln == b"title"
                 {
                     axis_title_start = Some(ev_start);
                 } else if plot_depth > 0
@@ -1037,12 +1039,8 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                 } else if ser_depth > 0 && elem_stack.len() == ser_depth + 1 {
                     match ln.as_slice() {
                         b"tx" => cur_ser_child_cap = Some(("tx", full_name, ev_start)),
-                        b"cat" | b"xVal" => {
-                            cur_ser_child_cap = Some(("cat", full_name, ev_start))
-                        }
-                        b"val" | b"yVal" => {
-                            cur_ser_child_cap = Some(("val", full_name, ev_start))
-                        }
+                        b"cat" | b"xVal" => cur_ser_child_cap = Some(("cat", full_name, ev_start)),
+                        b"val" | b"yVal" => cur_ser_child_cap = Some(("val", full_name, ev_start)),
                         _ => {}
                     }
                 }
@@ -1092,8 +1090,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                 } else if ser_depth > 0 && elem_stack.len() == ser_depth {
                     match ln {
                         b"idx" => {
-                            cur_ser_idx =
-                                attr_val(e, b"val")?.and_then(|s| s.trim().parse().ok());
+                            cur_ser_idx = attr_val(e, b"val")?.and_then(|s| s.trim().parse().ok());
                             cur_ser_idx_span = Some(ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
@@ -1248,8 +1245,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                             .as_ref()
                             .map(|c| c.points.iter().map(|(_, v)| v.clone()).collect())
                             .unwrap_or_default();
-                        let categories_formula =
-                            cat_cache.as_ref().and_then(|c| c.formula.clone());
+                        let categories_formula = cat_cache.as_ref().and_then(|c| c.formula.clone());
 
                         let val_cache = if let Some((val_sp, _)) = cur_ser_val_span.as_ref() {
                             parse_cache_container(
@@ -1509,7 +1505,10 @@ fn parse_excel_formula(formula: &str) -> Option<ExcelRange> {
         } else {
             raw_pfx
         };
-        let unquoted = if cleaned_sheet.starts_with('\'') && cleaned_sheet.ends_with('\'') && cleaned_sheet.len() >= 2 {
+        let unquoted = if cleaned_sheet.starts_with('\'')
+            && cleaned_sheet.ends_with('\'')
+            && cleaned_sheet.len() >= 2
+        {
             cleaned_sheet[1..cleaned_sheet.len() - 1].replace("''", "'")
         } else {
             cleaned_sheet.to_string()
@@ -1623,12 +1622,8 @@ fn build_rich_title_inner_xml(
     let lst_style = rich
         .and_then(|r| r.lst_style_xml.clone())
         .unwrap_or_else(|| format!("<{a_pfx}lstStyle/>"));
-    let p_pr = rich
-        .and_then(|r| r.p_pr_xml.as_deref())
-        .unwrap_or("");
-    let r_pr = rich
-        .and_then(|r| r.r_pr_xml.as_deref())
-        .unwrap_or("");
+    let p_pr = rich.and_then(|r| r.p_pr_xml.as_deref()).unwrap_or("");
+    let r_pr = rich.and_then(|r| r.r_pr_xml.as_deref()).unwrap_or("");
     let escaped = escape_xml_text(title_text);
     let sp = space_preserve_attr(title_text);
     format!(
@@ -1669,10 +1664,7 @@ fn build_num_cache_xml(c_pfx: &str, fmt_xml: Option<&str>, values: &[f64]) -> St
 }
 
 fn build_str_lit_xml(c_pfx: &str, values: &[String]) -> String {
-    let mut xml = format!(
-        "<{c_pfx}strLit><{c_pfx}ptCount val=\"{}\"/>",
-        values.len()
-    );
+    let mut xml = format!("<{c_pfx}strLit><{c_pfx}ptCount val=\"{}\"/>", values.len());
     for (idx, val) in values.iter().enumerate() {
         let escaped = escape_xml_text(val);
         let sp = space_preserve_attr(val);
@@ -1721,7 +1713,10 @@ fn ensure_drawingml_a_xmlns(xml: String, a_pfx: &str) -> Result<String, ReviewEr
     if a_pfx != "a:" {
         return Ok(xml);
     }
-    let Some(start) = xml.find("<c:chartSpace").or_else(|| xml.find("<chartSpace")) else {
+    let Some(start) = xml
+        .find("<c:chartSpace")
+        .or_else(|| xml.find("<chartSpace"))
+    else {
         return Ok(xml);
     };
     let Some(rel_end) = xml[start..].find('>') else {
@@ -1910,12 +1905,16 @@ pub fn update_xlsx_worksheet_cells(
                     };
                     sheet_data_start = Some(ev_start);
                     sheet_data_depth = elem_stack.len();
-                } else if sheet_data_depth > 0 && elem_stack.len() == sheet_data_depth + 1 && ln == b"row" {
+                } else if sheet_data_depth > 0
+                    && elem_stack.len() == sheet_data_depth + 1
+                    && ln == b"row"
+                {
                     let r_num = attr_val(e, b"r")?
                         .and_then(|s| s.trim().parse::<u32>().ok())
                         .unwrap_or(fallback_row_num);
                     fallback_row_num = r_num + 1;
-                    let extra_attrs = rebuild_attrs_without(&sheet_xml[ev_start..ev_end], &[b"r", b"spans"])?;
+                    let extra_attrs =
+                        rebuild_attrs_without(&sheet_xml[ev_start..ev_end], &[b"r", b"spans"])?;
                     cur_row = Some((r_num, extra_attrs, BTreeMap::new(), 1));
                 } else if let Some((_, _, _, ref mut next_col)) = cur_row {
                     if elem_stack.len() == sheet_data_depth + 2 && ln == b"c" {
@@ -1942,12 +1941,16 @@ pub fn update_xlsx_worksheet_cells(
                         start: ev_start,
                         end: ev_end,
                     });
-                } else if sheet_data_depth > 0 && elem_stack.len() == sheet_data_depth && ln == b"row" {
+                } else if sheet_data_depth > 0
+                    && elem_stack.len() == sheet_data_depth
+                    && ln == b"row"
+                {
                     let r_num = attr_val(e, b"r")?
                         .and_then(|s| s.trim().parse::<u32>().ok())
                         .unwrap_or(fallback_row_num);
                     fallback_row_num = r_num + 1;
-                    let extra_attrs = rebuild_attrs_without(&sheet_xml[ev_start..ev_end], &[b"r", b"spans"])?;
+                    let extra_attrs =
+                        rebuild_attrs_without(&sheet_xml[ev_start..ev_end], &[b"r", b"spans"])?;
                     rows.entry(r_num).or_insert(ExistingSheetRow {
                         row: r_num,
                         extra_attrs,
@@ -1998,7 +2001,10 @@ pub fn update_xlsx_worksheet_cells(
                             },
                         );
                     }
-                } else if sheet_data_depth > 0 && cur_depth == sheet_data_depth && ln == b"sheetData" {
+                } else if sheet_data_depth > 0
+                    && cur_depth == sheet_data_depth
+                    && ln == b"sheetData"
+                {
                     if let Some(sd_start) = sheet_data_start.take() {
                         sheet_data_span = Some(ByteSpan {
                             start: sd_start,
@@ -2272,10 +2278,13 @@ where
                     ReviewError::Edit("target <c:ser> is missing insertion anchor".to_string())
                 })?;
             let sp = space_preserve_attr(new_name);
-            pending_inserts.entry(insert_pos).or_default().push_str(&format!(
-                "<{c_pfx}tx><{c_pfx}v{sp}>{}</{c_pfx}v></{c_pfx}tx>",
-                escape_xml_text(new_name)
-            ));
+            pending_inserts
+                .entry(insert_pos)
+                .or_default()
+                .push_str(&format!(
+                    "<{c_pfx}tx><{c_pfx}v{sp}>{}</{c_pfx}v></{c_pfx}tx>",
+                    escape_xml_text(new_name)
+                ));
             if target.embedded_xlsx.is_some() {
                 xlsx_updates.push(XlsxCellUpdate {
                     sheet_name: None,
@@ -2309,14 +2318,11 @@ where
                     .all(|c| trim_ascii(c).parse::<f64>().is_ok_and(|n| n.is_finite()));
                 if cache.kind == "numRef" && !all_numeric {
                     // Convert <c:numRef> to <c:strRef> cleanly so string categories are schema-valid.
-                    let formula_str = cache
-                        .formula
-                        .as_deref()
-                        .and_then(|f| {
-                            parse_excel_formula(f)
-                                .and_then(|r| r.resized_formula(cats.len()))
-                                .or_else(|| Some(f.to_string()))
-                        });
+                    let formula_str = cache.formula.as_deref().and_then(|f| {
+                        parse_excel_formula(f)
+                            .and_then(|r| r.resized_formula(cats.len()))
+                            .or_else(|| Some(f.to_string()))
+                    });
                     let f_xml = formula_str
                         .as_deref()
                         .map(|f| format!("<{c_pfx}f>{}</{c_pfx}f>", escape_xml_text(f)))

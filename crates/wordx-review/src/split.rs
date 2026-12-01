@@ -425,7 +425,10 @@ fn parse_body_children(
         let mut first_p = None;
         let mut last_p = None;
         let mut scan = p_cursor;
-        while scan < paras.len() && paras[scan].span.start >= span.start && paras[scan].span.end <= span.end {
+        while scan < paras.len()
+            && paras[scan].span.start >= span.start
+            && paras[scan].span.end <= span.end
+        {
             if first_p.is_none() {
                 first_p = Some(paras[scan].index);
             }
@@ -633,7 +636,8 @@ fn build_heading_level_map(styles_xml: Option<&str>) -> Result<HashMap<String, u
         metas.iter().map(|m| (m.style_id.as_str(), m)).collect();
 
     for meta in &metas {
-        if let Some(lvl) = resolve_style_heading_chain(meta.style_id.as_str(), &by_id, &resolved_map)
+        if let Some(lvl) =
+            resolve_style_heading_chain(meta.style_id.as_str(), &by_id, &resolved_map)
         {
             resolved_map.insert(meta.style_id.clone(), lvl);
         }
@@ -654,7 +658,10 @@ fn resolve_style_heading_chain(
             break;
         }
         let Some(meta) = by_id.get(cur) else {
-            return seed_map.get(cur).copied().or_else(|| infer_explicit_heading_level(cur));
+            return seed_map
+                .get(cur)
+                .copied()
+                .or_else(|| infer_explicit_heading_level(cur));
         };
         if let Some(outline) = meta.outline_lvl {
             return outline;
@@ -697,7 +704,11 @@ fn child_heading_level(
         .or_else(|| infer_explicit_heading_level(style_id))
 }
 
-fn chunk_para_bounds(children: &[BodyChild], start_child: usize, end_child: usize) -> (Option<usize>, Option<usize>, usize) {
+fn chunk_para_bounds(
+    children: &[BodyChild],
+    start_child: usize,
+    end_child: usize,
+) -> (Option<usize>, Option<usize>, usize) {
     let mut min_p: Option<usize> = None;
     let mut max_p: Option<usize> = None;
     for c in &children[start_child..=end_child] {
@@ -722,15 +733,15 @@ fn plan_by_heading(
 ) -> Vec<PlannedChunk> {
     let mut split_starts: Vec<(usize, Option<String>)> = Vec::new();
     let mut cur_start = 0usize;
-    let mut cur_heading_text: Option<String> = child_heading_level(
-        doc_xml,
-        &children[0],
-        doc_index,
-        style_headings,
-    )
-    .filter(|&l| l <= max_level)
-    .and_then(|_| children[0].para_range.and_then(|(p, _)| doc_index.paragraphs.get(p)))
-    .map(|p| p.final_text.trim().to_string());
+    let mut cur_heading_text: Option<String> =
+        child_heading_level(doc_xml, &children[0], doc_index, style_headings)
+            .filter(|&l| l <= max_level)
+            .and_then(|_| {
+                children[0]
+                    .para_range
+                    .and_then(|(p, _)| doc_index.paragraphs.get(p))
+            })
+            .map(|p| p.final_text.trim().to_string());
 
     for (idx, child) in children.iter().enumerate() {
         let lvl = child_heading_level(doc_xml, child, doc_index, style_headings);
@@ -755,7 +766,8 @@ fn plan_by_heading(
         } else {
             children.len() - 1
         };
-        let (para_start, para_end, para_count) = chunk_para_bounds(children, *start_child, end_child);
+        let (para_start, para_end, para_count) =
+            chunk_para_bounds(children, *start_child, end_child);
         let fallback_num = i + 1;
         let label = match heading_opt {
             Some(t) if !t.is_empty() => t.clone(),
@@ -855,7 +867,8 @@ fn plan_by_ranges(
                 spec.start, spec.end
             )));
         };
-        let (para_start, para_end, para_count) = chunk_para_bounds(children, start_child, end_child);
+        let (para_start, para_end, para_count) =
+            chunk_para_bounds(children, start_child, end_child);
         let label = format!("p{}-p{}", spec.start, spec.end);
         out.push(PlannedChunk {
             start_child,
@@ -1247,8 +1260,8 @@ fn prune_slice_package<W: SplitPackageWrite>(
                             b"Type" => rel_type = Some(bytes_to_string(&a.value)),
                             b"Target" => target = Some(bytes_to_string(&a.value)),
                             b"TargetMode" => {
-                                external = trim_ascii_bytes(&a.value)
-                                    .eq_ignore_ascii_case(b"External");
+                                external =
+                                    trim_ascii_bytes(&a.value).eq_ignore_ascii_case(b"External");
                             }
                             _ => {}
                         }
@@ -1523,11 +1536,7 @@ fn filter_comments_xml(
 
 fn sanitize_prefix(raw: &str) -> String {
     let s = sanitize_slug(raw);
-    if s.is_empty() {
-        "part".to_string()
-    } else {
-        s
-    }
+    if s.is_empty() { "part".to_string() } else { s }
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -1699,11 +1708,17 @@ mod tests {
         assert!(outs[0].package.has_part("word/header1.xml"));
         assert!(outs[0].package.has_part("docProps/custom.xml"));
 
-        let d0 = outs[0].package.read_part_string("word/document.xml").unwrap();
+        let d0 = outs[0]
+            .package
+            .read_part_string("word/document.xml")
+            .unwrap();
         assert!(d0.contains(r#"mc:Ignorable="w14""#));
         assert!(d0.contains(r#"w:w="11906""#));
         assert!(validate_bookmarks(&d0).is_empty());
-        let fn0 = outs[0].package.read_part_string("word/footnotes.xml").unwrap();
+        let fn0 = outs[0]
+            .package
+            .read_part_string("word/footnotes.xml")
+            .unwrap();
         assert!(fn0.contains("Note One"));
         assert!(!fn0.contains("Note Two"));
         assert!(fn0.contains(r#"w:type="separator""#));
@@ -1714,9 +1729,15 @@ mod tests {
         assert!(outs[1].package.has_part("word/media/hdr2.png"));
         assert!(!outs[1].package.has_part("word/header1.xml"));
         assert!(outs[1].package.has_part("word/header2.xml"));
-        let d1 = outs[1].package.read_part_string("word/document.xml").unwrap();
+        let d1 = outs[1]
+            .package
+            .read_part_string("word/document.xml")
+            .unwrap();
         assert!(validate_bookmarks(&d1).is_empty());
-        let fn1 = outs[1].package.read_part_string("word/footnotes.xml").unwrap();
+        let fn1 = outs[1]
+            .package
+            .read_part_string("word/footnotes.xml")
+            .unwrap();
         assert!(!fn1.contains("Note One"));
         assert!(fn1.contains("Note Two"));
     }
@@ -1748,7 +1769,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sec_rep.chunks_created, 2);
-        let s0_doc = sec_outs[0].package.read_part_string("word/document.xml").unwrap();
+        let s0_doc = sec_outs[0]
+            .package
+            .read_part_string("word/document.xml")
+            .unwrap();
         // Promoted trailing <w:sectPr> appears once at the end, stripped from inter-paragraph pPr.
         assert_eq!(s0_doc.matches("<w:sectPr").count(), 1);
         assert!(s0_doc.contains(r#"r:id="rId5""#));

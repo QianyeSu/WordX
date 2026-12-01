@@ -95,27 +95,28 @@ pub fn extract_editable_clusters_with_opts(
     let mut active_run: Option<ActiveRun> = None;
     let mut in_wt = false;
 
-    let flush_cluster = |clusters: &mut Vec<EditableCluster>,
-                         cur_runs: &mut Vec<EditableRun>,
-                         cur_ins: &mut Option<(usize, String, Vec<usize>)>| {
-        if cur_runs.is_empty() {
-            return;
-        }
-        let combined_text: String = cur_runs.iter().map(|r| r.text.as_str()).collect();
-        let wrapper = cur_ins.as_ref().map(|(s, tag, _)| InsWrapperInfo {
-            ins_span: ByteSpan { start: *s, end: *s },
-            open_tag: tag.clone(),
-        });
-        let idx = clusters.len();
-        clusters.push(EditableCluster {
-            runs: std::mem::take(cur_runs),
-            combined_text,
-            ins_wrapper: wrapper,
-        });
-        if let Some((_, _, indices)) = cur_ins.as_mut() {
-            indices.push(idx);
-        }
-    };
+    let flush_cluster =
+        |clusters: &mut Vec<EditableCluster>,
+         cur_runs: &mut Vec<EditableRun>,
+         cur_ins: &mut Option<(usize, String, Vec<usize>)>| {
+            if cur_runs.is_empty() {
+                return;
+            }
+            let combined_text: String = cur_runs.iter().map(|r| r.text.as_str()).collect();
+            let wrapper = cur_ins.as_ref().map(|(s, tag, _)| InsWrapperInfo {
+                ins_span: ByteSpan { start: *s, end: *s },
+                open_tag: tag.clone(),
+            });
+            let idx = clusters.len();
+            clusters.push(EditableCluster {
+                runs: std::mem::take(cur_runs),
+                combined_text,
+                ins_wrapper: wrapper,
+            });
+            if let Some((_, _, indices)) = cur_ins.as_mut() {
+                indices.push(idx);
+            }
+        };
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -157,7 +158,9 @@ pub fn extract_editable_clusters_with_opts(
                         sdt_depth += 1;
                         sdt_citation_stack.push(false);
                     }
-                    b"w:sdtPr" | b"w:sdtEndPr" if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 => {
+                    b"w:sdtPr" | b"w:sdtEndPr"
+                        if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 =>
+                    {
                         sdt_pr_depth += 1;
                     }
                     b"w:tag" if sdt_pr_depth > 0 => {
@@ -247,8 +250,13 @@ pub fn extract_editable_clusters_with_opts(
                             }
                         }
                     }
-                    b"w:instrText" | b"w:tab" | b"w:br" | b"w:cr" | b"w:commentReference"
-                    | b"w:footnoteReference" | b"w:endnoteReference" => {
+                    b"w:instrText"
+                    | b"w:tab"
+                    | b"w:br"
+                    | b"w:cr"
+                    | b"w:commentReference"
+                    | b"w:footnoteReference"
+                    | b"w:endnoteReference" => {
                         if let Some(r) = active_run.as_mut() {
                             r.has_barrier = true;
                         }
@@ -314,9 +322,14 @@ pub fn extract_editable_clusters_with_opts(
                                 }
                             }
                         }
-                        b"w:tab" | b"w:br" | b"w:cr" | b"w:commentReference"
-                        | b"w:commentRangeStart" | b"w:commentRangeEnd"
-                        | b"w:footnoteReference" | b"w:endnoteReference" => {
+                        b"w:tab"
+                        | b"w:br"
+                        | b"w:cr"
+                        | b"w:commentReference"
+                        | b"w:commentRangeStart"
+                        | b"w:commentRangeEnd"
+                        | b"w:footnoteReference"
+                        | b"w:endnoteReference" => {
                             if let Some(r) = active_run.as_mut() {
                                 r.has_barrier = true;
                             } else {
@@ -362,7 +375,9 @@ pub fn extract_editable_clusters_with_opts(
                     b"m:oMath" | b"m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
                         math_depth = math_depth.saturating_sub(1);
                     }
-                    b"w:sdtPr" | b"w:sdtEndPr" if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 => {
+                    b"w:sdtPr" | b"w:sdtEndPr"
+                        if p_depth == 1 && ppr_depth == 0 && sdt_depth > 0 =>
+                    {
                         sdt_pr_depth = sdt_pr_depth.saturating_sub(1);
                     }
                     b"w:sdt" if p_depth == 1 && ppr_depth == 0 => {

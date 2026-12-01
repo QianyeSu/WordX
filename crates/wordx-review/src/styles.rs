@@ -217,10 +217,7 @@ pub fn resolve_style_id(styles_xml: &str, requested: &str) -> Option<String> {
     }
 
     // 2. Exact name match, then case-insensitive name match.
-    if let Some(s) = styles
-        .iter()
-        .find(|s| s.name.as_deref() == Some(trimmed))
-    {
+    if let Some(s) = styles.iter().find(|s| s.name.as_deref() == Some(trimmed)) {
         return Some(s.style_id.clone());
     }
     if let Some(s) = styles.iter().find(|s| {
@@ -429,7 +426,10 @@ fn build_new_style_xml(spec: &StyleSpec) -> Result<String, ReviewError> {
         escape_xml_attr(name)
     );
     if let Some(ref base) = spec.based_on {
-        xml.push_str(&format!(r#"<w:basedOn w:val="{}"/>"#, escape_xml_attr(base)));
+        xml.push_str(&format!(
+            r#"<w:basedOn w:val="{}"/>"#,
+            escape_xml_attr(base)
+        ));
     }
     xml.push_str("<w:qFormat/>");
     let ppr_inner = build_style_ppr_inner(spec);
@@ -455,7 +455,10 @@ pub fn create_or_update_style(styles_xml: &str, spec: &StyleSpec) -> Result<Stri
     } else {
         spec.style_type.trim()
     };
-    if !matches!(style_type, "paragraph" | "character" | "table" | "numbering") {
+    if !matches!(
+        style_type,
+        "paragraph" | "character" | "table" | "numbering"
+    ) {
         return Err(ReviewError::Edit(format!(
             "invalid style_type '{style_type}' (expected paragraph, character, table, or numbering)"
         )));
@@ -583,18 +586,31 @@ fn merge_existing_style(existing_style_xml: &str, spec: &StyleSpec) -> Result<St
     }
     let ppr_inner = build_style_ppr_inner(spec);
     if !ppr_inner.is_empty() {
-        upsert_raw(&mut children, "w:pPr", format!("<w:pPr>{ppr_inner}</w:pPr>"));
+        upsert_raw(
+            &mut children,
+            "w:pPr",
+            format!("<w:pPr>{ppr_inner}</w:pPr>"),
+        );
     }
     let rpr_inner = build_style_rpr_inner(spec)?;
     if !rpr_inner.is_empty() {
-        upsert_raw(&mut children, "w:rPr", format!("<w:rPr>{rpr_inner}</w:rPr>"));
+        upsert_raw(
+            &mut children,
+            "w:rPr",
+            format!("<w:rPr>{rpr_inner}</w:rPr>"),
+        );
     }
 
     let inner: String = children.into_iter().map(|(_, r)| r).collect();
     Ok(format!("{open_tag}{inner}</w:style>"))
 }
 
-fn patch_para_pstyle(para_xml: &str, para_base: usize, style_id: &str, patches: &mut PatchSet) -> Result<(), ReviewError> {
+fn patch_para_pstyle(
+    para_xml: &str,
+    para_base: usize,
+    style_id: &str,
+    patches: &mut PatchSet,
+) -> Result<(), ReviewError> {
     let mut reader = Reader::from_str(para_xml);
     reader.config_mut().trim_text(false);
 
@@ -730,7 +746,12 @@ pub fn apply_paragraph_style(
     let end = range_end.min(index.paragraphs.len());
     let mut patches = PatchSet::new();
     for para in &index.paragraphs[range_start..end] {
-        patch_para_pstyle(para.span.slice(doc_xml), para.span.start, style_id, &mut patches)?;
+        patch_para_pstyle(
+            para.span.slice(doc_xml),
+            para.span.start,
+            style_id,
+            &mut patches,
+        )?;
     }
     Ok(patches.apply(doc_xml)?)
 }
@@ -1152,7 +1173,9 @@ fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, Rev
     }
 
     if open_tag.is_empty() {
-        return Err(ReviewError::Xml("missing <w:styles> root element".to_string()));
+        return Err(ReviewError::Xml(
+            "missing <w:styles> root element".to_string(),
+        ));
     }
 
     Ok(ParsedStylesContainer {
@@ -1261,7 +1284,8 @@ pub fn import_styles_xml(
         }
     }
 
-    let mut target_parsed = parse_styles_container(target_styles_xml.unwrap_or(DEFAULT_STYLES_XML))?;
+    let mut target_parsed =
+        parse_styles_container(target_styles_xml.unwrap_or(DEFAULT_STYLES_XML))?;
     let merged_open = merge_styles_open_tag_xmlns(&target_parsed.open_tag, &ref_parsed.open_tag);
     if opts.style_ids.is_empty() {
         if target_parsed.doc_defaults.is_none() {
@@ -1384,7 +1408,9 @@ fn ln_rpr_child_rank(name: &str) -> u8 {
     }
 }
 
-fn parse_direct_children(container_xml: &str) -> Result<(String, Vec<(String, String)>), ReviewError> {
+fn parse_direct_children(
+    container_xml: &str,
+) -> Result<(String, Vec<(String, String)>), ReviewError> {
     let mut reader = Reader::from_str(container_xml);
     reader.config_mut().trim_text(false);
     let mut open_tag = String::new();
@@ -1477,7 +1503,10 @@ fn merge_rfonts_tag(existing: Option<&str>, font: Option<&str>, east_asia: Optio
     format!("<w:rFonts {}/>", rendered.join(" "))
 }
 
-fn build_line_number_rpr(existing_rpr: Option<&str>, spec: &LineNumberStyleSpec) -> Result<String, ReviewError> {
+fn build_line_number_rpr(
+    existing_rpr: Option<&str>,
+    spec: &LineNumberStyleSpec,
+) -> Result<String, ReviewError> {
     let mut children = if let Some(raw) = existing_rpr {
         parse_direct_children(raw)?.1
     } else {
@@ -1525,7 +1554,11 @@ fn build_line_number_rpr(existing_rpr: Option<&str>, spec: &LineNumberStyleSpec)
         }
         let hp = pt_to_half_pt(pt);
         upsert_rpr(&mut children, "w:sz", format!(r#"<w:sz w:val="{hp}"/>"#));
-        upsert_rpr(&mut children, "w:szCs", format!(r#"<w:szCs w:val="{hp}"/>"#));
+        upsert_rpr(
+            &mut children,
+            "w:szCs",
+            format!(r#"<w:szCs w:val="{hp}"/>"#),
+        );
     }
 
     let inner: String = children.into_iter().map(|(_, r)| r).collect();
@@ -1581,7 +1614,11 @@ pub fn sync_line_number_character_style(
         };
 
         if !children.iter().any(|(n, _)| n == "w:name") {
-            upsert_child(&mut children, "w:name", r#"<w:name w:val="line number"/>"#.to_string());
+            upsert_child(
+                &mut children,
+                "w:name",
+                r#"<w:name w:val="line number"/>"#.to_string(),
+            );
         }
         if !children.iter().any(|(n, _)| n == "w:basedOn") {
             upsert_child(
@@ -1648,7 +1685,10 @@ pub struct StylesRuntimeCatalog {
 fn parse_style_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
     match read_attr(e, b"w:val") {
         None => true,
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        ),
     }
 }
 
@@ -1722,8 +1762,7 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
             }
             b"w:snapToGrid" => target.snap_to_grid = Some(parse_style_on_off(e)),
             b"w:numId" if in_numpr => {
-                if let Some(v) = read_attr(e, b"w:val").and_then(|s| s.trim().parse::<u64>().ok())
-                {
+                if let Some(v) = read_attr(e, b"w:val").and_then(|s| s.trim().parse::<u64>().ok()) {
                     target.num_id = Some(v);
                 }
             }
@@ -1843,7 +1882,8 @@ pub fn parse_styles_runtime_catalog(styles_xml: &str) -> Result<StylesRuntimeCat
                             {
                                 cat.default_paragraph_style_id = Some(cur_style.style_id.clone());
                             }
-                            cat.styles.insert(cur_style.style_id.clone(), std::mem::take(&mut cur_style));
+                            cat.styles
+                                .insert(cur_style.style_id.clone(), std::mem::take(&mut cur_style));
                         }
                     }
                 }
@@ -2002,7 +2042,10 @@ mod tests {
         assert!(styles[0].is_default);
         assert_eq!(styles[1].based_on.as_deref(), Some("a"));
 
-        assert_eq!(resolve_style_id(SAMPLE_STYLES, "正文").as_deref(), Some("a"));
+        assert_eq!(
+            resolve_style_id(SAMPLE_STYLES, "正文").as_deref(),
+            Some("a")
+        );
         assert_eq!(
             resolve_style_id(SAMPLE_STYLES, "Normal").as_deref(),
             Some("a")
@@ -2069,7 +2112,8 @@ mod tests {
         let idx2 = DocumentIndex::parse(&d2).unwrap();
         assert!(validate_citations(&d2, &idx2).is_ok());
 
-        let d3 = insert_toc_field(&d2, &ParaSelector::Index(0), TocKind::Toc, Some("Contents")).unwrap();
+        let d3 =
+            insert_toc_field(&d2, &ParaSelector::Index(0), TocKind::Toc, Some("Contents")).unwrap();
         let d4 = insert_toc_field(&d3, &ParaSelector::Index(0), TocKind::Tof, None).unwrap();
         let d5 = insert_toc_field(&d4, &ParaSelector::Index(0), TocKind::Lot, None).unwrap();
         assert!(d5.contains(r#"TOC \o "1-3" \h \z \u"#));
@@ -2104,11 +2148,17 @@ mod tests {
             style_ids: vec!["Heading1".to_string()],
             overwrite: false,
         };
-        let (merged1, rep1) = import_styles_xml(Some(target), reference, &opts_no_overwrite).unwrap();
+        let (merged1, rep1) =
+            import_styles_xml(Some(target), reference, &opts_no_overwrite).unwrap();
         assert_eq!(rep1.imported_styles, vec!["Heading1", "Heading1Char"]);
         assert_eq!(rep1.skipped_styles, vec!["NatureBody", "Normal"]);
-        assert!(rep1.transitive_dependencies.contains(&"Heading1Char".to_string()));
-        assert!(merged1.contains(r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#));
+        assert!(
+            rep1.transitive_dependencies
+                .contains(&"Heading1Char".to_string())
+        );
+        assert!(
+            merged1.contains(r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#)
+        );
         assert!(merged1.contains(r#"<w:sz w:val="20"/>"#));
         // Strict CT_Styles order: docDefaults precedes all <w:style> elements
         assert!(merged1.find("<w:docDefaults>").unwrap() < merged1.find("<w:style ").unwrap());

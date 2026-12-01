@@ -216,11 +216,21 @@ impl EndNoteCiteEntry {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| r.full_title.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+                .or_else(|| {
+                    r.full_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
             if let Some(c) = container {
                 csl.insert("container-title".to_string(), json!(c));
             }
-            if let Some(st) = r.short_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(st) = r
+                .short_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 csl.insert("title-short".to_string(), json!(st));
             }
             if let Some(v) = r.volume.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -232,7 +242,12 @@ impl EndNoteCiteEntry {
             if let Some(pg) = r.pages.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 csl.insert("page".to_string(), json!(pg));
             }
-            if let Some(pub_str) = r.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(pub_str) = r
+                .publisher
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 csl.insert("publisher".to_string(), json!(pub_str));
             }
             if let Some(doi) = r.doi.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -262,7 +277,12 @@ impl EndNoteCiteEntry {
             .and_then(|r| r.year.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| self.year.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                self.year
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("");
         if let Some(y) = extract_4digit_year(year_str) {
             if let Ok(yn) = y.parse::<i64>() {
@@ -309,10 +329,7 @@ fn decode_base64_val(b: u8) -> Option<u8> {
 }
 
 pub(crate) fn decode_base64_rfc4648(input: &str) -> Result<Vec<u8>, CiteError> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.is_empty() {
         return Ok(Vec::new());
     }
@@ -605,8 +622,7 @@ pub fn parse_endnote_en_cite_field(
                 }
                 let in_record = stack.iter().any(|s| s == "record");
                 if in_record {
-                    if stack.iter().any(|s| s == "author") && stack.iter().any(|s| s == "authors")
-                    {
+                    if stack.iter().any(|s| s == "author") && stack.iter().any(|s| s == "authors") {
                         cite.cur_author.push_str(&txt);
                     } else if stack.iter().any(|s| s == "rec-number") {
                         cite.rec_number.push_str(&txt);
@@ -626,7 +642,8 @@ pub fn parse_endnote_en_cite_field(
                         cite.volume.push_str(&txt);
                     } else if stack.iter().any(|s| s == "number") {
                         cite.number.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "year") && stack.iter().any(|s| s == "dates")
+                    } else if stack.iter().any(|s| s == "year")
+                        && stack.iter().any(|s| s == "dates")
                     {
                         cite.year.push_str(&txt);
                     } else if stack.iter().any(|s| s == "publisher") {
@@ -675,8 +692,7 @@ pub fn unformat_endnote_citations(
     doc_xml: &str,
     index: &DocumentIndex,
 ) -> Result<(String, UnformatEndNoteReport), CiteError> {
-    let (updated, report) =
-        unformat_endnote_part_inner(None, doc_xml, index)?;
+    let (updated, report) = unformat_endnote_part_inner(None, doc_xml, index)?;
     Ok((updated, report))
 }
 
@@ -979,11 +995,9 @@ mod tests {
         let idx = DocumentIndex::parse(&doc).unwrap();
         assert!(crate::validate::validate_citations(&doc, &idx).is_ok());
 
-        let exported = crate::export::export_embedded_citations(
-            &doc,
-            crate::export::BibExportFormat::Bibtex,
-        )
-        .unwrap();
+        let exported =
+            crate::export::export_embedded_citations(&doc, crate::export::BibExportFormat::Bibtex)
+                .unwrap();
         assert_eq!(exported.endnote_entries, 1);
         assert!(exported.content.contains("Adaptive Solver Study"));
         assert!(exported.content.contains("10.1000/adaptive.2024"));

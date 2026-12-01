@@ -327,7 +327,10 @@ mod tests {
         let pos_uf = i_eo.find(r#"<w:updateFields w:val="true"/>"#).unwrap();
         let pos_compat = i_eo.find("<w:compat/>").unwrap();
         assert!(i_zoom < i_tr && i_tr < i_tab);
-        assert!(pos_tr < pos_tab && pos_tab < pos_eo && pos_eo < pos_uf && pos_uf < pos_compat, "{i_eo}");
+        assert!(
+            pos_tr < pos_tab && pos_tab < pos_eo && pos_eo < pos_uf && pos_uf < pos_compat,
+            "{i_eo}"
+        );
         assert!(ensure_even_and_odd_headers(&i_eo).unwrap().is_none());
     }
 }

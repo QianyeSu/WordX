@@ -3,6 +3,8 @@ use std::path::Path;
 
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
+use wordx_review::format::resolve_scope;
+use wordx_review::numbering::sync_heading_numbering_fonts;
 use wordx_review::{
     AlignKind, DocGridKind, FontTableAuditReport, FormatPreset, FormatReport, HeaderFooterKind,
     HeaderFooterListReport, HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec,
@@ -19,8 +21,6 @@ use wordx_review::{
     sync_line_number_character_style, unlink_header_footer, update_section_layout,
     wrap_range_as_landscape_section,
 };
-use wordx_review::format::resolve_scope;
-use wordx_review::numbering::sync_heading_numbering_fonts;
 use wordx_span::DocumentIndex;
 
 use crate::commands::{CommitOptions, commit_package, parse_range};
@@ -46,10 +46,14 @@ pub fn build_para_scope(
     .count();
 
     if flags == 0 {
-        return Err("must specify one scope: --all, --range, --para, --anchor, or --style".to_string());
+        return Err(
+            "must specify one scope: --all, --range, --para, --anchor, or --style".to_string(),
+        );
     }
     if flags > 1 {
-        return Err("specify only one scope among --all, --range, --para/--anchor, and --style".to_string());
+        return Err(
+            "specify only one scope among --all, --range, --para/--anchor, and --style".to_string(),
+        );
     }
 
     if all {
@@ -106,11 +110,22 @@ pub fn cmd_format_inspect(path: &Path, range: Option<&str>, json_out: bool) -> R
         for p in rep.paragraphs.iter().take(30) {
             println!(
                 "  [p{}] style={:?} align={:?} line={:?}({:?}) ind={:?} fonts={:?} sizes={:?} colors={:?}",
-                p.index, p.style, p.align, p.line, p.line_rule, p.first_line, p.fonts, p.sizes_pt, p.colors
+                p.index,
+                p.style,
+                p.align,
+                p.line,
+                p.line_rule,
+                p.first_line,
+                p.fonts,
+                p.sizes_pt,
+                p.colors
             );
         }
         if rep.paragraphs.len() > 30 {
-            println!("  ... ({} more paragraphs; pass --range or --json)", rep.paragraphs.len() - 30);
+            println!(
+                "  ... ({} more paragraphs; pass --range or --json)",
+                rep.paragraphs.len() - 30
+            );
         }
     }
     Ok(())
@@ -223,24 +238,46 @@ pub fn cmd_format_text_with_opts(
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let scope = build_para_scope(idx.paragraphs.len(), all, include_tables, range, para, anchor, style)?;
+    let scope = build_para_scope(
+        idx.paragraphs.len(),
+        all,
+        include_tables,
+        range,
+        para,
+        anchor,
+        style,
+    )?;
     let target_paras = resolve_scope(&idx, &scope).map_err(|e| e.to_string())?;
 
     let spec = TextFormatSpec {
         font: font.map(|s| s.to_string()),
         east_asia: east_asia.map(|s| s.to_string()),
-        size_pt: size.map(parse_font_size_pt).transpose().map_err(|e| e.to_string())?,
-        color: color.map(normalize_color).transpose().map_err(|e| e.to_string())?,
+        size_pt: size
+            .map(parse_font_size_pt)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        color: color
+            .map(normalize_color)
+            .transpose()
+            .map_err(|e| e.to_string())?,
         bold,
         italic,
         caps: caps.map(parse_tri_bool).transpose()?,
         underline: underline.map(|u| {
             let low = u.trim().to_ascii_lowercase();
-            if low == "none" || low == "off" { None } else { Some(u.to_string()) }
+            if low == "none" || low == "off" {
+                None
+            } else {
+                Some(u.to_string())
+            }
         }),
         highlight: highlight.map(|h| {
             let low = h.trim().to_ascii_lowercase();
-            if low == "none" || low == "off" { None } else { Some(h.to_string()) }
+            if low == "none" || low == "off" {
+                None
+            } else {
+                Some(h.to_string())
+            }
         }),
     };
 
@@ -253,7 +290,10 @@ pub fn cmd_format_text_with_opts(
             .read_part_string("word/numbering.xml")
             .map_err(|e| e.to_string())?;
         let styles_xml = if pkg.has_part("word/styles.xml") {
-            Some(pkg.read_part_string("word/styles.xml").map_err(|e| e.to_string())?)
+            Some(
+                pkg.read_part_string("word/styles.xml")
+                    .map_err(|e| e.to_string())?,
+            )
         } else {
             None
         };
@@ -275,7 +315,10 @@ pub fn cmd_format_text_with_opts(
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
     } else if let Some(sr) = save_rep {
         let sync_note = if synced_levels > 0 {
             format!(" (synced {synced_levels} numbering level(s))")
@@ -396,17 +439,43 @@ pub fn cmd_format_para_with_opts(
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let scope = build_para_scope(idx.paragraphs.len(), all, include_tables, range, para, anchor, style)?;
+    let scope = build_para_scope(
+        idx.paragraphs.len(),
+        all,
+        include_tables,
+        range,
+        para,
+        anchor,
+        style,
+    )?;
 
     let spec = ParaFormatSpec {
-        align: align.map(AlignKind::parse).transpose().map_err(|e| e.to_string())?,
-        line_spacing: line_spacing.map(LineSpacingSpec::parse).transpose().map_err(|e| e.to_string())?,
+        align: align
+            .map(AlignKind::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        line_spacing: line_spacing
+            .map(LineSpacingSpec::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
         space_before_pt: space_before,
         space_after_pt: space_after,
-        first_line: first_line.map(IndentSpec::parse).transpose().map_err(|e| e.to_string())?,
-        hanging: hanging.map(IndentSpec::parse).transpose().map_err(|e| e.to_string())?,
-        left_indent: left_indent.map(IndentSpec::parse).transpose().map_err(|e| e.to_string())?,
-        right_indent: right_indent.map(IndentSpec::parse).transpose().map_err(|e| e.to_string())?,
+        first_line: first_line
+            .map(IndentSpec::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        hanging: hanging
+            .map(IndentSpec::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        left_indent: left_indent
+            .map(IndentSpec::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        right_indent: right_indent
+            .map(IndentSpec::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
         set_style: set_style.map(|s| s.to_string()),
         keep_next,
         keep_lines,
@@ -425,9 +494,16 @@ pub fn cmd_format_para_with_opts(
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
     } else if let Some(sr) = save_rep {
-        println!("[OK] Formatted {} paragraph(s) -> {}", rep.items_updated, sr.destination.display());
+        println!(
+            "[OK] Formatted {} paragraph(s) -> {}",
+            rep.items_updated,
+            sr.destination.display()
+        );
     } else {
         println!("[DRY-RUN] Would format {} paragraph(s).", rep.items_updated);
     }
@@ -523,7 +599,10 @@ pub fn cmd_format_page(
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
 
-    let all_m = margin.map(parse_length_twips).transpose().map_err(|e| e.to_string())?;
+    let all_m = margin
+        .map(parse_length_twips)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let ln_spec = LineNumberStyleSpec {
         font: line_number_font
             .map(str::trim)
@@ -542,15 +621,43 @@ pub fn cmd_format_page(
     let line_number_style = (!ln_spec.is_empty()).then_some(ln_spec);
 
     let spec = PageLayoutSpec {
-        paper: paper.map(PaperKind::parse).transpose().map_err(|e| e.to_string())?,
-        orientation: orientation.map(OrientationKind::parse).transpose().map_err(|e| e.to_string())?,
-        margin_top: margin_top.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
-        margin_bottom: margin_bottom.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
-        margin_left: margin_left.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
-        margin_right: margin_right.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
-        line_numbers: line_numbers.map(LineNumberMode::parse).transpose().map_err(|e| e.to_string())?,
+        paper: paper
+            .map(PaperKind::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        orientation: orientation
+            .map(OrientationKind::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        margin_top: margin_top
+            .map(parse_length_twips)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .or(all_m),
+        margin_bottom: margin_bottom
+            .map(parse_length_twips)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .or(all_m),
+        margin_left: margin_left
+            .map(parse_length_twips)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .or(all_m),
+        margin_right: margin_right
+            .map(parse_length_twips)
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .or(all_m),
+        line_numbers: line_numbers
+            .map(LineNumberMode::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
         line_number_style,
-        doc_grid: doc_grid.map(DocGridKind::parse).transpose().map_err(|e| e.to_string())?,
+        doc_grid: doc_grid
+            .map(DocGridKind::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?,
         lines_per_page,
         chars_per_line,
         columns,
@@ -562,11 +669,21 @@ pub fn cmd_format_page(
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
     } else if let Some(sr) = save_rep {
-        println!("[OK] Updated {} section(s) page layout -> {}", rep.items_updated, sr.destination.display());
+        println!(
+            "[OK] Updated {} section(s) page layout -> {}",
+            rep.items_updated,
+            sr.destination.display()
+        );
     } else {
-        println!("[DRY-RUN] Would update {} section(s) page layout.", rep.items_updated);
+        println!(
+            "[DRY-RUN] Would update {} section(s) page layout.",
+            rep.items_updated
+        );
     }
     Ok(())
 }
@@ -590,7 +707,10 @@ pub fn cmd_format_preset(
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
     } else if let Some(sr) = save_rep {
         println!(
             "[OK] Applied preset '{preset_name}' ({} updates) -> {}",
@@ -706,7 +826,10 @@ pub fn cmd_format_break(
             .as_deref()
             .map(|d| format!(" -> {d}"))
             .unwrap_or_default();
-        println!("{prefix} Inserted {} break after '{}'{tail}", rep.kind, rep.after);
+        println!(
+            "{prefix} Inserted {} break after '{}'{tail}",
+            rep.kind, rep.after
+        );
     }
     Ok(())
 }
@@ -753,7 +876,10 @@ pub fn cmd_format_page_break(
     Ok(())
 }
 
-pub fn apply_format_landscape(pkg: &mut DocxPackage, range: &str) -> Result<(usize, usize), String> {
+pub fn apply_format_landscape(
+    pkg: &mut DocxPackage,
+    range: &str,
+) -> Result<(usize, usize), String> {
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
@@ -969,7 +1095,11 @@ pub fn cmd_format_fonts(path: &Path, json_out: bool) -> Result<(), String> {
     } else {
         println!(
             "fontTable.xml: {} | declared={} | used={} | embedded={} | unembedded_non_standard={} | broken_embeds={}",
-            if rep.has_font_table { "present" } else { "absent" },
+            if rep.has_font_table {
+                "present"
+            } else {
+                "absent"
+            },
             rep.declared_fonts.len(),
             rep.used_fonts.len(),
             rep.embedded_fonts.len(),
@@ -1101,7 +1231,9 @@ pub fn apply_format_style_set_with_opts(
         rid
     } else {
         if has_style_props {
-            return Err("word/styles.xml not found in package; cannot define style properties".to_string());
+            return Err(
+                "word/styles.xml not found in package; cannot define style properties".to_string(),
+            );
         }
         requested_style.trim().to_string()
     };
@@ -1135,13 +1267,16 @@ pub fn apply_format_style_set_with_opts(
             .read_part_string("word/numbering.xml")
             .map_err(|e| e.to_string())?;
         let styles_xml = if pkg.has_part("word/styles.xml") {
-            Some(pkg.read_part_string("word/styles.xml").map_err(|e| e.to_string())?)
+            Some(
+                pkg.read_part_string("word/styles.xml")
+                    .map_err(|e| e.to_string())?,
+            )
         } else {
             None
         };
         let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-        let target_paras = resolve_scope(&idx, &ParaScope::Style(resolved_id.clone()))
-            .unwrap_or_default();
+        let target_paras =
+            resolve_scope(&idx, &ParaScope::Style(resolved_id.clone())).unwrap_or_default();
         let text_spec = TextFormatSpec {
             font: font.map(str::to_string),
             east_asia: east_asia.map(str::to_string),
@@ -1194,20 +1329,8 @@ pub fn cmd_format_style_set(
     json_out: bool,
 ) -> Result<(), String> {
     cmd_format_style_set_with_opts(
-        input,
-        output,
-        style_id,
-        range,
-        font,
-        east_asia,
-        size_str,
-        bold,
-        italic,
-        color,
-        align,
-        false,
-        commit,
-        json_out,
+        input, output, style_id, range, font, east_asia, size_str, bold, italic, color, align,
+        false, commit, json_out,
     )
 }
 
@@ -1852,15 +1975,8 @@ pub fn apply_format_watermark(
         clear,
         section,
     };
-    let res = apply_watermark(
-        &doc_xml,
-        &rels_xml,
-        &ct_xml,
-        &part_names,
-        &parts,
-        &spec,
-    )
-    .map_err(|e| e.to_string())?;
+    let res = apply_watermark(&doc_xml, &rels_xml, &ct_xml, &part_names, &parts, &spec)
+        .map_err(|e| e.to_string())?;
 
     if let Some(ref updated_doc) = res.updated_doc_xml {
         pkg.set_part_string("word/document.xml", updated_doc);
@@ -1895,7 +2011,8 @@ pub fn cmd_format_watermark(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let report = apply_format_watermark(&mut pkg, text, color, angle, font, size_pt, clear, section)?;
+    let report =
+        apply_format_watermark(&mut pkg, text, color, angle, font, size_pt, clear, section)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     #[derive(Serialize)]
@@ -1919,7 +2036,11 @@ pub fn cmd_format_watermark(
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
             "{prefix} {} watermark across {} section(s) (parts: {}){}",
-            if out.report.cleared { "Cleared" } else { "Applied" },
+            if out.report.cleared {
+                "Cleared"
+            } else {
+                "Applied"
+            },
             out.report.sections_updated.len(),
             out.report.updated_header_parts.join(", "),
             out.destination
@@ -2010,7 +2131,11 @@ pub fn cmd_format_page_border(
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
             "{prefix} {} page border across {} section(s){}",
-            if out.report.cleared { "Cleared" } else { "Applied" },
+            if out.report.cleared {
+                "Cleared"
+            } else {
+                "Applied"
+            },
             out.report.sections_updated.len(),
             out.destination
                 .as_deref()

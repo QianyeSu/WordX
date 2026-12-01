@@ -177,9 +177,7 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
                 } else if is_sources_doc {
                     if local == "Source" {
                         cur_source = Some(WordSourceEntry::default());
-                    } else if local == "Person"
-                        && stack.iter().any(|s| s == "NameList")
-                    {
+                    } else if local == "Person" && stack.iter().any(|s| s == "NameList") {
                         in_person = true;
                         cur_person_last.clear();
                         cur_person_first.clear();
@@ -197,13 +195,9 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
                             let given = if cur_person_middle.trim().is_empty() {
                                 cur_person_first.trim().to_string()
                             } else {
-                                format!(
-                                    "{} {}",
-                                    cur_person_first.trim(),
-                                    cur_person_middle.trim()
-                                )
-                                .trim()
-                                .to_string()
+                                format!("{} {}", cur_person_first.trim(), cur_person_middle.trim())
+                                    .trim()
+                                    .to_string()
                             };
                             let fam = cur_person_last.trim().to_string();
                             if !fam.is_empty() || !given.is_empty() {
@@ -275,7 +269,9 @@ pub fn parse_word_sources_xml(xml: &str) -> Result<Vec<WordSourceEntry>, CiteErr
 }
 
 /// Scans `customXml/item*.xml` parts and extracts all Word `b:Sources` entries.
-pub fn scan_word_sources_in_parts(parts: &[(&str, &str)]) -> Result<Vec<WordSourceEntry>, CiteError> {
+pub fn scan_word_sources_in_parts(
+    parts: &[(&str, &str)],
+) -> Result<Vec<WordSourceEntry>, CiteError> {
     let mut all = Vec::new();
     for &(name, xml) in parts {
         if !name.starts_with("customXml/") || !name.ends_with(".xml") {

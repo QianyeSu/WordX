@@ -18,8 +18,8 @@ use cite_cmds::{
     CiteSwitchStyleOptions, cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit,
     cmd_cite_export_bib, cmd_cite_import, cmd_cite_inject_with_bbt, cmd_cite_merge,
     cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair, cmd_cite_search,
-    cmd_cite_search_with_bbt, cmd_cite_styles_info, cmd_cite_styles_install,
-    cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_switch_style, cmd_cite_sync_preview,
+    cmd_cite_search_with_bbt, cmd_cite_styles_info, cmd_cite_styles_install, cmd_cite_styles_list,
+    cmd_cite_styles_search, cmd_cite_switch_style, cmd_cite_sync_preview,
     cmd_cite_unformat_endnote, cmd_cite_upgrade_temp, parse_citation_mode,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -27,45 +27,40 @@ use clap_complete::{Shell, generate};
 use commands::{
     CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadView,
     classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
-    cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge,
-    cmd_new_with_opts, cmd_outline, cmd_read, cmd_stats, cmd_template_fill,
-    cmd_template_inspect, cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text,
-    cmd_validate, cmd_validate_with_opts,
+    cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new_with_opts,
+    cmd_outline, cmd_read, cmd_stats, cmd_template_fill, cmd_template_inspect, cmd_textbox_list,
+    cmd_textbox_read, cmd_textbox_replace_text, cmd_validate, cmd_validate_with_opts,
 };
 use config::WordxConfig;
 use doc_cmds::{
     cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_chart_inspect, cmd_chart_list,
     cmd_chart_update_data, cmd_export_md, cmd_export_pages, cmd_export_pdf, cmd_footnote_add,
-    cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list, cmd_footnote_props,
-    cmd_link_add, cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart,
-    cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set, cmd_sanitize, cmd_sdt_get,
-    cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import, cmd_sync_fields, cmd_sync_frontmatter,
+    cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list, cmd_footnote_props, cmd_link_add,
+    cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart,
+    cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set, cmd_sanitize, cmd_sdt_get, cmd_sdt_list,
+    cmd_sdt_set, cmd_split, cmd_style_import, cmd_sync_fields, cmd_sync_frontmatter,
     parse_custom_kv_args,
 };
 use edit_cmds::{
-    cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md,
-    cmd_edit_delete, cmd_edit_insert, cmd_edit_replace, cmd_review_accept_all, cmd_review_stats,
-    cmd_search, cmd_table_append_row, cmd_table_checkbox, cmd_table_list, cmd_table_read,
-    cmd_table_set_cell,
+    cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md, cmd_edit_delete,
+    cmd_edit_insert, cmd_edit_replace, cmd_review_accept_all, cmd_review_stats, cmd_search,
+    cmd_table_append_row, cmd_table_checkbox, cmd_table_list, cmd_table_read, cmd_table_set_cell,
 };
 use figure_cmds::{
     cmd_figure_audit, cmd_figure_insert, cmd_figure_link, cmd_figure_list, cmd_figure_renumber,
     cmd_figure_reorder, cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
 };
 use format_cmds::{
-    cmd_format_break, cmd_format_clear, cmd_format_fonts, cmd_format_inspect,
-    cmd_format_landscape, cmd_format_math, cmd_format_page, cmd_format_page_border,
-    cmd_format_page_break, cmd_format_page_num, cmd_format_para_with_opts, cmd_format_preset,
-    cmd_format_sections, cmd_format_style_set_with_opts, cmd_format_styles,
-    cmd_format_text_with_opts, cmd_format_toc, cmd_format_watermark, cmd_header_footer_list,
-    cmd_header_footer_set, cmd_header_footer_unlink,
+    cmd_format_break, cmd_format_clear, cmd_format_fonts, cmd_format_inspect, cmd_format_landscape,
+    cmd_format_math, cmd_format_page, cmd_format_page_border, cmd_format_page_break,
+    cmd_format_page_num, cmd_format_para_with_opts, cmd_format_preset, cmd_format_sections,
+    cmd_format_style_set_with_opts, cmd_format_styles, cmd_format_text_with_opts, cmd_format_toc,
+    cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
 };
-use wordx_cite::ZoteroSearchFilter;
-use wordx_review::HeaderFooterSlot;
 use review_cmds::{
-    cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_export_clean,
-    cmd_review_list, cmd_review_merge_feedback, cmd_review_reject, cmd_review_reject_all,
-    cmd_review_summary,
+    cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept,
+    cmd_review_export_clean, cmd_review_list, cmd_review_merge_feedback, cmd_review_reject,
+    cmd_review_reject_all, cmd_review_summary,
 };
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_convert_to_text, cmd_table_delete_row_tracked,
@@ -73,6 +68,8 @@ use table_cmds::{
     cmd_table_props, cmd_table_reorder, cmd_table_set_formula, cmd_table_split, cmd_table_style,
     cmd_table_sync, cmd_table_widths,
 };
+use wordx_cite::ZoteroSearchFilter;
+use wordx_review::HeaderFooterSlot;
 
 use crate::batch::cmd_batch;
 use crate::commands::ProfileArg;
@@ -1586,7 +1583,7 @@ enum CiteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Export embedded Zotero (itemData) and EndNote (<record>) references to .bib, .ris, or CSL-JSON
+    /// Export embedded Zotero (itemData) and EndNote (`<record>`) references to .bib, .ris, or CSL-JSON
     ExportBib {
         file: PathBuf,
         #[arg(short, long)]
@@ -1596,7 +1593,7 @@ enum CiteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Convert temporary {Author, Year} or [@key] markers into live Zotero CSL fields
+    /// Convert temporary {Author, Year} or `[@key]` markers into live Zotero CSL fields
     UpgradeTemp {
         file: PathBuf,
         #[arg(long)]
@@ -5053,13 +5050,7 @@ fn run_main() -> ExitCode {
                 min_dpi,
                 require_opaque,
                 json,
-            } => cmd_figure_audit(
-                &file,
-                source_dir.as_deref(),
-                min_dpi,
-                require_opaque,
-                json,
-            ),
+            } => cmd_figure_audit(&file, source_dir.as_deref(), min_dpi, require_opaque, json),
         },
         Commands::Xref { action } => match action {
             XrefCmd::List { file, json } => cmd_xref_list(&file, json),
@@ -5389,8 +5380,12 @@ fn run_main() -> ExitCode {
                 json,
             ),
         },
-        Commands::Header { action } => dispatch_header_footer(action, HeaderFooterSlot::Header, &cfg),
-        Commands::Footer { action } => dispatch_header_footer(action, HeaderFooterSlot::Footer, &cfg),
+        Commands::Header { action } => {
+            dispatch_header_footer(action, HeaderFooterSlot::Header, &cfg)
+        }
+        Commands::Footer { action } => {
+            dispatch_header_footer(action, HeaderFooterSlot::Footer, &cfg)
+        }
         Commands::Sdt { action } => match action {
             SdtCmd::List { file, json } => cmd_sdt_list(&file, json),
             SdtCmd::Get {
@@ -5790,7 +5785,10 @@ mod tests {
             let bytes = render_completions(shell);
             let s = String::from_utf8(bytes).unwrap();
             assert!(!s.trim().is_empty(), "empty completion for {shell:?}");
-            assert!(s.contains("wordx"), "missing 'wordx' in {shell:?} completion");
+            assert!(
+                s.contains("wordx"),
+                "missing 'wordx' in {shell:?} completion"
+            );
         }
     }
 }
