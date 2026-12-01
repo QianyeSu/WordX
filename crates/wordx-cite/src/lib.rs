@@ -3,6 +3,7 @@ pub mod backend;
 pub mod bbt;
 pub mod bib_file;
 pub mod bib_sync;
+pub mod csl_styles;
 pub mod custom_props;
 pub mod detect;
 pub mod endnote;
@@ -41,6 +42,13 @@ pub use custom_props::{
     ensure_custom_props_in_root_rels, ensure_zotero_prefs, inspect_custom_xml_zotero_metadata,
     mark_zotero_has_bibliography, parse_zotero_pref_xml, read_zotero_prefs, write_zotero_prefs,
 };
+pub use csl_styles::{
+    CslStyleInfo, JournalAlias, ResolvedJournalStyle, StyleInstallReport, StyleListReport,
+    StyleSearchReport, builtin_catalog_by_slug, builtin_journal_catalog, get_csl_style_info,
+    install_csl_style, list_csl_styles, parse_csl_style_file, parse_csl_style_header,
+    parse_csl_style_header_from_reader, redact_home_path, resolve_journal_style,
+    scan_installed_csl_styles, search_csl_styles,
+};
 pub use detect::{
     CitationKind, DetectedCitation, classify_instr, detect_citations, detect_citations_in_part,
     extract_zotero_metadata,
@@ -67,7 +75,8 @@ pub use validate::{CitationErrorItem, CitationValidationReport, validate_citatio
 pub use word_sources::{WordSourceEntry, parse_word_sources_xml, scan_word_sources_in_parts};
 pub use zotero_db::{
     ZoteroDbDiscovery, ZoteroDbInfo, ZoteroExtraMetadata, ZoteroSearchFilter, ZoteroSqliteBackend,
-    discover_zotero_db, discover_zotero_db_with_roots, open_zotero_readonly, parse_profiles_ini,
+    discover_zotero_data_dir, discover_zotero_db, discover_zotero_db_with_roots,
+    discover_zotero_styles_dir, open_zotero_readonly, parse_profiles_ini,
     parse_zotero_data_dir_from_prefs, parse_zotero_extra, resolve_db_candidate,
 };
 

@@ -28,9 +28,10 @@ use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_export_bib,
     apply_cite_inject_with_bbt, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
-    apply_cite_sync_preview_with_opts, apply_cite_unformat_endnote, apply_cite_upgrade_temp,
-    build_inject_item_specs, parse_citation_mode, parse_preview_cite_style,
-    resolve_bib_export_format, resolve_inject_display_and_locator_label,
+    apply_cite_styles_info, apply_cite_styles_install, apply_cite_styles_list,
+    apply_cite_styles_search, apply_cite_sync_preview_with_opts, apply_cite_unformat_endnote,
+    apply_cite_upgrade_temp, build_inject_item_specs, parse_citation_mode,
+    parse_preview_cite_style, resolve_bib_export_format, resolve_inject_display_and_locator_label,
     search_citations_data_filtered, search_citations_data_with_bbt,
 };
 use crate::commands::{
@@ -619,7 +620,12 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         "wordx_list" => opt_str(args, "action") != Some("ls"),
         "wordx_sdt" => !matches!(opt_str(args, "action"), Some("list" | "get")),
         "wordx_link" => !matches!(opt_str(args, "action"), Some("list" | "check")),
-        "wordx_cite_sync_preview" => opt_str(args, "action") != Some("prefs_get"),
+        "wordx_cite_sync_preview" => {
+            !matches!(
+                opt_str(args, "action"),
+                Some("prefs_get" | "styles_list" | "styles_search" | "styles_info")
+            )
+        }
         "wordx_sanitize" => opt_bool(args, "inspect_only", false),
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         "wordx_meta" => opt_str(args, "action") != Some("get"),
@@ -3757,8 +3763,64 @@ fn dispatch_tool(
             }))
         }
         "wordx_cite_sync_preview" => {
-            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let action = opt_str(args, "action").unwrap_or("sync");
+            match action {
+                "styles_list" => {
+                    let styles_dir = match opt_str(args, "styles_dir") {
+                        Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
+                        None => None,
+                    };
+                    let fmt = opt_str(args, "format");
+                    let builtin_only = opt_bool(args, "builtin_only", false);
+                    let rep = apply_cite_styles_list(styles_dir.as_deref(), fmt, builtin_only)?;
+                    return serde_json::to_value(rep).map_err(|e| e.to_string());
+                }
+                "styles_search" => {
+                    let query = req_str(args, "query")?;
+                    let styles_dir = match opt_str(args, "styles_dir") {
+                        Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
+                        None => None,
+                    };
+                    let rep = apply_cite_styles_search(query, styles_dir.as_deref())?;
+                    return serde_json::to_value(rep).map_err(|e| e.to_string());
+                }
+                "styles_info" => {
+                    let style_ref = opt_str(args, "style_ref")
+                        .or_else(|| opt_str(args, "style"))
+                        .ok_or_else(|| "missing required 'style_ref' parameter".to_string())?;
+                    let checked_style_ref = if Path::new(style_ref).exists() {
+                        sandbox
+                            .check_read_path(Path::new(style_ref))?
+                            .display()
+                            .to_string()
+                    } else {
+                        style_ref.to_string()
+                    };
+                    let styles_dir = match opt_str(args, "styles_dir") {
+                        Some(d) => Some(sandbox.check_read_path(Path::new(d))?),
+                        None => None,
+                    };
+                    let rep = apply_cite_styles_info(&checked_style_ref, styles_dir.as_deref())?;
+                    return serde_json::to_value(rep).map_err(|e| e.to_string());
+                }
+                "styles_install" => {
+                    let csl_file = sandbox.check_read_path(Path::new(req_str(args, "csl_file")?))?;
+                    let styles_dir = match opt_str(args, "styles_dir") {
+                        Some(d) => Some(sandbox.check_write_path(Path::new(d))?),
+                        None => {
+                            let discovered = wordx_cite::discover_zotero_styles_dir(None, None)
+                                .ok_or_else(|| "unable to determine Zotero styles directory; pass styles_dir".to_string())?;
+                            Some(sandbox.check_write_path(&discovered)?)
+                        }
+                    };
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let rep = apply_cite_styles_install(&csl_file, styles_dir.as_deref(), dry_run)?;
+                    return serde_json::to_value(rep).map_err(|e| e.to_string());
+                }
+                _ => {}
+            }
+
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             match action {
                 "prefs_get" => {
                     let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
@@ -3899,7 +3961,7 @@ fn dispatch_tool(
                     }))
                 }
                 other => Err(format!(
-                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair|upgrade_temp|unformat_endnote)"
+                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair|upgrade_temp|unformat_endnote|styles_list|styles_search|styles_info|styles_install)"
                 )),
             }
         }
@@ -5152,10 +5214,10 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_sync_preview",
-            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), repair broken Zotero fields (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), unformat EndNote fields (action=unformat_endnote), or get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set).",
+            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), repair broken Zotero fields (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), or list/search/inspect/install CSL journal styles (action=styles_list|styles_search|styles_info|styles_install).",
             json!({
                 "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set", "repair", "upgrade_temp", "unformat_endnote"] },
+                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set", "repair", "upgrade_temp", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install"] },
                 "output": { "type": "string" },
                 "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
                 "with_bib": { "type": "boolean" },
@@ -5163,6 +5225,12 @@ fn build_tool_definitions() -> Vec<Value> {
                 "bib": { "type": "string" },
                 "superscript": { "type": "boolean" },
                 "style": { "type": "string" },
+                "style_ref": { "type": "string" },
+                "styles_dir": { "type": "string" },
+                "query": { "type": "string" },
+                "csl_file": { "type": "string" },
+                "format": { "type": "string" },
+                "builtin_only": { "type": "boolean" },
                 "locale": { "type": "string" },
                 "has_bibliography": { "type": "boolean" },
                 "delay_citation_updates": { "type": "boolean" },
@@ -5173,7 +5241,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
-            &["file"],
+            &[],
         ),
         tool_def(
             "wordx_list",
@@ -9630,6 +9698,90 @@ mod tests {
         let pkg = DocxPackage::open(&path).unwrap();
         assert!(pkg.read_part_string("word/header1.xml").unwrap().contains("PowerPlusWaterMarkObject1"));
         assert!(pkg.read_part_string("word/document.xml").unwrap().contains("<w:pgBorders"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_styles_list_search_info_install_roundtrip() {
+        assert_eq!(tool_definitions().len(), 49);
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_csl_styles_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src");
+        let styles_dir = dir.join("styles");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&styles_dir).unwrap();
+
+        let nature_csl = src_dir.join("nature.csl");
+        fs::write(
+            &nature_csl,
+            concat!(
+                r#"<?xml version="1.0" encoding="utf-8"?>"#,
+                r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-GB">"#,
+                r#"<info><title>Nature</title><id>http://www.zotero.org/styles/nature</id><category citation-format="numeric"/></info>"#,
+                r#"<citation><layout/></citation></style>"#,
+            ),
+        )
+        .unwrap();
+
+        let sd = styles_dir.display().to_string();
+        let cf = nature_csl.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_install", "csl_file": &cf, "styles_dir": &sd } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_list", "styles_dir": &sd, "format": "numeric" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_search", "query": "gbt7714", "styles_dir": &sd } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "styles_info", "style_ref": "nature", "styles_dir": &sd } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+
+        let list_v: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(list_v["installed_count"], 1);
+        assert_eq!(list_v["styles"][0]["slug"], "nature");
+
+        let search_v: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(search_v["matches"][0]["slug"], "chinese-gb7714-2015-numeric");
+
+        let info_v: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(info_v["installed"], true);
+        assert_eq!(info_v["citation_format"], "numeric");
 
         let _ = fs::remove_dir_all(&dir);
     }

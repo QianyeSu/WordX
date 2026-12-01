@@ -231,6 +231,62 @@ pub fn discover_zotero_db_with_roots(
     }))
 }
 
+fn dir_from_db_or_dir_candidate(raw: &Path) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    if expanded
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
+    {
+        expanded.parent().map(Path::to_path_buf).unwrap_or(expanded)
+    } else {
+        expanded
+    }
+}
+
+/// Discovers the Zotero data directory (`ZOTERO_DATA_DIR`, `WORDX_ZOTERO_DB` parent,
+/// `config_override`, `profiles.ini` -> `prefs.js`, or `~/Zotero`).
+pub fn discover_zotero_data_dir(config_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = env::var_os("ZOTERO_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Some(dir_from_db_or_dir_candidate(Path::new(&p)));
+    }
+    if let Some(p) = env::var_os("WORDX_ZOTERO_DB").filter(|v| !v.is_empty()) {
+        return Some(dir_from_db_or_dir_candidate(Path::new(&p)));
+    }
+    if let Some(p) = config_override {
+        return Some(dir_from_db_or_dir_candidate(p));
+    }
+    for root in default_profile_roots() {
+        let ini_path = root.join("profiles.ini");
+        if !ini_path.is_file() {
+            continue;
+        }
+        if let Ok(ini_text) = fs::read_to_string(&ini_path) {
+            for profile_dir in parse_profiles_ini(&root, &ini_text) {
+                let prefs_path = profile_dir.join("prefs.js");
+                if let Ok(prefs_text) = fs::read_to_string(&prefs_path) {
+                    if let Some(custom_dir) = parse_zotero_data_dir_from_prefs(&prefs_text) {
+                        return Some(dir_from_db_or_dir_candidate(&custom_dir));
+                    }
+                }
+            }
+        }
+    }
+    home_dir().map(|h| h.join("Zotero"))
+}
+
+/// Discovers the local Zotero `styles` directory (`<zotero_data_dir>/styles`), honoring
+/// an explicit `--styles-dir` override when supplied.
+pub fn discover_zotero_styles_dir(
+    explicit_styles_dir: Option<&Path>,
+    config_override: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_styles_dir {
+        return Some(expand_tilde(explicit));
+    }
+    discover_zotero_data_dir(config_override).map(|d| d.join("styles"))
+}
+
 /// Parses Mozilla/Zotero `profiles.ini` and returns profile directories ordered
 /// with `Default=1` first.
 pub fn parse_profiles_ini(root: &Path, ini: &str) -> Vec<PathBuf> {
