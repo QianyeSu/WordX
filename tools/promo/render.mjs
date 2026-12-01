@@ -27,8 +27,12 @@ const FPS = 30;
 const DURATION_SEC = 26.0;
 const TOTAL_FRAMES = Math.round(FPS * DURATION_SEC); // 780 frames
 
+const GIF_FPS = 20; // 50ms exact centisecond delay (smooth 20 fps, zero judder)
+const GIF_FRAMES = 280; // 14.0s crisp 720p showcase loop across all 5 acts (<= 4.5 MiB)
+
 const args = process.argv.slice(2);
 const STILLS_ONLY = args.includes('--stills');
+const GIF_ONLY = args.includes('--gif-only');
 
 function ensureDirs() {
   for (const dir of [PROFILE_DIR, CACHE_DIR, STILLS_DIR, path.join(SCRATCH_BASE, 'tmp'), path.dirname(OUT_MP4)]) {
@@ -149,6 +153,59 @@ function runFfmpeg(ffmpegArgs) {
   });
 }
 
+async function renderGifFromChrome(cdp) {
+  console.log(`Rendering ${GIF_FRAMES} lossless RGB PNG frames (${GIF_FPS} fps, 1280x720) -> ${OUT_GIF}`);
+  const vf = [
+    '[0:v]scale=1280:720:flags=lanczos,split[s0][s1]',
+    '[s0]palettegen=max_colors=256:stats_mode=diff[p]',
+    '[s1][p]paletteuse=dither=none:diff_mode=rectangle',
+  ].join(';');
+
+  const gifProc = spawn(
+    FFMPEG_BIN,
+    [
+      '-y',
+      '-f', 'image2pipe',
+      '-vcodec', 'png',
+      '-r', String(GIF_FPS),
+      '-i', '-',
+      '-filter_complex', vf,
+      '-loop', '0',
+      OUT_GIF,
+    ],
+    { stdio: ['pipe', 'ignore', 'pipe'] }
+  );
+
+  let gifErr = '';
+  let ffExited = false;
+  gifProc.stderr.on('data', (d) => { gifErr += d.toString('utf8'); });
+  gifProc.stdin.on('error', () => {});
+  const exitPromise = new Promise((resolve, reject) => {
+    gifProc.once('exit', (code) => {
+      ffExited = true;
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg GIF encode failed (${code}):\n${gifErr}`));
+    });
+  });
+
+  for (let frame = 0; frame < GIF_FRAMES; frame++) {
+    if (ffExited) break;
+    const t = (frame / (GIF_FRAMES - 1)) * DURATION_SEC;
+    await cdp.send('Runtime.evaluate', { expression: `window.renderAt(${t.toFixed(4)})` });
+    const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    const buf = Buffer.from(data, 'base64');
+    if (!gifProc.stdin.write(buf)) {
+      await new Promise((res) => gifProc.stdin.once('drain', res));
+    }
+    if ((frame + 1) % 100 === 0) {
+      console.log(`  captured GIF frame ${frame + 1}/${GIF_FRAMES}`);
+    }
+  }
+
+  gifProc.stdin.end();
+  await exitPromise;
+}
+
 async function main() {
   ensureDirs();
   const { proc: chromeProc, wsUrl } = await launchChrome();
@@ -184,6 +241,13 @@ async function main() {
         fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
         console.log(`Captured ${outPath} @ t=${t}s`);
       }
+      return;
+    }
+
+    if (GIF_ONLY) {
+      await renderGifFromChrome(cdp);
+      const gifSize = (fs.statSync(OUT_GIF).size / (1024 * 1024)).toFixed(2);
+      console.log(`Done (--gif-only): wordx-demo.gif=${gifSize} MiB`);
       return;
     }
 
@@ -238,29 +302,7 @@ async function main() {
       });
     });
 
-    // Two-pass high-readability GIF (Acts 2-4 @ 960x540, 10 fps, 128 colors for <2.5MB loop)
-    const gifFilter = 'fps=10,setpts=0.65*PTS,scale=960:540:flags=lanczos';
-    console.log(`Generating palette -> ${DEFAULT_PALETTE}`);
-    await runFfmpeg([
-      '-y',
-      '-ss', '4.0',
-      '-t', '18.5',
-      '-i', OUT_MP4,
-      '-vf', `${gifFilter},palettegen=max_colors=128:stats_mode=diff`,
-      DEFAULT_PALETTE,
-    ]);
-
-    console.log(`Generating GIF -> ${OUT_GIF}`);
-    await runFfmpeg([
-      '-y',
-      '-ss', '4.0',
-      '-t', '18.5',
-      '-i', OUT_MP4,
-      '-i', DEFAULT_PALETTE,
-      '-lavfi', `${gifFilter} [x]; [x][1:v] paletteuse=dither=bayer:bayer_scale=4`,
-      '-loop', '0',
-      OUT_GIF,
-    ]);
+    await renderGifFromChrome(cdp);
 
     const mp4Size = (fs.statSync(OUT_MP4).size / (1024 * 1024)).toFixed(2);
     const gifSize = (fs.statSync(OUT_GIF).size / (1024 * 1024)).toFixed(2);

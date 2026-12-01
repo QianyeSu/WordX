@@ -1,12 +1,13 @@
 # WordX Promo & Demo Media Pipeline
 
-Reproducible, zero-npm pipeline generating `docs/assets/wordx-promo.mp4` (`1920×1080`, 30 fps H.264 + AAC) and `docs/assets/wordx-demo.gif` (`960×540`, 12 fps two-pass palette) using local Google Chrome CDP, Node.js `v26+`, Python 3 stdlib, and `ffmpeg`.
+Reproducible, zero-npm pipeline generating `docs/assets/wordx-promo.mp4` (`1920×1080`, 30 fps H.264 + AAC) and `docs/assets/wordx-demo.gif` (`1280×720`, 20 fps lossless-RGB direct 256-color palette with `diff_mode=rectangle`) using local Google Chrome CDP, Node.js `v26+`, Python 3 stdlib, and `ffmpeg`.
 
 ## Files
 
 - `scene.html`: Deterministic `1920×1080` motion-graphics canvas driven by `window.renderAt(t)` (`t ∈ [0.0, 26.0]`).
 - `gen_audio.py`: Pure Python stdlib 48 kHz stereo ambient-tech synth (`Dm9 → BbMaj7 → C6 → Am7`, `-16 LUFS`).
-- `render.mjs`: Headless Chrome CDP controller piping raw PNG frames directly to `ffmpeg` (`--stills` dumps 5 keyframe PNGs).
+- `render.mjs`: Headless Chrome CDP controller piping lossless RGB PNG frames directly to `ffmpeg` (`--stills` dumps 5 keyframe PNGs; `--gif-only` regenerates the 720p GIF directly).
+- `gen_why_wordx.py`: Drives `vectorcraft-cli` headless to generate the 2×2 `docs/assets/why-wordx.svg` and `docs/assets/why-wordx-dark.svg` cards shown in `README.md`.
 
 ## Scene Timing
 

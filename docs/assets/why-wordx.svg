@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="960" height="444" viewBox="0 0 960 444">
+  <defs>
+    <clipPath id="clip-path-1">
+      <path d="M24 12 L458 12 C464.627 12 470 17.373 470 24 L470 200 C470 206.627 464.627 212 458 212 L24 212 C17.373 212 12 206.627 12 200 L12 24 C12 17.373 17.373 12 24 12 Z"/>
+    </clipPath>
+    <clipPath id="clip-path-2">
+      <path d="M502 12 L936 12 C942.627 12 948 17.373 948 24 L948 200 C948 206.627 942.627 212 936 212 L502 212 C495.373 212 490 206.627 490 200 L490 24 C490 17.373 495.373 12 502 12 Z"/>
+    </clipPath>
+    <clipPath id="clip-path-3">
+      <path d="M24 232 L458 232 C464.627 232 470 237.373 470 244 L470 420 C470 426.627 464.627 432 458 432 L24 432 C17.373 432 12 426.627 12 420 L12 244 C12 237.373 17.373 232 24 232 Z"/>
+    </clipPath>
+    <clipPath id="clip-path-4">
+      <path d="M429.5 256.5 L438.5 256.5 C439.881 256.5 441 257.619 441 259 L441 271 C441 272.381 439.881 273.5 438.5 273.5 L429.5 273.5 C428.119 273.5 427 272.381 427 271 L427 259 C427 257.619 428.119 256.5 429.5 256.5 Z"/>
+    </clipPath>
+    <clipPath id="clip-path-5">
+      <path d="M502 232 L936 232 C942.627 232 948 237.373 948 244 L948 420 C948 426.627 942.627 432 936 432 L502 432 C495.373 432 490 426.627 490 420 L490 244 C490 237.373 495.373 232 502 232 Z"/>
+    </clipPath>
+    <clipPath id="clip-path-6">
+      <path d="M909 257 L915 257 C917.209 257 919 258.791 919 261 L919 269 C919 271.209 917.209 273 915 273 L909 273 C906.791 273 905 271.209 905 269 L905 261 C905 258.791 906.791 257 909 257 Z"/>
+    </clipPath>
+  </defs>
+  <title>Untitled-1</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <g>
+      <path d="M24 12 L458 12 C464.627 12 470 17.373 470 24 L470 200 C470 206.627 464.627 212 458 212 L24 212 C17.373 212 12 206.627 12 200 L12 24 C12 17.373 17.373 12 24 12 Z" fill="#ffffff"/>
+      <path d="M24 12 L458 12 C464.627 12 470 17.373 470 24 L470 200 C470 206.627 464.627 212 458 212 L24 212 C17.373 212 12 206.627 12 200 L12 24 C12 17.373 17.373 12 24 12 Z" fill="none" stroke="#d6dbe4" stroke-width="2.4" stroke-miterlimit="10" clip-path="url(#clip-path-1)"/>
+    </g>
+    <path d="M28 32 L28 32 C29.105 32 30 32.895 30 34 L30 76 C30 77.105 29.105 78 28 78 L28 78 C26.895 78 26 77.105 26 76 L26 34 C26 32.895 26.895 32 28 32 Z" fill="#1e4e8c"/>
+    <path d="M48 32 L189 32 C192.314 32 195 34.686 195 38 L195 48 C195 51.314 192.314 54 189 54 L48 54 C44.686 54 42 51.314 42 48 L42 38 C42 34.686 44.686 32 48 32 Z" fill="#eef4fc"/>
+    <text transform="matrix(1 0 0 1 52 46.5)" x="0" y="0" xml:space="preserve" font-family="Menlo, monospace" font-size="10.5" font-weight="bold" fill="#1e4e8c"><tspan x="0" y="0">01 · BYTE-SPAN ENGINE</tspan></text>
+    <path d="M428 31 L440 31 C444.418 31 448 34.582 448 39 L448 51 C448 55.418 444.418 59 440 59 L428 59 C423.582 59 420 55.418 420 51 L420 39 C420 34.582 423.582 31 428 31 Z" fill="#e8effa"/>
+    <line x1="430" y1="39" x2="425" y2="45" fill="none" stroke="#1e4e8c" stroke-width="1.8" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line x1="425" y1="45" x2="430" y2="51" fill="none" stroke="#1e4e8c" stroke-width="1.8" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line x1="438" y1="39" x2="443" y2="45" fill="none" stroke="#1e4e8c" stroke-width="1.8" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line x1="443" y1="45" x2="438" y2="51" fill="none" stroke="#1e4e8c" stroke-width="1.8" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line x1="435.5" y1="38" x2="432.5" y2="52" fill="none" stroke="#1e4e8c" stroke-width="1.6" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 42 80)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="19.5" font-weight="bold" fill="#111113"><tspan x="0" y="0">Surgical by design</tspan></text>
+    <line x1="42" y1="96" x2="442" y2="96" fill="none" stroke="#e6e9ef" stroke-linecap="round" stroke-miterlimit="10"/>
+    <circle cx="46.5" cy="122" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 58 126)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Descending UTF-8 byte-span XML patching</tspan></text>
+    <circle cx="46.5" cy="150" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 58 154)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Zero full-DOM re-serialization overhead</tspan></text>
+    <circle cx="46.5" cy="178" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 58 182)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Keeps mc:Ignorable &amp; roots byte-identical</tspan></text>
+    <g>
+      <path d="M502 12 L936 12 C942.627 12 948 17.373 948 24 L948 200 C948 206.627 942.627 212 936 212 L502 212 C495.373 212 490 206.627 490 200 L490 24 C490 17.373 495.373 12 502 12 Z" fill="#ffffff"/>
+      <path d="M502 12 L936 12 C942.627 12 948 17.373 948 24 L948 200 C948 206.627 942.627 212 936 212 L502 212 C495.373 212 490 206.627 490 200 L490 24 C490 17.373 495.373 12 502 12 Z" fill="none" stroke="#d6dbe4" stroke-width="2.4" stroke-miterlimit="10" clip-path="url(#clip-path-2)"/>
+    </g>
+    <path d="M506 32 L506 32 C507.105 32 508 32.895 508 34 L508 76 C508 77.105 507.105 78 506 78 L506 78 C504.895 78 504 77.105 504 76 L504 34 C504 32.895 504.895 32 506 32 Z" fill="#1e4e8c"/>
+    <path d="M526 32 L717 32 C720.314 32 723 34.686 723 38 L723 48 C723 51.314 720.314 54 717 54 L526 54 C522.686 54 520 51.314 520 48 L520 38 C520 34.686 522.686 32 526 32 Z" fill="#eef4fc"/>
+    <text transform="matrix(1 0 0 1 530 46.5)" x="0" y="0" xml:space="preserve" font-family="Menlo, monospace" font-size="10.5" font-weight="bold" fill="#1e4e8c"><tspan x="0" y="0">02 · 9.9 MiB RSS · 50 MiB DOC</tspan></text>
+    <path d="M906 31 L918 31 C922.418 31 926 34.582 926 39 L926 51 C926 55.418 922.418 59 918 59 L906 59 C901.582 59 898 55.418 898 51 L898 39 C898 34.582 901.582 31 906 31 Z" fill="#e8effa"/>
+    <line x1="904" y1="40" x2="920" y2="40" fill="none" stroke="#1e4e8c" stroke-width="2" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line x1="904" y1="45" x2="916" y2="45" fill="none" stroke="#1e4e8c" stroke-width="2" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line x1="904" y1="50" x2="920" y2="50" fill="none" stroke="#1e4e8c" stroke-width="2" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 520 80)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="19.5" font-weight="bold" fill="#111113"><tspan x="0" y="0">Streaming &amp; lean</tspan></text>
+    <line x1="520" y1="96" x2="920" y2="96" fill="none" stroke="#e6e9ef" stroke-linecap="round" stroke-miterlimit="10"/>
+    <circle cx="524.5" cy="122" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 536 126)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Raw ZIP passthrough for untouched media</tspan></text>
+    <circle cx="524.5" cy="150" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 536 154)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Single rolling *.backup_session.docx</tspan></text>
+    <circle cx="524.5" cy="178" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 536 182)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Atomic commit under 10 MiB peak RSS</tspan></text>
+    <g>
+      <path d="M24 232 L458 232 C464.627 232 470 237.373 470 244 L470 420 C470 426.627 464.627 432 458 432 L24 432 C17.373 432 12 426.627 12 420 L12 244 C12 237.373 17.373 232 24 232 Z" fill="#ffffff"/>
+      <path d="M24 232 L458 232 C464.627 232 470 237.373 470 244 L470 420 C470 426.627 464.627 432 458 432 L24 432 C17.373 432 12 426.627 12 420 L12 244 C12 237.373 17.373 232 24 232 Z" fill="none" stroke="#d6dbe4" stroke-width="2.4" stroke-miterlimit="10" clip-path="url(#clip-path-3)"/>
+    </g>
+    <path d="M28 252 L28 252 C29.105 252 30 252.895 30 254 L30 296 C30 297.105 29.105 298 28 298 L28 298 C26.895 298 26 297.105 26 296 L26 254 C26 252.895 26.895 252 28 252 Z" fill="#1e4e8c"/>
+    <path d="M48 252 L214 252 C217.314 252 220 254.686 220 258 L220 268 C220 271.314 217.314 274 214 274 L48 274 C44.686 274 42 271.314 42 268 L42 258 C42 254.686 44.686 252 48 252 Z" fill="#eef4fc"/>
+    <text transform="matrix(1 0 0 1 52 266.5)" x="0" y="0" xml:space="preserve" font-family="Menlo, monospace" font-size="10.5" font-weight="bold" fill="#1e4e8c"><tspan x="0" y="0">03 · OMML · ZOTERO · XREF</tspan></text>
+    <path d="M428 251 L440 251 C444.418 251 448 254.582 448 259 L448 271 C448 275.418 444.418 279 440 279 L428 279 C423.582 279 420 275.418 420 271 L420 259 C420 254.582 423.582 251 428 251 Z" fill="#e8effa"/>
+    <g>
+      <path d="M429.5 256.5 L438.5 256.5 C439.881 256.5 441 257.619 441 259 L441 271 C441 272.381 439.881 273.5 438.5 273.5 L429.5 273.5 C428.119 273.5 427 272.381 427 271 L427 259 C427 257.619 428.119 256.5 429.5 256.5 Z" fill="none" stroke="#1e4e8c" stroke-width="3.2" stroke-miterlimit="10" clip-path="url(#clip-path-4)"/>
+    </g>
+    <line x1="430.5" y1="262" x2="437.5" y2="262" fill="none" stroke="#1e4e8c" stroke-width="1.5" stroke-linecap="round" stroke-miterlimit="10"/>
+    <line x1="430.5" y1="266.5" x2="436" y2="266.5" fill="none" stroke="#1e4e8c" stroke-width="1.5" stroke-linecap="round" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 42 300)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="19.5" font-weight="bold" fill="#111113"><tspan x="0" y="0">Academic-grade fidelity</tspan></text>
+    <line x1="42" y1="316" x2="442" y2="316" fill="none" stroke="#e6e9ef" stroke-linecap="round" stroke-miterlimit="10"/>
+    <circle cx="46.5" cy="342" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 58 346)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Native &lt;m:oMath&gt; &amp; right-aligned #(n)</tspan></text>
+    <circle cx="46.5" cy="370" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 58 374)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Read-only Zotero SQLite &amp; .bib / .ris</tspan></text>
+    <circle cx="46.5" cy="398" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 58 402)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Word-level redlines &amp; bilingual xrefs</tspan></text>
+    <g>
+      <path d="M502 232 L936 232 C942.627 232 948 237.373 948 244 L948 420 C948 426.627 942.627 432 936 432 L502 432 C495.373 432 490 426.627 490 420 L490 244 C490 237.373 495.373 232 502 232 Z" fill="#ffffff"/>
+      <path d="M502 232 L936 232 C942.627 232 948 237.373 948 244 L948 420 C948 426.627 942.627 432 936 432 L502 432 C495.373 432 490 426.627 490 420 L490 244 C490 237.373 495.373 232 502 232 Z" fill="none" stroke="#d6dbe4" stroke-width="2.4" stroke-miterlimit="10" clip-path="url(#clip-path-5)"/>
+    </g>
+    <path d="M506 252 L506 252 C507.105 252 508 252.895 508 254 L508 296 C508 297.105 507.105 298 506 298 L506 298 C504.895 298 504 297.105 504 296 L504 254 C504 252.895 504.895 252 506 252 Z" fill="#1e4e8c"/>
+    <path d="M526 252 L692 252 C695.314 252 698 254.686 698 258 L698 268 C698 271.314 695.314 274 692 274 L526 274 C522.686 274 520 271.314 520 268 L520 258 C520 254.686 522.686 252 526 252 Z" fill="#eef4fc"/>
+    <text transform="matrix(1 0 0 1 530 266.5)" x="0" y="0" xml:space="preserve" font-family="Menlo, monospace" font-size="10.5" font-weight="bold" fill="#1e4e8c"><tspan x="0" y="0">04 · 50 TOOLS · SANDBOXED</tspan></text>
+    <path d="M906 251 L918 251 C922.418 251 926 254.582 926 259 L926 271 C926 275.418 922.418 279 918 279 L906 279 C901.582 279 898 275.418 898 271 L898 259 C898 254.582 901.582 251 906 251 Z" fill="#e8effa"/>
+    <g>
+      <path d="M909 257 L915 257 C917.209 257 919 258.791 919 261 L919 269 C919 271.209 917.209 273 915 273 L909 273 C906.791 273 905 271.209 905 269 L905 261 C905 258.791 906.791 257 909 257 Z" fill="none" stroke="#1e4e8c" stroke-width="3.2" stroke-miterlimit="10" clip-path="url(#clip-path-6)"/>
+    </g>
+    <circle cx="912" cy="265" r="2.5" fill="#1e4e8c"/>
+    <text transform="matrix(1 0 0 1 520 300)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="19.5" font-weight="bold" fill="#111113"><tspan x="0" y="0">Agent-ready MCP</tspan></text>
+    <line x1="520" y1="316" x2="920" y2="316" fill="none" stroke="#e6e9ef" stroke-linecap="round" stroke-miterlimit="10"/>
+    <circle cx="524.5" cy="342" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 536 346)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Stdio JSON-RPC 2.0 with zero runtime deps</tspan></text>
+    <circle cx="524.5" cy="370" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 536 374)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Root-confined --allow-dir &amp; --toolset</tspan></text>
+    <circle cx="524.5" cy="398" r="2.5" fill="#2b579a"/>
+    <text transform="matrix(1 0 0 1 536 402)" x="0" y="0" xml:space="preserve" font-family="&apos;Helvetica Neue&apos;, sans-serif" font-size="13.5" fill="#3f434a"><tspan x="0" y="0">Prompt-fenced --untrusted-fence &amp; SHA-256</tspan></text>
+  </g>
+</svg>

@@ -50,9 +50,12 @@
 <a id="why-wordx"></a>
 ## Why WordX
 
-| Surgical by design | Streaming & lean | Academic-grade fidelity | Agent-ready MCP |
-| :--- | :--- | :--- | :--- |
-| Patches UTF-8 byte spans in descending order without full-DOM re-serialization. Keeps `<w:document>` roots, `<mc:AlternateContent>` textboxes, and `mc:Ignorable` namespaces byte-identical. | Streams untouched ZIP parts (images, fonts, themes) via `raw_copy_file`. Single rolling `*.backup_session.docx`, same-FS atomic write, and `9.9 MiB` RSS on a `50 MiB` `.docx`. | Native `<m:oMath>` / `<m:eqArr>` math, read-only Zotero SQLite + `.bib`/`.ris` citations, LCS word-level Track Changes diff, and bilingual Nature / Chinese thesis `SEQ`/`REF` xrefs. | Sandboxed stdio JSON-RPC 2.0 server exposing **50 tools** with `--allow-dir` root confinement, `--toolset` filtering, `--untrusted-fence`, and `--if-match` SHA-256 locks. |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/why-wordx-dark.svg" />
+    <img src="docs/assets/why-wordx.svg" alt="Why WordX: Surgical by design, Streaming & lean, Academic-grade fidelity, Agent-ready MCP" width="100%" />
+  </picture>
+</p>
 
 ### Benchmark: Legacy OpenXML Skill vs WordX CLI
 
