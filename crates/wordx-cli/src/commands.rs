@@ -4341,6 +4341,23 @@ mod tests {
         assert_eq!(doc_rep.mcp_tools_count, crate::mcp::tool_definitions().len());
         assert!(doc_rep.checks.iter().any(|c| c.name == "better_bibtex_rpc"));
         assert!(doc_rep.checks.iter().any(|c| c.name == "temp_dir" && c.ok));
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed_home = home.trim_end_matches(['/', '\\']);
+            if !trimmed_home.is_empty() {
+                let sample = format!("prefs.js ({trimmed_home}/Library/Application Support/Zotero/prefs.js)");
+                let redacted = redact_home_path(&sample);
+                assert!(!redacted.contains(trimmed_home), "redacted: {redacted}");
+                assert!(redacted.contains("~/Library/Application Support/Zotero/prefs.js"));
+                for c in &doc_rep.checks {
+                    assert!(
+                        !c.detail.contains(trimmed_home),
+                        "doctor check '{}' leaked HOME: {}",
+                        c.name,
+                        c.detail
+                    );
+                }
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4583,10 +4600,11 @@ pub struct DoctorReport {
 }
 
 fn redact_home_path(raw: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let home_str = home.to_string_lossy();
-        if !home_str.is_empty() && raw.starts_with(home_str.as_ref()) {
-            return format!("~{}", &raw[home_str.len()..]);
+        let trimmed = home_str.trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() {
+            return raw.replace(trimmed, "~");
         }
     }
     raw.to_string()
@@ -4614,19 +4632,23 @@ pub fn run_doctor_report() -> DoctorReport {
     match wordx_cite::zotero_db::discover_zotero_db(None, None) {
         Ok(cand) => {
             let disp = redact_home_path(&cand.db_path.display().to_string());
+            let source_disp = redact_home_path(&cand.source);
             match wordx_cite::zotero_db::ZoteroSqliteBackend::open(&cand.db_path, &cand.source) {
                 Ok(_) => checks.push(DoctorCheck {
                     name: "zotero_sqlite".to_string(),
                     ok: true,
                     status: "ok".to_string(),
-                    detail: format!("readable ({disp}, source={})", cand.source),
+                    detail: format!("readable ({disp}, source={source_disp})"),
                 }),
-                Err(err) => checks.push(DoctorCheck {
-                    name: "zotero_sqlite".to_string(),
-                    ok: false,
-                    status: "warn".to_string(),
-                    detail: format!("found at {disp} but open failed: {err}"),
-                }),
+                Err(err) => {
+                    let err_disp = redact_home_path(&err.to_string());
+                    checks.push(DoctorCheck {
+                        name: "zotero_sqlite".to_string(),
+                        ok: false,
+                        status: "warn".to_string(),
+                        detail: format!("found at {disp} but open failed: {err_disp}"),
+                    });
+                }
             }
         }
         Err(_) => checks.push(DoctorCheck {
