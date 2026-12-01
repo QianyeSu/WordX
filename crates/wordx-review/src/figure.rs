@@ -54,6 +54,18 @@ pub struct ImageInfo {
     pub height_px: u32,
 }
 
+/// Extended image inspection metadata including PNG alpha transparency detection and vector status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageDimensionsMeta {
+    pub format: ImageFormat,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub has_alpha: bool,
+    pub is_vector: bool,
+    pub color_type: Option<u8>,
+    pub alpha_reason: Option<String>,
+}
+
 fn detect_unsupported_raster_format(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"II*\x00")
         || bytes.starts_with(b"MM\x00*")
@@ -261,6 +273,470 @@ pub fn read_image_info(bytes: &[u8]) -> Result<ImageInfo, ReviewError> {
     Err(ReviewError::Edit(
         "unsupported or corrupt image format (supported: PNG, JPEG, SVG)".into(),
     ))
+}
+
+fn inspect_png_alpha(bytes: &[u8]) -> (u8, bool, Option<String>) {
+    let color_type = bytes[25];
+    if color_type == 4 {
+        return (
+            color_type,
+            true,
+            Some("PNG grayscale+alpha (color_type=4)".to_string()),
+        );
+    }
+    if color_type == 6 {
+        return (
+            color_type,
+            true,
+            Some("PNG RGBA alpha channel (color_type=6)".to_string()),
+        );
+    }
+    // Scan pre-IDAT chunks for a tRNS transparency chunk (color types 0, 2, 3).
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        if ctype == b"tRNS" {
+            return (
+                color_type,
+                true,
+                Some("PNG tRNS transparency chunk".to_string()),
+            );
+        }
+        if ctype == b"IDAT" || ctype == b"IEND" {
+            break;
+        }
+        let Some(next) = pos.checked_add(12).and_then(|v| v.checked_add(len)) else {
+            break;
+        };
+        if next > bytes.len() {
+            break;
+        }
+        pos = next;
+    }
+    (color_type, false, None)
+}
+
+/// Pure-Rust PNG/JPEG/SVG header inspection returning dimensions, vector flag, and PNG alpha metadata.
+pub fn inspect_image_dimensions(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+) -> Result<ImageDimensionsMeta, ReviewError> {
+    if bytes.len() >= 26 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let width_px = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height_px = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if width_px == 0 || height_px == 0 {
+            return Err(ReviewError::Edit("PNG image has zero dimension".into()));
+        }
+        let (color_type, has_alpha, alpha_reason) = inspect_png_alpha(bytes);
+        return Ok(ImageDimensionsMeta {
+            format: ImageFormat::Png,
+            width_px,
+            height_px,
+            has_alpha,
+            is_vector: false,
+            color_type: Some(color_type),
+            alpha_reason,
+        });
+    }
+
+    let info = read_image_info(bytes)?;
+    let _ = ext_hint;
+    Ok(ImageDimensionsMeta {
+        format: info.format,
+        width_px: info.width_px,
+        height_px: info.height_px,
+        has_alpha: false,
+        is_vector: info.format == ImageFormat::Svg,
+        color_type: None,
+        alpha_reason: None,
+    })
+}
+
+/// Audit thresholds controlling `audit_figures_with_sources`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FigureAuditOptions {
+    pub min_dpi: f64,
+    pub require_opaque: bool,
+}
+
+impl Default for FigureAuditOptions {
+    fn default() -> Self {
+        Self {
+            min_dpi: 300.0,
+            require_opaque: false,
+        }
+    }
+}
+
+/// Source-file freshness status relative to `--source-dir`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FigureSourceStatus {
+    Fresh,
+    Stale,
+    Unmatched,
+    NotChecked,
+}
+
+/// Candidate figure file discovered under `--source-dir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceMediaCandidate {
+    pub redacted_path: String,
+    pub file_name: String,
+    pub stem: String,
+    pub ext: String,
+    pub sha256: String,
+}
+
+/// Single diagnostic issue raised during `wordx figure audit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FigureAuditIssue {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+}
+
+/// Per-figure audit details combining embedded media metrics and `--source-dir` SHA-256 staleness.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureAuditEntry {
+    pub index: usize,
+    pub para_index: usize,
+    pub media_target: Option<String>,
+    pub name: Option<String>,
+    pub descr: Option<String>,
+    pub format: Option<String>,
+    pub is_vector: bool,
+    pub width_px: Option<u32>,
+    pub height_px: Option<u32>,
+    pub has_alpha: bool,
+    pub cx_emu: Option<u64>,
+    pub cy_emu: Option<u64>,
+    pub width_in: Option<f64>,
+    pub height_in: Option<f64>,
+    pub dpi_x: Option<f64>,
+    pub dpi_y: Option<f64>,
+    pub aspect_distortion_pct: Option<f64>,
+    pub embedded_sha256: Option<String>,
+    pub source_status: FigureSourceStatus,
+    pub matched_source_path: Option<String>,
+    pub matched_source_sha256: Option<String>,
+    pub issues: Vec<FigureAuditIssue>,
+}
+
+/// Aggregate report emitted by `wordx figure audit`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureAuditReport {
+    pub total_figures: usize,
+    pub min_dpi: f64,
+    pub require_opaque: bool,
+    pub source_dir: Option<String>,
+    pub stale_count: usize,
+    pub low_dpi_count: usize,
+    pub alpha_count: usize,
+    pub distortion_count: usize,
+    pub total_issues: usize,
+    pub figures: Vec<FigureAuditEntry>,
+}
+
+fn round2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+fn normalize_figure_stem(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let no_ext = lower
+        .rsplit_once('.')
+        .filter(|(_, ext)| matches!(*ext, "png" | "jpg" | "jpeg" | "svg" | "webp"))
+        .map(|(s, _)| s)
+        .unwrap_or(&lower);
+    let compact: String = no_ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if let Some(rest) = compact.strip_prefix("figure") {
+        if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
+            return format!("fig{}", rest.trim_start_matches('0').max("0"));
+        }
+    }
+    if let Some(rest) = compact.strip_prefix("fig") {
+        if rest.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty() {
+            return format!("fig{}", rest.trim_start_matches('0').max("0"));
+        }
+    }
+    compact
+}
+
+fn match_source_candidate<'a>(
+    entry: &FigureEntry,
+    embedded_sha256: &str,
+    candidates: &'a [SourceMediaCandidate],
+) -> (FigureSourceStatus, Option<&'a SourceMediaCandidate>) {
+    if let Some(exact) = candidates.iter().find(|c| c.sha256 == embedded_sha256) {
+        return (FigureSourceStatus::Fresh, Some(exact));
+    }
+
+    let media_base = entry
+        .media_target
+        .as_deref()
+        .and_then(|t| t.rsplit('/').next())
+        .unwrap_or("");
+    let media_stem = media_base
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(media_base);
+    let media_ext = media_base
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !media_base.is_empty() {
+        if let Some(by_name) = candidates
+            .iter()
+            .find(|c| c.file_name.eq_ignore_ascii_case(media_base))
+        {
+            return (FigureSourceStatus::Stale, Some(by_name));
+        }
+        if let Some(by_stem) = candidates
+            .iter()
+            .find(|c| !c.stem.is_empty() && c.stem.eq_ignore_ascii_case(media_stem))
+        {
+            return (FigureSourceStatus::Stale, Some(by_stem));
+        }
+    }
+
+    let mut label_stems = Vec::new();
+    if !media_stem.is_empty() {
+        label_stems.push(normalize_figure_stem(media_stem));
+    }
+    if let Some(ref name) = entry.name {
+        let norm = normalize_figure_stem(name);
+        if !norm.is_empty() {
+            label_stems.push(norm);
+        }
+    }
+    if let Some(ref descr) = entry.descr {
+        let norm = normalize_figure_stem(descr);
+        if !norm.is_empty() {
+            label_stems.push(norm);
+        }
+    }
+
+    for ls in &label_stems {
+        if let Some(m) = candidates
+            .iter()
+            .find(|c| normalize_figure_stem(&c.stem) == *ls && c.ext == media_ext)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|c| normalize_figure_stem(&c.stem) == *ls)
+            })
+        {
+            return (FigureSourceStatus::Stale, Some(m));
+        }
+    }
+
+    (FigureSourceStatus::Unmatched, None)
+}
+
+/// Audits all DrawingML figures in `doc_xml` against embedded media bytes, optional
+/// `--source-dir` SHA-256 candidates, minimum DPI, aspect ratio tolerance (3%), and PNG alpha channels.
+pub fn audit_figures_with_sources<R, H>(
+    doc_xml: &str,
+    rels_xml: Option<&str>,
+    source_dir_redacted: Option<String>,
+    source_candidates: Option<&[SourceMediaCandidate]>,
+    opts: &FigureAuditOptions,
+    mut read_media: R,
+    mut sha256_fn: H,
+) -> Result<FigureAuditReport, ReviewError>
+where
+    R: FnMut(&str) -> Option<Vec<u8>>,
+    H: FnMut(&[u8]) -> String,
+{
+    let figures = list_figures(doc_xml, rels_xml)?;
+    let mut entries = Vec::with_capacity(figures.len());
+    let mut stale_count = 0usize;
+    let mut low_dpi_count = 0usize;
+    let mut alpha_count = 0usize;
+    let mut distortion_count = 0usize;
+    let mut total_issues = 0usize;
+
+    for fig in figures {
+        let mut issues = Vec::new();
+        let width_in = fig.cx_emu.filter(|&v| v > 0).map(|v| v as f64 / 914_400.0);
+        let height_in = fig.cy_emu.filter(|&v| v > 0).map(|v| v as f64 / 914_400.0);
+
+        let media_bytes = fig.media_target.as_deref().and_then(&mut read_media);
+        let mut format = None;
+        let mut is_vector = false;
+        let mut width_px = None;
+        let mut height_px = None;
+        let mut has_alpha = false;
+        let mut dpi_x = None;
+        let mut dpi_y = None;
+        let mut aspect_distortion_pct = None;
+        let mut embedded_sha256 = None;
+        let mut source_status = if source_candidates.is_some() {
+            FigureSourceStatus::Unmatched
+        } else {
+            FigureSourceStatus::NotChecked
+        };
+        let mut matched_source_path = None;
+        let mut matched_source_sha256 = None;
+
+        if let Some(ref bytes) = media_bytes {
+            let hash = sha256_fn(bytes);
+            embedded_sha256 = Some(hash.clone());
+
+            let ext_hint = fig
+                .media_target
+                .as_deref()
+                .and_then(|t| t.rsplit('.').next());
+            match inspect_image_dimensions(bytes, ext_hint) {
+                Ok(meta) => {
+                    format = Some(meta.format.ext().to_string());
+                    is_vector = meta.is_vector;
+                    width_px = Some(meta.width_px);
+                    height_px = Some(meta.height_px);
+                    has_alpha = meta.has_alpha;
+
+                    if has_alpha {
+                        alpha_count += 1;
+                        if opts.require_opaque {
+                            let reason = meta
+                                .alpha_reason
+                                .as_deref()
+                                .unwrap_or("PNG alpha transparency");
+                            issues.push(FigureAuditIssue {
+                                code: "FIG_PNG_ALPHA".to_string(),
+                                severity: "warning".to_string(),
+                                message: format!(
+                                    "{reason} detected; flatten to opaque RGB for print consistency"
+                                ),
+                            });
+                        }
+                    }
+
+                    if let (Some(win), Some(hin)) = (width_in, height_in) {
+                        if !meta.is_vector {
+                            let dx = meta.width_px as f64 / win;
+                            let dy = meta.height_px as f64 / hin;
+                            dpi_x = Some(round2(dx));
+                            dpi_y = Some(round2(dy));
+                            if dx < opts.min_dpi || dy < opts.min_dpi {
+                                low_dpi_count += 1;
+                                issues.push(FigureAuditIssue {
+                                    code: "FIG_LOW_DPI".to_string(),
+                                    severity: "warning".to_string(),
+                                    message: format!(
+                                        "effective DPI ({:.1}x{:.1}) is below minimum {:.0} DPI",
+                                        dx, dy, opts.min_dpi
+                                    ),
+                                });
+                            }
+                        }
+
+                        let img_ratio = meta.width_px as f64 / meta.height_px as f64;
+                        let placed_ratio = win / hin;
+                        if placed_ratio > 0.0 {
+                            let rel_diff = ((img_ratio / placed_ratio) - 1.0).abs();
+                            aspect_distortion_pct = Some(round2(rel_diff * 100.0));
+                            if rel_diff > 0.03 {
+                                distortion_count += 1;
+                                issues.push(FigureAuditIssue {
+                                    code: "FIG_ASPECT_DISTORTION".to_string(),
+                                    severity: "warning".to_string(),
+                                    message: format!(
+                                        "aspect ratio distortion {:.1}% exceeds 3.0% threshold (native {:.3} vs placed {:.3})",
+                                        rel_diff * 100.0,
+                                        img_ratio,
+                                        placed_ratio
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    issues.push(FigureAuditIssue {
+                        code: "FIG_MEDIA_UNREADABLE".to_string(),
+                        severity: "warning".to_string(),
+                        message: format!("failed inspecting embedded media metadata: {e}"),
+                    });
+                }
+            }
+
+            if let Some(cands) = source_candidates {
+                let (status, matched) = match_source_candidate(&fig, &hash, cands);
+                source_status = status.clone();
+                if let Some(c) = matched {
+                    matched_source_path = Some(c.redacted_path.clone());
+                    matched_source_sha256 = Some(c.sha256.clone());
+                    if status == FigureSourceStatus::Stale {
+                        stale_count += 1;
+                        issues.push(FigureAuditIssue {
+                            code: "FIG_STALE_SOURCE".to_string(),
+                            severity: "warning".to_string(),
+                            message: format!(
+                                "embedded media differs from disk source '{}' (embedded={}, disk={})",
+                                c.redacted_path, hash, c.sha256
+                            ),
+                        });
+                    }
+                }
+            }
+        } else if fig.media_target.is_some() {
+            issues.push(FigureAuditIssue {
+                code: "FIG_MISSING_MEDIA".to_string(),
+                severity: "error".to_string(),
+                message: format!(
+                    "referenced media part {:?} is missing from the .docx archive",
+                    fig.media_target
+                ),
+            });
+        }
+
+        total_issues += issues.len();
+        entries.push(FigureAuditEntry {
+            index: fig.index,
+            para_index: fig.para_index,
+            media_target: fig.media_target,
+            name: fig.name,
+            descr: fig.descr,
+            format,
+            is_vector,
+            width_px,
+            height_px,
+            has_alpha,
+            cx_emu: fig.cx_emu,
+            cy_emu: fig.cy_emu,
+            width_in: width_in.map(round2),
+            height_in: height_in.map(round2),
+            dpi_x,
+            dpi_y,
+            aspect_distortion_pct,
+            embedded_sha256,
+            source_status,
+            matched_source_path,
+            matched_source_sha256,
+            issues,
+        });
+    }
+
+    Ok(FigureAuditReport {
+        total_figures: entries.len(),
+        min_dpi: opts.min_dpi,
+        require_opaque: opts.require_opaque,
+        source_dir: source_dir_redacted,
+        stale_count,
+        low_dpi_count,
+        alpha_count,
+        distortion_count,
+        total_issues,
+        figures: entries,
+    })
 }
 
 /// Text-wrapping mode for DrawingML figures (`<wp:inline>` vs. floating `<wp:anchor>`).
@@ -1667,5 +2143,115 @@ mod tests {
         // Missing pgSz/pgMar falls back cleanly to MAX_TEXTWIDTH_EMU
         let bare = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>X</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
         assert_eq!(section_textwidth_emu(bare, Some(0)), MAX_TEXTWIDTH_EMU);
+    }
+
+    #[test]
+    fn figure_audit_detects_png_alpha_jpeg_sof0_low_dpi_distortion_and_stale_source() {
+        // 1) PNG RGBA (color_type=6) 600x300 rendered at 3x1 inches -> 200x300 DPI (<300) + aspect 2.0 vs 3.0 (33% distortion) + alpha
+        let mut png_rgba = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_rgba.extend_from_slice(&600u32.to_be_bytes());
+        png_rgba.extend_from_slice(&300u32.to_be_bytes());
+        png_rgba.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let png_meta = inspect_image_dimensions(&png_rgba, Some("png")).unwrap();
+        assert_eq!(png_meta.format, ImageFormat::Png);
+        assert!(png_meta.has_alpha);
+        assert_eq!(png_meta.color_type, Some(6));
+
+        // 2) PNG RGB + tRNS transparency chunk
+        let mut png_trns = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_trns.extend_from_slice(&900u32.to_be_bytes());
+        png_trns.extend_from_slice(&900u32.to_be_bytes());
+        png_trns.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        png_trns.extend_from_slice(&3u32.to_be_bytes());
+        png_trns.extend_from_slice(b"tRNS\x00\x00\x00\x00\x00\x00\x00");
+        let trns_meta = inspect_image_dimensions(&png_trns, Some("png")).unwrap();
+        assert!(trns_meta.has_alpha);
+
+        // 3) JPEG SOF0 1200x600 rendered at 2x1 inches -> 600x600 DPI, 0% distortion, opaque
+        let jpg_sof0: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0x58, // height = 600
+            0x04, 0xB0, // width = 1200
+            0x03, 0x01, 0x11, 0x00, 0xFF, 0xD9,
+        ];
+        let jpg_meta = inspect_image_dimensions(&jpg_sof0, Some("jpg")).unwrap();
+        assert_eq!(jpg_meta.format, ImageFormat::Jpeg);
+        assert_eq!((jpg_meta.width_px, jpg_meta.height_px), (1200, 600));
+        assert!(!jpg_meta.has_alpha);
+
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"/>"#.to_vec();
+
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="2743200" cy="914400"/><wp:docPr id="1" name="Figure 4"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="1828800" cy="914400"/><wp:docPr id="2" name="Figure 5"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="3" name="Fig 6"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId3"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let rels = concat!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Target="media/fig4.png"/>"#,
+            r#"<Relationship Id="rId2" Target="media/photo.jpg"/>"#,
+            r#"<Relationship Id="rId3" Target="media/plot.svg"/>"#,
+            r#"</Relationships>"#,
+        );
+        let cands = vec![
+            SourceMediaCandidate {
+                redacted_path: "~/figs/fig4.png".to_string(),
+                file_name: "fig4.png".to_string(),
+                stem: "fig4".to_string(),
+                ext: "png".to_string(),
+                sha256: "disk_new_sha".to_string(),
+            },
+            SourceMediaCandidate {
+                redacted_path: "~/figs/photo.jpg".to_string(),
+                file_name: "photo.jpg".to_string(),
+                stem: "photo".to_string(),
+                ext: "jpg".to_string(),
+                sha256: "len:17".to_string(),
+            },
+        ];
+
+        let rep = audit_figures_with_sources(
+            doc,
+            Some(rels),
+            Some("~/figs".to_string()),
+            Some(&cands),
+            &FigureAuditOptions {
+                min_dpi: 300.0,
+                require_opaque: true,
+            },
+            |p| match p {
+                "word/media/fig4.png" => Some(png_rgba.clone()),
+                "word/media/photo.jpg" => Some(jpg_sof0.clone()),
+                "word/media/plot.svg" => Some(svg_bytes.clone()),
+                _ => None,
+            },
+            |b| format!("len:{}", b.len()),
+        )
+        .unwrap();
+
+        assert_eq!(rep.total_figures, 3);
+        assert_eq!(rep.stale_count, 1);
+        assert_eq!(rep.low_dpi_count, 1);
+        assert_eq!(rep.alpha_count, 1);
+        assert_eq!(rep.distortion_count, 1);
+
+        let f0 = &rep.figures[0];
+        assert_eq!(f0.source_status, FigureSourceStatus::Stale);
+        let codes0: Vec<&str> = f0.issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes0.contains(&"FIG_LOW_DPI"));
+        assert!(codes0.contains(&"FIG_ASPECT_DISTORTION"));
+        assert!(codes0.contains(&"FIG_PNG_ALPHA"));
+        assert!(codes0.contains(&"FIG_STALE_SOURCE"));
+
+        let f1 = &rep.figures[1];
+        assert_eq!(f1.source_status, FigureSourceStatus::Fresh);
+        assert!(f1.issues.is_empty());
+
+        let f2 = &rep.figures[2];
+        assert!(f2.is_vector);
+        assert_eq!(f2.source_status, FigureSourceStatus::Unmatched);
+        assert!(f2.issues.is_empty());
     }
 }

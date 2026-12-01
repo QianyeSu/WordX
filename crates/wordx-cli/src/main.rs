@@ -48,8 +48,8 @@ use edit_cmds::{
     cmd_table_set_cell,
 };
 use figure_cmds::{
-    cmd_figure_insert, cmd_figure_link, cmd_figure_list, cmd_figure_renumber, cmd_figure_reorder,
-    cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
+    cmd_figure_audit, cmd_figure_insert, cmd_figure_link, cmd_figure_list, cmd_figure_renumber,
+    cmd_figure_reorder, cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
 };
 use format_cmds::{
     cmd_format_break, cmd_format_clear, cmd_format_fonts, cmd_format_inspect,
@@ -1843,6 +1843,18 @@ enum FigureCmd {
         word_sync: bool,
         #[arg(long)]
         if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit embedded figures for DPI, PNG alpha transparency, aspect distortion, and --source-dir SHA-256 staleness
+    Audit {
+        file: PathBuf,
+        #[arg(long)]
+        source_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 300.0)]
+        min_dpi: f64,
+        #[arg(long)]
+        require_opaque: bool,
         #[arg(long)]
         json: bool,
     },
@@ -4786,6 +4798,19 @@ fn main() -> ExitCode {
                 numbering.as_deref(),
                 label.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FigureCmd::Audit {
+                file,
+                source_dir,
+                min_dpi,
+                require_opaque,
+                json,
+            } => cmd_figure_audit(
+                &file,
+                source_dir.as_deref(),
+                min_dpi,
+                require_opaque,
                 json,
             ),
         },

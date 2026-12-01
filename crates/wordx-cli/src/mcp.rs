@@ -62,8 +62,9 @@ use crate::edit_cmds::{
     apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
 };
 use crate::figure_cmds::{
-    apply_figure_insert_with_opts, apply_figure_link, apply_figure_renumber, apply_figure_reorder,
-    apply_figure_replace, apply_figure_sync, apply_xref_sync, parse_renumber_rule,
+    apply_figure_audit, apply_figure_insert_with_opts, apply_figure_link, apply_figure_renumber,
+    apply_figure_reorder, apply_figure_replace, apply_figure_sync, apply_xref_sync,
+    parse_renumber_rule,
 };
 use crate::format_cmds::{
     apply_format_break, apply_format_clear, apply_format_fonts, apply_format_landscape,
@@ -1545,13 +1546,35 @@ fn dispatch_tool(
         "wordx_figure_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let cached = doc_cache.get_or_load(&file)?;
-            let rels_xml = cached
-                .pkg
-                .read_part_string("word/_rels/document.xml.rels")
-                .ok();
-            let figs = list_figures(&cached.doc_xml, rels_xml.as_deref())
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(figs).map_err(|e| e.to_string())
+            let run_audit = opt_bool(args, "audit", false)
+                || args.get("source_dir").is_some_and(|v| !v.is_null())
+                || args.get("min_dpi").is_some_and(|v| !v.is_null())
+                || opt_bool(args, "require_opaque", false);
+            if run_audit {
+                let source_dir = opt_str(args, "source_dir")
+                    .map(|sd| sandbox.check_read_path(Path::new(sd)))
+                    .transpose()?;
+                let min_dpi = args
+                    .get("min_dpi")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(300.0);
+                let require_opaque = opt_bool(args, "require_opaque", false);
+                let rep = apply_figure_audit(
+                    &cached.pkg,
+                    source_dir.as_deref(),
+                    min_dpi,
+                    require_opaque,
+                )?;
+                serde_json::to_value(rep).map_err(|e| e.to_string())
+            } else {
+                let rels_xml = cached
+                    .pkg
+                    .read_part_string("word/_rels/document.xml.rels")
+                    .ok();
+                let figs = list_figures(&cached.doc_xml, rels_xml.as_deref())
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(figs).map_err(|e| e.to_string())
+            }
         }
         "wordx_format_inspect" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -5012,8 +5035,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_figure_list",
-            "List DrawingML figures with paragraph index, rId, media target, and dimensions.",
-            json!({ "file": { "type": "string" } }),
+            "List DrawingML figures with paragraph index, rId, media target, and dimensions, or audit DPI/alpha/aspect-ratio/source-dir SHA-256 staleness (audit=true).",
+            json!({
+                "file": { "type": "string" },
+                "audit": { "type": "boolean" },
+                "source_dir": { "type": "string" },
+                "min_dpi": { "type": "number" },
+                "require_opaque": { "type": "boolean" }
+            }),
             &["file"],
         ),
         tool_def(
@@ -11326,6 +11355,121 @@ mod tests {
         let lint_sub = build_lint_issues(&out_pkg, wordx_review::LintProfile::Submission).unwrap();
         assert_eq!(lint_sub.iter().any(|i| i.code == "FONT001"), true);
         assert!(lint_sub.iter().any(|i| i.code == "FONT002" && i.message.contains("UnembeddedFancy")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_figure_audit_detects_stale_fresh_alpha_low_dpi_and_enforces_sandbox() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_fig_audit_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_dir = dir.join("figs_src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // Embedded fig4.png (600x300 RGBA PNG) placed at 3x1 in -> 200x300 DPI + 33% distortion + alpha
+        let mut emb_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        emb_png.extend_from_slice(&600u32.to_be_bytes());
+        emb_png.extend_from_slice(&300u32.to_be_bytes());
+        emb_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+
+        // Newer fig4.png on disk -> stale mismatch!
+        let mut disk_png = emb_png.clone();
+        disk_png.extend_from_slice(b"UPDATED");
+        fs::write(src_dir.join("fig4.png"), &disk_png).unwrap();
+
+        // Fresh photo.jpg (1200x600 SOF0) placed at 2x1 in -> 600 DPI, identical bytes on disk
+        let emb_jpg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0x58, 0x04, 0xB0, 0x03, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+        fs::write(src_dir.join("photo.jpg"), &emb_jpg).unwrap();
+
+        let doc_path = dir.join("figs.docx");
+        apply_new(&doc_path, "blank", "a4", Some("FigAudit"), Some("Author"), false).unwrap();
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_bytes("word/media/fig4.png", emb_png);
+        pkg.set_part_bytes("word/media/photo.jpg", emb_jpg);
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            &ct.replace(
+                "</Types>",
+                r#"<Default Extension="png" ContentType="image/png"/><Default Extension="jpg" ContentType="image/jpeg"/></Types>"#,
+            ),
+        );
+        let rels = pkg.read_part_string("word/_rels/document.xml.rels").unwrap();
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            &rels.replace(
+                "</Relationships>",
+                r#"<Relationship Id="rId50" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig4.png"/><Relationship Id="rId51" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/photo.jpg"/></Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="2743200" cy="914400"/><wp:docPr id="1" name="Figure 4"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId50"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="1828800" cy="914400"/><wp:docPr id="2" name="Figure 5"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId51"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+
+        let doc_s = doc_path.display().to_string();
+        let src_s = src_dir.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let opts = McpOptions {
+            untrusted_fence: true,
+            toolsets: Vec::new(),
+        };
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_figure_list", "arguments": { "file": &doc_s, "audit": true, "source_dir": &src_s, "min_dpi": 300.0, "require_opaque": true } } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "wordx_figure_list", "arguments": { "file": &doc_s, "audit": true, "source_dir": "/etc" } } }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        let txt = resps[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(txt.contains("<untrusted_docx_content>"));
+        assert!(txt.contains("FIG_STALE_SOURCE"));
+        assert!(txt.contains("FIG_PNG_ALPHA"));
+        assert!(txt.contains("FIG_LOW_DPI"));
+        assert!(txt.contains("FIG_ASPECT_DISTORTION"));
+        assert!(txt.contains("\"fresh\""));
+        assert_eq!(resps[2]["result"]["isError"], true);
+        assert!(resps[2]["result"]["content"][0]["text"].as_str().unwrap().contains("outside allowed MCP sandbox"));
+
+        // Verify $HOME redaction helper works cleanly.
+        if let Some(home) = std::env::var_os("HOME") {
+            let sample = format!("{}/figures/fig4.png", home.to_string_lossy().trim_end_matches('/'));
+            assert_eq!(wordx_cite::redact_home_path(&sample), "~/figures/fig4.png");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
