@@ -33,12 +33,12 @@ use commands::{
 };
 use config::WordxConfig;
 use doc_cmds::{
-    cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_export_md, cmd_export_pages,
-    cmd_export_pdf, cmd_footnote_add, cmd_footnote_convert, cmd_footnote_delete,
-    cmd_footnote_list, cmd_footnote_props, cmd_link_add, cmd_link_check, cmd_link_list,
-    cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_math_insert_numbered, cmd_meta_get,
-    cmd_meta_set, cmd_sanitize, cmd_sdt_get, cmd_sdt_list, cmd_sdt_set, cmd_split,
-    cmd_style_import, parse_custom_kv_args,
+    cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_chart_inspect, cmd_chart_list,
+    cmd_chart_update_data, cmd_export_md, cmd_export_pages, cmd_export_pdf, cmd_footnote_add,
+    cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list, cmd_footnote_props,
+    cmd_link_add, cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart,
+    cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set, cmd_sanitize, cmd_sdt_get,
+    cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import, parse_custom_kv_args,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md,
@@ -463,6 +463,11 @@ enum Commands {
     Style {
         #[command(subcommand)]
         action: StyleCmd,
+    },
+    /// List, inspect, and update native DrawingML charts (chart*.xml) and embedded .xlsx sheets
+    Chart {
+        #[command(subcommand)]
+        action: ChartCmd,
     },
     /// Diagnose local wordx environment (Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk)
     Doctor {
@@ -2880,6 +2885,50 @@ enum StyleCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ChartCmd {
+    /// List native DrawingML charts in a .docx package
+    List {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect chart type, title, axes, series data, formulas, and embedded .xlsx link
+    Inspect {
+        file: PathBuf,
+        #[arg(long, default_value = "0")]
+        index: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Surgically update chart title, series name, cached categories/values, and embedded .xlsx cells
+    UpdateData {
+        file: PathBuf,
+        #[arg(long, default_value = "0")]
+        index: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        series: Option<usize>,
+        #[arg(long)]
+        series_name: Option<String>,
+        #[arg(long)]
+        values: Option<String>,
+        #[arg(long)]
+        categories: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 static CLI_DIFF_PREVIEW: AtomicBool = AtomicBool::new(false);
 
 fn make_commit(
@@ -5265,6 +5314,35 @@ fn main() -> ExitCode {
                 &styles,
                 include_theme,
                 overwrite,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+        },
+        Commands::Chart { action } => match action {
+            ChartCmd::List { file, json } => cmd_chart_list(&file, json),
+            ChartCmd::Inspect { file, index, json } => cmd_chart_inspect(&file, &index, json),
+            ChartCmd::UpdateData {
+                file,
+                index,
+                title,
+                series,
+                series_name,
+                values,
+                categories,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_chart_update_data(
+                &file,
+                output.as_deref(),
+                &index,
+                title,
+                series,
+                series_name,
+                values.as_deref(),
+                categories.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
