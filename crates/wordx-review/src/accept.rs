@@ -1932,7 +1932,10 @@ pub fn scan_and_clean_review_colors(
                             if local_bytes == b"rStyle" && is_hyperlink_rstyle(e) {
                                 top.is_hyperlink = true;
                             } else if local_bytes == b"color" && color_val_is_review_markup(e) {
-                                top.review_color_spans.push(ByteSpan::new(ev_start, ev_end));
+                                top.review_color_spans.push(ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                });
                             }
                         }
                     }
@@ -1946,7 +1949,10 @@ pub fn scan_and_clean_review_colors(
                 if let Some((c_start, c_depth)) = pending_color_start {
                     if depth == c_depth && local_bytes == b"color" {
                         if let Some(top) = run_stack.last_mut() {
-                            top.review_color_spans.push(ByteSpan::new(c_start, ev_end));
+                            top.review_color_spans.push(ByteSpan {
+                                start: c_start,
+                                end: ev_end,
+                            });
                         }
                         pending_color_start = None;
                     }
