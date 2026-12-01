@@ -27,8 +27,8 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_export_bib,
-    apply_cite_inject_with_bbt, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
-    apply_cite_styles_info, apply_cite_styles_install, apply_cite_styles_list,
+    apply_cite_import, apply_cite_inject_with_bbt, apply_cite_prefs_get, apply_cite_prefs_set,
+    apply_cite_repair, apply_cite_styles_info, apply_cite_styles_install, apply_cite_styles_list,
     apply_cite_styles_search, apply_cite_sync_preview_with_opts, apply_cite_unformat_endnote,
     apply_cite_upgrade_temp, build_inject_item_specs, parse_citation_mode,
     parse_preview_cite_style, resolve_bib_export_format, resolve_inject_display_and_locator_label,
@@ -3817,6 +3817,68 @@ fn dispatch_tool(
                     let rep = apply_cite_styles_install(&csl_file, styles_dir.as_deref(), dry_run)?;
                     return serde_json::to_value(rep).map_err(|e| e.to_string());
                 }
+                "import" => {
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    if sandbox.is_read_only() && !dry_run {
+                        return Err(
+                            "MCP server is running in --read-only mode; wordx_cite_sync_preview action='import' requires dry_run=true".to_string(),
+                        );
+                    }
+                    let mut files = Vec::new();
+                    if let Some(arr) = args.get("files").and_then(Value::as_array) {
+                        for entry in arr {
+                            let raw = entry.as_str().ok_or_else(|| {
+                                "invalid 'files' array entry for action='import': expected string path".to_string()
+                            })?;
+                            files.push(sandbox.check_read_path(Path::new(raw))?);
+                        }
+                    } else if let Some(single) = opt_str(args, "file") {
+                        files.push(sandbox.check_read_path(Path::new(single))?);
+                    }
+                    if files.is_empty() {
+                        return Err(
+                            "missing required argument 'files' (array of .bib/.ris/.json paths) for action='import'".to_string(),
+                        );
+                    }
+                    let collection = opt_str(args, "collection");
+                    let mut tags = Vec::new();
+                    if let Some(arr) = args.get("tags").and_then(Value::as_array) {
+                        for entry in arr {
+                            let s = entry.as_str().ok_or_else(|| {
+                                "invalid 'tags' array entry for action='import': expected string".to_string()
+                            })?;
+                            if !s.trim().is_empty() {
+                                tags.push(s.trim().to_string());
+                            }
+                        }
+                    }
+                    let explicit_db = match opt_str(args, "db") {
+                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                        None => None,
+                    };
+                    let port = match args.get("port").and_then(Value::as_u64) {
+                        Some(n) => {
+                            let p = u16::try_from(n)
+                                .ok()
+                                .filter(|&v| v > 0)
+                                .ok_or_else(|| format!("invalid Zotero Connector port '{n}'"))?;
+                            Some(p)
+                        }
+                        None => None,
+                    };
+                    let skip_duplicates = opt_bool(args, "skip_duplicates", true);
+                    let report = apply_cite_import(
+                        &files,
+                        collection,
+                        &tags,
+                        explicit_db.as_deref(),
+                        cfg.zotero_db_path.as_deref(),
+                        port,
+                        skip_duplicates,
+                        dry_run,
+                    )?;
+                    return serde_json::to_value(report).map_err(|e| e.to_string());
+                }
                 _ => {}
             }
 
@@ -3961,7 +4023,7 @@ fn dispatch_tool(
                     }))
                 }
                 other => Err(format!(
-                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair|upgrade_temp|unformat_endnote|styles_list|styles_search|styles_info|styles_install)"
+                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair|upgrade_temp|unformat_endnote|styles_list|styles_search|styles_info|styles_install|import)"
                 )),
             }
         }
@@ -5214,15 +5276,20 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_sync_preview",
-            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), repair broken Zotero fields (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), or list/search/inspect/install CSL journal styles (action=styles_list|styles_search|styles_info|styles_install).",
+            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), repair broken Zotero fields (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), list/search/inspect/install CSL journal styles (action=styles_list|styles_search|styles_info|styles_install), or import .bib/.ris/CSL-JSON files into Zotero Desktop (action=import).",
             json!({
                 "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set", "repair", "upgrade_temp", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install"] },
+                "files": { "type": "array", "items": { "type": "string" } },
+                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set", "repair", "upgrade_temp", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install", "import"] },
                 "output": { "type": "string" },
                 "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
                 "with_bib": { "type": "boolean" },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
+                "collection": { "type": "string" },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "port": { "type": "integer" },
+                "skip_duplicates": { "type": "boolean" },
                 "superscript": { "type": "boolean" },
                 "style": { "type": "string" },
                 "style_ref": { "type": "string" },
@@ -9782,6 +9849,191 @@ mod tests {
                 .unwrap();
         assert_eq!(info_v["installed"], true);
         assert_eq!(info_v["citation_format"], "numeric");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_import_roundtrip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        assert_eq!(tool_definitions().len(), 49);
+
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_cite_import_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let bib_path = dir.join("import.bib");
+        fs::write(
+            &bib_path,
+            r#"
+@article{Synthetic2099a,
+  author = {Tester, Alpha},
+  title = {Synthetic Wordx MCP Import Reference},
+  journal = {J. Synth. Tests},
+  year = {2099},
+  doi = {10.9999/wordx.mcp.2099.1}
+}
+@article{Synthetic2099dup,
+  author = {Tester, Alpha},
+  title = {Synthetic Wordx MCP Import Reference Duplicate},
+  year = {2099},
+  doi = {https://doi.org/10.9999/wordx.mcp.2099.1}
+}
+"#,
+        )
+        .unwrap();
+        let bib_s = bib_path.display().to_string();
+
+        // Ephemeral closed port for offline error assertion
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        // Live mock Zotero Connector listener: ping + getSelectedCollection + saveItems + updateSession
+        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live_listener.local_addr().unwrap().port();
+        let srv_handle = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = live_listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hdr_end_opt = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if hdr_end_opt.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = std::str::from_utf8(&raw[..pos]).unwrap();
+                            for line in hdr.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            hdr_end_opt = Some(pos + 4);
+                        }
+                    }
+                    if let Some(body_start) = hdr_end_opt {
+                        if raw.len() >= body_start + content_len {
+                            break;
+                        }
+                    }
+                }
+                let hdr = std::str::from_utf8(&raw[..hdr_end_opt.unwrap() - 4]).unwrap();
+                let req_line = hdr.lines().next().unwrap();
+                let (status_line, body) = if req_line.starts_with("GET /connector/ping ") {
+                    ("HTTP/1.1 200 OK", "{}")
+                } else if req_line.starts_with("POST /connector/getSelectedCollection ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"id":9,"name":"Inbox","targets":[{"id":"C9","name":"Inbox"}]}"#,
+                    )
+                } else if req_line.starts_with("POST /connector/saveItems ") {
+                    ("HTTP/1.1 201 Created", "[]")
+                } else if req_line.starts_with("POST /connector/updateSession ") {
+                    ("HTTP/1.1 200 OK", "{}")
+                } else {
+                    ("HTTP/1.1 404 Not Found", "{}")
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let sandbox_ro = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let sandbox_rw = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+
+        // 1. Read-only mode blocks live import without dry_run=true, allows dry_run=true
+        let ro_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "import", "files": [&bib_s], "port": live_port } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "import", "files": [&bib_s], "dry_run": true } }
+            }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(ro_reqs.as_bytes()), &mut ro_out, &sandbox_ro, &opts, &cfg)
+            .unwrap();
+        let ro_resps: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ro_resps[0]["result"]["isError"], true);
+        assert_eq!(ro_resps[1]["result"]["isError"], false, "{}", ro_resps[1]);
+        let dry_rep: Value =
+            serde_json::from_str(ro_resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(dry_rep["dry_run"], true);
+        assert_eq!(dry_rep["total_parsed"], 2);
+        assert_eq!(dry_rep["imported_count"], 1);
+        assert_eq!(dry_rep["skipped_count"], 1);
+
+        // 2. Read-write mode executes live mock Connector import and reports offline error cleanly
+        let rw_reqs = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "action": "import",
+                        "files": [&bib_s],
+                        "collection": "Inbox",
+                        "tags": ["hadley"],
+                        "port": live_port
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": {
+                        "action": "import",
+                        "files": [&bib_s],
+                        "port": dead_port
+                    }
+                }
+            }),
+        );
+        let mut rw_out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(rw_reqs.as_bytes()), &mut rw_out, &sandbox_rw, &opts, &cfg)
+            .unwrap();
+        srv_handle.join().unwrap();
+
+        let rw_resps: Vec<Value> = String::from_utf8(rw_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rw_resps[0]["result"]["isError"], false, "{}", rw_resps[0]);
+        let live_rep: Value =
+            serde_json::from_str(rw_resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(live_rep["dry_run"], false);
+        assert_eq!(live_rep["imported_count"], 1);
+        assert_eq!(live_rep["skipped_count"], 1);
+        assert_eq!(live_rep["session_ids"].as_array().unwrap().len(), 1);
+        assert_eq!(rw_resps[1]["result"]["isError"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

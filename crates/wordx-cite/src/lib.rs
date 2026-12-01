@@ -14,6 +14,7 @@ pub mod upgrade;
 pub mod validate;
 pub mod word_sources;
 pub mod zotero_db;
+pub mod zotero_import;
 
 use thiserror::Error;
 
@@ -79,6 +80,12 @@ pub use zotero_db::{
     discover_zotero_styles_dir, open_zotero_readonly, parse_profiles_ini,
     parse_zotero_data_dir_from_prefs, parse_zotero_extra, resolve_db_candidate,
 };
+pub use zotero_import::{
+    DEFAULT_CONNECTOR_BATCH_SIZE, DEFAULT_ZOTERO_PORT, SkippedImportItem,
+    ZoteroConnectorCollection, ZoteroImportOptions, ZoteroImportReport,
+    bib_entry_to_connector_item, import_bib_files_to_zotero, redact_path_display,
+    resolve_zotero_port,
+};
 
 #[derive(Debug, Error)]
 pub enum CiteError {
@@ -100,6 +107,8 @@ pub enum CiteError {
     UnbalancedField(usize),
     #[error("cannot build citation field with zero entries")]
     EmptyEntries,
+    #[error("Zotero Connector error: {0}")]
+    Connector(String),
 }
 
 #[cfg(test)]
