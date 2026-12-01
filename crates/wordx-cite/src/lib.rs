@@ -5,10 +5,13 @@ pub mod bib_file;
 pub mod bib_sync;
 pub mod custom_props;
 pub mod detect;
+pub mod endnote;
 pub mod export;
 pub mod repair;
 pub mod unlink;
+pub mod upgrade;
 pub mod validate;
+pub mod word_sources;
 pub mod zotero_db;
 
 use thiserror::Error;
@@ -42,6 +45,10 @@ pub use detect::{
     CitationKind, DetectedCitation, classify_instr, detect_citations, detect_citations_in_part,
     extract_zotero_metadata,
 };
+pub use endnote::{
+    EndNoteCiteEntry, EndNoteFieldData, EndNoteRecord, UnformatEndNoteItem, UnformatEndNoteReport,
+    parse_endnote_en_cite_xml, unformat_endnote_citations, unformat_endnote_citations_in_parts,
+};
 pub use export::{
     BibExportFormat, ExportedBibReport, export_embedded_citations,
     export_embedded_citations_in_parts, parse_bib_export_format,
@@ -52,7 +59,12 @@ pub use repair::{
     sanitize_zotero_json_rtf_escapes,
 };
 pub use unlink::{UnlinkReport, UnlinkScope, unlink_citations};
+pub use upgrade::{
+    UpgradeTempReport, UpgradedTempCitation, upgrade_temp_citations,
+    upgrade_temp_citations_in_parts,
+};
 pub use validate::{CitationErrorItem, CitationValidationReport, validate_citations};
+pub use word_sources::{WordSourceEntry, parse_word_sources_xml, scan_word_sources_in_parts};
 pub use zotero_db::{
     ZoteroDbDiscovery, ZoteroDbInfo, ZoteroExtraMetadata, ZoteroSearchFilter, ZoteroSqliteBackend,
     discover_zotero_db, discover_zotero_db_with_roots, open_zotero_readonly, parse_profiles_ini,

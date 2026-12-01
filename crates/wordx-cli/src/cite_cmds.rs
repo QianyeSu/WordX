@@ -8,15 +8,16 @@ use wordx_cite::{
     BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationInsertMode, CitationItemSpec,
     CiteAuditReport, CiteRepairReport, CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT,
     DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport, MutateCitationResult,
-    PreviewCiteStyle, ResolvedCitationItem, SyncPreviewReport, ZoteroLiveBuilder,
-    ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter,
-    ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
+    PreviewCiteStyle, ResolvedCitationItem, SyncPreviewReport, UnformatEndNoteReport,
+    UpgradeTempReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
+    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
     ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
     export_embedded_citations_in_parts, format_author_year_items, generate_citation_id,
     inspect_custom_xml_zotero_metadata, mark_zotero_has_bibliography,
     mutate_zotero_citation_items_with_specs, parse_bib_export_format, read_zotero_prefs,
-    repair_citations_in_parts, resolved_item_to_citation_item,
-    sync_zotero_citation_previews_in_parts_with_opts, write_zotero_prefs,
+    repair_citations_in_parts, resolved_item_to_citation_item, scan_word_sources_in_parts,
+    sync_zotero_citation_previews_in_parts_with_opts, unformat_endnote_citations_in_parts,
+    upgrade_temp_citations_in_parts, write_zotero_prefs,
 };
 use wordx_pkg::DocxPackage;
 use wordx_review::{EditOptions, ParaSelector, RichMode, TrackChangeBuilder, resolve_paragraph};
@@ -1033,47 +1034,11 @@ pub fn apply_cite_inject_with_bbt(
     let updated_doc = patches.apply(&doc_xml).map_err(|e| e.to_string())?;
     pkg.set_part_string(part_path, &updated_doc);
 
-    let mut custom_props_updated = false;
-    if mode == CitationInsertMode::Live {
-        let had_custom = pkg.has_part("docProps/custom.xml");
-        let existing_custom = if had_custom {
-            Some(
-                pkg.read_part_string("docProps/custom.xml")
-                    .map_err(|e| e.to_string())?,
-            )
-        } else {
-            None
-        };
-        let sess = generate_citation_id();
-        let (custom_xml, changed) =
-            ensure_zotero_prefs(existing_custom.as_deref(), style_id, &sess)
-                .map_err(|e| e.to_string())?;
-        if changed {
-            pkg.set_part_string("docProps/custom.xml", &custom_xml);
-            custom_props_updated = true;
-
-            if !had_custom {
-                if pkg.has_part("_rels/.rels") {
-                    let rels = pkg.read_part_string("_rels/.rels").map_err(|e| e.to_string())?;
-                    let (new_rels, rel_changed) =
-                        ensure_custom_props_in_root_rels(&rels).map_err(|e| e.to_string())?;
-                    if rel_changed {
-                        pkg.set_part_string("_rels/.rels", &new_rels);
-                    }
-                }
-                if pkg.has_part("[Content_Types].xml") {
-                    let ct = pkg
-                        .read_part_string("[Content_Types].xml")
-                        .map_err(|e| e.to_string())?;
-                    let (new_ct, ct_changed) =
-                        ensure_custom_props_in_content_types(&ct).map_err(|e| e.to_string())?;
-                    if ct_changed {
-                        pkg.set_part_string("[Content_Types].xml", &new_ct);
-                    }
-                }
-            }
-        }
-    }
+    let custom_props_updated = if mode == CitationInsertMode::Live {
+        ensure_pkg_zotero_prefs(pkg, style_id)?
+    } else {
+        false
+    };
 
     Ok(CiteInjectReport {
         part: part_path.to_string(),
@@ -2247,6 +2212,231 @@ pub fn cmd_cite_export_bib(
         }
     } else {
         print!("{}", rep.content);
+    }
+    Ok(())
+}
+
+fn ensure_pkg_zotero_prefs(pkg: &mut DocxPackage, style_id: Option<&str>) -> Result<bool, String> {
+    let had_custom = pkg.has_part("docProps/custom.xml");
+    let existing_custom = if had_custom {
+        Some(
+            pkg.read_part_string("docProps/custom.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let sess = generate_citation_id();
+    let (custom_xml, changed) =
+        ensure_zotero_prefs(existing_custom.as_deref(), style_id, &sess).map_err(|e| e.to_string())?;
+    if !changed {
+        return Ok(false);
+    }
+    pkg.set_part_string("docProps/custom.xml", &custom_xml);
+    if !had_custom {
+        if pkg.has_part("_rels/.rels") {
+            let rels = pkg.read_part_string("_rels/.rels").map_err(|e| e.to_string())?;
+            let (new_rels, rel_changed) =
+                ensure_custom_props_in_root_rels(&rels).map_err(|e| e.to_string())?;
+            if rel_changed {
+                pkg.set_part_string("_rels/.rels", &new_rels);
+            }
+        }
+        if pkg.has_part("[Content_Types].xml") {
+            let ct = pkg
+                .read_part_string("[Content_Types].xml")
+                .map_err(|e| e.to_string())?;
+            let (new_ct, ct_changed) =
+                ensure_custom_props_in_content_types(&ct).map_err(|e| e.to_string())?;
+            if ct_changed {
+                pkg.set_part_string("[Content_Types].xml", &new_ct);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn load_word_sources_entries(pkg: &DocxPackage) -> Result<Vec<BibEntry>, String> {
+    let names: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|n| n.starts_with("customXml/") && n.ends_with(".xml"))
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let batch = pkg
+        .read_parts_batch_strings(&name_refs)
+        .map_err(|e| e.to_string())?;
+    let pairs: Vec<(&str, &str)> = batch
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let sources = scan_word_sources_in_parts(&pairs).map_err(|e| e.to_string())?;
+    Ok(sources.iter().map(|s| s.to_bib_entry()).collect())
+}
+
+pub fn apply_cite_upgrade_temp(
+    pkg: &mut DocxPackage,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    superscript: bool,
+) -> Result<UpgradeTempReport, String> {
+    let library: Vec<BibEntry> = if let Some(bib_path) = bib_file {
+        if explicit_db.is_some() {
+            return Err("cannot combine --db with --bib".to_string());
+        }
+        BibFileBackend::open(bib_path)
+            .map_err(|e| e.to_string())?
+            .entries()
+            .to_vec()
+    } else if explicit_db.is_some() {
+        ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
+            .map_err(|e| e.to_string())?
+            .all_citable_entries()
+            .map_err(|e| e.to_string())?
+    } else {
+        let ws = load_word_sources_entries(pkg)?;
+        let mut entries = match ZoteroSqliteBackend::discover_and_open(None, config_override) {
+            Ok(db) => db.all_citable_entries().map_err(|e| e.to_string())?,
+            Err(_) => Vec::new(),
+        };
+        for src in ws {
+            let dup = entries.iter().any(|e| {
+                e.year == src.year
+                    && e.first_author.eq_ignore_ascii_case(&src.first_author)
+                    && e.title.eq_ignore_ascii_case(&src.title)
+            });
+            if !dup {
+                entries.push(src);
+            }
+        }
+        if entries.is_empty() {
+            return Err("no citation library found (specify --db or --bib)".to_string());
+        }
+        entries
+    };
+
+    let batch = pkg
+        .read_parts_batch_strings(&[
+            "word/document.xml",
+            "word/footnotes.xml",
+            "word/endnotes.xml",
+        ])
+        .map_err(|e| e.to_string())?;
+    let mut parts_owned: Vec<(&str, &String)> = Vec::new();
+    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if let Some(xml) = batch.get(fixed) {
+            parts_owned.push((fixed, xml));
+        }
+    }
+    let parts_ref: Vec<(&str, &str)> = parts_owned.iter().map(|(n, x)| (*n, x.as_str())).collect();
+    let (updated_parts, rep) =
+        upgrade_temp_citations_in_parts(&parts_ref, &library, superscript).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in updated_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
+    if rep.markers_upgraded > 0 {
+        let _ = ensure_pkg_zotero_prefs(pkg, None)?;
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_upgrade_temp(
+    input: &Path,
+    output: Option<&Path>,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    superscript: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_cite_upgrade_temp(&mut pkg, explicit_db, config_override, bib_file, superscript)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Upgraded {} temporary citation marker(s){}",
+            rep.markers_upgraded,
+            save_rep
+                .as_ref()
+                .map(|r| format!(" -> {}", r.destination.display()))
+                .unwrap_or_default()
+        );
+        for w in &rep.warnings {
+            println!("  [WARNING] {w}");
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_cite_unformat_endnote(pkg: &mut DocxPackage) -> Result<UnformatEndNoteReport, String> {
+    let batch = pkg
+        .read_parts_batch_strings(&[
+            "word/document.xml",
+            "word/footnotes.xml",
+            "word/endnotes.xml",
+        ])
+        .map_err(|e| e.to_string())?;
+    let mut parts_owned: Vec<(&str, &String)> = Vec::new();
+    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if let Some(xml) = batch.get(fixed) {
+            parts_owned.push((fixed, xml));
+        }
+    }
+    let parts_ref: Vec<(&str, &str)> = parts_owned.iter().map(|(n, x)| (*n, x.as_str())).collect();
+    let (updated_parts, rep) =
+        unformat_endnote_citations_in_parts(&parts_ref).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in updated_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
+    Ok(rep)
+}
+
+pub fn cmd_cite_unformat_endnote(
+    input: &Path,
+    output: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_cite_unformat_endnote(&mut pkg)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Unformatted {} EndNote field(s) (removed {} EndNote bibliography field(s)){}",
+            rep.fields_unformatted,
+            rep.bib_fields_removed,
+            save_rep
+                .as_ref()
+                .map(|r| format!(" -> {}", r.destination.display()))
+                .unwrap_or_default()
+        );
+        for w in &rep.warnings {
+            println!("  [WARNING] {w}");
+        }
     }
     Ok(())
 }

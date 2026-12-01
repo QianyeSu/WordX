@@ -28,8 +28,9 @@ use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs, apply_cite_export_bib,
     apply_cite_inject_with_bbt, apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair,
-    apply_cite_sync_preview_with_opts, build_inject_item_specs, parse_citation_mode,
-    parse_preview_cite_style, resolve_bib_export_format, resolve_inject_display_and_locator_label,
+    apply_cite_sync_preview_with_opts, apply_cite_unformat_endnote, apply_cite_upgrade_temp,
+    build_inject_item_specs, parse_citation_mode, parse_preview_cite_style,
+    resolve_bib_export_format, resolve_inject_display_and_locator_label,
     search_citations_data_filtered, search_citations_data_with_bbt,
 };
 use crate::commands::{
@@ -3766,8 +3767,55 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
                 }
+                "upgrade_temp" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let explicit_db = match opt_str(args, "db") {
+                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                        None => None,
+                    };
+                    let bib_file = match opt_str(args, "bib") {
+                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                        None => None,
+                    };
+                    let superscript = opt_bool(args, "superscript", false);
+                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_cite_upgrade_temp(
+                        &mut pkg,
+                        explicit_db.as_deref(),
+                        cfg.zotero_db_path.as_deref(),
+                        bib_file.as_deref(),
+                        superscript,
+                    )?;
+                    let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "unformat_endnote" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_cite_unformat_endnote(&mut pkg)?;
+                    let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
                 other => Err(format!(
-                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair)"
+                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair|upgrade_temp|unformat_endnote)"
                 )),
             }
         }
@@ -5010,13 +5058,16 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_sync_preview",
-            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync, with_bib=true), repair broken Zotero RTF escapes/duplicate IDs/display runs/ZOTERO_PREF_* chunks (action=repair), or get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set).",
+            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), repair broken Zotero fields (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), unformat EndNote fields (action=unformat_endnote), or get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set).",
             json!({
                 "file": { "type": "string" },
-                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set", "repair"] },
+                "action": { "type": "string", "enum": ["sync", "prefs_get", "prefs_set", "repair", "upgrade_temp", "unformat_endnote"] },
                 "output": { "type": "string" },
                 "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
                 "with_bib": { "type": "boolean" },
+                "db": { "type": "string" },
+                "bib": { "type": "string" },
+                "superscript": { "type": "boolean" },
                 "style": { "type": "string" },
                 "locale": { "type": "string" },
                 "has_bibliography": { "type": "boolean" },
@@ -9277,6 +9328,151 @@ mod tests {
             .unwrap();
         let val: Value = serde_json::from_str(val_json_str).unwrap();
         assert_eq!(val["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_fldsimple_endnote_unformat_and_upgrade_temp_roundtrip() {
+        assert_eq!(tool_definitions().len(), 49);
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_fldsimple_endnote_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manuscript.docx");
+        let unlinked_path = dir.join("unlinked.docx");
+        let p = path.display().to_string();
+        let unlinked_s = unlinked_path.display().to_string();
+
+        apply_new(&path, "blank", "a4", Some("Notes"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Built-in </w:t></w:r>"#,
+                r#"<w:fldSimple w:instr=" CITATION Zephyr2020 \l 1033 "><w:r><w:t>(Zephyr, 2020)</w:t></w:r></w:fldSimple>"#,
+                r#"<w:r><w:t xml:space="preserve"> EndNote </w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve"> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Zephyr&lt;/Author&gt;&lt;Year&gt;2020&lt;/Year&gt;&lt;RecNum&gt;41&lt;/RecNum&gt;&lt;record&gt;&lt;rec-number&gt;41&lt;/rec-number&gt;&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;Zephyr, Sol&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;&lt;titles&gt;&lt;title&gt;Synthetic Equatorial Wave&lt;/title&gt;&lt;/titles&gt;&lt;dates&gt;&lt;year&gt;2020&lt;/year&gt;&lt;/dates&gt;&lt;/record&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(Zephyr, 2020)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+                r#"<w:r><w:t xml:space="preserve"> and temp [@Quasar2023].</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "customXml/item1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<b:Sources xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography">"#,
+                r#"<b:Source><b:Tag>Zephyr2020</b:Tag><b:SourceType>JournalArticle</b:SourceType><b:Author><b:Author><b:NameList><b:Person><b:Last>Zephyr</b:Last><b:First>Sol</b:First></b:Person></b:NameList></b:Author></b:Author><b:Title>Synthetic Equatorial Wave</b:Title><b:Year>2020</b:Year></b:Source>"#,
+                r#"<b:Source><b:Tag>Quasar2023</b:Tag><b:SourceType>JournalArticle</b:SourceType><b:Author><b:Author><b:NameList><b:Person><b:Last>Quasar</b:Last><b:First>Ada</b:First></b:Person></b:NameList></b:Author></b:Author><b:Title>Synthetic Jet Drift</b:Title><b:Year>2023</b:Year></b:Source>"#,
+                r#"</b:Sources>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+        let sha = sha256_file_hex(&path).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_cite_list", "arguments": { "file": &p } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p } }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "file": &p, "action": "unformat_endnote", "if_match": "0000" }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "file": &p, "action": "unformat_endnote", "if_match": &sha }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_sync_preview",
+                    "arguments": { "file": &p, "action": "upgrade_temp" }
+                }
+            }))
+            .unwrap(),
+            serde_json::to_string(&json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_cite_unlink", "arguments": { "file": &p, "output": &unlinked_s, "kinds": "all" } }
+            }))
+            .unwrap(),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 6);
+
+        let listed: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let list_items = listed["items"].as_array().unwrap();
+        assert_eq!(list_items.len(), 2);
+        assert_eq!(list_items[0]["kind"], "word_built_in");
+        assert_eq!(list_items[1]["kind"], "end_note_cite");
+
+        let val: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true);
+
+        assert_eq!(resps[2]["result"]["isError"], true);
+        assert_eq!(resps[2]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+
+        let unf: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(unf["report"]["fields_unformatted"], 1);
+
+        let upg: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(upg["report"]["markers_upgraded"], 2);
+
+        let unl_pkg = DocxPackage::open(&unlinked_path).unwrap();
+        let unl_doc = unl_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(!unl_doc.contains("w:fldSimple"));
+        assert!(!unl_doc.contains("ADDIN ZOTERO_ITEM"));
+        assert!(unl_doc.contains("(Zephyr, 2020)"));
+        assert!(unl_doc.contains("(Quasar, 2023)"));
 
         let _ = fs::remove_dir_all(&dir);
     }

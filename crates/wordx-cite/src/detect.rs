@@ -92,7 +92,11 @@ pub fn classify_instr(instr: &str) -> CitationKind {
         CitationKind::NoteExpressRef
     } else if trimmed.starts_with("ADDIN NE.Bib") {
         CitationKind::NoteExpressBib
-    } else if trimmed.starts_with("CITATION ") || trimmed == "CITATION" {
+    } else if trimmed.starts_with("CITATION ")
+        || trimmed == "CITATION"
+        || trimmed.starts_with("BIBLIOGRAPHY ")
+        || trimmed == "BIBLIOGRAPHY"
+    {
         CitationKind::WordBuiltIn
     } else {
         CitationKind::OtherField
@@ -166,10 +170,19 @@ fn detect_citations_inner(
         if !kind.is_citation_or_bib() {
             continue;
         }
-        let (citation_id, item_keys) = if kind == CitationKind::ZoteroItem {
-            extract_zotero_metadata(&field.instr_text)
-        } else {
-            (None, Vec::new())
+        let (citation_id, item_keys) = match kind {
+            CitationKind::ZoteroItem => extract_zotero_metadata(&field.instr_text),
+            CitationKind::WordBuiltIn => {
+                let mut keys = Vec::new();
+                let mut tokens = field.instr_text.split_whitespace();
+                if tokens.next().is_some_and(|kw| kw == "CITATION") {
+                    if let Some(tag) = tokens.next().filter(|t| !t.starts_with('\\')) {
+                        keys.push(tag.to_string());
+                    }
+                }
+                (None, keys)
+            }
+            _ => (None, Vec::new()),
         };
         out.push(DetectedCitation {
             part: part_name.map(str::to_string),
