@@ -2066,6 +2066,30 @@ pub fn cmd_cite_audit(
             );
         }
     }
+    if !rep.cjk_unsplit_creators.is_empty() {
+        println!(
+            "  Unsplit CJK Creators ({}):",
+            rep.cjk_unsplit_creators.len()
+        );
+        for c in &rep.cjk_unsplit_creators {
+            println!(
+                "    - [{}] {}='{}' ({}): {}",
+                c.item_key, c.role, c.family, c.source, c.reason
+            );
+        }
+    }
+    if !rep.placeholder_pdf_titles.is_empty() {
+        println!(
+            "  Placeholder PDF Titles ({}):",
+            rep.placeholder_pdf_titles.len()
+        );
+        for p in &rep.placeholder_pdf_titles {
+            println!(
+                "    - [{}] '{}' ({}): {}",
+                p.item_key, p.title, p.source, p.reason
+            );
+        }
+    }
 
     Ok(())
 }
@@ -2646,6 +2670,7 @@ pub fn apply_cite_import(
     config_db: Option<&Path>,
     port: Option<u16>,
     skip_duplicates: bool,
+    split_cjk_names: bool,
     dry_run: bool,
 ) -> Result<ZoteroImportReport, String> {
     let opts = ZoteroImportOptions {
@@ -2655,6 +2680,7 @@ pub fn apply_cite_import(
         config_db: config_db.map(Path::to_path_buf),
         port,
         skip_duplicates,
+        split_cjk_names,
         dry_run,
     };
     import_bib_files_to_zotero(files, &opts).map_err(|e| e.to_string())
@@ -2669,6 +2695,7 @@ pub fn cmd_cite_import(
     config_db: Option<&Path>,
     port: Option<u16>,
     skip_duplicates: bool,
+    split_cjk_names: bool,
     dry_run: bool,
     json_out: bool,
 ) -> Result<(), String> {
@@ -2680,6 +2707,7 @@ pub fn cmd_cite_import(
         config_db,
         port,
         skip_duplicates,
+        split_cjk_names,
         dry_run,
     )?;
 

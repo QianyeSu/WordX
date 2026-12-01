@@ -4393,6 +4393,7 @@ fn dispatch_tool(
                         None => None,
                     };
                     let skip_duplicates = opt_bool(args, "skip_duplicates", true);
+                    let split_cjk_names = opt_bool(args, "split_cjk_names", false);
                     let report = apply_cite_import(
                         &files,
                         collection,
@@ -4401,6 +4402,7 @@ fn dispatch_tool(
                         cfg.zotero_db_path.as_deref(),
                         port,
                         skip_duplicates,
+                        split_cjk_names,
                         dry_run,
                     )?;
                     return serde_json::to_value(report).map_err(|e| e.to_string());
@@ -6098,6 +6100,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "tags": { "type": "array", "items": { "type": "string" } },
                 "port": { "type": "integer" },
                 "skip_duplicates": { "type": "boolean" },
+                "split_cjk_names": { "type": "boolean" },
                 "superscript": { "type": "boolean" },
                 "style": { "type": "string" },
                 "style_ref": { "type": "string" },

@@ -1653,6 +1653,8 @@ enum CiteCmd {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         skip_duplicates: bool,
         #[arg(long)]
+        split_cjk_names: bool,
+        #[arg(long)]
         dry_run: bool,
         #[arg(long)]
         json: bool,
@@ -4756,6 +4758,7 @@ fn main() -> ExitCode {
                 db,
                 port,
                 skip_duplicates,
+                split_cjk_names,
                 dry_run,
                 json,
             } => cmd_cite_import(
@@ -4766,6 +4769,7 @@ fn main() -> ExitCode {
                 cfg.zotero_db_path.as_deref(),
                 port,
                 skip_duplicates,
+                split_cjk_names,
                 dry_run,
                 json,
             ),
