@@ -220,109 +220,176 @@ pub(crate) fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-fn decode_chunked_body_impl(
-    raw: &[u8],
-    max_body_bytes: usize,
-    require_terminator: bool,
-    context: &str,
-    make_err: fn(String) -> CiteError,
-) -> Result<Option<Vec<u8>>, CiteError> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some(rel_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
-            return if require_terminator {
-                Ok(None)
-            } else {
-                Err(make_err(format!(
-                    "truncated chunked HTTP response from {context}"
-                )))
-            };
-        };
-        let line_end = pos + rel_nl;
-        let line_bytes = if line_end > pos && raw[line_end - 1] == b'\r' {
-            &raw[pos..line_end - 1]
-        } else {
-            &raw[pos..line_end]
-        };
-        let line_str = std::str::from_utf8(line_bytes)
-            .map_err(|e| make_err(format!("non-UTF-8 chunk header from {context}: {e}")))?;
-        let hex_len = line_str.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_len, 16).map_err(|e| {
-            make_err(format!(
-                "invalid chunk size '{hex_len}' from {context}: {e}"
-            ))
-        })?;
-        pos = line_end + 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkPhase {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrlf { saw_cr: bool },
+    Trailers,
+    Done,
+}
 
-        if chunk_len == 0 {
-            if !require_terminator {
-                return Ok(Some(out));
-            }
-            loop {
-                let Some(trailer_rel_nl) = raw[pos..].iter().position(|&b| b == b'\n') else {
-                    return Ok(None);
-                };
-                let trailer_end = pos + trailer_rel_nl;
-                let trailer_line = if trailer_end > pos && raw[trailer_end - 1] == b'\r' {
-                    &raw[pos..trailer_end - 1]
-                } else {
-                    &raw[pos..trailer_end]
-                };
-                pos = trailer_end + 1;
-                if trailer_line.is_empty() {
-                    return Ok(Some(out));
+struct IncrementalChunkedDecoder {
+    phase: ChunkPhase,
+    pos: usize,
+    out: Vec<u8>,
+}
+
+impl IncrementalChunkedDecoder {
+    fn new(start_pos: usize) -> Self {
+        Self {
+            phase: ChunkPhase::SizeLine,
+            pos: start_pos,
+            out: Vec::new(),
+        }
+    }
+
+    fn advance(
+        &mut self,
+        raw: &[u8],
+        max_body_bytes: usize,
+        context: &str,
+        make_err: fn(String) -> CiteError,
+    ) -> Result<bool, CiteError> {
+        loop {
+            match self.phase {
+                ChunkPhase::SizeLine => {
+                    let Some(rel_nl) = raw[self.pos..].iter().position(|&b| b == b'\n') else {
+                        if raw.len().saturating_sub(self.pos) > MAX_HTTP_HEADER_BYTES {
+                            return Err(make_err(format!(
+                                "HTTP chunk header from {context} exceeds maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                            )));
+                        }
+                        return Ok(false);
+                    };
+                    let line_end = self.pos + rel_nl;
+                    let line_bytes = if line_end > self.pos && raw[line_end - 1] == b'\r' {
+                        &raw[self.pos..line_end - 1]
+                    } else {
+                        &raw[self.pos..line_end]
+                    };
+                    if line_bytes.len() > MAX_HTTP_HEADER_BYTES {
+                        return Err(make_err(format!(
+                            "HTTP chunk header from {context} exceeds maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                        )));
+                    }
+                    let line_str = std::str::from_utf8(line_bytes).map_err(|e| {
+                        make_err(format!("non-UTF-8 chunk header from {context}: {e}"))
+                    })?;
+                    let hex_len = line_str.split(';').next().unwrap_or("").trim();
+                    let chunk_len = usize::from_str_radix(hex_len, 16).map_err(|e| {
+                        make_err(format!(
+                            "invalid chunk size '{hex_len}' from {context}: {e}"
+                        ))
+                    })?;
+                    self.pos = line_end + 1;
+
+                    if chunk_len == 0 {
+                        self.phase = ChunkPhase::Trailers;
+                    } else {
+                        if self
+                            .out
+                            .len()
+                            .checked_add(chunk_len)
+                            .is_none_or(|total| total > max_body_bytes)
+                        {
+                            return Err(make_err(format!(
+                                "chunked HTTP response from {context} exceeds maximum allowed {max_body_bytes} bytes"
+                            )));
+                        }
+                        self.phase = ChunkPhase::Data {
+                            remaining: chunk_len,
+                        };
+                    }
                 }
+                ChunkPhase::Data { remaining } => {
+                    let avail = raw.len().saturating_sub(self.pos);
+                    if avail == 0 {
+                        return Ok(false);
+                    }
+                    let take = avail.min(remaining);
+                    self.out.extend_from_slice(&raw[self.pos..self.pos + take]);
+                    self.pos += take;
+                    let rem = remaining - take;
+                    if rem == 0 {
+                        self.phase = ChunkPhase::DataCrlf { saw_cr: false };
+                    } else {
+                        self.phase = ChunkPhase::Data { remaining: rem };
+                        return Ok(false);
+                    }
+                }
+                ChunkPhase::DataCrlf { saw_cr } => {
+                    if self.pos >= raw.len() {
+                        return Ok(false);
+                    }
+                    if !saw_cr {
+                        if raw[self.pos] == b'\r' {
+                            self.pos += 1;
+                            self.phase = ChunkPhase::DataCrlf { saw_cr: true };
+                        } else if raw[self.pos] == b'\n' {
+                            self.pos += 1;
+                            self.phase = ChunkPhase::SizeLine;
+                        } else {
+                            return Err(make_err(format!(
+                                "malformed HTTP chunk terminator from {context}"
+                            )));
+                        }
+                    } else if raw[self.pos] == b'\n' {
+                        self.pos += 1;
+                        self.phase = ChunkPhase::SizeLine;
+                    } else {
+                        return Err(make_err(format!(
+                            "malformed HTTP chunk terminator from {context}"
+                        )));
+                    }
+                }
+                ChunkPhase::Trailers => {
+                    let Some(rel_nl) = raw[self.pos..].iter().position(|&b| b == b'\n') else {
+                        if raw.len().saturating_sub(self.pos) > MAX_HTTP_HEADER_BYTES {
+                            return Err(make_err(format!(
+                                "HTTP chunk trailers from {context} exceed maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                            )));
+                        }
+                        return Ok(false);
+                    };
+                    let line_end = self.pos + rel_nl;
+                    let trailer_line = if line_end > self.pos && raw[line_end - 1] == b'\r' {
+                        &raw[self.pos..line_end - 1]
+                    } else {
+                        &raw[self.pos..line_end]
+                    };
+                    if trailer_line.len() > MAX_HTTP_HEADER_BYTES {
+                        return Err(make_err(format!(
+                            "HTTP chunk trailers from {context} exceed maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                        )));
+                    }
+                    self.pos = line_end + 1;
+                    if trailer_line.is_empty() {
+                        self.phase = ChunkPhase::Done;
+                        return Ok(true);
+                    }
+                }
+                ChunkPhase::Done => return Ok(true),
             }
         }
+    }
 
-        if out
-            .len()
-            .checked_add(chunk_len)
-            .is_none_or(|total| total > max_body_bytes)
-        {
-            return Err(make_err(format!(
-                "chunked HTTP response from {context} exceeds maximum allowed {max_body_bytes} bytes"
-            )));
-        }
-
-        if pos + chunk_len > raw.len() {
-            return if require_terminator {
-                Ok(None)
-            } else {
-                Err(make_err(format!(
-                    "incomplete HTTP chunk payload from {context}"
-                )))
-            };
-        }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-
-        if pos >= raw.len() {
-            return if require_terminator {
-                Ok(None)
-            } else {
-                Err(make_err(format!(
-                    "truncated chunk terminator from {context}"
-                )))
-            };
-        }
-        if raw[pos..].starts_with(b"\r\n") {
-            pos += 2;
-        } else if raw[pos] == b'\n' {
-            pos += 1;
-        } else if raw[pos] == b'\r' && pos + 1 == raw.len() {
-            return if require_terminator {
-                Ok(None)
-            } else {
-                Err(make_err(format!(
-                    "truncated chunk terminator from {context}"
-                )))
-            };
-        } else {
-            return Err(make_err(format!(
-                "malformed HTTP chunk terminator from {context}"
-            )));
+    fn finish_eof(
+        self,
+        context: &str,
+        make_err: fn(String) -> CiteError,
+    ) -> Result<Vec<u8>, CiteError> {
+        match self.phase {
+            ChunkPhase::Done | ChunkPhase::Trailers => Ok(self.out),
+            ChunkPhase::SizeLine => Err(make_err(format!(
+                "truncated chunked HTTP response from {context}"
+            ))),
+            ChunkPhase::Data { .. } => Err(make_err(format!(
+                "incomplete HTTP chunk payload from {context}"
+            ))),
+            ChunkPhase::DataCrlf { .. } => Err(make_err(format!(
+                "truncated chunk terminator from {context}"
+            ))),
         }
     }
 }
@@ -338,6 +405,8 @@ pub(crate) fn read_bounded_http_response(
     let mut hdr_info: Option<(usize, usize)> = None;
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
+    let mut chunk_decoder: Option<IncrementalChunkedDecoder> = None;
+    let mut total_body_wire = 0usize;
     let mut status_code: u16 = 0;
     let mut status_line = String::new();
     let max_wire_chunked = max_body_bytes.saturating_add(MAX_HTTP_HEADER_BYTES);
@@ -345,18 +414,20 @@ pub(crate) fn read_bounded_http_response(
     loop {
         if let Some((_, body_start)) = hdr_info {
             if is_chunked {
-                if let Some(decoded) = decode_chunked_body_impl(
-                    &raw[body_start..],
-                    max_body_bytes,
-                    true,
-                    context,
-                    make_err,
-                )? {
+                let dec =
+                    chunk_decoder.get_or_insert_with(|| IncrementalChunkedDecoder::new(body_start));
+                if dec.advance(&raw, max_body_bytes, context, make_err)? {
                     return Ok(BoundedHttpResponse {
                         status_code,
                         status_line,
-                        body: decoded,
+                        body: std::mem::take(&mut dec.out),
                     });
+                }
+                if dec.pos > 0 {
+                    let rem = raw.len() - dec.pos;
+                    raw.copy_within(dec.pos.., 0);
+                    raw.truncate(rem);
+                    dec.pos = 0;
                 }
             } else if let Some(len) = content_length {
                 if raw.len().saturating_sub(body_start) >= len {
@@ -422,23 +493,25 @@ pub(crate) fn read_bounded_http_response(
                         }
                     }
                 }
+                total_body_wire = raw.len().saturating_sub(body_start);
                 hdr_info = Some((hdr_end, body_start));
             } else if raw.len() > MAX_HTTP_HEADER_BYTES {
                 return Err(make_err(format!(
                     "HTTP response headers from {context} exceed maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
                 )));
             }
+        } else {
+            total_body_wire = total_body_wire.saturating_add(n);
         }
 
-        if let Some((_, body_start)) = hdr_info {
-            let received_body = raw.len().saturating_sub(body_start);
+        if hdr_info.is_some() {
             if is_chunked {
-                if received_body > max_wire_chunked {
+                if total_body_wire > max_wire_chunked {
                     return Err(make_err(format!(
                         "chunked HTTP response from {context} exceeds maximum allowed {max_body_bytes} bytes"
                     )));
                 }
-            } else if content_length.is_none() && received_body > max_body_bytes {
+            } else if content_length.is_none() && total_body_wire > max_body_bytes {
                 return Err(make_err(format!(
                     "HTTP response body from {context} exceeds maximum allowed {max_body_bytes} bytes"
                 )));
@@ -449,8 +522,9 @@ pub(crate) fn read_bounded_http_response(
     let (_, body_start) = hdr_info
         .ok_or_else(|| make_err(format!("empty or incomplete HTTP response from {context}")))?;
     let body = if is_chunked {
-        decode_chunked_body_impl(&raw[body_start..], max_body_bytes, false, context, make_err)?
-            .unwrap_or_default()
+        let mut dec = chunk_decoder.unwrap_or_else(|| IncrementalChunkedDecoder::new(body_start));
+        let _ = dec.advance(&raw, max_body_bytes, context, make_err)?;
+        dec.finish_eof(context, make_err)?
     } else if let Some(len) = content_length {
         let end = body_start.saturating_add(len).min(raw.len());
         raw[body_start..end].to_vec()
@@ -709,6 +783,55 @@ mod tests {
         assert_eq!(hits[0].key, "Chunked2025");
         assert_eq!(hits[0].first_author, "Hopper");
         assert_eq!(hits[0].year, "2025");
+    }
+
+    #[test]
+    fn bbt_rpc_incremental_chunked_decoder_handles_split_boundaries_and_many_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": [{
+                    "citekey": "SplitChunk2026",
+                    "itemKey": "ZOTSPLIT",
+                    "type": "article-journal",
+                    "title": format!("Incremental Chunk {}", "A".repeat(8192)),
+                    "creators": [{ "creatorType": "author", "firstName": "Ada", "lastName": "Lovelace" }],
+                    "publicationTitle": "Computing",
+                    "date": "2026"
+                }]
+            })
+            .to_string();
+
+            let mut wire = Vec::from(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    .as_slice(),
+            );
+            for chunk in body.as_bytes().chunks(37) {
+                wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                wire.extend_from_slice(chunk);
+                wire.extend_from_slice(b"\r\n");
+            }
+            wire.extend_from_slice(b"0\r\nX-Trailer: ok\r\n\r\n");
+
+            // Send in tiny 13-byte slices to split across chunk headers, payloads, CRLFs, and trailers.
+            for piece in wire.chunks(13) {
+                let _ = stream.write_all(piece);
+                let _ = stream.flush();
+            }
+        });
+
+        let client = BbtClient::new(format!("http://{addr}"), Duration::from_millis(2000));
+        let hits = client.search_entries("SplitChunk", 5).unwrap();
+        handle.join().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "SplitChunk2026");
+        assert_eq!(hits[0].first_author, "Lovelace");
     }
 
     #[test]

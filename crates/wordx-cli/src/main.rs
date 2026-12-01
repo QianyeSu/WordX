@@ -535,6 +535,8 @@ enum Commands {
         toolsets: Vec<String>,
         #[arg(long)]
         untrusted_fence: bool,
+        #[arg(long)]
+        no_overwrite: bool,
     },
 }
 
@@ -5774,7 +5776,15 @@ fn run_main() -> ExitCode {
             read_only,
             toolsets,
             untrusted_fence,
-        } => mcp::cmd_mcp(&allow_dirs, read_only, &toolsets, untrusted_fence, &cfg),
+            no_overwrite,
+        } => mcp::cmd_mcp(
+            &allow_dirs,
+            read_only,
+            &toolsets,
+            untrusted_fence,
+            no_overwrite,
+            &cfg,
+        ),
     };
 
     match result {
@@ -5860,5 +5870,41 @@ mod tests {
                 "missing 'wordx' in {shell:?} completion"
             );
         }
+    }
+
+    #[test]
+    fn mcp_cli_parses_no_overwrite_flag() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                use clap::CommandFactory;
+                let mcp_cmd = Cli::command();
+                let mcp_sub = mcp_cmd.find_subcommand("mcp").unwrap();
+                assert!(
+                    mcp_sub
+                        .get_arguments()
+                        .any(|a| a.get_long() == Some("no-overwrite"))
+                );
+
+                let cli = Cli::try_parse_from(["wordx", "mcp", "--no-overwrite"]).unwrap();
+                assert!(matches!(
+                    cli.command,
+                    Commands::Mcp {
+                        no_overwrite: true,
+                        ..
+                    }
+                ));
+                let default_cli = Cli::try_parse_from(["wordx", "mcp"]).unwrap();
+                assert!(matches!(
+                    default_cli.command,
+                    Commands::Mcp {
+                        no_overwrite: false,
+                        ..
+                    }
+                ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

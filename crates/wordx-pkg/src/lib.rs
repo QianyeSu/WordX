@@ -1089,7 +1089,10 @@ impl DocxPackage {
 
         let tmp_path = atomic::temp_path_for(dest);
         let write_res = (|| -> Result<(usize, usize, usize), PkgError> {
-            let tmp_file = fs::File::create(&tmp_path)?;
+            let tmp_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             let buf_writer = BufWriter::with_capacity(64 * 1024, tmp_file);
             let mut zip_writer = ZipWriter::new(buf_writer);
             let (raw_copied_entries, rewritten_entries) = self.write_to_zip(&mut zip_writer)?;
@@ -2203,5 +2206,60 @@ mod tests {
             DocxPackage::from_bytes(z64_huge_cd),
             Err(PkgError::ZipBombLimitExceeded(_))
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_atomic_with_session_backup_on_readonly_dest_leaks_zero_tmp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_pkg_ro_backup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("readonly.docx");
+        let zip_bytes = build_sample_docx_bytes(&[]);
+        fs::write(&dest, &zip_bytes).unwrap();
+        let original = fs::read(&dest).unwrap();
+
+        let mut perms = fs::metadata(&dest).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dest, perms).unwrap();
+
+        let mut pkg = DocxPackage::open(&dest).unwrap();
+        pkg.set_part_string("word/document.xml", "<w:document><w:body/></w:document>");
+        let res = pkg.save_atomic(
+            &dest,
+            SaveOptions {
+                session_backup: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(res, Err(PkgError::Io(_))),
+            "expected Io error saving onto read-only target, got {res:?}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), original);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".wordx.tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leaked .wordx.tmp files: {leftover_tmps:?}"
+        );
+
+        let mut rw_perms = fs::metadata(&dest).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw_perms.set_readonly(false);
+        let _ = fs::set_permissions(&dest, rw_perms);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -407,19 +407,21 @@ pub fn cmd_mcp(
     read_only: bool,
     toolsets: &[String],
     untrusted_fence: bool,
+    no_overwrite: bool,
     cfg: &WordxConfig,
 ) -> Result<(), String> {
     let opts = McpOptions {
         toolsets: toolsets.to_vec(),
         untrusted_fence,
-        no_overwrite: false,
+        no_overwrite,
     };
     let _ = parse_allowed_toolsets(&opts.toolsets)?;
     let sandbox = McpSandbox::new(allow_dirs, read_only)?;
     eprintln!(
-        "[wordx mcp] ready (read_only={}, untrusted_fence={}, toolsets={}, roots={})",
+        "[wordx mcp] ready (read_only={}, untrusted_fence={}, no_overwrite={}, toolsets={}, roots={})",
         sandbox.is_read_only(),
         opts.untrusted_fence,
+        opts.no_overwrite,
         if opts.toolsets.is_empty() {
             "all".to_string()
         } else {
@@ -1164,6 +1166,37 @@ fn check_output_overwrite_policy(
         let dest = sandbox.check_write_path(Path::new(out_raw))?;
         if dest.exists() {
             return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+        }
+        return Ok(());
+    }
+    let file_is_readonly_input = matches!(
+        name,
+        "wordx_export"
+            | "wordx_split"
+            | "wordx_cite_list"
+            | "wordx_diff"
+            | "wordx_merge"
+            | "wordx_review_export_clean"
+    ) || (name == "wordx_cite_sync_preview"
+        && matches!(
+            opt_str(args, "action"),
+            Some(
+                "import"
+                    | "styles_install"
+                    | "styles_list"
+                    | "styles_search"
+                    | "styles_info"
+                    | "prefs_get"
+            )
+        ))
+        || (name == "wordx_eq_xref" && opt_str(args, "action") == Some("sync_frontmatter"))
+        || (name == "wordx_review_accept" && opt_str(args, "action") == Some("export_clean"));
+    if !file_is_readonly_input {
+        if let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty()) {
+            let dest = sandbox.check_write_path(Path::new(file_raw))?;
+            if dest.exists() {
+                return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+            }
         }
     }
     Ok(())
@@ -15470,6 +15503,63 @@ mod tests {
             "{resp2}"
         );
         assert_eq!(fs::read(&existing_out).unwrap(), sentinel);
+
+        // 3. In-place edit (output omitted) is also blocked under `overwrite: false` and `no_overwrite: true`,
+        // while tools where `file` is read-only input (e.g. `wordx_export` to a fresh `output`) still succeed.
+        let src_before = fs::read(&src).unwrap();
+        let exported_md = dir.join("exported.md");
+        let exported_md_s = exported_md.display().to_string();
+        let req_inplace = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &src_s,
+                        "para": "p1",
+                        "old": "world",
+                        "new": "Blocked",
+                        "overwrite": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_export",
+                    "arguments": {
+                        "file": &src_s,
+                        "action": "md",
+                        "output": &exported_md_s
+                    }
+                }
+            }),
+        );
+        let mut out3 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req_inplace.as_bytes()),
+            &mut out3,
+            &sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps3: Vec<Value> = String::from_utf8(out3)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps3.len(), 2);
+        assert_eq!(resps3[0]["result"]["isError"], true, "{}", resps3[0]);
+        assert_eq!(
+            resps3[0]["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{}",
+            resps3[0]
+        );
+        assert_eq!(fs::read(&src).unwrap(), src_before);
+        assert_eq!(resps3[1]["result"]["isError"], false, "{}", resps3[1]);
+        assert!(exported_md.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

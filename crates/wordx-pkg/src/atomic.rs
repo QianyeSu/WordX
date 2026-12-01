@@ -39,8 +39,9 @@ pub(crate) fn temp_path_for(dest: &Path) -> PathBuf {
 }
 
 /// Refreshes the single rolling session backup from `src` by streaming through a
-/// same-directory temp file (`fs::copy` + `sync_all` + atomic replace) with zero
-/// full-file RAM buffering.
+/// same-directory writable temp file (`File::open` + `create_new` + `io::copy` +
+/// `sync_all` + atomic replace) without copying Windows `FILE_ATTRIBUTE_READONLY`
+/// onto the temp file and with zero full-file RAM buffering.
 pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
     let backup = session_backup_path(src);
     let parent = backup
@@ -53,13 +54,14 @@ pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
 
     let tmp_path = temp_path_for(&backup);
     let res = (|| -> Result<(), PkgError> {
-        fs::copy(src, &tmp_path)?;
-        #[cfg(windows)]
-        let f = fs::OpenOptions::new().write(true).open(&tmp_path)?;
-        #[cfg(not(windows))]
-        let f = fs::File::open(&tmp_path)?;
-        f.sync_all()?;
-        drop(f);
+        let mut src_f = fs::File::open(src)?;
+        let mut dst_f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        std::io::copy(&mut src_f, &mut dst_f)?;
+        dst_f.sync_all()?;
+        drop(dst_f);
         replace_file_cross_platform(&tmp_path, &backup)?;
         Ok(())
     })();
