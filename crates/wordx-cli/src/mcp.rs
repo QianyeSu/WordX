@@ -8360,7 +8360,15 @@ mod tests {
             r#"</w:tbl><w:sectPr/></w:body></w:document>"#,
         );
         pkg.set_part_string("word/document.xml", doc_xml);
-        pkg.save_atomic(&path).unwrap();
+        pkg.save_atomic(
+            &path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
 
         let sha1 = sha256_file_hex(&path).unwrap();
         let bad_sha = "0".repeat(64);

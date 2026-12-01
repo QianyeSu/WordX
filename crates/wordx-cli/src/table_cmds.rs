@@ -1014,7 +1014,7 @@ fn ensure_settings_update_fields_complete(pkg: &mut DocxPackage) -> Result<(), S
     } else {
         pkg.set_part_string(
             rels_path,
-            format!(
+            &format!(
                 concat!(
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
                     r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
@@ -1172,7 +1172,15 @@ mod tests {
         let settings = pkg.read_part_string("word/settings.xml").unwrap();
         assert!(settings.contains(r#"<w:updateFields w:val="true"/>"#));
 
-        pkg.save_atomic(&path).unwrap();
+        pkg.save_atomic(
+            &path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
         let val = build_validate_report(&path).unwrap();
         assert!(val.ok, "validation failed: {:?}", val.part_errors);
 
