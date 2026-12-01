@@ -1,20 +1,22 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use wordx_cite::redact_home_path;
 use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex};
 use wordx_review::{
-    EditOptions, FigureAuditOptions, FigureAuditReport, FigureHAlign, FigureReorderReport,
-    FigureScope, FigureSyncReport, FigureWrapMode, ImageFormat, LinkXrefReport, NumberingMode,
-    ParaSelector, RenumberReport, RenumberRule, RichMode, SourceMediaCandidate, XrefOptions,
-    XrefSyncReport, append_image_relationship, audit_figures_with_sources, build_drawing_xml,
+    CrossDocRenumberOptions, CrossDocRenumberReport, EditOptions, FigureAuditOptions,
+    FigureAuditReport, FigureHAlign, FigureReorderReport, FigureScope, FigureSyncReport,
+    FigureWrapMode, ImageFormat, LinkXrefReport, NumberingMode, ParaSelector, RenumberReport,
+    RenumberRule, RichMode, SourceMediaCandidate, XrefOptions, XrefSyncReport,
+    append_image_relationship, audit_figures_with_sources, build_drawing_xml,
     build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width, ensure_image_content_type,
     ensure_svg_content_type, insert_figure_paragraph, link_figure_xrefs_with_opts, list_figures,
     list_xrefs, next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions,
-    read_image_info, renumber_figures, reorder_figures_by_label, replace_figure_media_in_drawing,
-    resolve_paragraph, section_textwidth_emu, sync_figures_auto_with_opts, sync_native_xrefs,
+    read_image_info, renumber_cross_doc_mentions, renumber_figures, reorder_figures_by_label,
+    replace_figure_media_in_drawing, resolve_paragraph, section_textwidth_emu,
+    sync_figures_auto_with_opts, sync_native_xrefs,
 };
 use wordx_span::{DocumentIndex, ensure_update_fields};
 
@@ -546,6 +548,117 @@ pub fn cmd_figure_insert(
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct CrossDocUpdateOutcome {
+    pub file: String,
+    pub dry_run: bool,
+    pub report: CrossDocRenumberReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+}
+
+pub(crate) fn slice_is_empty<T>(s: &&[T]) -> bool {
+    s.is_empty()
+}
+
+#[derive(Debug, Serialize)]
+struct WithCrossDocsReport<'a, T: Serialize> {
+    #[serde(flatten)]
+    primary: &'a T,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    cross_docs: &'a [CrossDocUpdateOutcome],
+}
+
+pub(crate) fn rule_to_old_new_pairs(rule: &RenumberRule, doc_xml: &str) -> Vec<(usize, usize)> {
+    match rule {
+        RenumberRule::Map(m) => {
+            let mut pairs: Vec<(usize, usize)> = m
+                .iter()
+                .filter(|(o, n)| o != n)
+                .map(|(&o, &n)| (o, n))
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        }
+        RenumberRule::Shift { from, .. } => {
+            let mut max_n = 200usize;
+            if let Ok(idx) = DocumentIndex::parse(doc_xml) {
+                for p in &idx.paragraphs {
+                    let mut cur = 0usize;
+                    let mut in_digits = false;
+                    for b in p.final_text.bytes() {
+                        if b.is_ascii_digit() {
+                            in_digits = true;
+                            cur = cur.saturating_mul(10).saturating_add((b - b'0') as usize);
+                        } else if in_digits {
+                            max_n = max_n.max(cur.min(10_000));
+                            cur = 0;
+                            in_digits = false;
+                        }
+                    }
+                    if in_digits {
+                        max_n = max_n.max(cur.min(10_000));
+                    }
+                }
+            }
+            let mut pairs = Vec::new();
+            for n in *from..=max_n {
+                if let Some(new_n) = rule.apply_num(n) {
+                    pairs.push((n, new_n));
+                }
+            }
+            pairs
+        }
+    }
+}
+
+pub(crate) fn apply_cross_docs_renumber(
+    cross_docs: &[PathBuf],
+    label: &str,
+    old_to_new: &[(usize, usize)],
+    opts: &CrossDocRenumberOptions,
+    commit: &CommitOptions,
+) -> Result<Vec<CrossDocUpdateOutcome>, String> {
+    let mut out = Vec::with_capacity(cross_docs.len());
+    for sib_path in cross_docs {
+        let mut sib_pkg = DocxPackage::open(sib_path).map_err(|e| e.to_string())?;
+        let sib_xml = sib_pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let (updated, rep) =
+            renumber_cross_doc_mentions(&sib_xml, label, old_to_new, opts).map_err(|e| e.to_string())?;
+        let changed = rep.replacements > 0 || rep.native_xrefs_updated > 0;
+        let save_rep = if changed {
+            sib_pkg.set_part_string("word/document.xml", &updated);
+            if rep.native_xrefs_updated > 0 {
+                enable_update_fields_in_settings(&mut sib_pkg)?;
+            }
+            commit_package(
+                &mut sib_pkg,
+                sib_path,
+                sib_path,
+                opts.track_changes,
+                CommitOptions {
+                    dry_run: commit.dry_run,
+                    word_sync: commit.word_sync,
+                    session_backup: commit.session_backup,
+                    expected_sha256: None,
+                    diff: commit.diff,
+                },
+            )?
+        } else {
+            None
+        };
+        out.push(CrossDocUpdateOutcome {
+            file: redact_home_path(&sib_path.display().to_string()),
+            dry_run: commit.dry_run,
+            report: rep,
+            destination: save_rep.map(|r| redact_home_path(&r.destination.display().to_string())),
+        });
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_figure_renumber(
     input: &Path,
@@ -553,6 +666,7 @@ pub fn cmd_figure_renumber(
     from: Option<usize>,
     delta: Option<isize>,
     map_spec: Option<&str>,
+    cross_docs: &[PathBuf],
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -561,14 +675,44 @@ pub fn cmd_figure_renumber(
     let dest = output.unwrap_or(input);
     let rule = parse_renumber_rule(from, delta, map_spec)?;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let pre_doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let pairs = rule_to_old_new_pairs(&rule, &pre_doc_xml);
     let rep = apply_figure_renumber(&mut pkg, &rule, track, author)?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let cross_reports = if cross_docs.is_empty() {
+        Vec::new()
+    } else {
+        apply_cross_docs_renumber(
+            cross_docs,
+            "figure",
+            &pairs,
+            &CrossDocRenumberOptions {
+                track_changes: track,
+                author: author.to_string(),
+                ..Default::default()
+            },
+            &commit,
+        )?
+    };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        if cross_reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&WithCrossDocsReport {
+                    primary: &rep,
+                    cross_docs: &cross_reports,
+                })
+                .map_err(|e| e.to_string())?
+            );
+        }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -577,6 +721,12 @@ pub fn cmd_figure_renumber(
         );
         for c in &rep.changes {
             println!("  p{}: '{}' -> '{}'", c.para_index, c.before, c.after);
+        }
+        for cd in &cross_reports {
+            println!(
+                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
+                cd.file, cd.report.replacements, cd.report.paragraphs_modified
+            );
         }
     }
     Ok(())
@@ -662,6 +812,7 @@ pub fn cmd_figure_sync(
     numbering: Option<&str>,
     chapter: Option<&str>,
     custom_label: Option<&str>,
+    cross_docs: &[PathBuf],
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -671,12 +822,44 @@ pub fn cmd_figure_sync(
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_figure_sync(&mut pkg, scope, numbering, chapter, custom_label, track, author)?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let cross_reports = if cross_docs.is_empty() {
+        Vec::new()
+    } else {
+        let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+        apply_cross_docs_renumber(
+            cross_docs,
+            "figure",
+            &rep.number_mapping,
+            &CrossDocRenumberOptions {
+                figure_scope: Some(parsed_scope),
+                numbering: xref_opts.numbering,
+                chapter: xref_opts.chapter,
+                custom_label: xref_opts.custom_label,
+                track_changes: track,
+                author: author.to_string(),
+                ..Default::default()
+            },
+            &commit,
+        )?
+    };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        if cross_reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&WithCrossDocsReport {
+                    primary: &rep,
+                    cross_docs: &cross_reports,
+                })
+                .map_err(|e| e.to_string())?
+            );
+        }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -702,6 +885,12 @@ pub fn cmd_figure_sync(
             println!(
                 "  [DANGLING] p{}: ref '{}' ({})",
                 d.para_index, d.text, d.reason
+            );
+        }
+        for cd in &cross_reports {
+            println!(
+                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
+                cd.file, cd.report.replacements, cd.report.paragraphs_modified
             );
         }
     }
@@ -769,6 +958,7 @@ pub fn cmd_figure_reorder(
     numbering: Option<&str>,
     chapter: Option<&str>,
     custom_label: Option<&str>,
+    cross_docs: &[PathBuf],
     track: bool,
     author: &str,
     commit: CommitOptions,
@@ -788,12 +978,45 @@ pub fn cmd_figure_reorder(
         author,
     )?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let cross_reports = if cross_docs.is_empty() {
+        Vec::new()
+    } else {
+        let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+        apply_cross_docs_renumber(
+            cross_docs,
+            "figure",
+            &rep.sync.number_mapping,
+            &CrossDocRenumberOptions {
+                deleted_numbers: rep.deleted.clone(),
+                figure_scope: Some(parsed_scope),
+                numbering: xref_opts.numbering,
+                chapter: xref_opts.chapter,
+                custom_label: xref_opts.custom_label,
+                track_changes: track,
+                author: author.to_string(),
+                ..Default::default()
+            },
+            &commit,
+        )?
+    };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        if cross_reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&WithCrossDocsReport {
+                    primary: &rep,
+                    cross_docs: &cross_reports,
+                })
+                .map_err(|e| e.to_string())?
+            );
+        }
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
@@ -807,6 +1030,12 @@ pub fn cmd_figure_reorder(
             println!(
                 "  [DANGLING] p{}: ref '{}' ({})",
                 d.para_index, d.text, d.reason
+            );
+        }
+        for cd in &cross_reports {
+            println!(
+                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
+                cd.file, cd.report.replacements, cd.report.paragraphs_modified
             );
         }
     }

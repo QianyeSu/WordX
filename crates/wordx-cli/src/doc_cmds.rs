@@ -13,15 +13,15 @@ use wordx_pkg::{DocxPackage, SaveOptions, sha256_file_hex};
 use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
     ChartInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec, ConvertNotesResult,
-    DeleteBookmarkResult, ExportMarkdownOptions, ListItemInput, ListKind, MarkdownView,
-    MediaAuditReport, MergePackageRead, MergePackageWrite, MetaGetReport, MetaSetResult,
-    MetaSetSpec, MetadataReport, NestedXlsxPackage, NoteKind, NoteNumberFormat, NotePropsSpec,
-    NoteRestart, NumberedEqLayout, NumberedEqOptions, NumberedEqReport, ParaSelector,
-    RestartListResult, ReviewError, SanitizeReport, SdtSelector, SdtSetReport,
-    SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions, SplitPackageWrite,
-    SplitReport, StyleImportOptions, StyleImportReport, XrefSyncReport, add_bookmark,
-    add_hyperlink, add_list_items_with_opts, add_note, anonymize_authors_in_xml, apply_meta_set,
-    audit_media_references, audit_package_security, convert_note, delete_bookmark,
+    DeleteBookmarkResult, ExportMarkdownOptions, FrontMatterSyncOptions, FrontMatterSyncReport,
+    ListItemInput, ListKind, MarkdownView, MediaAuditReport, MergePackageRead, MergePackageWrite,
+    MetaGetReport, MetaSetResult, MetaSetSpec, MetadataReport, NestedXlsxPackage, NoteKind,
+    NoteNumberFormat, NotePropsSpec, NoteRestart, NumberedEqLayout, NumberedEqOptions,
+    NumberedEqReport, ParaSelector, RestartListResult, ReviewError, SanitizeReport, SdtSelector,
+    SdtSetReport, SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions,
+    SplitPackageWrite, SplitReport, StyleImportOptions, StyleImportReport, XrefSyncReport,
+    add_bookmark, add_hyperlink, add_list_items_with_opts, add_note, anonymize_authors_in_xml,
+    apply_meta_set, audit_media_references, audit_package_security, convert_note, delete_bookmark,
     delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
     ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
     ensure_theme_in_rels, export_markdown, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
@@ -32,7 +32,7 @@ use wordx_review::{
     restart_list_range, sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set,
     set_note_props, source_part_for_rels, split_package, strip_external_template_in_settings,
     strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
-    strip_security_rels_in_xml, sync_native_xrefs, update_chart_data,
+    strip_security_rels_in_xml, sync_front_matter_paragraphs, sync_native_xrefs, update_chart_data,
 };
 use wordx_span::{DocumentIndex, PatchSet, ensure_update_fields};
 
@@ -3328,6 +3328,139 @@ pub fn cmd_sync_fields(
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct SyncFrontMatterTargetReport {
+    pub target: String,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    pub report: FrontMatterSyncReport,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyncFrontMatterCliReport {
+    pub source: String,
+    pub paragraphs: usize,
+    pub check_only: bool,
+    pub dry_run: bool,
+    pub all_in_sync: bool,
+    pub targets: Vec<SyncFrontMatterTargetReport>,
+}
+
+pub fn apply_sync_frontmatter(
+    source: &Path,
+    targets: &[PathBuf],
+    paragraphs: Option<usize>,
+    check_only: bool,
+    commit: CommitOptions,
+) -> Result<SyncFrontMatterCliReport, String> {
+    if targets.is_empty() {
+        return Err("specify at least one target .docx file".to_string());
+    }
+    if targets.len() > 1 && commit.expected_sha256.is_some() {
+        return Err("--if-match can only be used when syncing a single target file".to_string());
+    }
+    let src_pkg = DocxPackage::open(source).map_err(|e| e.to_string())?;
+    let src_xml = src_pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let max_paras = paragraphs.unwrap_or(12);
+    let fm_opts = FrontMatterSyncOptions {
+        max_paras,
+        check_only,
+    };
+
+    let mut results = Vec::with_capacity(targets.len());
+    let mut all_in_sync = true;
+    for tgt_path in targets {
+        let mut tgt_pkg = DocxPackage::open(tgt_path).map_err(|e| e.to_string())?;
+        let tgt_xml = tgt_pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let (updated_xml, rep) =
+            sync_front_matter_paragraphs(&src_xml, &tgt_xml, &fm_opts).map_err(|e| e.to_string())?;
+        if !rep.in_sync {
+            all_in_sync = false;
+        }
+        let changed = !check_only && (rep.updated_count > 0 || rep.inserted_count > 0 || rep.removed_count > 0);
+        let save_rep = if changed || (!check_only && commit.expected_sha256.is_some()) {
+            if changed {
+                tgt_pkg.set_part_string("word/document.xml", &updated_xml);
+            }
+            commit_package(&mut tgt_pkg, tgt_path, tgt_path, false, commit.clone())?
+        } else {
+            None
+        };
+        results.push(SyncFrontMatterTargetReport {
+            target: redact_home_path(&tgt_path.display().to_string()),
+            dry_run: commit.dry_run || check_only,
+            destination: save_rep.map(|r| redact_home_path(&r.destination.display().to_string())),
+            report: rep,
+        });
+    }
+
+    Ok(SyncFrontMatterCliReport {
+        source: redact_home_path(&source.display().to_string()),
+        paragraphs: max_paras,
+        check_only,
+        dry_run: commit.dry_run,
+        all_in_sync,
+        targets: results,
+    })
+}
+
+pub fn cmd_sync_frontmatter(
+    source: &Path,
+    targets: &[PathBuf],
+    paragraphs: Option<usize>,
+    check_only: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_sync_frontmatter(source, targets, paragraphs, check_only, commit)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if rep.check_only {
+            "[CHECK]"
+        } else if rep.dry_run {
+            "[DRY-RUN]"
+        } else {
+            "[OK]"
+        };
+        println!(
+            "{tag} Front-matter sync from {} ({} target(s), all_in_sync={})",
+            rep.source,
+            rep.targets.len(),
+            rep.all_in_sync
+        );
+        for t in &rep.targets {
+            println!(
+                "  {}: in_sync={}, updated={}, inserted={}, removed={}{}",
+                t.target,
+                t.report.in_sync,
+                t.report.updated_count,
+                t.report.inserted_count,
+                t.report.removed_count,
+                t.destination
+                    .as_deref()
+                    .map(|d| format!(" -> {d}"))
+                    .unwrap_or_default()
+            );
+            for d in &t.report.diffs {
+                println!(
+                    "    - {:?} [{}]: {}",
+                    d.role, d.action, d.source_text
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4141,6 +4274,131 @@ mod tests {
         .unwrap();
         assert!(rep_dry.dry_run);
         assert_eq!(rep_dry.word_refresh_status.as_deref(), Some("skipped_dry_run"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_frontmatter_audits_and_syncs_two_sibling_docs_preserving_target_styles() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_sync_frontmatter_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("Main.docx");
+        let ed_path = dir.join("Extended_Data.docx");
+        let si_path = dir.join("SI.docx");
+
+        let make_doc = |p: &Path, doc_xml: &str| {
+            let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+            let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                    r#"</Types>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "_rels/.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string("word/document.xml", doc_xml);
+            pkg.save_atomic(
+                p,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        };
+
+        make_doc(
+            &src_path,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Unified Hadley Attribution</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Jane Doe</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Climate Institute, UK</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>*Correspondence to: jane@climate.org</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Abstract</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        make_doc(
+            &ed_path,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+                r#"<w:p w14:paraId="00000001"><w:pPr><w:pStyle w:val="EdTitle"/></w:pPr><w:r><w:t>Stale ED Title</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="00000002"><w:r><w:t>Extended Data Fig. 1 | Panel A.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        make_doc(
+            &si_path,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+                r#"<w:p w14:paraId="00000003"><w:pPr><w:pStyle w:val="SiTitle"/></w:pPr><w:r><w:t>Stale SI Title</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="00000004"><w:r><w:t>Supplementary Fig. 1 | Panel S1.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+
+        let chk = apply_sync_frontmatter(
+            &src_path,
+            &[ed_path.clone(), si_path.clone()],
+            Some(8),
+            true,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert!(!chk.all_in_sync);
+        assert_eq!(chk.targets.len(), 2);
+
+        let synced = apply_sync_frontmatter(
+            &src_path,
+            &[ed_path.clone(), si_path.clone()],
+            Some(8),
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert!(!synced.all_in_sync);
+        assert_eq!(synced.targets[0].report.updated_count, 1);
+        assert_eq!(synced.targets[0].report.inserted_count, 3);
+
+        let ed_pkg = DocxPackage::open(&ed_path).unwrap();
+        let ed_xml = ed_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(ed_xml.contains(r#"<w:pStyle w:val="EdTitle"/>"#));
+        assert!(ed_xml.contains("Unified Hadley Attribution"));
+        assert!(ed_xml.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert!(ed_xml.contains("Extended Data Fig. 1 | Panel A."));
+        assert!(ed_xml.contains(r#"mc:Ignorable="w14""#));
+
+        let recheck = apply_sync_frontmatter(
+            &src_path,
+            &[ed_path, si_path],
+            Some(8),
+            true,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert!(recheck.all_in_sync);
 
         let _ = fs::remove_dir_all(&dir);
     }

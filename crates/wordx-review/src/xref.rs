@@ -5703,6 +5703,1214 @@ pub fn insert_numbered_equation(
 }
 
 // ---------------------------------------------------------------------------
+// Cross-document figure/table mention renumbering (#147)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CrossDocRenumberOptions {
+    #[serde(default)]
+    pub deleted_numbers: Vec<usize>,
+    #[serde(default)]
+    pub figure_scope: Option<FigureScope>,
+    #[serde(default)]
+    pub table_scope: Option<TableScope>,
+    #[serde(default)]
+    pub numbering: NumberingMode,
+    #[serde(default)]
+    pub chapter: Option<String>,
+    #[serde(default)]
+    pub custom_label: Option<String>,
+    #[serde(default)]
+    pub track_changes: bool,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub date_iso: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrossDocRenumberReport {
+    pub entity_kind: String,
+    pub scope: String,
+    pub mapping: Vec<(usize, usize)>,
+    pub replacements: usize,
+    pub paragraphs_modified: usize,
+    pub native_xrefs_updated: usize,
+    pub changes: Vec<RenumberEdit>,
+    pub dangling_refs: Vec<DanglingRef>,
+}
+
+enum CrossDocTarget {
+    Figure(FigureScope),
+    Table(TableScope),
+}
+
+fn resolve_cross_doc_target(
+    label: &str,
+    opts: &CrossDocRenumberOptions,
+) -> Result<CrossDocTarget, ReviewError> {
+    if let Some(s) = opts.figure_scope {
+        return Ok(CrossDocTarget::Figure(s));
+    }
+    if let Some(s) = opts.table_scope {
+        return Ok(CrossDocTarget::Table(s));
+    }
+    let trimmed = label.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let is_table = low.contains("table") || low.contains("tab") || trimmed.contains('表');
+    let is_figure = low.contains("fig") || trimmed.contains('图');
+    let is_ext = low.contains("extended")
+        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "ed")
+        || trimmed.contains("扩展数据")
+        || trimmed.contains("拓展数据");
+    let is_supp = low.contains("supp")
+        || low.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "si")
+        || trimmed.contains("补充")
+        || trimmed.contains('附');
+
+    if is_table {
+        let scope = if is_ext {
+            TableScope::ExtendedData
+        } else if is_supp {
+            TableScope::Supplementary
+        } else {
+            TableScope::Main
+        };
+        Ok(CrossDocTarget::Table(scope))
+    } else if is_figure || low == "main" || low == "extended_data" || low == "supplementary" {
+        let scope = if is_ext || low == "extended_data" {
+            FigureScope::ExtendedData
+        } else if is_supp || low == "supplementary" {
+            FigureScope::Supplementary
+        } else {
+            FigureScope::Main
+        };
+        Ok(CrossDocTarget::Figure(scope))
+    } else {
+        Err(ReviewError::Edit(format!(
+            "unknown cross-doc mention label '{label}' (expected figure|table|extended_data|supplementary)"
+        )))
+    }
+}
+
+fn max_ascii_number_in_doc(index: &DocumentIndex) -> usize {
+    let mut best = 0usize;
+    for p in &index.paragraphs {
+        let mut cur = 0usize;
+        let mut in_digits = false;
+        for b in p.final_text.bytes() {
+            if b.is_ascii_digit() {
+                in_digits = true;
+                cur = cur.saturating_mul(10).saturating_add((b - b'0') as usize);
+                if cur > 10_000 {
+                    cur = 10_000;
+                }
+            } else if in_digits {
+                best = best.max(cur);
+                cur = 0;
+                in_digits = false;
+            }
+        }
+        if in_digits {
+            best = best.max(cur);
+        }
+    }
+    best
+}
+
+fn parse_cross_doc_bookmark_num(bm: &str, scope_prefix: &str) -> Option<usize> {
+    let rest = bm.strip_prefix(scope_prefix)?;
+    let digits = rest.strip_prefix('S').unwrap_or(rest);
+    digits.parse::<usize>().ok()
+}
+
+/// Applies a simultaneous, collision-free cross-document renumbering permutation `old_to_new`
+/// to all matching Figure/Table prose mentions (singular, plural, ranges, En-dash/hyphen, CJK)
+/// and matching native `REF` fields within `doc_xml`.
+pub fn renumber_cross_doc_mentions(
+    doc_xml: &str,
+    label: &str,
+    old_to_new: &[(usize, usize)],
+    opts: &CrossDocRenumberOptions,
+) -> Result<(String, CrossDocRenumberReport), ReviewError> {
+    let target = resolve_cross_doc_target(label, opts)?;
+    let index = DocumentIndex::parse(doc_xml)?;
+    let deleted_set: HashSet<usize> = opts.deleted_numbers.iter().copied().collect();
+
+    let (entity_kind, scope_label, scope_bm_prefix, ref_re) = match target {
+        CrossDocTarget::Figure(scope) => {
+            let scope_str = match scope {
+                FigureScope::Main => "main",
+                FigureScope::ExtendedData => "extended_data",
+                FigureScope::Supplementary => "supplementary",
+            };
+            let bm_prefix = match scope {
+                FigureScope::Main => "_RefWordxFig",
+                FigureScope::ExtendedData => "_RefWordxEDFig",
+                FigureScope::Supplementary => "_RefWordxSuppFig",
+            };
+            let re = build_figure_prose_regex(
+                opts.custom_label.as_deref(),
+                opts.numbering == NumberingMode::Chapter,
+            )?;
+            ("figure".to_string(), scope_str.to_string(), bm_prefix, re)
+        }
+        CrossDocTarget::Table(scope) => {
+            let scope_str = match scope {
+                TableScope::Main => "main",
+                TableScope::ExtendedData => "extended_data",
+                TableScope::Supplementary => "supplementary",
+            };
+            let bm_prefix = match scope {
+                TableScope::Main => "_RefWordxTbl",
+                TableScope::ExtendedData => "_RefWordxEDTbl",
+                TableScope::Supplementary => "_RefWordxSuppTbl",
+            };
+            let re = build_table_prose_regex(
+                opts.custom_label.as_deref(),
+                opts.numbering == NumberingMode::Chapter,
+            )?;
+            ("table".to_string(), scope_str.to_string(), bm_prefix, re)
+        }
+    };
+
+    if old_to_new.is_empty() && deleted_set.is_empty() {
+        return Ok((
+            doc_xml.to_string(),
+            CrossDocRenumberReport {
+                entity_kind,
+                scope: scope_label,
+                mapping: Vec::new(),
+                replacements: 0,
+                paragraphs_modified: 0,
+                native_xrefs_updated: 0,
+                changes: Vec::new(),
+                dangling_refs: Vec::new(),
+            },
+        ));
+    }
+
+    let explicit_map: HashMap<usize, usize> = old_to_new.iter().copied().collect();
+    let max_n = old_to_new
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .chain(deleted_set.iter().copied())
+        .chain(std::iter::once(max_ascii_number_in_doc(&index)))
+        .max()
+        .unwrap_or(0)
+        .min(10_000);
+
+    let ch_opt = opts
+        .chapter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let mut id_map: HashMap<(Option<String>, usize), LabelKey> = HashMap::new();
+    for n in 1..=max_n {
+        if deleted_set.contains(&n) {
+            continue;
+        }
+        let new_n = explicit_map.get(&n).copied().unwrap_or(n);
+        let lbl = match ch_opt {
+            Some(ref ch) if opts.numbering == NumberingMode::Chapter => {
+                LabelKey::chaptered(ch.clone(), '-', new_n)
+            }
+            _ => LabelKey::flat(new_n),
+        };
+        id_map.insert((ch_opt.clone(), n), lbl);
+    }
+
+    let mut tb = TrackChangeBuilder::new(
+        if opts.author.trim().is_empty() {
+            "WordX"
+        } else {
+            &opts.author
+        },
+        opts.date_iso.as_deref().unwrap_or("2026-01-01T00:00:00Z"),
+        index.revision_stats.max_id,
+    );
+    let mut patches = PatchSet::new();
+    let mut changes = Vec::new();
+    let mut dangling_refs = Vec::new();
+    let mut modified_paras = BTreeSet::new();
+    let mut native_xrefs_updated = 0usize;
+
+    // 1. Update matching native REF field display text if any exist in the sibling doc
+    for f in &index.fields {
+        if !f.balanced {
+            continue;
+        }
+        if let Some((kind, ref_bm)) = parse_ref_target(&f.instr_text) {
+            if kind == "REF" {
+                if let Some(old_n) = parse_cross_doc_bookmark_num(&ref_bm, scope_bm_prefix) {
+                    if deleted_set.contains(&old_n) {
+                        dangling_refs.push(DanglingRef {
+                            para_index: f.para_idx.unwrap_or(0),
+                            text: f.display_text.trim().to_string(),
+                            missing_number: Some(old_n),
+                            reason: format!(
+                                "{entity_kind} {old_n} referenced by native REF '{ref_bm}' was deleted"
+                            ),
+                        });
+                    } else if let Some(&new_n) = explicit_map.get(&old_n) {
+                        let new_lbl = LabelKey::flat(new_n);
+                        let new_disp =
+                            format_label_for_display_change(&f.display_text, &new_lbl, opts.numbering);
+                        if new_disp != f.display_text {
+                            if let Some((span, xml)) =
+                                build_field_display_replacement(doc_xml, f, &new_disp)
+                            {
+                                patches.replace(span, xml);
+                                native_xrefs_updated += 1;
+                                if let Some(pi) = f.para_idx {
+                                    modified_paras.insert(pi);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Single-pass collision-free prose rewrite against original clusters
+    for (p_idx, para) in index.paragraphs.iter().enumerate() {
+        if para_inside_toc_field(&index, p_idx) {
+            continue;
+        }
+        let final_text = para.final_text.trim();
+        if final_text.is_empty()
+            || !final_text.as_bytes().iter().any(|b| b.is_ascii_digit())
+            || !ref_re.is_match(final_text)
+        {
+            continue;
+        }
+
+        let style = extract_para_style_template(para.span.slice(doc_xml));
+        let clusters = extract_editable_clusters(doc_xml, para.span)?;
+
+        for cluster in clusters {
+            if cluster.runs.is_empty() {
+                continue;
+            }
+            let hay = &cluster.combined_text;
+            let mut local_edits: Vec<(usize, usize, String, String)> = Vec::new();
+
+            for caps in ref_re.captures_iter(hay) {
+                let full = caps.get(0).unwrap();
+                let extra_prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let kw = caps.get(2).unwrap().as_str();
+                let space = caps.get(3).unwrap().as_str();
+                let num_expr = caps.get(4).unwrap().as_str();
+
+                let s_marker = if num_expr.starts_with('S') || num_expr.starts_with('s') {
+                    "S"
+                } else {
+                    ""
+                };
+
+                match target {
+                    CrossDocTarget::Figure(expected_scope) => {
+                        if is_cjk_prefix_char(kw) {
+                            if kw == "图"
+                                && has_bad_prev_cjk(hay, full.start(), extra_prefix, BAD_PREV_CHARS_TU)
+                            {
+                                continue;
+                            }
+                        } else if extra_prefix.is_empty()
+                            && !has_english_word_boundary(hay, full.start())
+                        {
+                            continue;
+                        }
+                        if followed_by_file_ext(&hay[full.end()..]) {
+                            continue;
+                        }
+                        if scope_of_fig_prefix(extra_prefix, s_marker) != expected_scope {
+                            continue;
+                        }
+                    }
+                    CrossDocTarget::Table(expected_scope) => {
+                        if is_cjk_prefix_char(kw) {
+                            if kw == "表"
+                                && has_bad_prev_cjk(
+                                    hay,
+                                    full.start(),
+                                    extra_prefix,
+                                    BAD_PREV_CHARS_BIAO,
+                                )
+                            {
+                                continue;
+                            }
+                        } else if extra_prefix.is_empty()
+                            && !has_english_word_boundary(hay, full.start())
+                        {
+                            continue;
+                        }
+                        if followed_by_file_ext(&hay[full.end()..]) {
+                            continue;
+                        }
+                        if scope_of_table_prefix(extra_prefix, s_marker) != expected_scope {
+                            continue;
+                        }
+                    }
+                }
+
+                let is_chinese = is_cjk_prefix_char(kw) || is_cjk_prefix_char(extra_prefix);
+                let new_expr_opt = if opts.numbering == NumberingMode::Chapter {
+                    rewrite_chapter_label_expr(
+                        num_expr,
+                        &id_map,
+                        p_idx,
+                        full.as_str(),
+                        &entity_kind,
+                        is_chinese,
+                        &mut dangling_refs,
+                    )
+                } else {
+                    rewrite_flat_number_expr(
+                        num_expr,
+                        &id_map,
+                        p_idx,
+                        full.as_str(),
+                        &entity_kind,
+                        is_chinese,
+                        &mut dangling_refs,
+                    )
+                };
+
+                if let Some(new_expr) = new_expr_opt {
+                    let adjusted_word = match target {
+                        CrossDocTarget::Figure(_) => adjust_fig_word_plurality(kw, &new_expr),
+                        CrossDocTarget::Table(_) => adjust_table_word_plurality(kw, &new_expr),
+                    };
+                    let replacement = format!("{extra_prefix}{adjusted_word}{space}{new_expr}");
+                    if replacement != full.as_str() {
+                        local_edits.push((
+                            full.start(),
+                            full.end(),
+                            full.as_str().to_string(),
+                            replacement,
+                        ));
+                    }
+                }
+            }
+
+            if local_edits.is_empty() {
+                continue;
+            }
+
+            for (_, _, before, after) in &local_edits {
+                changes.push(RenumberEdit {
+                    para_index: p_idx,
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                modified_paras.insert(p_idx);
+            }
+
+            let (patch_span, replacement_xml) = build_cluster_edit_replacement(
+                &cluster,
+                &cluster_base_rpr(&cluster, &style.run_style),
+                &local_edits,
+                opts.track_changes,
+                &mut tb,
+            )?;
+            patches.replace(patch_span, replacement_xml);
+        }
+    }
+
+    let final_xml = if patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        let applied = patches.apply(doc_xml)?;
+        verify_well_formed_xml(&applied)?;
+        applied
+    };
+
+    Ok((
+        final_xml,
+        CrossDocRenumberReport {
+            entity_kind,
+            scope: scope_label,
+            mapping: old_to_new.to_vec(),
+            replacements: changes.len(),
+            paragraphs_modified: modified_paras.len(),
+            native_xrefs_updated,
+            changes,
+            dangling_refs,
+        },
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Front-matter extraction, audit & synchronization (#147)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontMatterRole {
+    Title,
+    AuthorBlock,
+    Affiliation,
+    CorrespondingAuthor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontMatterParagraph {
+    pub role: FrontMatterRole,
+    pub para_index: usize,
+    pub text: String,
+    pub span: ByteSpan,
+    pub has_superscripts: bool,
+    pub xml: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FrontMatterSnapshot {
+    pub title: Option<FrontMatterParagraph>,
+    pub author_block: Option<FrontMatterParagraph>,
+    pub affiliations: Vec<FrontMatterParagraph>,
+    pub corresponding_author: Option<FrontMatterParagraph>,
+    pub entries: Vec<FrontMatterParagraph>,
+}
+
+fn default_front_matter_max_paras() -> usize {
+    12
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrontMatterSyncOptions {
+    #[serde(default = "default_front_matter_max_paras")]
+    pub max_paras: usize,
+    #[serde(default)]
+    pub check_only: bool,
+}
+
+impl Default for FrontMatterSyncOptions {
+    fn default() -> Self {
+        Self {
+            max_paras: default_front_matter_max_paras(),
+            check_only: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrontMatterDiffItem {
+    pub role: FrontMatterRole,
+    pub action: String,
+    pub target_para_index: Option<usize>,
+    pub source_text: String,
+    pub target_text_before: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FrontMatterSyncReport {
+    pub max_paras: usize,
+    pub check_only: bool,
+    pub in_sync: bool,
+    pub updated_count: usize,
+    pub inserted_count: usize,
+    pub removed_count: usize,
+    pub diffs: Vec<FrontMatterDiffItem>,
+}
+
+fn has_superscript_run(para_xml: &str) -> bool {
+    para_xml.contains(r#"w:val="superscript""#) || para_xml.contains("w:val='superscript'")
+}
+
+fn is_front_matter_boundary(text: &str, style_low: &str) -> bool {
+    if (style_low.starts_with("heading") && !style_low.contains("title"))
+        || style_low.starts_with("abstract")
+    {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    for prefix in [
+        "abstract",
+        "summary",
+        "introduction",
+        "main text",
+        "methods",
+        "results",
+        "discussion",
+        "references",
+        "acknowledg",
+        "extended data fig",
+        "extended data table",
+        "supplementary fig",
+        "supplementary table",
+        "supplementary note",
+        "figure 1",
+        "fig. 1",
+        "table 1",
+        "keywords",
+        "key words",
+    ] {
+        if lower.starts_with(prefix) {
+            return true;
+        }
+    }
+    text.starts_with("摘要")
+        || text.starts_with("引言")
+        || text.starts_with("关键词")
+        || text.starts_with("正文")
+        || text.starts_with("图1")
+        || text.starts_with("表1")
+}
+
+fn is_companion_doc_banner(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "extended data"
+            | "extended data figures"
+            | "extended data tables"
+            | "supplementary information"
+            | "supporting information"
+            | "补充材料"
+    )
+}
+
+fn looks_like_corresponding_author(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("correspond")
+        || lower.contains("e-mail")
+        || lower.contains("email:")
+        || text.contains("通讯作者")
+    {
+        return true;
+    }
+    let trimmed = text.trim();
+    trimmed.contains('@')
+        && (trimmed.starts_with('*')
+            || trimmed.starts_with('†')
+            || lower.contains("author")
+            || lower.contains("mail"))
+}
+
+fn looks_like_affiliation(text: &str, para_xml: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let first_ch = text.chars().next();
+    let leading_num = first_ch.is_some_and(|c| c.is_ascii_digit());
+    let has_sup = has_superscript_run(para_xml);
+    // Reject obvious multi-sentence / figure-citation prose before heuristic checks.
+    if !has_sup
+        && !leading_num
+        && ((text.ends_with('.') && text.contains(". "))
+            || lower.contains("extended data fig")
+            || lower.contains("supplementary fig")
+            || lower.contains("supplementary table"))
+    {
+        return false;
+    }
+    let org_hit = [
+        "university",
+        "institute",
+        "college",
+        "department",
+        "school of",
+        "faculty of",
+        "laboratory",
+        "academy",
+        "center for",
+        "centre for",
+        "hospital",
+        "ministry of",
+        "key lab",
+        "大学",
+        "学院",
+        "研究所",
+        "实验室",
+        "中心",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw) || text.contains(kw));
+    if org_hit {
+        return true;
+    }
+    // An affiliation line often starts with a superscript marker (e.g. `1...`, `a...`)
+    // followed by a comma-separated location/address, without being an author list.
+    (leading_num && (text.contains(',') || text.len() > 20))
+        || (has_sup && text.contains(',') && text.chars().any(|c| c.is_ascii_digit()))
+            && (text.contains("China")
+                || text.contains("USA")
+                || text.contains("UK")
+                || text.contains("Germany")
+                || text.contains("Japan"))
+}
+
+/// Extracts leading scholarly front-matter paragraphs (title, author block with
+/// superscripts, affiliation lines, and corresponding author line) from `doc_xml`.
+pub fn extract_front_matter(doc_xml: &str, max_paras: usize) -> FrontMatterSnapshot {
+    let limit = if max_paras == 0 { 12 } else { max_paras };
+    let Ok(index) = DocumentIndex::parse(doc_xml) else {
+        return FrontMatterSnapshot::default();
+    };
+    let mut snap = FrontMatterSnapshot::default();
+
+    for para in index.paragraphs.iter().take(limit) {
+        if para.in_table || para.in_textbox || para.has_drawings {
+            break;
+        }
+        let text = para.final_text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let style_low = para.style.as_deref().unwrap_or("").to_ascii_lowercase();
+        if is_front_matter_boundary(text, &style_low) {
+            break;
+        }
+        if snap.title.is_none() && is_companion_doc_banner(text) {
+            continue;
+        }
+        if snap.corresponding_author.is_some() && !looks_like_corresponding_author(text) {
+            break;
+        }
+
+        let para_xml = para.span.slice(doc_xml).to_string();
+        let has_sup = has_superscript_run(&para_xml);
+
+        let role = if looks_like_corresponding_author(text) {
+            FrontMatterRole::CorrespondingAuthor
+        } else if snap.author_block.is_some() && looks_like_affiliation(text, &para_xml) {
+            FrontMatterRole::Affiliation
+        } else if snap.author_block.is_none()
+            && !style_low.contains("title")
+            && (has_sup
+                || (snap.title.is_some()
+                    && !looks_like_affiliation(text, &para_xml)
+                    && (!text.ends_with('.') || text.contains(','))))
+        {
+            FrontMatterRole::AuthorBlock
+        } else if snap.title.is_none() && !looks_like_affiliation(text, &para_xml) {
+            FrontMatterRole::Title
+        } else if looks_like_affiliation(text, &para_xml) {
+            FrontMatterRole::Affiliation
+        } else if snap.author_block.is_some() || snap.title.is_some() {
+            break;
+        } else {
+            continue;
+        };
+
+        let item = FrontMatterParagraph {
+            role,
+            para_index: para.index,
+            text: text.to_string(),
+            span: para.span,
+            has_superscripts: has_sup,
+            xml: para_xml,
+        };
+        match role {
+            FrontMatterRole::Title => snap.title = Some(item.clone()),
+            FrontMatterRole::AuthorBlock => snap.author_block = Some(item.clone()),
+            FrontMatterRole::Affiliation => snap.affiliations.push(item.clone()),
+            FrontMatterRole::CorrespondingAuthor => {
+                snap.corresponding_author = Some(item.clone())
+            }
+        }
+        snap.entries.push(item);
+    }
+
+    snap
+}
+
+fn superscript_runs_signature(para_xml: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut in_r = false;
+    let mut in_rpr = false;
+    let mut in_wt = false;
+    let mut is_sup = false;
+    let mut cur_text = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"w:r" => {
+                    in_r = true;
+                    is_sup = false;
+                    cur_text.clear();
+                }
+                b"w:rPr" if in_r => in_rpr = true,
+                b"w:vertAlign" if in_rpr => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"w:val"
+                            && std::str::from_utf8(&a.value).ok() == Some("superscript")
+                        {
+                            is_sup = true;
+                        }
+                    }
+                }
+                b"w:t" if in_r && !in_rpr => in_wt = true,
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) if in_rpr && e.name().as_ref() == b"w:vertAlign" => {
+                for a in e.attributes().flatten() {
+                    if a.key.as_ref() == b"w:val"
+                        && std::str::from_utf8(&a.value).ok() == Some("superscript")
+                    {
+                        is_sup = true;
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) if in_wt => {
+                if let Ok(t) = e.unescape() {
+                    cur_text.push_str(&t);
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                b"w:rPr" => in_rpr = false,
+                b"w:t" => in_wt = false,
+                b"w:r" => {
+                    if !cur_text.is_empty() {
+                        out.push((std::mem::take(&mut cur_text), is_sup));
+                    }
+                    in_r = false;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+fn front_matter_para_matches(a: &FrontMatterParagraph, b: &FrontMatterParagraph) -> bool {
+    a.text == b.text && superscript_runs_signature(&a.xml) == superscript_runs_signature(&b.xml)
+}
+
+fn strip_annotation_markers_xml(fragment: &str) -> String {
+    let mut reader = Reader::from_str(fragment);
+    reader.config_mut().trim_text(false);
+    let mut delete_spans: Vec<ByteSpan> = Vec::new();
+    let mut del_open_start: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(ev) => ev,
+            Err(_) => break,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) => {
+                if matches!(
+                    e.name().as_ref(),
+                    b"w:bookmarkStart"
+                        | b"w:bookmarkEnd"
+                        | b"w:commentRangeStart"
+                        | b"w:commentRangeEnd"
+                        | b"w:commentReference"
+                ) {
+                    delete_spans.push(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                }
+            }
+            Event::Start(ref e) => {
+                if matches!(
+                    e.name().as_ref(),
+                    b"w:bookmarkStart"
+                        | b"w:bookmarkEnd"
+                        | b"w:commentRangeStart"
+                        | b"w:commentRangeEnd"
+                        | b"w:commentReference"
+                ) {
+                    del_open_start = Some(ev_start);
+                }
+            }
+            Event::End(ref e) => {
+                if matches!(
+                    e.name().as_ref(),
+                    b"w:bookmarkStart"
+                        | b"w:bookmarkEnd"
+                        | b"w:commentRangeStart"
+                        | b"w:commentRangeEnd"
+                        | b"w:commentReference"
+                ) {
+                    if let Some(s) = del_open_start.take() {
+                        delete_spans.push(ByteSpan {
+                            start: s,
+                            end: ev_end,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if delete_spans.is_empty() {
+        return fragment.to_string();
+    }
+    let mut patches = PatchSet::new();
+    for sp in delete_spans {
+        patches.delete(sp);
+    }
+    patches
+        .apply(fragment)
+        .unwrap_or_else(|_| fragment.to_string())
+}
+
+fn split_para_prefix_and_inner(doc_xml: &str, para_span: ByteSpan) -> (String, String) {
+    let para_xml = para_span.slice(doc_xml);
+    let trimmed = para_xml.trim_end();
+    if let Some(without_close) = trimmed.strip_suffix("/>") {
+        return (format!("{without_close}>"), String::new());
+    }
+    let close_idx = para_xml.rfind("</w:p>").unwrap_or(para_xml.len());
+    let mut reader = Reader::from_str(para_xml);
+    let mut ppr_depth = 0usize;
+    let mut inner_start: Option<usize> = None;
+    loop {
+        let ev = match reader.read_event() {
+            Ok(ev) => ev,
+            Err(_) => break,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if e.name().as_ref() == b"w:p" && inner_start.is_none() {
+                    inner_start = Some(ev_end);
+                } else if e.name().as_ref() == b"w:pPr" {
+                    ppr_depth += 1;
+                } else if ppr_depth == 0 {
+                    break;
+                }
+            }
+            Event::Empty(ref e) if e.name().as_ref() == b"w:pPr" && ppr_depth == 0 => {
+                inner_start = Some(ev_end);
+                break;
+            }
+            Event::End(ref e) if e.name().as_ref() == b"w:pPr" => {
+                ppr_depth = ppr_depth.saturating_sub(1);
+                if ppr_depth == 0 {
+                    inner_start = Some(ev_end);
+                    break;
+                }
+            }
+            Event::Empty(_) if ppr_depth == 0 => break,
+            _ => {}
+        }
+    }
+    let split_at = inner_start
+        .filter(|&i| i <= close_idx)
+        .unwrap_or_else(|| para_xml.find('>').map(|i| i + 1).unwrap_or(close_idx));
+    (
+        para_xml[..split_at].to_string(),
+        para_xml[split_at..close_idx].to_string(),
+    )
+}
+
+fn sanitize_inserted_para_xml(
+    src_para_xml: &str,
+    target_doc_xml: &str,
+    used_para_ids: &mut HashSet<String>,
+    next_id_seed: &mut u32,
+) -> String {
+    let cleaned = strip_annotation_markers_xml(src_para_xml);
+    let target_has_w14 = target_doc_xml
+        .find("<w:body")
+        .map(|i| target_doc_xml[..i].contains("xmlns:w14="))
+        .unwrap_or(false);
+
+    static W14_PARA_RE: OnceLock<Regex> = OnceLock::new();
+    let w14_para_re = W14_PARA_RE
+        .get_or_init(|| Regex::new(r#"\s+w14:(?:paraId|textId)="[^"]*""#).unwrap());
+    static PARA_ID_CAP_RE: OnceLock<Regex> = OnceLock::new();
+    let para_id_cap_re =
+        PARA_ID_CAP_RE.get_or_init(|| Regex::new(r#"w14:paraId="([^"]*)""#).unwrap());
+
+    let Some(gt_idx) = cleaned.find('>') else {
+        return cleaned;
+    };
+    let open_tag = &cleaned[..gt_idx];
+    let rest = &cleaned[gt_idx..];
+
+    let new_open = if !target_has_w14 {
+        w14_para_re.replace_all(open_tag, "").into_owned()
+    } else if let Some(caps) = para_id_cap_re.captures(open_tag) {
+        let existing = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if used_para_ids.insert(existing.to_string()) {
+            open_tag.to_string()
+        } else {
+            let mut candidate;
+            loop {
+                *next_id_seed = next_id_seed.wrapping_add(1).max(1) & 0x7FFF_FFFF;
+                candidate = format!("{:08X}", *next_id_seed);
+                if used_para_ids.insert(candidate.clone()) {
+                    break;
+                }
+            }
+            para_id_cap_re
+                .replace(open_tag, format!(r#"w14:paraId="{candidate}""#))
+                .into_owned()
+        }
+    } else {
+        open_tag.to_string()
+    };
+
+    format!("{new_open}{rest}")
+}
+
+fn find_body_open_end_offset(doc_xml: &str) -> Result<usize, ReviewError> {
+    let mut reader = Reader::from_str(doc_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == b"w:body" => {
+                return Ok(reader.buffer_position() as usize);
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+    Err(ReviewError::Edit(
+        "target document missing <w:body> opening element".to_string(),
+    ))
+}
+
+struct FrontMatterSyncState<'a> {
+    source_doc_xml: &'a str,
+    target_doc_xml: &'a str,
+    check_only: bool,
+    used_para_ids: HashSet<String>,
+    next_id_seed: u32,
+    patches: PatchSet,
+    pending_inserts: std::collections::BTreeMap<usize, Vec<String>>,
+    diffs: Vec<FrontMatterDiffItem>,
+    updated_count: usize,
+    inserted_count: usize,
+    removed_count: usize,
+}
+
+fn sync_front_matter_slot(
+    state: &mut FrontMatterSyncState<'_>,
+    role: FrontMatterRole,
+    src_p: Option<&FrontMatterParagraph>,
+    tgt_p: Option<&FrontMatterParagraph>,
+    insert_offset: usize,
+) {
+    let Some(sp) = src_p else {
+        return;
+    };
+    let (_, src_inner) = split_para_prefix_and_inner(state.source_doc_xml, sp.span);
+    let clean_inner = strip_annotation_markers_xml(&src_inner);
+
+    match tgt_p {
+        Some(tp) => {
+            if !front_matter_para_matches(sp, tp) {
+                if state.check_only {
+                    state.diffs.push(FrontMatterDiffItem {
+                        role,
+                        action: "mismatch".to_string(),
+                        target_para_index: Some(tp.para_index),
+                        source_text: sp.text.clone(),
+                        target_text_before: Some(tp.text.clone()),
+                    });
+                } else {
+                    let (tgt_prefix, _) =
+                        split_para_prefix_and_inner(state.target_doc_xml, tp.span);
+                    state
+                        .patches
+                        .replace(tp.span, format!("{tgt_prefix}{clean_inner}</w:p>"));
+                    state.updated_count += 1;
+                    state.diffs.push(FrontMatterDiffItem {
+                        role,
+                        action: "updated".to_string(),
+                        target_para_index: Some(tp.para_index),
+                        source_text: sp.text.clone(),
+                        target_text_before: Some(tp.text.clone()),
+                    });
+                }
+            }
+        }
+        None => {
+            if state.check_only {
+                state.diffs.push(FrontMatterDiffItem {
+                    role,
+                    action: "missing".to_string(),
+                    target_para_index: None,
+                    source_text: sp.text.clone(),
+                    target_text_before: None,
+                });
+            } else {
+                let clean_para = sanitize_inserted_para_xml(
+                    &sp.xml,
+                    state.target_doc_xml,
+                    &mut state.used_para_ids,
+                    &mut state.next_id_seed,
+                );
+                state
+                    .pending_inserts
+                    .entry(insert_offset)
+                    .or_default()
+                    .push(clean_para);
+                state.inserted_count += 1;
+                state.diffs.push(FrontMatterDiffItem {
+                    role,
+                    action: "inserted".to_string(),
+                    target_para_index: None,
+                    source_text: sp.text.clone(),
+                    target_text_before: None,
+                });
+            }
+        }
+    }
+}
+
+/// Checks or synchronizes leading front-matter paragraphs (title, author block w/
+/// superscripts, affiliations, and corresponding author line) from `source_doc_xml`
+/// into `target_doc_xml` via surgical `PatchSet` edits while keeping the target's
+/// `<w:document>` root, `mc:Ignorable`, styles, and remaining body/figures intact.
+pub fn sync_front_matter_paragraphs(
+    source_doc_xml: &str,
+    target_doc_xml: &str,
+    opts: &FrontMatterSyncOptions,
+) -> Result<(String, FrontMatterSyncReport), ReviewError> {
+    let max_paras = if opts.max_paras == 0 {
+        default_front_matter_max_paras()
+    } else {
+        opts.max_paras
+    };
+    let src = extract_front_matter(source_doc_xml, max_paras);
+    let tgt = extract_front_matter(target_doc_xml, max_paras);
+    let tgt_idx = DocumentIndex::parse(target_doc_xml)?;
+    let body_start = find_body_open_end_offset(target_doc_xml)?;
+
+    let used_para_ids: HashSet<String> = tgt_idx
+        .paragraphs
+        .iter()
+        .filter_map(|p| p.para_id.clone())
+        .collect();
+    let mut state = FrontMatterSyncState {
+        source_doc_xml,
+        target_doc_xml,
+        check_only: opts.check_only,
+        used_para_ids,
+        next_id_seed: 0x5500_0001u32,
+        patches: PatchSet::new(),
+        pending_inserts: std::collections::BTreeMap::new(),
+        diffs: Vec::new(),
+        updated_count: 0,
+        inserted_count: 0,
+        removed_count: 0,
+    };
+
+    let title_anchor = tgt
+        .entries
+        .first()
+        .map(|e| e.span.start)
+        .unwrap_or(body_start);
+    sync_front_matter_slot(
+        &mut state,
+        FrontMatterRole::Title,
+        src.title.as_ref(),
+        tgt.title.as_ref(),
+        title_anchor,
+    );
+
+    let author_anchor = tgt
+        .title
+        .as_ref()
+        .map(|p| p.span.end)
+        .unwrap_or(title_anchor);
+    sync_front_matter_slot(
+        &mut state,
+        FrontMatterRole::AuthorBlock,
+        src.author_block.as_ref(),
+        tgt.author_block.as_ref(),
+        author_anchor,
+    );
+
+    let mut aff_anchor = tgt
+        .author_block
+        .as_ref()
+        .map(|p| p.span.end)
+        .unwrap_or(author_anchor);
+    for (i, sp) in src.affiliations.iter().enumerate() {
+        let tp = tgt.affiliations.get(i);
+        sync_front_matter_slot(
+            &mut state,
+            FrontMatterRole::Affiliation,
+            Some(sp),
+            tp,
+            aff_anchor,
+        );
+        if let Some(existing) = tp {
+            aff_anchor = existing.span.end;
+        }
+    }
+    for extra_tp in tgt.affiliations.iter().skip(src.affiliations.len()) {
+        if state.check_only {
+            state.diffs.push(FrontMatterDiffItem {
+                role: FrontMatterRole::Affiliation,
+                action: "extra".to_string(),
+                target_para_index: Some(extra_tp.para_index),
+                source_text: String::new(),
+                target_text_before: Some(extra_tp.text.clone()),
+            });
+        } else {
+            state.patches.delete(extra_tp.span);
+            state.removed_count += 1;
+            state.diffs.push(FrontMatterDiffItem {
+                role: FrontMatterRole::Affiliation,
+                action: "removed".to_string(),
+                target_para_index: Some(extra_tp.para_index),
+                source_text: String::new(),
+                target_text_before: Some(extra_tp.text.clone()),
+            });
+        }
+    }
+
+    let corr_anchor = tgt
+        .affiliations
+        .last()
+        .map(|p| p.span.end)
+        .unwrap_or(aff_anchor);
+    sync_front_matter_slot(
+        &mut state,
+        FrontMatterRole::CorrespondingAuthor,
+        src.corresponding_author.as_ref(),
+        tgt.corresponding_author.as_ref(),
+        corr_anchor,
+    );
+
+    for (offset, xmls) in state.pending_inserts {
+        state.patches.insert_at(offset, xmls.join(""));
+    }
+
+    let in_sync = state.diffs.is_empty();
+    let final_xml = if opts.check_only || state.patches.is_empty() {
+        target_doc_xml.to_string()
+    } else {
+        let applied = state.patches.apply(target_doc_xml)?;
+        verify_well_formed_xml(&applied)?;
+        applied
+    };
+
+    Ok((
+        final_xml,
+        FrontMatterSyncReport {
+            max_paras,
+            check_only: opts.check_only,
+            in_sync,
+            updated_count: state.updated_count,
+            inserted_count: state.inserted_count,
+            removed_count: state.removed_count,
+            diffs: state.diffs,
+        },
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -6463,5 +7671,167 @@ mod tests {
         assert!(doc_tbl.contains("SEQ Equation \\* ARABIC"));
         let idx_final = DocumentIndex::parse(&doc_tbl).unwrap();
         assert!(idx_final.ignorable_ok);
+    }
+
+    #[test]
+    fn renumbers_cross_doc_mentions_simultaneously_without_cascading() {
+        let sibling = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Extended Data Fig. 4 supports Main Fig. 3 and Figs. 1–2, plus 图3.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>See also Extended Data Figs. 4–6 and Table 2 (Extended Data Table 1).</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        let mapping = [(3usize, 1usize), (4, 2), (1, 3)];
+        let (out_main, rep_main) = renumber_cross_doc_mentions(
+            sibling,
+            "figure",
+            &mapping,
+            &CrossDocRenumberOptions::default(),
+        )
+        .unwrap();
+        verify_well_formed_xml(&out_main).unwrap();
+        assert_eq!(rep_main.entity_kind, "figure");
+        assert_eq!(rep_main.scope, "main");
+        assert!(out_main.contains("Main Fig. 1"));
+        assert!(out_main.contains("Figs. 2–3") || out_main.contains("Figs. 2\u{2013}3"));
+        assert!(out_main.contains("图1"));
+        // Extended Data mentions MUST stay untouched when scope is main
+        assert!(out_main.contains("Extended Data Fig. 4"));
+        assert!(out_main.contains("Extended Data Figs. 4–6"));
+
+        let (out_ed, rep_ed) = renumber_cross_doc_mentions(
+            &out_main,
+            "Extended Data Fig.",
+            &[(4, 2), (5, 3), (6, 4)],
+            &CrossDocRenumberOptions::default(),
+        )
+        .unwrap();
+        verify_well_formed_xml(&out_ed).unwrap();
+        assert_eq!(rep_ed.scope, "extended_data");
+        assert!(out_ed.contains("Extended Data Fig. 2"));
+        assert!(out_ed.contains("Extended Data Figs. 2–4") || out_ed.contains("Extended Data Figs. 2\u{2013}4"));
+        assert!(out_ed.contains("Table 2"));
+    }
+
+    #[test]
+    fn extracts_and_syncs_front_matter_preserving_superscripts_and_target_root() {
+        let src_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>"#,
+            r#"<w:p w14:paraId="11111111"><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Updated Hadley Cell Attribution</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="22222222"><w:r><w:t>Alice Smith</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r><w:r><w:t xml:space="preserve">, Bob Lee</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="33333333"><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Ocean University, China</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="44444444"><w:r><w:t>*Correspondence to: alice@example.edu</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Abstract</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let tgt_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+            r#"<w:p w14:paraId="11111111"><w:pPr><w:pStyle w:val="CustomTitle"/></w:pPr><w:r><w:t>Old Hadley Title</w:t></w:r></w:p>"#,
+            r#"<w:p w14:paraId="55555555"><w:r><w:t>Alice Smith1*, Bob Lee2</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Extended Data Fig. 1 | Caption stays intact.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#
+        );
+
+        let chk = sync_front_matter_paragraphs(
+            src_doc,
+            tgt_doc,
+            &FrontMatterSyncOptions {
+                max_paras: 10,
+                check_only: true,
+            },
+        )
+        .unwrap();
+        assert!(!chk.1.in_sync);
+        assert_eq!(chk.1.diffs.len(), 4);
+
+        let (synced, rep) = sync_front_matter_paragraphs(
+            src_doc,
+            tgt_doc,
+            &FrontMatterSyncOptions::default(),
+        )
+        .unwrap();
+        verify_well_formed_xml(&synced).unwrap();
+        assert!(!rep.in_sync);
+        assert_eq!(rep.updated_count, 2);
+        assert_eq!(rep.inserted_count, 2);
+        assert!(synced.contains(r#"mc:Ignorable="w14""#));
+        assert!(synced.contains(r#"<w:pStyle w:val="CustomTitle"/>"#));
+        assert!(synced.contains("Updated Hadley Cell Attribution"));
+        assert!(synced.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert!(synced.contains("Ocean University, China"));
+        assert!(synced.contains("alice@example.edu"));
+        assert!(synced.contains("Extended Data Fig. 1 | Caption stays intact."));
+
+        let (resynced, rep2) = sync_front_matter_paragraphs(
+            src_doc,
+            &synced,
+            &FrontMatterSyncOptions {
+                max_paras: 10,
+                check_only: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(resynced, synced);
+        assert!(rep2.in_sync);
+    }
+
+    #[test]
+    fn front_matter_sync_never_swallows_source_or_deletes_target_body_prose_without_abstract() {
+        // Repro (a): source body prose immediately after *Correspondence: (no Abstract heading)
+        let src_no_abstract = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Shared Study Title</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Jane Doe</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Ocean University, Qingdao</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t>Climate Lab, Beijing</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>*Correspondence: jane.doe@example.edu</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>See Extended Data Fig. 1 and Extended Data Fig. 3a alongside Extended Data Figs. 1–2 and 4; main Fig. 3 and Supplementary Fig. 3 stay unchanged (fig3.png).</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        let src_snap = extract_front_matter(src_no_abstract, 12);
+        assert_eq!(src_snap.entries.len(), 5);
+        assert_eq!(src_snap.affiliations.len(), 2);
+        assert!(src_snap.corresponding_author.is_some());
+        assert!(!src_snap.entries.iter().any(|e| e.text.contains("fig3.png")));
+
+        // Repro (b): target has Title + AuthorBlock + 1 Affiliation + non-boundary body prose (NO Abstract heading, NO Correspondence)
+        let tgt_no_abstract = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Stale Companion Title</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Jane Doe1*</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>1Old University</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Companion body narrative starts right after affiliations and must never be treated as an extra affiliation or deleted.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Further sensitivity checks confirm robustness.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        let tgt_snap = extract_front_matter(tgt_no_abstract, 12);
+        assert_eq!(tgt_snap.affiliations.len(), 1);
+        assert!(!tgt_snap.entries.iter().any(|e| e.text.contains("Companion body narrative")));
+
+        let (synced, rep) = sync_front_matter_paragraphs(
+            src_no_abstract,
+            tgt_no_abstract,
+            &FrontMatterSyncOptions {
+                max_paras: 12,
+                check_only: false,
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&synced).unwrap();
+        assert_eq!(rep.removed_count, 0);
+        assert!(!synced.contains("fig3.png"));
+        assert!(synced.contains("Companion body narrative starts right after affiliations and must never be treated as an extra affiliation or deleted."));
+        assert!(synced.contains("Further sensitivity checks confirm robustness."));
+        assert!(synced.contains("Ocean University, Qingdao"));
+        assert!(synced.contains("Climate Lab, Beijing"));
+        assert!(synced.contains("jane.doe@example.edu"));
     }
 }

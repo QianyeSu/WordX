@@ -39,7 +39,8 @@ use doc_cmds::{
     cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list, cmd_footnote_props,
     cmd_link_add, cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart,
     cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set, cmd_sanitize, cmd_sdt_get,
-    cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import, cmd_sync_fields, parse_custom_kv_args,
+    cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import, cmd_sync_fields, cmd_sync_frontmatter,
+    parse_custom_kv_args,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md,
@@ -497,6 +498,22 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Sync leading front-matter (title, authors+superscripts, affiliations, corresponding author) from a source .docx into sibling target .docx files
+    SyncFrontmatter {
+        source: PathBuf,
+        #[arg(required = true)]
+        targets: Vec<PathBuf>,
+        #[arg(long)]
+        paragraphs: Option<usize>,
+        #[arg(long)]
+        check_only: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Diagnose local wordx environment (Zotero SQLite, Better BibTeX RPC, Word/LibreOffice, temp/RAM disk)
     Doctor {
         #[arg(long)]
@@ -757,6 +774,8 @@ enum TableCmd {
         chapter: Option<String>,
         #[arg(long)]
         label: Option<String>,
+        #[arg(long = "cross-docs", num_args = 1..)]
+        cross_docs: Vec<PathBuf>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -787,6 +806,8 @@ enum TableCmd {
         chapter: Option<String>,
         #[arg(long)]
         label: Option<String>,
+        #[arg(long = "cross-docs", num_args = 1..)]
+        cross_docs: Vec<PathBuf>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1796,6 +1817,8 @@ enum FigureCmd {
         delta: Option<isize>,
         #[arg(long)]
         map: Option<String>,
+        #[arg(long = "cross-docs", num_args = 1..)]
+        cross_docs: Vec<PathBuf>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1822,6 +1845,8 @@ enum FigureCmd {
         chapter: Option<String>,
         #[arg(long)]
         label: Option<String>,
+        #[arg(long = "cross-docs", num_args = 1..)]
+        cross_docs: Vec<PathBuf>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1852,6 +1877,8 @@ enum FigureCmd {
         chapter: Option<String>,
         #[arg(long)]
         label: Option<String>,
+        #[arg(long = "cross-docs", num_args = 1..)]
+        cross_docs: Vec<PathBuf>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3768,6 +3795,7 @@ fn main() -> ExitCode {
                 numbering,
                 chapter,
                 label,
+                cross_docs,
                 output,
                 track,
                 author,
@@ -3782,6 +3810,7 @@ fn main() -> ExitCode {
                 numbering.as_deref(),
                 chapter.as_deref(),
                 label.as_deref(),
+                &cross_docs,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
@@ -3795,6 +3824,7 @@ fn main() -> ExitCode {
                 numbering,
                 chapter,
                 label,
+                cross_docs,
                 output,
                 track,
                 author,
@@ -3811,6 +3841,7 @@ fn main() -> ExitCode {
                 numbering.as_deref(),
                 chapter.as_deref(),
                 label.as_deref(),
+                &cross_docs,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
@@ -4789,6 +4820,7 @@ fn main() -> ExitCode {
                 from,
                 delta,
                 map,
+                cross_docs,
                 output,
                 track,
                 author,
@@ -4802,6 +4834,7 @@ fn main() -> ExitCode {
                 from,
                 delta,
                 map.as_deref(),
+                &cross_docs,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
@@ -4813,6 +4846,7 @@ fn main() -> ExitCode {
                 numbering,
                 chapter,
                 label,
+                cross_docs,
                 output,
                 track,
                 author,
@@ -4827,6 +4861,7 @@ fn main() -> ExitCode {
                 numbering.as_deref(),
                 chapter.as_deref(),
                 label.as_deref(),
+                &cross_docs,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
@@ -4840,6 +4875,7 @@ fn main() -> ExitCode {
                 numbering,
                 chapter,
                 label,
+                cross_docs,
                 output,
                 track,
                 author,
@@ -4856,6 +4892,7 @@ fn main() -> ExitCode {
                 numbering.as_deref(),
                 chapter.as_deref(),
                 label.as_deref(),
+                &cross_docs,
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
@@ -5510,6 +5547,22 @@ fn main() -> ExitCode {
             word_refresh,
             zotero_refresh,
             zotero_port,
+            make_commit(dry_run, false, &cfg, if_match),
+            json,
+        ),
+        Commands::SyncFrontmatter {
+            source,
+            targets,
+            paragraphs,
+            check_only,
+            dry_run,
+            if_match,
+            json,
+        } => cmd_sync_frontmatter(
+            &source,
+            &targets,
+            paragraphs,
+            check_only,
             make_commit(dry_run, false, &cfg, if_match),
             json,
         ),

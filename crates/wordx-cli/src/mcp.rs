@@ -12,18 +12,18 @@ use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
-    DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
-    LineSpacingSpec, LintProfile, MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec,
-    PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TemplateFillOptions,
-    TemplateValue, TextFormatSpec, TextboxSelector, accept_all_revisions, edit_delete_paragraph,
-    edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset,
-    format_revision_summary_markdown, format_text, inspect_formatting, list_bookmarks,
-    list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs, list_revisions,
-    list_sections, list_styles, list_textboxes, list_xrefs, normalize_color,
-    parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
-    parse_font_size_pt, parse_length_twips, read_textbox, reject_all_revisions, sdt_get, sdt_list,
-    summarize_revisions, table_append_row, table_export, table_set_cell, toggle_checkbox,
-    update_section_layout,
+    CrossDocRenumberOptions, DocGridKind, EditOptions, FigureScope, FormatPreset,
+    HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, MetaSetSpec,
+    NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode,
+    SdtSelector, TableScope, TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector,
+    accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text_with_opts, format_para, format_preset, format_revision_summary_markdown,
+    format_text, inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
+    list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_textboxes,
+    list_xrefs, normalize_color, parse_comment_export_format, parse_comments_full,
+    parse_csv_f64_values, parse_csv_strings, parse_font_size_pt, parse_length_twips, read_textbox,
+    reject_all_revisions, sdt_get, sdt_list, summarize_revisions, table_append_row, table_export,
+    table_set_cell, toggle_checkbox, update_section_layout,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -55,16 +55,17 @@ use crate::doc_cmds::{
     apply_footnote_props, apply_link_add, apply_list_add_with_opts, apply_list_restart,
     apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg, apply_sanitize_with_security,
     apply_sdt_set, apply_split_and_write, apply_style_import_pkg, apply_sync_fields_full,
-    build_link_check_report, inspect_package_security_and_metadata, parse_custom_kv_args,
-    parse_list_items_input,
+    apply_sync_frontmatter, build_link_check_report, inspect_package_security_and_metadata,
+    parse_custom_kv_args, parse_list_items_input,
 };
 use crate::edit_cmds::{
     apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
 };
 use crate::figure_cmds::{
-    apply_figure_audit, apply_figure_insert_with_opts, apply_figure_link, apply_figure_renumber,
-    apply_figure_reorder, apply_figure_replace, apply_figure_sync, apply_xref_sync,
-    parse_renumber_rule,
+    apply_cross_docs_renumber, apply_figure_audit, apply_figure_insert_with_opts,
+    apply_figure_link, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
+    apply_figure_sync, apply_xref_sync, build_xref_opts, parse_renumber_rule,
+    rule_to_old_new_pairs,
 };
 use crate::format_cmds::{
     apply_format_break, apply_format_clear, apply_format_fonts, apply_format_landscape,
@@ -413,6 +414,10 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
         "wordx_edit_replace_text" => opt_str(args, "template_action") == Some("inspect"),
         "wordx_meta" => opt_str(args, "action") == Some("get"),
         "wordx_chart" => matches!(opt_str(args, "action"), Some("list" | "inspect")),
+        "wordx_eq_xref" => {
+            opt_str(args, "action") == Some("sync_frontmatter")
+                && opt_bool(args, "check_only", false)
+        }
         _ => false,
     }
 }
@@ -639,6 +644,10 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         "wordx_meta" => opt_str(args, "action") != Some("get"),
         "wordx_chart" => !matches!(opt_str(args, "action"), Some("list" | "inspect")),
+        "wordx_eq_xref" => {
+            !(opt_str(args, "action") == Some("sync_frontmatter")
+                && opt_bool(args, "check_only", false))
+        }
         _ => true,
     }
 }
@@ -656,6 +665,37 @@ fn invalidate_cache_after_tool(cache: &mut McpDocCache, name: &str, args: &Value
             cache.invalidate_path(Path::new(p));
         }
     }
+    for arr_key in ["cross_docs", "targets"] {
+        if let Some(arr) = args.get(arr_key).and_then(Value::as_array) {
+            for p in arr.iter().filter_map(Value::as_str) {
+                cache.invalidate_path(Path::new(p));
+            }
+        }
+    }
+}
+
+fn collect_sandbox_cross_docs(
+    args: &Value,
+    sandbox: &McpSandbox,
+    dry_run: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let Some(arr) = args.get("cross_docs").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let raw = entry
+            .as_str()
+            .ok_or_else(|| "cross_docs array entries must be path strings".to_string())?;
+        let checked = if dry_run {
+            sandbox.check_read_path(Path::new(raw))?
+        } else {
+            let r = sandbox.check_read_path(Path::new(raw))?;
+            sandbox.check_write_path(&r)?
+        };
+        out.push(checked);
+    }
+    Ok(out)
 }
 
 pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
@@ -2092,6 +2132,7 @@ fn dispatch_tool(
                     let numbering = opt_str(args, "numbering");
                     let chapter = opt_str(args, "chapter");
                     let custom_label = opt_str(args, "custom_label");
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_table_sync(
                         &mut pkg,
                         scope,
@@ -2101,32 +2142,91 @@ fn dispatch_tool(
                         track,
                         author,
                     )?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
-                    Ok(json!({
+                    let save_rep =
+                        commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let cross_reports = if cross_docs.is_empty() {
+                        Vec::new()
+                    } else {
+                        let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
+                        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+                        apply_cross_docs_renumber(
+                            &cross_docs,
+                            "table",
+                            &rep.number_mapping,
+                            &CrossDocRenumberOptions {
+                                table_scope: Some(parsed_scope),
+                                numbering: xref_opts.numbering,
+                                chapter: xref_opts.chapter,
+                                custom_label: xref_opts.custom_label,
+                                track_changes: track,
+                                author: author.to_string(),
+                                ..Default::default()
+                            },
+                            &commit_opts,
+                        )?
+                    };
+                    let mut val = json!({
                         "report": rep,
                         "dry_run": dry_run,
                         "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    });
+                    if !cross_reports.is_empty() {
+                        val["cross_docs"] = serde_json::to_value(cross_reports)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(val)
                 }
                 "reorder" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
+                    let numbering = opt_str(args, "numbering");
+                    let chapter = opt_str(args, "chapter");
+                    let custom_label = opt_str(args, "custom_label");
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_table_reorder(
                         &mut pkg,
                         scope,
                         opt_str(args, "order"),
                         opt_str(args, "delete"),
-                        opt_str(args, "numbering"),
-                        opt_str(args, "chapter"),
-                        opt_str(args, "custom_label"),
+                        numbering,
+                        chapter,
+                        custom_label,
                         track,
                         author,
                     )?;
-                    let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
-                    Ok(json!({
+                    let save_rep =
+                        commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let cross_reports = if cross_docs.is_empty() {
+                        Vec::new()
+                    } else {
+                        let parsed_scope = TableScope::parse(scope).map_err(|e| e.to_string())?;
+                        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+                        apply_cross_docs_renumber(
+                            &cross_docs,
+                            "table",
+                            &rep.sync.number_mapping,
+                            &CrossDocRenumberOptions {
+                                deleted_numbers: rep.deleted.clone(),
+                                table_scope: Some(parsed_scope),
+                                numbering: xref_opts.numbering,
+                                chapter: xref_opts.chapter,
+                                custom_label: xref_opts.custom_label,
+                                track_changes: track,
+                                author: author.to_string(),
+                                ..Default::default()
+                            },
+                            &commit_opts,
+                        )?
+                    };
+                    let mut val = json!({
                         "report": rep,
                         "dry_run": dry_run,
                         "destination": save_rep.map(|r| r.destination.display().to_string())
-                    }))
+                    });
+                    if !cross_reports.is_empty() {
+                        val["cross_docs"] = serde_json::to_value(cross_reports)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(val)
                 }
                 "link" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
@@ -2497,75 +2597,151 @@ fn dispatch_tool(
                     let from = opt_usize(args, "from");
                     let delta = args.get("delta").and_then(|v| v.as_i64()).map(|d| d as isize);
                     let rule = parse_renumber_rule(from, delta, opt_str(args, "map"))?;
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
+                    let pre_doc_xml = if cross_docs.is_empty() {
+                        String::new()
+                    } else {
+                        pkg.read_part_string("word/document.xml")
+                            .map_err(|e| e.to_string())?
+                    };
+                    let pairs = if cross_docs.is_empty() {
+                        Vec::new()
+                    } else {
+                        rule_to_old_new_pairs(&rule, &pre_doc_xml)
+                    };
                     let rep = apply_figure_renumber(&mut pkg, &rule, track, author)?;
-                    let sr = commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        mcp_commit_opts(args, cfg, dry_run),
-                    )?;
-                    Ok(json!({
+                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    let sr = commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let cross_reports = if cross_docs.is_empty() {
+                        Vec::new()
+                    } else {
+                        apply_cross_docs_renumber(
+                            &cross_docs,
+                            "figure",
+                            &pairs,
+                            &CrossDocRenumberOptions {
+                                track_changes: track,
+                                author: author.to_string(),
+                                ..Default::default()
+                            },
+                            &commit_opts,
+                        )?
+                    };
+                    let mut val = json!({
                         "report": rep,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    });
+                    if !cross_reports.is_empty() {
+                        val["cross_docs"] = serde_json::to_value(cross_reports)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(val)
                 }
                 "sync" => {
                     let track = opt_bool(args, "track", false);
                     let author = opt_str(args, "author").unwrap_or(&cfg.author);
                     let scope = opt_str(args, "scope").unwrap_or("main");
+                    let numbering = opt_str(args, "numbering");
+                    let chapter = opt_str(args, "chapter");
                     let custom_label = opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_figure_sync(
                         &mut pkg,
                         scope,
-                        opt_str(args, "numbering"),
-                        opt_str(args, "chapter"),
+                        numbering,
+                        chapter,
                         custom_label,
                         track,
                         author,
                     )?;
-                    let sr = commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        mcp_commit_opts(args, cfg, dry_run),
-                    )?;
-                    Ok(json!({
+                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    let sr = commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let cross_reports = if cross_docs.is_empty() {
+                        Vec::new()
+                    } else {
+                        let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+                        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+                        apply_cross_docs_renumber(
+                            &cross_docs,
+                            "figure",
+                            &rep.number_mapping,
+                            &CrossDocRenumberOptions {
+                                figure_scope: Some(parsed_scope),
+                                numbering: xref_opts.numbering,
+                                chapter: xref_opts.chapter,
+                                custom_label: xref_opts.custom_label,
+                                track_changes: track,
+                                author: author.to_string(),
+                                ..Default::default()
+                            },
+                            &commit_opts,
+                        )?
+                    };
+                    let mut val = json!({
                         "report": rep,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    });
+                    if !cross_reports.is_empty() {
+                        val["cross_docs"] = serde_json::to_value(cross_reports)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(val)
                 }
                 "reorder" => {
                     let track = opt_bool(args, "track", false);
                     let author = opt_str(args, "author").unwrap_or(&cfg.author);
                     let scope = opt_str(args, "scope").unwrap_or("main");
+                    let numbering = opt_str(args, "numbering");
+                    let chapter = opt_str(args, "chapter");
                     let custom_label = opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
+                    let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_figure_reorder(
                         &mut pkg,
                         scope,
                         opt_str(args, "order"),
                         opt_str(args, "delete"),
-                        opt_str(args, "numbering"),
-                        opt_str(args, "chapter"),
+                        numbering,
+                        chapter,
                         custom_label,
                         track,
                         author,
                     )?;
-                    let sr = commit_package(
-                        &mut pkg,
-                        &input,
-                        &dest,
-                        track,
-                        mcp_commit_opts(args, cfg, dry_run),
-                    )?;
-                    Ok(json!({
+                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    let sr = commit_package(&mut pkg, &input, &dest, track, commit_opts.clone())?;
+                    let cross_reports = if cross_docs.is_empty() {
+                        Vec::new()
+                    } else {
+                        let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+                        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+                        apply_cross_docs_renumber(
+                            &cross_docs,
+                            "figure",
+                            &rep.sync.number_mapping,
+                            &CrossDocRenumberOptions {
+                                deleted_numbers: rep.deleted.clone(),
+                                figure_scope: Some(parsed_scope),
+                                numbering: xref_opts.numbering,
+                                chapter: xref_opts.chapter,
+                                custom_label: xref_opts.custom_label,
+                                track_changes: track,
+                                author: author.to_string(),
+                                ..Default::default()
+                            },
+                            &commit_opts,
+                        )?
+                    };
+                    let mut val = json!({
                         "report": rep,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    });
+                    if !cross_reports.is_empty() {
+                        val["cross_docs"] = serde_json::to_value(cross_reports)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(val)
                 }
                 "link" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
@@ -3234,14 +3410,53 @@ fn dispatch_tool(
             serde_json::to_value(summary).map_err(|e| e.to_string())
         }
         "wordx_eq_xref" => {
+            let action = req_str(args, "action")?;
+            let dry_run = opt_bool(args, "dry_run", false);
+            let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+            if action == "sync_frontmatter" {
+                let src_raw = opt_str(args, "source")
+                    .or_else(|| opt_str(args, "file"))
+                    .ok_or_else(|| "missing required 'source' (or 'file') parameter".to_string())?;
+                let source = sandbox.check_read_path(Path::new(src_raw))?;
+                let check_only = opt_bool(args, "check_only", false);
+                let mut target_paths = Vec::new();
+                if let Some(arr) = args.get("targets").and_then(Value::as_array) {
+                    for entry in arr {
+                        let raw = entry.as_str().ok_or_else(|| {
+                            "targets array entries must be path strings".to_string()
+                        })?;
+                        let checked = if check_only || dry_run {
+                            sandbox.check_read_path(Path::new(raw))?
+                        } else {
+                            let r = sandbox.check_read_path(Path::new(raw))?;
+                            sandbox.check_write_path(&r)?
+                        };
+                        target_paths.push(checked);
+                    }
+                } else if let Some(single) = opt_str(args, "target") {
+                    let checked = if check_only || dry_run {
+                        sandbox.check_read_path(Path::new(single))?
+                    } else {
+                        let r = sandbox.check_read_path(Path::new(single))?;
+                        sandbox.check_write_path(&r)?
+                    };
+                    target_paths.push(checked);
+                }
+                let rep = apply_sync_frontmatter(
+                    &source,
+                    &target_paths,
+                    opt_usize(args, "paragraphs"),
+                    check_only,
+                    commit_opts,
+                )?;
+                return serde_json::to_value(rep).map_err(|e| e.to_string());
+            }
+
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
             let dest_raw = opt_str(args, "output")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| input.clone());
             let dest = sandbox.check_write_path(&dest_raw)?;
-            let dry_run = opt_bool(args, "dry_run", false);
-            let action = req_str(args, "action")?;
-            let commit_opts = mcp_commit_opts(args, cfg, dry_run);
 
             match action {
                 "sync" => {
@@ -3289,7 +3504,7 @@ fn dispatch_tool(
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 other => Err(format!(
-                    "unknown eq_xref action '{other}' (expected sync|link|insert_numbered|sync_fields)"
+                    "unknown eq_xref action '{other}' (expected sync|link|insert_numbered|sync_fields|sync_frontmatter)"
                 )),
             }
         }
@@ -5243,6 +5458,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
                     "chapter": { "type": "string" },
                     "custom_label": { "type": "string" },
+                    "cross_docs": { "type": "array", "items": { "type": "string" } },
                     "label": { "type": "string" },
                     "checked": { "type": "boolean" },
                     "markup": { "type": "boolean" },
@@ -5333,6 +5549,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
                 "chapter": { "type": "string" },
                 "label": { "type": "string" },
+                "cross_docs": { "type": "array", "items": { "type": "string" } },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
                 "if_match": { "type": "string" },
@@ -5488,11 +5705,16 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_eq_xref",
-            "Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions, link into native bookmarks + SEQ/REF fields, insert a numbered display equation (action='insert_numbered'), or synchronize updateFields/SEQ/REF/PAGEREF/Zotero previews (action='sync_fields').",
+            "Auto-sync equation numbers 1..N across <m:eqArr> #(n) and prose mentions, link into native bookmarks + SEQ/REF fields, insert a numbered display equation (action='insert_numbered'), synchronize updateFields/SEQ/REF/PAGEREF/Zotero previews (action='sync_fields'), or check/sync manuscript front-matter across target documents (action='sync_frontmatter').",
             json!({
                 "file": { "type": "string" },
+                "source": { "type": "string" },
+                "target": { "type": "string" },
+                "targets": { "type": "array", "items": { "type": "string" } },
+                "paragraphs": { "type": "integer", "minimum": 1 },
+                "check_only": { "type": "boolean" },
                 "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["sync", "link", "insert_numbered", "sync_fields"] },
+                "action": { "type": "string", "enum": ["sync", "link", "insert_numbered", "sync_fields", "sync_frontmatter"] },
                 "numbering": { "type": "string", "enum": ["auto", "flat", "chapter"] },
                 "latex": { "type": "string" },
                 "after": { "type": "string" },
@@ -5510,7 +5732,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
-            &["file", "action"],
+            &["action"],
         ),
         tool_def(
             "wordx_review_list",
@@ -12075,6 +12297,163 @@ mod tests {
                 .unwrap();
         assert_eq!(r5["merged_paragraphs"], 0);
         assert_eq!(r5["comments_imported"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cross_doc_renumber_and_sync_frontmatter_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_cross_doc_fm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let main_path = dir.join("Main.docx");
+        let ed_path = dir.join("Extended_Data.docx");
+        apply_new(&main_path, "nature", "a4", Some("Main"), Some("Author"), false).unwrap();
+        apply_new(&ed_path, "nature", "a4", Some("ED"), Some("Author"), false).unwrap();
+
+        let mut main_pkg = DocxPackage::open(&main_path).unwrap();
+        main_pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>New Shared Title</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Alice Doe</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Institute of Climate</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>*Correspondence: alice@climate.org</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Abstract</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Main body cites Fig. 3, Fig. 4, and Fig. 1.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut main_pkg, &main_path, &main_path, false, CommitOptions::default())
+            .unwrap();
+
+        let mut ed_pkg = DocxPackage::open(&ed_path).unwrap();
+        ed_pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+                r#"<w:p w14:paraId="00000001"><w:pPr><w:pStyle w:val="EdTitle"/></w:pPr><w:r><w:t>Stale ED Title</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="00000002"><w:r><w:t>Extended Data Fig. 1 | Shows Main Fig. 3 and Figs. 1–2.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut ed_pkg, &ed_path, &ed_path, false, CommitOptions::default()).unwrap();
+        let ed_sha0 = sha256_file_hex(&ed_path).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+        let main_s = main_path.display().to_string();
+        let ed_s = ed_path.display().to_string();
+        let bad_sha = "0".repeat(64);
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_figure_edit",
+                    "arguments": {
+                        "action": "renumber",
+                        "file": &main_s,
+                        "map": "3->1,4->2,1->3",
+                        "cross_docs": [&ed_s]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": {
+                        "action": "sync_frontmatter",
+                        "source": &main_s,
+                        "targets": [&ed_s],
+                        "check_only": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": {
+                        "action": "sync_frontmatter",
+                        "source": &main_s,
+                        "targets": [&ed_s],
+                        "if_match": bad_sha
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": {
+                        "action": "sync_frontmatter",
+                        "source": &main_s,
+                        "targets": [&ed_s]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &ed_s } }
+            }),
+        );
+
+        let _ = ed_sha0;
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 6);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        let fig_res: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(fig_res["cross_docs"].as_array().unwrap().len(), 1);
+        assert!(fig_res["cross_docs"][0]["report"]["replacements"].as_u64().unwrap() >= 2);
+
+        let fm_chk: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(fm_chk["all_in_sync"], false);
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(resps[3]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+
+        assert_eq!(resps[4]["result"]["isError"], false, "{}", resps[4]);
+        let fm_sync: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(fm_sync["targets"][0]["report"]["updated_count"], 1);
+        assert_eq!(fm_sync["targets"][0]["report"]["inserted_count"], 3);
+
+        let val: Value =
+            serde_json::from_str(resps[5]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true, "{}", val);
+
+        let ed_pkg_after = DocxPackage::open(&ed_path).unwrap();
+        let ed_xml_after = ed_pkg_after.read_part_string("word/document.xml").unwrap();
+        assert!(ed_xml_after.contains("New Shared Title"));
+        assert!(ed_xml_after.contains("Main Fig. 1"));
+        assert!(ed_xml_after.contains("Figs. 2–3") || ed_xml_after.contains("Figs. 2\u{2013}3"));
+        assert!(ed_xml_after.contains("Extended Data Fig. 1"));
 
         let _ = fs::remove_dir_all(&dir);
     }
