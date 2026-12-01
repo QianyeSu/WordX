@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>wordx v0.1.0 — Pure-Rust Surgical OOXML Engine</title>
-  <meta name="description" content="Surgical UTF-8 byte-span OOXML (.docx) CLI and sandboxed MCP server built in pure Rust for academic manuscripts and AI agents." />
+  <title>WordX v0.1.0 — Pure-Rust Surgical OOXML Engine</title>
+  <meta name="description" content="WordX: surgical UTF-8 byte-span OOXML (.docx) CLI and sandboxed MCP server built in pure Rust for academic manuscripts and AI agents." />
   <link rel="icon" type="image/svg+xml" href="assets/wordx-tile-icon.svg" />
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -27,9 +27,9 @@
   <!-- Top Editorial Bar -->
   <header class="topbar">
     <div class="container topbar-inner">
-      <a href="#top" class="brand-mini" aria-label="wordx home">
-        <img src="assets/wordx-tile-icon.svg" alt="wordx icon" width="24" height="24" />
-        <span>wordx</span>
+      <a href="#top" class="brand-mini" aria-label="WordX home">
+        <img src="assets/wordx-tile-icon.svg" alt="WordX icon" width="24" height="24" />
+        <span>WordX</span>
         <span class="brand-mini-ver">v0.1.0</span>
       </a>
 
@@ -64,8 +64,8 @@
       <div class="container">
         <div class="hero-head">
           <div class="hero-brand-row">
-            <img class="hero-tile" src="assets/wordx-tile-icon.svg" alt="wordx cobalt blue tile icon" width="44" height="44" />
-            <img id="hero-wordmark" class="hero-wordmark" src="assets/wordx-wordmark.svg" alt="wordx v0.1.0 wordmark" width="164" height="36" />
+            <img class="hero-tile" src="assets/wordx-tile-icon.svg" alt="WordX cobalt blue tile icon" width="44" height="44" />
+            <img id="hero-wordmark" class="hero-wordmark" src="assets/wordx-wordmark.svg" alt="WORDX" width="190" height="28" />
           </div>
 
           <span class="hero-kicker" data-i18n="hero.kicker">DOCX ENGINE · V0.1.0</span>
@@ -146,7 +146,7 @@
           <article class="hairline-cell">
             <span class="cell-num">05</span>
             <h3 class="cell-title" data-i18n="cell.c5Title">Sandboxed MCP Server</h3>
-            <p class="cell-desc" data-i18n="cell.c5Desc">Exposes 39 stdio JSON-RPC tools confined to --allow-dir roots with --toolset scoping and --untrusted-fence isolation.</p>
+            <p class="cell-desc" data-i18n="cell.c5Desc">Exposes 50 stdio JSON-RPC tools confined to --allow-dir roots with --toolset scoping and --untrusted-fence isolation.</p>
           </article>
           <article class="hairline-cell">
             <span class="cell-num">06</span>
@@ -232,7 +232,7 @@
             <thead>
               <tr>
                 <th data-i18n="cmp.colFeature">Capability</th>
-                <th class="col-wordx">wordx v0.1.0</th>
+                <th class="col-wordx">WordX v0.1.0</th>
                 <th>python-docx</th>
                 <th>Office-Word-MCP</th>
                 <th>word-mcp-live</th>
@@ -307,7 +307,7 @@
               </div>
               <pre id="code-qs" class="code-body"><code>cargo install --git https://github.com/QianyeSu/wordx wordx-cli
 
-# Sandboxed MCP (39 tools, directory-scoped)
+# Sandboxed MCP (50 tools, directory-scoped)
 wordx mcp --allow-dir ./manuscripts --toolset core,cite --untrusted-fence</code></pre>
             </div>
           </div>
@@ -338,8 +338,8 @@ wordx mcp --allow-dir ./manuscripts --toolset core,cite --untrusted-fence</code>
   <footer class="footer">
     <div class="container footer-inner">
       <div class="footer-brand">
-        <img src="assets/wordx-tile-icon.svg" alt="wordx icon" width="22" height="22" />
-        <span data-i18n="footer.copy">wordx v0.1.0 · MIT OR Apache-2.0 · Pure-Rust OOXML</span>
+        <img src="assets/wordx-tile-icon.svg" alt="WordX icon" width="22" height="22" />
+        <span data-i18n="footer.copy">WordX v0.1.0 · MIT OR Apache-2.0 · Pure-Rust OOXML</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/QianyeSu/wordx" target="_blank" rel="noopener noreferrer">GitHub</a>

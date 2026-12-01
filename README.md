@@ -1,8 +1,15 @@
 <p align="center">
-  <img src="docs/assets/wordx-logo.svg" alt="wordx cobalt emblem" width="128" height="128" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordx-wordmark-dark.svg" />
+    <img src="docs/assets/wordx-wordmark.svg" alt="WORDX" height="26" />
+  </picture>
 </p>
 
-<h1 align="center">wordx</h1>
+<p align="center">
+  <img src="docs/assets/wordx-logo.svg" alt="WordX cobalt emblem" width="128" height="128" />
+</p>
+
+<h1 align="center">WordX</h1>
 
 <p align="center">
   <strong>Pure-Rust, zero-dependency, surgical OOXML (<code>.docx</code>) engine built for AI agents and academic manuscripts.</strong><br />
@@ -14,14 +21,14 @@
   <img src="https://img.shields.io/badge/status-v0.1.0_pre--release-1E4E8C?style=flat-square" alt="status: v0.1.0 pre-release" />
   <img src="https://img.shields.io/badge/pure-Rust-2B579A?style=flat-square" alt="pure-Rust" />
   <img src="https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_Windows-111113?style=flat-square" alt="macOS · Linux · Windows" />
-  <img src="https://img.shields.io/badge/MCP_server-40_tools-3B82F6?style=flat-square" alt="MCP server" />
+  <img src="https://img.shields.io/badge/MCP_server-50_tools-3B82F6?style=flat-square" alt="MCP server: 50 tools" />
   <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT_OR_Apache--2.0-55555a?style=flat-square" alt="MIT OR Apache-2.0" /></a>
 </p>
 
 <p align="center">
   <a href="https://qianyesu.github.io/wordx/">Documentation</a> ·
   <a href="#a-look-around">A look around</a> ·
-  <a href="#why-wordx">Why wordx</a> ·
+  <a href="#why-wordx">Why WordX</a> ·
   <a href="#built-for-agents">Built for agents</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#capabilities">Capabilities</a> ·
@@ -32,7 +39,7 @@
 
 <a id="a-look-around"></a>
 <p align="center">
-  <img src="docs/assets/wordx-readme-hero.svg" alt="wordx surgical workflow showcase" width="100%" />
+  <img src="docs/assets/wordx-readme-hero.svg" alt="WordX surgical workflow showcase" width="100%" />
 </p>
 <p align="center">
   <sub><code>wordx outline</code>, tracked <code>&lt;m:oMath&gt;</code> edits, offline <code>ADDIN ZOTERO_ITEM</code> injection, and pre-write schema validation — verified on real Microsoft Word.</sub>
@@ -41,11 +48,11 @@
 ---
 
 <a id="why-wordx"></a>
-## Why wordx
+## Why WordX
 
 | Surgical by design | Streaming & lean | Academic-grade fidelity | Agent-ready MCP |
 | :--- | :--- | :--- | :--- |
-| Patches UTF-8 byte spans in descending order without full-DOM re-serialization. Keeps `<w:document>` roots, `<mc:AlternateContent>` textboxes, and `mc:Ignorable` namespaces byte-identical. | Streams untouched ZIP parts (images, fonts, themes) via `raw_copy_file`. Single rolling `*.backup_session.docx`, same-FS atomic write, and `8.48 MiB` RSS on a `40 MiB` `.docx`. | Native `<m:oMath>` / `<m:eqArr>` math, read-only Zotero SQLite + `.bib`/`.ris` citations, LCS word-level Track Changes diff, and bilingual Nature / Chinese thesis `SEQ`/`REF` xrefs. | Sandboxed stdio JSON-RPC 2.0 server exposing **40 tools** with `--allow-dir` root confinement, `--toolset` filtering, `--untrusted-fence`, and `--if-match` SHA-256 locks. |
+| Patches UTF-8 byte spans in descending order without full-DOM re-serialization. Keeps `<w:document>` roots, `<mc:AlternateContent>` textboxes, and `mc:Ignorable` namespaces byte-identical. | Streams untouched ZIP parts (images, fonts, themes) via `raw_copy_file`. Single rolling `*.backup_session.docx`, same-FS atomic write, and `9.9 MiB` RSS on a `50 MiB` `.docx`. | Native `<m:oMath>` / `<m:eqArr>` math, read-only Zotero SQLite + `.bib`/`.ris` citations, LCS word-level Track Changes diff, and bilingual Nature / Chinese thesis `SEQ`/`REF` xrefs. | Sandboxed stdio JSON-RPC 2.0 server exposing **50 tools** with `--allow-dir` root confinement, `--toolset` filtering, `--untrusted-fence`, and `--if-match` SHA-256 locks. |
 
 ---
 
@@ -117,18 +124,18 @@ A reusable agent workflow skill is included at [`skills/wordx/SKILL.md`](skills/
 ### 7-Crate Workspace
 
 - **Surgical Byte-Span Engine (`wordx-span`)**: Indexes paragraphs, tables, bookmarks, complex fields (`fldChar` stacks), math equations, and revisions by exact UTF-8 byte offsets across `document.xml`, `header*`, `footer*`, `footnotes`, `endnotes`, and `comments.xml`; skips `<mc:Fallback>` duplicates inside `<mc:AlternateContent>` text boxes; supports `id:<HEX>` (`w14:paraId`) and `bm:<NAME>` locators.
-- **Zero-Recompression Container (`wordx-pkg`)**: Streams untouched media/themes via `raw_copy_file`, exposes `sha256` digests (`wordx inspect --json`) with `--if-match <SHA256>` optimistic concurrency, maintains a single rolling `*.backup_session.docx`, and performs atomic same-filesystem replacement.
-- **In-Place Editing, Tables, Lists, Notes & Diff (`wordx-review`)**:
+- **Zero-Recompression Container (`wordx-pkg`)**: `wordx new`, `wordx split`, `wordx merge`, `wordx stats`, `wordx meta`, `wordx check-dir`; streams untouched media/themes via `raw_copy_file`, exposes `sha256` digests (`wordx inspect --json`) with `--if-match <SHA256>` optimistic concurrency, maintains a single rolling `*.backup_session.docx`, and performs atomic same-filesystem replacement.
+- **In-Place Editing, Tables, Lists, Charts & Templates (`wordx-review`)**:
   - `wordx outline`, `wordx read --limit --offset --max-chars`, `wordx search --limit`, `wordx edit replace-text | insert-after | insert-before | delete-para` (`--part header1|footer1|footnotes|endnotes`).
-  - `wordx table list | read | set-cell | append-row | insert-row | delete-row | merge | split | widths | style | checkbox` (`gridSpan` + `vMerge`, `--preset three-line`, `<w14:checkbox>`).
-  - `wordx list ls | add` (`word/numbering.xml`, `--items "Item|sub:2"`).
+  - `wordx table list | read | set-cell | append-row | insert-row | delete-row | merge | split | widths | style | checkbox | export` (`gridSpan` + `vMerge`, `--preset three-line`, `<w14:checkbox>`, CSV/TSV/Markdown/JSON export).
+  - `wordx list ls | add` (`word/numbering.xml`, `--items "Item|sub:2"`), `wordx textbox`, `wordx chart`, and `wordx template`.
   - `wordx format inspect | text | para | page | preset | sections | page-break | landscape | page-num | styles | style-set | clear | toc`.
-  - `wordx comments list | add | resolve | strip` (`comments.xml`, `commentsExtended.xml`, `commentsIds.xml`), `wordx footnote list | add | delete [--endnote]`, `wordx link list | add | check`.
-  - `wordx diff <old> <new> -o <out>`, `wordx review stats | list | accept | reject | accept-all`, `wordx sanitize`, and transactional `wordx batch --script ops.json`.
-- **Pluggable Citation Guard & Engine (`wordx-cite`)**: `wordx cite db-info | search | inject | bib-init | edit | sync-preview | unlink` supporting live Zotero CSL fields, placeholders, `.bib`/`.ris` files, EndNote `{Author, Year #Rec}`, and `ZOTERO_TRACK_HAZARD` detection.
-- **Figures & Auto Cross-Refs (`wordx figure` / `table` / `eq` / `xref`)**: `asvg:svgBlip` + PNG fallback, collision-free `<wp:docPr>`, English (`Fig. 1a`, `Fig. S1`, `Extended Data Table 1`, `Eq. (2)`), Chinese (`图1-2`, `表1-2`, `式(1-2)`), and custom `--label Scheme` `SEQ`/`REF \h` linking.
-- **LaTeX-Subset ↔ OMML & Linter (`wordx-omml` / `wordx-review`)**: Compiles `<m:oMath>`, `<m:f>`, `<m:d>`, and Nature `<m:eqArr>` `#(n)` equations; lints dash rules (`-` / `–` / `−`, no prose `—`), italic *p*-values, `xml:space="preserve"`, and `FONT_PLATFORM_DRIFT`.
-- **Word Bridge & Export (`wordx-bridge`)**: macOS AppleScript & Windows PowerShell COM `--word-sync`, real page/line `wordx locate`, and `wordx export pdf | pages`.
+  - `wordx comments list | add | resolve | strip | export` (`comments.xml`, `commentsExtended.xml`, `commentsIds.xml`), `wordx footnote list | add | delete [--endnote]`, `wordx link list | add | check`.
+  - `wordx diff <old> <new> -o <out>`, `wordx review stats | summary | list | accept | reject | accept-all`, `wordx sanitize`, `wordx doctor`, `wordx completions`, and transactional `wordx batch --script ops.json`.
+- **Pluggable Citation Guard & Engine (`wordx-cite`)**: `wordx cite db-info | search | inject | bib-init | edit | sync-preview | unlink | import | styles | switch-style | audit | repair | export-bib | upgrade-temp` supporting live Zotero CSL fields, placeholders, `.bib`/`.ris` files, EndNote `{Author, Year #Rec}`, and `ZOTERO_TRACK_HAZARD` detection.
+- **Figures & Auto Cross-Refs (`wordx figure` / `table` / `eq` / `xref` / `sync-fields`)**: `asvg:svgBlip` + PNG fallback, collision-free `<wp:docPr>`, English (`Fig. 1a`, `Fig. S1`, `Extended Data Table 1`, `Eq. (2)`), Chinese (`图1-2`, `表1-2`, `式(1-2)`), custom `--label Scheme` `SEQ`/`REF \h` linking, and `wordx sync-fields` full field/Zotero refresh.
+- **LaTeX-Subset ↔ OMML & Linter (`wordx-omml` / `wordx-review`)**: `wordx math insert-numbered` and `<m:oMath>`, `<m:f>`, `<m:d>`, and Nature `<m:eqArr>` `#(n)` compilation; lints dash rules (`-` / `–` / `−`, no prose `—`), italic *p*-values, `xml:space="preserve"`, and `FONT_PLATFORM_DRIFT`.
+- **Word Bridge & Export (`wordx-bridge`)**: macOS AppleScript & Windows PowerShell COM `--word-sync`, real page/line `wordx locate`, and `wordx export pdf | pages | md`.
 
 ### Custom Zotero Database Discovery Order
 
