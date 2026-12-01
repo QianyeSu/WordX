@@ -44,10 +44,10 @@ use crate::commands::{
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
     SanitizeSecurityOptions, apply_bookmark_add, apply_bookmark_delete, apply_export_md,
-    apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_delete_with_opts,
-    apply_link_add, apply_list_add_with_opts, apply_list_restart, apply_sanitize_with_security,
-    apply_sdt_set, build_link_check_report, inspect_package_security_and_metadata,
-    parse_list_items_input,
+    apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_convert,
+    apply_footnote_delete_with_opts, apply_footnote_props, apply_link_add, apply_list_add_with_opts,
+    apply_list_restart, apply_sanitize_with_security, apply_sdt_set, build_link_check_report,
+    inspect_package_security_and_metadata, parse_list_items_input,
 };
 use crate::edit_cmds::{
     apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
@@ -3262,8 +3262,75 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
                 }
+                "convert" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let id = args.get("id").and_then(|v| v.as_u64());
+                    let all = opt_bool(args, "all", false);
+                    let to = req_str(args, "to")?;
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_footnote_convert(&mut pkg, id, all, to)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "from_kind": res.from_kind,
+                        "to_kind": res.to_kind,
+                        "converted": res.converted,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "props" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let kind = opt_str(args, "kind").unwrap_or("footnote");
+                    let section = opt_usize(args, "section");
+                    let restart = opt_str(args, "restart");
+                    let num_fmt = opt_str(args, "num_fmt");
+                    let num_start = match args.get("num_start") {
+                        None => None,
+                        Some(v) => {
+                            let n = v.as_u64().ok_or_else(|| {
+                                "num_start must be a positive integer".to_string()
+                            })?;
+                            Some(u32::try_from(n).map_err(|_| "num_start overflow".to_string())?)
+                        }
+                    };
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_footnote_props(
+                        &mut pkg, kind, section, restart, num_fmt, num_start,
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "kind": res.kind,
+                        "section_idx": res.section_idx,
+                        "target": res.target,
+                        "restart": res.restart,
+                        "num_fmt": res.num_fmt,
+                        "num_start": res.num_start,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
                 other => Err(format!(
-                    "unknown wordx_footnote action '{other}' (expected list|add|delete)"
+                    "unknown wordx_footnote action '{other}' (expected list|add|delete|convert|props)"
                 )),
             }
         }
@@ -4610,16 +4677,23 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_footnote",
-            "List, add, or delete footnotes (or endnotes when endnote=true, with citation-delete protection unless allow_citation_delete=true).",
+            "List, add, delete, convert (footnote<->endnote), or configure numbering props (restart/num_fmt/num_start) on footnotes/endnotes.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "add", "delete"] },
+                "action": { "type": "string", "enum": ["list", "add", "delete", "convert", "props"] },
                 "para": { "type": "string" },
                 "anchor": { "type": "string" },
                 "after": { "type": "string" },
                 "text": { "type": "string" },
                 "id": { "type": "integer" },
+                "all": { "type": "boolean" },
+                "to": { "type": "string", "enum": ["footnote", "endnote"] },
+                "kind": { "type": "string", "enum": ["footnote", "endnote"] },
+                "section": { "type": "integer", "minimum": 0 },
+                "restart": { "type": "string", "enum": ["continuous", "each-sect", "each-page", "eachSect", "eachPage"] },
+                "num_fmt": { "type": "string", "enum": ["decimal", "lowerRoman", "upperRoman", "lowerLetter", "upperLetter", "chicago"] },
+                "num_start": { "type": "integer", "minimum": 1 },
                 "endnote": { "type": "boolean" },
                 "allow_citation_delete": { "type": "boolean" },
                 "if_match": { "type": "string" },
@@ -8445,6 +8519,94 @@ mod tests {
         assert!(final_doc.contains("<w:t>15</w:t>"));
         let final_settings = final_pkg.read_part_string("word/settings.xml").unwrap();
         assert!(final_settings.contains(r#"<w:updateFields w:val="true"/>"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_footnote_convert_and_props_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_fn_conv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fn.docx");
+        let p = path.display().to_string();
+
+        apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        let reqs1 = format!(
+            "{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_footnote", "arguments": { "file": &p, "action": "add", "para": "p0", "text": "Footnote A" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_footnote", "arguments": { "file": &p, "action": "convert", "id": 1, "to": "endnote" } }
+            }),
+        );
+        let mut out1 = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs1.as_bytes()), &mut out1, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps1: Vec<Value> = String::from_utf8(out1)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 48);
+        assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
+        assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
+        let conv_rep: Value =
+            serde_json::from_str(resps1[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(conv_rep["to_kind"], "endnote");
+        assert_eq!(conv_rep["converted"][0]["new_id"], 1);
+
+        let sha = sha256_file_hex(&path).unwrap();
+        let bad_sha = "0".repeat(64);
+        let reqs2 = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_footnote", "arguments": { "file": &p, "action": "props", "kind": "footnote", "restart": "each-sect", "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_footnote", "arguments": { "file": &p, "action": "props", "kind": "footnote", "section": 0, "restart": "each-sect", "num_fmt": "lowerRoman", "num_start": 1, "if_match": &sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_footnote", "arguments": { "file": &p, "action": "list", "endnote": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p } }
+            }),
+        );
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs2.as_bytes()), &mut out2, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps2: Vec<Value> = String::from_utf8(out2)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps2[0]["result"]["isError"], true);
+        assert_eq!(resps2[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps2[1]["result"]["isError"], false, "{}", resps2[1]);
+        assert_eq!(resps2[2]["result"]["isError"], false, "{}", resps2[2]);
+        let val: Value =
+            serde_json::from_str(resps2[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true);
+
+        let final_pkg = DocxPackage::open(&path).unwrap();
+        let final_doc = final_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(final_doc.contains(r#"<w:endnoteReference w:id="1"/>"#));
+        assert!(final_doc.contains(r#"<w:numRestart w:val="eachSect"/>"#));
 
         let _ = fs::remove_dir_all(&dir);
     }
