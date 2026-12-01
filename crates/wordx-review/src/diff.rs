@@ -1347,9 +1347,21 @@ fn build_run_with_rpr(rpr_xml: Option<&str>, text: &str, is_del: bool) -> String
     format!("<w:r>{rpr}<{tag}{space_attr}>{escaped}</{tag}></w:r>")
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+    )
+}
+
 /// Tokenizes `text` into contiguous byte-offset tokens: whitespace runs,
-/// alphanumeric/underscore word runs, and individual punctuation characters.
-fn tokenize_for_diff(text: &str) -> Vec<&str> {
+/// individual CJK characters, non-CJK alphanumeric/underscore word runs,
+/// and individual punctuation characters.
+pub(crate) fn tokenize_for_diff(text: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut iter = text.char_indices().peekable();
     while let Some((start, ch)) = iter.next() {
@@ -1364,10 +1376,12 @@ fn tokenize_for_diff(text: &str) -> Vec<&str> {
                 }
             }
             tokens.push(&text[start..end]);
+        } else if is_cjk_char(ch) {
+            tokens.push(&text[start..start + ch.len_utf8()]);
         } else if ch.is_alphanumeric() || ch == '_' {
             let mut end = start + ch.len_utf8();
             while let Some(&(next_idx, next_ch)) = iter.peek() {
-                if next_ch.is_alphanumeric() || next_ch == '_' {
+                if (next_ch.is_alphanumeric() || next_ch == '_') && !is_cjk_char(next_ch) {
                     end = next_idx + next_ch.len_utf8();
                     iter.next();
                 } else {
@@ -1382,7 +1396,7 @@ fn tokenize_for_diff(text: &str) -> Vec<&str> {
     tokens
 }
 
-fn token_offsets<'a>(base: &'a str, tokens: &[&'a str]) -> Vec<(usize, usize)> {
+pub(crate) fn token_offsets<'a>(base: &'a str, tokens: &[&'a str]) -> Vec<(usize, usize)> {
     let base_ptr = base.as_ptr() as usize;
     tokens
         .iter()
@@ -1412,18 +1426,61 @@ pub(crate) fn compute_word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan>
     let old_offs = token_offsets(old_text, &old_toks);
     let new_offs = token_offsets(new_text, &new_toks);
 
+    let tok_spans = diff_token_slices(
+        &old_toks,
+        &new_toks,
+        |a, b| a == b,
+        |slice| slice.iter().all(|t| t.chars().all(char::is_whitespace)),
+    );
+
+    tok_spans
+        .into_iter()
+        .map(|sp| match sp {
+            DiffSpan::Equal {
+                old_start,
+                old_end,
+                new_start,
+                new_end,
+            } => DiffSpan::Equal {
+                old_start: old_offs[old_start].0,
+                old_end: old_offs[old_end - 1].1,
+                new_start: new_offs[new_start].0,
+                new_end: new_offs[new_end - 1].1,
+            },
+            DiffSpan::Delete { old_start, old_end } => DiffSpan::Delete {
+                old_start: old_offs[old_start].0,
+                old_end: old_offs[old_end - 1].1,
+            },
+            DiffSpan::Insert { new_start, new_end } => DiffSpan::Insert {
+                new_start: new_offs[new_start].0,
+                new_end: new_offs[new_end - 1].1,
+            },
+        })
+        .collect()
+}
+
+pub(crate) fn diff_token_slices<A, B, F, W>(
+    old_toks: &[A],
+    new_toks: &[B],
+    eq: F,
+    is_old_whitespace: W,
+) -> Vec<DiffSpan>
+where
+    F: Fn(&A, &B) -> bool + Copy,
+    W: Fn(&[A]) -> bool,
+{
     let m = old_toks.len();
     let n = new_toks.len();
 
     let mut prefix = 0usize;
-    while prefix < m && prefix < n && old_toks[prefix] == new_toks[prefix] {
+    while prefix < m && prefix < n && eq(&old_toks[prefix], &new_toks[prefix]) {
         prefix += 1;
     }
 
     let mut suffix = 0usize;
     while suffix < (m - prefix)
         && suffix < (n - prefix)
-        && old_toks[m - 1 - suffix] == new_toks[n - 1 - suffix]
+        && eq(&old_toks[m - 1 - suffix], &new_toks[n - 1 - suffix])
     {
         suffix += 1;
     }
@@ -1432,9 +1489,9 @@ pub(crate) fn compute_word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan>
     if prefix > 0 {
         raw.push(DiffSpan::Equal {
             old_start: 0,
-            old_end: old_offs[prefix - 1].1,
+            old_end: prefix,
             new_start: 0,
-            new_end: new_offs[prefix - 1].1,
+            new_end: prefix,
         });
     }
 
@@ -1443,22 +1500,21 @@ pub(crate) fn compute_word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan>
 
     if mid_m == 0 && mid_n > 0 {
         raw.push(DiffSpan::Insert {
-            new_start: new_offs[prefix].0,
-            new_end: new_offs[prefix + mid_n - 1].1,
+            new_start: prefix,
+            new_end: prefix + mid_n,
         });
     } else if mid_n == 0 && mid_m > 0 {
         raw.push(DiffSpan::Delete {
-            old_start: old_offs[prefix].0,
-            old_end: old_offs[prefix + mid_m - 1].1,
+            old_start: prefix,
+            old_end: prefix + mid_m,
         });
     } else if mid_m > 0 && mid_n > 0 {
         let mut vf = Vec::new();
         let mut vb = Vec::new();
         myers_diff_rec(
-            &old_toks,
-            &old_offs,
-            &new_toks,
-            &new_offs,
+            old_toks,
+            new_toks,
+            eq,
             prefix,
             prefix + mid_m,
             prefix,
@@ -1471,22 +1527,21 @@ pub(crate) fn compute_word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan>
 
     if suffix > 0 {
         raw.push(DiffSpan::Equal {
-            old_start: old_offs[m - suffix].0,
-            old_end: old_offs[m - 1].1,
-            new_start: new_offs[n - suffix].0,
-            new_end: new_offs[n - 1].1,
+            old_start: m - suffix,
+            old_end: m,
+            new_start: n - suffix,
+            new_end: n,
         });
     }
 
-    coalesce_diff_spans(old_text, raw)
+    coalesce_token_spans(old_toks, raw, is_old_whitespace)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn myers_diff_rec(
-    old_toks: &[&str],
-    old_offs: &[(usize, usize)],
-    new_toks: &[&str],
-    new_offs: &[(usize, usize)],
+fn myers_diff_rec<A, B, F>(
+    old_toks: &[A],
+    new_toks: &[B],
+    eq: F,
     mut a_start: usize,
     mut a_end: usize,
     mut b_start: usize,
@@ -1494,25 +1549,27 @@ fn myers_diff_rec(
     vf: &mut Vec<isize>,
     vb: &mut Vec<isize>,
     out: &mut Vec<DiffSpan>,
-) {
+) where
+    F: Fn(&A, &B) -> bool + Copy,
+{
     let pre_a = a_start;
     let pre_b = b_start;
-    while a_start < a_end && b_start < b_end && old_toks[a_start] == new_toks[b_start] {
+    while a_start < a_end && b_start < b_end && eq(&old_toks[a_start], &new_toks[b_start]) {
         a_start += 1;
         b_start += 1;
     }
     if a_start > pre_a {
         out.push(DiffSpan::Equal {
-            old_start: old_offs[pre_a].0,
-            old_end: old_offs[a_start - 1].1,
-            new_start: new_offs[pre_b].0,
-            new_end: new_offs[b_start - 1].1,
+            old_start: pre_a,
+            old_end: a_start,
+            new_start: pre_b,
+            new_end: b_start,
         });
     }
 
     let post_a_end = a_end;
     let post_b_end = b_end;
-    while a_start < a_end && b_start < b_end && old_toks[a_end - 1] == new_toks[b_end - 1] {
+    while a_start < a_end && b_start < b_end && eq(&old_toks[a_end - 1], &new_toks[b_end - 1]) {
         a_end -= 1;
         b_end -= 1;
     }
@@ -1524,85 +1581,89 @@ fn myers_diff_rec(
         // Only suffix remains (emitted below).
     } else if n == 0 {
         out.push(DiffSpan::Insert {
-            new_start: new_offs[b_start].0,
-            new_end: new_offs[b_end - 1].1,
+            new_start: b_start,
+            new_end: b_end,
         });
     } else if m == 0 {
         out.push(DiffSpan::Delete {
-            old_start: old_offs[a_start].0,
-            old_end: old_offs[a_end - 1].1,
+            old_start: a_start,
+            old_end: a_end,
         });
     } else if n == 1 {
-        let target = old_toks[a_start];
-        if let Some(rel) = new_toks[b_start..b_end].iter().position(|&t| t == target) {
+        let target = &old_toks[a_start];
+        if let Some(rel) = new_toks[b_start..b_end].iter().position(|t| eq(target, t)) {
             if rel > 0 {
                 out.push(DiffSpan::Insert {
-                    new_start: new_offs[b_start].0,
-                    new_end: new_offs[b_start + rel - 1].1,
+                    new_start: b_start,
+                    new_end: b_start + rel,
                 });
             }
             out.push(DiffSpan::Equal {
-                old_start: old_offs[a_start].0,
-                old_end: old_offs[a_start].1,
-                new_start: new_offs[b_start + rel].0,
-                new_end: new_offs[b_start + rel].1,
+                old_start: a_start,
+                old_end: a_start + 1,
+                new_start: b_start + rel,
+                new_end: b_start + rel + 1,
             });
             if b_start + rel + 1 < b_end {
                 out.push(DiffSpan::Insert {
-                    new_start: new_offs[b_start + rel + 1].0,
-                    new_end: new_offs[b_end - 1].1,
+                    new_start: b_start + rel + 1,
+                    new_end: b_end,
                 });
             }
         } else {
             out.push(DiffSpan::Delete {
-                old_start: old_offs[a_start].0,
-                old_end: old_offs[a_start].1,
+                old_start: a_start,
+                old_end: a_start + 1,
             });
             out.push(DiffSpan::Insert {
-                new_start: new_offs[b_start].0,
-                new_end: new_offs[b_end - 1].1,
+                new_start: b_start,
+                new_end: b_end,
             });
         }
     } else if m == 1 {
-        let target = new_toks[b_start];
-        if let Some(rel) = old_toks[a_start..a_end].iter().position(|&t| t == target) {
+        let target = &new_toks[b_start];
+        if let Some(rel) = old_toks[a_start..a_end].iter().position(|t| eq(t, target)) {
             if rel > 0 {
                 out.push(DiffSpan::Delete {
-                    old_start: old_offs[a_start].0,
-                    old_end: old_offs[a_start + rel - 1].1,
+                    old_start: a_start,
+                    old_end: a_start + rel,
                 });
             }
             out.push(DiffSpan::Equal {
-                old_start: old_offs[a_start + rel].0,
-                old_end: old_offs[a_start + rel].1,
-                new_start: new_offs[b_start].0,
-                new_end: new_offs[b_start].1,
+                old_start: a_start + rel,
+                old_end: a_start + rel + 1,
+                new_start: b_start,
+                new_end: b_start + 1,
             });
             if a_start + rel + 1 < a_end {
                 out.push(DiffSpan::Delete {
-                    old_start: old_offs[a_start + rel + 1].0,
-                    old_end: old_offs[a_end - 1].1,
+                    old_start: a_start + rel + 1,
+                    old_end: a_end,
                 });
             }
         } else {
             out.push(DiffSpan::Delete {
-                old_start: old_offs[a_start].0,
-                old_end: old_offs[a_end - 1].1,
+                old_start: a_start,
+                old_end: a_end,
             });
             out.push(DiffSpan::Insert {
-                new_start: new_offs[b_start].0,
-                new_end: new_offs[b_start].1,
+                new_start: b_start,
+                new_end: b_start + 1,
             });
         }
     } else {
-        let (u, v, x, y) =
-            find_middle_snake(&old_toks[a_start..a_end], &new_toks[b_start..b_end], vf, vb);
+        let (u, v, x, y) = find_middle_snake(
+            &old_toks[a_start..a_end],
+            &new_toks[b_start..b_end],
+            eq,
+            vf,
+            vb,
+        );
         if u > 0 || v > 0 {
             myers_diff_rec(
                 old_toks,
-                old_offs,
                 new_toks,
-                new_offs,
+                eq,
                 a_start,
                 a_start + u,
                 b_start,
@@ -1614,18 +1675,17 @@ fn myers_diff_rec(
         }
         if x > u {
             out.push(DiffSpan::Equal {
-                old_start: old_offs[a_start + u].0,
-                old_end: old_offs[a_start + x - 1].1,
-                new_start: new_offs[b_start + v].0,
-                new_end: new_offs[b_start + y - 1].1,
+                old_start: a_start + u,
+                old_end: a_start + x,
+                new_start: b_start + v,
+                new_end: b_start + y,
             });
         }
         if x < n || y < m {
             myers_diff_rec(
                 old_toks,
-                old_offs,
                 new_toks,
-                new_offs,
+                eq,
                 a_start + x,
                 a_end,
                 b_start + y,
@@ -1639,20 +1699,24 @@ fn myers_diff_rec(
 
     if a_end < post_a_end {
         out.push(DiffSpan::Equal {
-            old_start: old_offs[a_end].0,
-            old_end: old_offs[post_a_end - 1].1,
-            new_start: new_offs[b_end].0,
-            new_end: new_offs[post_b_end - 1].1,
+            old_start: a_end,
+            old_end: post_a_end,
+            new_start: b_end,
+            new_end: post_b_end,
         });
     }
 }
 
-fn find_middle_snake(
-    a: &[&str],
-    b: &[&str],
+fn find_middle_snake<A, B, F>(
+    a: &[A],
+    b: &[B],
+    eq: F,
     vf: &mut Vec<isize>,
     vb: &mut Vec<isize>,
-) -> (usize, usize, usize, usize) {
+) -> (usize, usize, usize, usize)
+where
+    F: Fn(&A, &B) -> bool,
+{
     const NEG_INF: isize = isize::MIN / 4;
     const POS_INF: isize = isize::MAX / 4;
 
@@ -1674,14 +1738,14 @@ fn find_middle_snake(
     let odd = (delta & 1) != 0;
 
     let mut fx = 0isize;
-    while fx < n_i && fx < m_i && a[fx as usize] == b[fx as usize] {
+    while fx < n_i && fx < m_i && eq(&a[fx as usize], &b[fx as usize]) {
         fx += 1;
     }
     vf[offset_i as usize] = fx;
 
     let mut bx = n_i;
     let mut by = m_i;
-    while bx > 0 && by > 0 && a[(bx - 1) as usize] == b[(by - 1) as usize] {
+    while bx > 0 && by > 0 && eq(&a[(bx - 1) as usize], &b[(by - 1) as usize]) {
         bx -= 1;
         by -= 1;
     }
@@ -1724,7 +1788,7 @@ fn find_middle_snake(
             let y0 = x0 - k;
             let mut x = x0;
             let mut y = y0;
-            while x < n_i && y < m_i && a[x as usize] == b[y as usize] {
+            while x < n_i && y < m_i && eq(&a[x as usize], &b[y as usize]) {
                 x += 1;
                 y += 1;
             }
@@ -1775,7 +1839,7 @@ fn find_middle_snake(
             let y_end = x_end - k;
             let mut x = x_end;
             let mut y = y_end;
-            while x > 0 && y > 0 && a[(x - 1) as usize] == b[(y - 1) as usize] {
+            while x > 0 && y > 0 && eq(&a[(x - 1) as usize], &b[(y - 1) as usize]) {
                 x -= 1;
                 y -= 1;
             }
@@ -1794,7 +1858,14 @@ fn find_middle_snake(
     (n / 2, m / 2, n / 2, m / 2)
 }
 
-fn coalesce_diff_spans(old_text: &str, raw: Vec<DiffSpan>) -> Vec<DiffSpan> {
+fn coalesce_token_spans<A, W>(
+    old_toks: &[A],
+    raw: Vec<DiffSpan>,
+    is_old_whitespace: W,
+) -> Vec<DiffSpan>
+where
+    W: Fn(&[A]) -> bool,
+{
     // 1. Merge adjacent same-kind spans first.
     let mut merged = merge_adjacent(raw);
 
@@ -1812,10 +1883,7 @@ fn coalesce_diff_spans(old_text: &str, raw: Vec<DiffSpan>) -> Vec<DiffSpan> {
                 new_end,
             } = merged[i]
             {
-                if old_text[old_start..old_end]
-                    .chars()
-                    .all(char::is_whitespace)
-                {
+                if is_old_whitespace(&old_toks[old_start..old_end]) {
                     expanded.push(DiffSpan::Delete { old_start, old_end });
                     expanded.push(DiffSpan::Insert { new_start, new_end });
                     continue;
@@ -2536,5 +2604,27 @@ mod tests {
         assert!(matches!(spans[1], DiffSpan::Delete { .. }));
         assert!(matches!(spans[2], DiffSpan::Insert { .. }));
         assert!(matches!(spans[3], DiffSpan::Equal { .. }));
+    }
+
+    #[test]
+    fn cjk_tokenization_and_word_diff_reuse_unchanged_characters() {
+        assert_eq!(
+            tokenize_for_diff("CMIP6模式"),
+            vec!["CMIP6", "模", "式"]
+        );
+        let old_s = "哈德莱环流强度变化在北半球表现明显";
+        let new_s = "北半球哈德莱环流显著减弱趋势明显";
+        let spans = compute_word_diff(old_s, new_s);
+        let equal_texts: Vec<&str> = spans
+            .iter()
+            .filter_map(|sp| match *sp {
+                DiffSpan::Equal {
+                    old_start, old_end, ..
+                } => Some(&old_s[old_start..old_end]),
+                _ => None,
+            })
+            .collect();
+        assert!(equal_texts.contains(&"哈德莱环流"), "{equal_texts:?}");
+        assert!(equal_texts.contains(&"明显"), "{equal_texts:?}");
     }
 }

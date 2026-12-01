@@ -41,6 +41,7 @@ pub struct RunBuilder {
     pub bold: bool,
     pub italic: bool,
     pub superscript: bool,
+    pub subscript: bool,
     pub highlight: Option<String>,
 }
 
@@ -55,6 +56,7 @@ impl Default for RunBuilder {
             bold: false,
             italic: false,
             superscript: false,
+            subscript: false,
             highlight: None,
         }
     }
@@ -78,6 +80,7 @@ impl RunBuilder {
             bold: false,
             italic: false,
             superscript: false,
+            subscript: false,
             highlight: None,
         }
     }
@@ -95,6 +98,14 @@ impl RunBuilder {
     pub fn superscript(mut self, val: bool) -> Self {
         self.superscript = val;
         // Avoid EastAsia font fallback on superscript minus signs (U+2212).
+        if val {
+            self.east_asia_font = None;
+        }
+        self
+    }
+
+    pub fn subscript(mut self, val: bool) -> Self {
+        self.subscript = val;
         if val {
             self.east_asia_font = None;
         }
@@ -138,6 +149,8 @@ impl RunBuilder {
             .unwrap_or_default();
         let vert_tag = if self.superscript {
             r#"<w:vertAlign w:val="superscript"/>"#
+        } else if self.subscript {
+            r#"<w:vertAlign w:val="subscript"/>"#
         } else {
             ""
         };
