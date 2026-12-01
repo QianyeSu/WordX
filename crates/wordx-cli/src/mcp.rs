@@ -1,7 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordx_cite::{ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
-use wordx_pkg::{DocxPackage, sha256_file_hex};
+use wordx_pkg::{DocxPackage, sha256_hex};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
     CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions, FigureScope,
@@ -565,6 +566,7 @@ pub fn run_mcp_server<R: BufRead, W: Write>(
 
 const MAX_CACHE_DOCS: usize = 4;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const FINGERPRINT_WINDOW_BYTES: usize = 4096;
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 
@@ -572,12 +574,13 @@ const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 struct DocFingerprint {
     len: u64,
     mtime_nanos: u128,
-    sha256: String,
+    head_tail_sha256: String,
 }
 
 impl DocFingerprint {
     fn from_path(path: &Path) -> Result<Self, String> {
-        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
         let len = meta.len();
         let mtime_nanos = meta
             .modified()
@@ -585,13 +588,28 @@ impl DocFingerprint {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let sha256 = sha256_file_hex(path).map_err(|e| e.to_string())?;
+        let head_tail_sha256 =
+            head_tail_sha256_from_file(&mut file, len).map_err(|e| e.to_string())?;
         Ok(Self {
             len,
             mtime_nanos,
-            sha256,
+            head_tail_sha256,
         })
     }
+}
+
+fn head_tail_sha256_from_file(file: &mut fs::File, len: u64) -> std::io::Result<String> {
+    if len <= (FINGERPRINT_WINDOW_BYTES as u64) * 2 {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut buf)?;
+        return Ok(sha256_hex(&buf));
+    }
+
+    let mut buf = [0u8; FINGERPRINT_WINDOW_BYTES * 2];
+    file.read_exact(&mut buf[..FINGERPRINT_WINDOW_BYTES])?;
+    file.seek(SeekFrom::Start(len - FINGERPRINT_WINDOW_BYTES as u64))?;
+    file.read_exact(&mut buf[FINGERPRINT_WINDOW_BYTES..])?;
+    Ok(sha256_hex(&buf))
 }
 
 struct CachedDoc {
@@ -600,33 +618,220 @@ struct CachedDoc {
     pkg: DocxPackage,
     doc_xml: String,
     doc_index: DocumentIndex,
-    approx_bytes: usize,
+    approx_bytes: AtomicUsize,
     inspect_report: OnceLock<Value>,
     validate_report: OnceLock<Value>,
+}
+
+impl CachedDoc {
+    #[cfg(test)]
+    fn approx_bytes(&self) -> usize {
+        self.approx_bytes.load(Ordering::Acquire)
+    }
+
+    fn set_inspect_report(&self, val: Value) {
+        if self.inspect_report.set(val).is_ok() {
+            if let Some(stored) = self.inspect_report.get() {
+                self.approx_bytes
+                    .fetch_add(estimate_json_value_bytes(stored), Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn set_validate_report(&self, val: Value) {
+        if self.validate_report.set(val).is_ok() {
+            if let Some(stored) = self.validate_report.get() {
+                self.approx_bytes
+                    .fetch_add(estimate_json_value_bytes(stored), Ordering::AcqRel);
+            }
+        }
+    }
 }
 
 fn canonical_cache_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn estimate_json_value_bytes(val: &Value) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![val];
+    while let Some(cur) = stack.pop() {
+        total = total.saturating_add(std::mem::size_of::<Value>());
+        match cur {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(s) => {
+                total = total.saturating_add(s.len());
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    total = total
+                        .saturating_add(std::mem::size_of::<String>())
+                        .saturating_add(k.len())
+                        .saturating_add(32);
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    total
+}
+
 fn estimate_cached_doc_bytes(pkg: &DocxPackage, doc_xml: &str, idx: &DocumentIndex) -> usize {
-    let idx_bytes: usize = idx
+    let para_bytes: usize = idx
         .paragraphs
         .iter()
-        .map(|p| p.plain_text.len() + p.final_text.len() + p.original_text.len() + 256)
+        .map(|p| {
+            std::mem::size_of::<wordx_span::ParagraphSpan>()
+                .saturating_add(p.plain_text.len())
+                .saturating_add(p.final_text.len())
+                .saturating_add(p.original_text.len())
+                .saturating_add(p.para_id.as_ref().map_or(0, String::len))
+                .saturating_add(p.style.as_ref().map_or(0, String::len))
+        })
         .sum();
+    let table_bytes = idx
+        .tables
+        .len()
+        .saturating_mul(std::mem::size_of::<wordx_span::TableSpan>());
+    let field_bytes: usize = idx
+        .fields
+        .iter()
+        .map(|f| {
+            std::mem::size_of::<wordx_span::FieldSpan>()
+                .saturating_add(f.instr_text.len())
+                .saturating_add(f.display_text.len())
+                .saturating_add(f.fld_data.as_ref().map_or(0, String::len))
+        })
+        .sum();
+    let bookmark_bytes: usize = idx
+        .bookmarks
+        .iter()
+        .map(|b| {
+            std::mem::size_of::<wordx_span::BookmarkSpan>()
+                .saturating_add(b.id.len())
+                .saturating_add(b.name.len())
+        })
+        .sum();
+    let textbox_bytes: usize = idx
+        .textboxes
+        .iter()
+        .map(|t| {
+            let tb_paras: usize = t
+                .paragraphs
+                .iter()
+                .map(|tp| {
+                    std::mem::size_of::<wordx_span::TextboxParagraphSpan>()
+                        .saturating_add(tp.text.len())
+                        .saturating_add(tp.original_text.len())
+                        .saturating_add(tp.final_text.len())
+                })
+                .sum();
+            std::mem::size_of::<wordx_span::TextboxSpan>()
+                .saturating_add(t.textbox_id.as_ref().map_or(0, String::len))
+                .saturating_add(t.name.as_ref().map_or(0, String::len))
+                .saturating_add(t.text.len())
+                .saturating_add(t.fallback_text.as_ref().map_or(0, String::len))
+                .saturating_add(
+                    t.fallback_para_spans
+                        .len()
+                        .saturating_mul(std::mem::size_of::<wordx_span::ByteSpan>()),
+                )
+                .saturating_add(tb_paras)
+        })
+        .sum();
+    let misc_idx_bytes: usize = idx
+        .namespaces
+        .iter()
+        .map(|(k, v)| std::mem::size_of::<(String, String)>() + k.len() + v.len())
+        .sum::<usize>()
+        .saturating_add(
+            idx.mc_ignorable
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.missing_ignorable_prefixes
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.orphan_fld_chars
+                .iter()
+                .map(|o| {
+                    std::mem::size_of::<wordx_span::OrphanFldChar>()
+                        + o.kind.len()
+                        + o.fld_char_type.len()
+                })
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.sdt_citation_spans
+                .len()
+                .saturating_mul(std::mem::size_of::<wordx_span::ByteSpan>()),
+        )
+        .saturating_add(
+            idx.math_spans
+                .len()
+                .saturating_mul(std::mem::size_of::<wordx_span::MathSpan>()),
+        )
+        .saturating_add(
+            idx.revision_stats
+                .duplicate_rev_ids
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.revision_stats
+                .unpaired_move_markers
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.revision_stats
+                .authors
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.comment_refs
+                .iter()
+                .map(|c| std::mem::size_of::<wordx_span::CommentRef>() + c.id.len())
+                .sum::<usize>(),
+        );
     doc_xml
         .len()
-        .saturating_add(idx_bytes)
+        .saturating_add(para_bytes)
+        .saturating_add(table_bytes)
+        .saturating_add(field_bytes)
+        .saturating_add(bookmark_bytes)
+        .saturating_add(textbox_bytes)
+        .saturating_add(misc_idx_bytes)
         .saturating_add(pkg.part_names().len().saturating_mul(128))
         .saturating_add(1024)
+}
+
+struct CachedDocEntry {
+    doc: Arc<CachedDoc>,
+    tracked_bytes: usize,
+    inspect_accounted: bool,
+    validate_accounted: bool,
 }
 
 struct McpDocCache {
     max_docs: usize,
     max_bytes: usize,
     total_bytes: usize,
-    entries: VecDeque<Arc<CachedDoc>>,
+    entries: VecDeque<CachedDocEntry>,
     #[allow(dead_code)]
     hits: usize,
     #[allow(dead_code)]
@@ -656,10 +861,11 @@ impl McpDocCache {
         let canon = canonical_cache_path(path);
         let mut idx = 0;
         while idx < self.entries.len() {
-            if self.entries[idx].canonical_path == canon || self.entries[idx].canonical_path == path
+            if self.entries[idx].doc.canonical_path == canon
+                || self.entries[idx].doc.canonical_path == path
             {
                 if let Some(removed) = self.entries.remove(idx) {
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.tracked_bytes);
                 }
             } else {
                 idx += 1;
@@ -672,18 +878,77 @@ impl McpDocCache {
         self.total_bytes = 0;
     }
 
+    fn evict_over_budget(&mut self) {
+        while !self.entries.is_empty()
+            && (self.entries.len() > self.max_docs || self.total_bytes > self.max_bytes)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.tracked_bytes);
+                self.evictions += 1;
+            }
+        }
+    }
+
+    fn sync_entry_reports(&mut self, cached: &Arc<CachedDoc>) {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| Arc::ptr_eq(&e.doc, cached))
+        else {
+            return;
+        };
+
+        let mut added = 0usize;
+        if !self.entries[pos].inspect_accounted {
+            if let Some(val) = self.entries[pos].doc.inspect_report.get() {
+                added = added.saturating_add(estimate_json_value_bytes(val));
+                self.entries[pos].inspect_accounted = true;
+            }
+        }
+        if !self.entries[pos].validate_accounted {
+            if let Some(val) = self.entries[pos].doc.validate_report.get() {
+                added = added.saturating_add(estimate_json_value_bytes(val));
+                self.entries[pos].validate_accounted = true;
+            }
+        }
+        if added == 0 {
+            return;
+        }
+
+        self.entries[pos].tracked_bytes = self.entries[pos].tracked_bytes.saturating_add(added);
+        self.total_bytes = self.total_bytes.saturating_add(added);
+        if pos + 1 < self.entries.len() {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        }
+        self.evict_over_budget();
+    }
+
+    fn cache_inspect_report(&mut self, cached: &Arc<CachedDoc>, val: Value) {
+        cached.set_inspect_report(val);
+        self.sync_entry_reports(cached);
+    }
+
+    fn cache_validate_report(&mut self, cached: &Arc<CachedDoc>, val: Value) {
+        cached.set_validate_report(val);
+        self.sync_entry_reports(cached);
+    }
+
     fn get_if_fresh(&mut self, path: &Path) -> Option<Arc<CachedDoc>> {
         let canon = canonical_cache_path(path);
         let fp = DocFingerprint::from_path(&canon).ok()?;
         let pos = self
             .entries
             .iter()
-            .position(|e| e.canonical_path == canon)?;
-        if self.entries[pos].fingerprint == fp {
+            .position(|e| e.doc.canonical_path == canon)?;
+        if self.entries[pos].doc.fingerprint == fp {
             let entry = self.entries.remove(pos).unwrap();
-            self.entries.push_back(Arc::clone(&entry));
+            let doc = Arc::clone(&entry.doc);
+            self.entries.push_back(entry);
             self.hits += 1;
-            return Some(entry);
+            self.sync_entry_reports(&doc);
+            return Some(doc);
         }
         None
     }
@@ -692,15 +957,21 @@ impl McpDocCache {
         let canon = canonical_cache_path(path);
         let fp = DocFingerprint::from_path(&canon)?;
 
-        if let Some(pos) = self.entries.iter().position(|e| e.canonical_path == canon) {
-            if self.entries[pos].fingerprint == fp {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.doc.canonical_path == canon)
+        {
+            if self.entries[pos].doc.fingerprint == fp {
                 let entry = self.entries.remove(pos).unwrap();
-                self.entries.push_back(Arc::clone(&entry));
+                let doc = Arc::clone(&entry.doc);
+                self.entries.push_back(entry);
                 self.hits += 1;
-                return Ok(entry);
+                self.sync_entry_reports(&doc);
+                return Ok(doc);
             }
             if let Some(stale) = self.entries.remove(pos) {
-                self.total_bytes = self.total_bytes.saturating_sub(stale.approx_bytes);
+                self.total_bytes = self.total_bytes.saturating_sub(stale.tracked_bytes);
             }
         }
 
@@ -711,13 +982,13 @@ impl McpDocCache {
             .map_err(|e| e.to_string())?;
         let doc_index = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
         let approx_bytes = estimate_cached_doc_bytes(&pkg, &doc_xml, &doc_index);
-        let entry = Arc::new(CachedDoc {
+        let doc = Arc::new(CachedDoc {
             canonical_path: canon,
             fingerprint: fp,
             pkg,
             doc_xml,
             doc_index,
-            approx_bytes,
+            approx_bytes: AtomicUsize::new(approx_bytes),
             inspect_report: OnceLock::new(),
             validate_report: OnceLock::new(),
         });
@@ -728,15 +999,20 @@ impl McpDocCache {
                     || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes)
             {
                 if let Some(evicted) = self.entries.pop_front() {
-                    self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.tracked_bytes);
                     self.evictions += 1;
                 }
             }
             self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
-            self.entries.push_back(Arc::clone(&entry));
+            self.entries.push_back(CachedDocEntry {
+                doc: Arc::clone(&doc),
+                tracked_bytes: approx_bytes,
+                inspect_accounted: false,
+                validate_accounted: false,
+            });
         }
 
-        Ok(entry)
+        Ok(doc)
     }
 }
 
@@ -1220,7 +1496,7 @@ fn dispatch_tool(
             }
             let rep = build_inspect_report(&file)?;
             let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
-            let _ = cached.inspect_report.set(val.clone());
+            doc_cache.cache_inspect_report(&cached, val.clone());
             Ok(val)
         }
         "wordx_outline" => {
@@ -1437,7 +1713,7 @@ fn dispatch_tool(
             } else {
                 let rep = build_validate_report(&file)?;
                 let v = serde_json::to_value(rep).map_err(|e| e.to_string())?;
-                let _ = cached.validate_report.set(v.clone());
+                doc_cache.cache_validate_report(&cached, v.clone());
                 v
             };
             if strict {
@@ -6484,6 +6760,7 @@ fn build_tool_definitions() -> Vec<Value> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use wordx_pkg::sha256_file_hex;
 
     #[test]
     fn sandbox_blocks_outside_paths_and_readonly_writes() {
@@ -7542,7 +7819,7 @@ mod tests {
         assert_eq!(cache.evictions, 2);
 
         // Byte-cap eviction test
-        let first_bytes = cache.entries[0].approx_bytes;
+        let first_bytes = cache.entries[0].tracked_bytes;
         let mut bounded = McpDocCache::with_limits(4, first_bytes + 1);
         let _ = bounded.get_or_load(&p1).unwrap();
         let _ = bounded.get_or_load(&p2).unwrap();
@@ -7593,6 +7870,401 @@ mod tests {
         assert!(r1_text.contains("doc one"));
         let r4_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(r4_text.contains("doc updated"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_fingerprint_head_tail_invalidates_same_length_same_mtime_without_hashing_middle_media() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_fp_head_tail_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let write_docx = |path: &Path, text: &str, media: Option<&[u8]>| {
+            let empty_zip: Vec<u8> =
+                b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                    .to_vec();
+            let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Default Extension="png" ContentType="image/png"/>"#,
+                    r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                    r#"</Types>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "_rels/.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/document.xml",
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+                ),
+            );
+            if let Some(bytes) = media {
+                pkg.set_part_bytes("word/media/fig1.png", bytes.to_vec());
+            }
+            pkg.save_atomic(
+                path,
+                wordx_pkg::SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        };
+
+        // 1. Small <= 8 KiB archive: same-length + same-mtime edit invalidates cache.
+        let small_path = dir.join("small.docx");
+        write_docx(&small_path, "caption_XY_payload", None);
+        let small_meta = fs::metadata(&small_path).unwrap();
+        let small_len = small_meta.len();
+        let small_mtime = small_meta.modified().unwrap();
+        assert!(small_len <= (FINGERPRINT_WINDOW_BYTES as u64) * 2);
+
+        let mut cache = McpDocCache::new();
+        let fp_small_before = DocFingerprint::from_path(&small_path).unwrap();
+        assert!(
+            cache
+                .get_or_load(&small_path)
+                .unwrap()
+                .doc_xml
+                .contains("caption_XY_payload")
+        );
+        assert!(cache.get_if_fresh(&small_path).is_some());
+
+        write_docx(&small_path, "caption_YX_payload", None);
+        fs::File::options()
+            .write(true)
+            .open(&small_path)
+            .unwrap()
+            .set_modified(small_mtime)
+            .unwrap();
+        assert_eq!(fs::metadata(&small_path).unwrap().len(), small_len);
+
+        let fp_small_after = DocFingerprint::from_path(&small_path).unwrap();
+        assert_eq!(fp_small_before.len, fp_small_after.len);
+        assert_eq!(fp_small_before.mtime_nanos, fp_small_after.mtime_nanos);
+        assert_ne!(
+            fp_small_before.head_tail_sha256,
+            fp_small_after.head_tail_sha256
+        );
+        assert!(cache.get_if_fresh(&small_path).is_none());
+        assert!(
+            cache
+                .get_or_load(&small_path)
+                .unwrap()
+                .doc_xml
+                .contains("caption_YX_payload")
+        );
+
+        // 2. Large > 128 KiB archive with Stored media: same-length + same-mtime edit invalidates via head+tail digest.
+        let large_media: Vec<u8> = (0..(128 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let large_path = dir.join("large_media.docx");
+        write_docx(&large_path, "figure_XY_label", Some(&large_media));
+        let large_meta = fs::metadata(&large_path).unwrap();
+        let large_len = large_meta.len();
+        let large_mtime = large_meta.modified().unwrap();
+        assert!(large_len > 128 * 1024);
+
+        let fp_large_before = DocFingerprint::from_path(&large_path).unwrap();
+        assert!(
+            cache
+                .get_or_load(&large_path)
+                .unwrap()
+                .doc_xml
+                .contains("figure_XY_label")
+        );
+
+        write_docx(&large_path, "figure_YX_label", Some(&large_media));
+        fs::File::options()
+            .write(true)
+            .open(&large_path)
+            .unwrap()
+            .set_modified(large_mtime)
+            .unwrap();
+        assert_eq!(fs::metadata(&large_path).unwrap().len(), large_len);
+
+        let fp_large_after = DocFingerprint::from_path(&large_path).unwrap();
+        assert_eq!(fp_large_before.len, fp_large_after.len);
+        assert_eq!(fp_large_before.mtime_nanos, fp_large_after.mtime_nanos);
+        assert_ne!(
+            fp_large_before.head_tail_sha256,
+            fp_large_after.head_tail_sha256
+        );
+        assert!(cache.get_if_fresh(&large_path).is_none());
+        assert!(
+            cache
+                .get_or_load(&large_path)
+                .unwrap()
+                .doc_xml
+                .contains("figure_YX_label")
+        );
+
+        // 3. Prove O(1) windowing: middle payload mutations outside head+tail windows do NOT change digest,
+        // while mutations inside head or tail DO change digest.
+        let blob_path = dir.join("window_probe.bin");
+        let mut blob = vec![0xA5u8; 64 * 1024];
+        fs::write(&blob_path, &blob).unwrap();
+        let blob_mtime = fs::metadata(&blob_path).unwrap().modified().unwrap();
+        let fp_blob_base = DocFingerprint::from_path(&blob_path).unwrap();
+
+        // Mutate strictly in the middle (outside first 4 KiB and last 4 KiB).
+        for b in &mut blob[(FINGERPRINT_WINDOW_BYTES + 1024)..(32 * 1024)] {
+            *b = 0x5A;
+        }
+        fs::write(&blob_path, &blob).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&blob_path)
+            .unwrap()
+            .set_modified(blob_mtime)
+            .unwrap();
+        let fp_blob_mid = DocFingerprint::from_path(&blob_path).unwrap();
+        assert_eq!(fp_blob_base, fp_blob_mid);
+
+        // Mutate 1 byte inside head window.
+        blob[128] ^= 0xFF;
+        fs::write(&blob_path, &blob).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&blob_path)
+            .unwrap()
+            .set_modified(blob_mtime)
+            .unwrap();
+        let fp_blob_head = DocFingerprint::from_path(&blob_path).unwrap();
+        assert_ne!(fp_blob_base.head_tail_sha256, fp_blob_head.head_tail_sha256);
+
+        // Restore head byte, mutate 1 byte inside tail window.
+        blob[128] ^= 0xFF;
+        let tail_idx = blob.len() - 128;
+        blob[tail_idx] ^= 0xFF;
+        fs::write(&blob_path, &blob).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&blob_path)
+            .unwrap()
+            .set_modified(blob_mtime)
+            .unwrap();
+        let fp_blob_tail = DocFingerprint::from_path(&blob_path).unwrap();
+        assert_ne!(fp_blob_base.head_tail_sha256, fp_blob_tail.head_tail_sha256);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_cache_accounts_for_index_collections_and_evicts_on_report_population() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_cache_budget_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_doc = |name: &str, body_xml: &str| {
+            let p = dir.join(name);
+            let empty_zip: Vec<u8> =
+                b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                    .to_vec();
+            let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                    r#"</Types>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "_rels/.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/document.xml",
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body_xml}</w:body></w:document>"#
+                ),
+            );
+            pkg.save_atomic(
+                &p,
+                wordx_pkg::SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+            p
+        };
+
+        // 1. Verify estimate_cached_doc_bytes accounts for tables, fields, bookmarks, and textboxes.
+        let wrap_doc = |body: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body}</w:body></w:document>"#
+            )
+        };
+        let plain_path = make_doc("plain.docx", "<w:p><w:r><w:t>x</w:t></w:r></w:p>");
+        let plain_pkg = DocxPackage::open(&plain_path).unwrap();
+        let plain_xml = plain_pkg.read_part_string("word/document.xml").unwrap();
+        let plain_idx = DocumentIndex::parse(&plain_xml).unwrap();
+        let base_est = estimate_cached_doc_bytes(&plain_pkg, "", &plain_idx);
+
+        let table_xml =
+            wrap_doc("<w:tbl><w:tr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>");
+        let table_idx = DocumentIndex::parse(&table_xml).unwrap();
+        assert!(!table_idx.tables.is_empty());
+        assert!(estimate_cached_doc_bytes(&plain_pkg, "", &table_idx) > base_est);
+
+        let field_xml = wrap_doc(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"><w:fldData>ZGF0YQ==</w:fldData></w:fldChar></w:r><w:r><w:instrText> ADDIN ZOTERO_ITEM CSL_CITATION {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>x</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        );
+        let field_idx = DocumentIndex::parse(&field_xml).unwrap();
+        assert!(!field_idx.fields.is_empty());
+        assert!(estimate_cached_doc_bytes(&plain_pkg, "", &field_idx) > base_est);
+
+        let bm_xml = wrap_doc(
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="sec_results_anchor"/><w:r><w:t>x</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+        );
+        let bm_idx = DocumentIndex::parse(&bm_xml).unwrap();
+        assert!(!bm_idx.bookmarks.is_empty());
+        assert!(estimate_cached_doc_bytes(&plain_pkg, "", &bm_idx) > base_est);
+
+        let tb_xml = wrap_doc(
+            r#"<w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>callout box content</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+        );
+        let tb_idx = DocumentIndex::parse(&tb_xml).unwrap();
+        assert!(!tb_idx.textboxes.is_empty());
+        assert!(estimate_cached_doc_bytes(&plain_pkg, "", &tb_idx) > base_est);
+
+        // 2. Verify OnceLock inspect_report / validate_report population updates total_bytes and evicts LRU entries.
+        let p1 = make_doc("doc_a.docx", "<w:p><w:r><w:t>alpha</w:t></w:r></w:p>");
+        let p2 = make_doc("doc_b.docx", "<w:p><w:r><w:t>bravo</w:t></w:r></w:p>");
+        let mut probe = McpDocCache::new();
+        let d1 = probe.get_or_load(&p1).unwrap();
+        let d2 = probe.get_or_load(&p2).unwrap();
+        let d1_base = d1.approx_bytes();
+        let d2_base = d2.approx_bytes();
+
+        let inspect_val = serde_json::to_value(build_inspect_report(&p2).unwrap()).unwrap();
+        let validate_val = serde_json::to_value(build_validate_report(&p2).unwrap()).unwrap();
+        let inspect_est = estimate_json_value_bytes(&inspect_val);
+        let validate_est = estimate_json_value_bytes(&validate_val);
+
+        // 2a. Budget fits d1 + d2 base and d2 + inspect_val, but not d1 + d2 + inspect_val -> LRU d1 is evicted.
+        let budget_lru = (d1_base + d2_base).max(d2_base + inspect_est + 1);
+        assert!(budget_lru < d1_base + d2_base + inspect_est);
+
+        let mut bounded_lru = McpDocCache::with_limits(4, budget_lru);
+        let _ = bounded_lru.get_or_load(&p1).unwrap();
+        let c2 = bounded_lru.get_or_load(&p2).unwrap();
+        assert_eq!(bounded_lru.entries.len(), 2);
+        assert_eq!(bounded_lru.total_bytes, d1_base + d2_base);
+        assert_eq!(bounded_lru.evictions, 0);
+
+        bounded_lru.cache_inspect_report(&c2, inspect_val.clone());
+        assert_eq!(bounded_lru.evictions, 1);
+        assert_eq!(bounded_lru.entries.len(), 1);
+        assert_eq!(bounded_lru.total_bytes, d2_base + inspect_est);
+        assert!(bounded_lru.total_bytes <= bounded_lru.max_bytes);
+        assert_eq!(
+            bounded_lru.total_bytes,
+            bounded_lru
+                .entries
+                .iter()
+                .map(|e| e.tracked_bytes)
+                .sum::<usize>()
+        );
+
+        // 2b. Budget fits d2 + inspect_val, but validate_val pushes d2 over budget -> clean eviction to 0 with no underflow.
+        let budget_self = d2_base + inspect_est + validate_est - 1;
+        let mut bounded_self = McpDocCache::with_limits(4, budget_self);
+        let c2_self = bounded_self.get_or_load(&p2).unwrap();
+        bounded_self.cache_inspect_report(&c2_self, inspect_val.clone());
+        assert_eq!(bounded_self.entries.len(), 1);
+        assert_eq!(bounded_self.evictions, 0);
+        bounded_self.cache_validate_report(&c2_self, validate_val.clone());
+        assert_eq!(bounded_self.evictions, 1);
+        assert!(bounded_self.entries.is_empty());
+        assert_eq!(bounded_self.total_bytes, 0);
+
+        // Repeated calls on an already-evicted Arc<CachedDoc> must never underflow or corrupt total_bytes.
+        bounded_self.cache_inspect_report(&c2_self, inspect_val);
+        bounded_self.cache_validate_report(&c2_self, validate_val);
+        assert_eq!(bounded_self.total_bytes, 0);
+
+        // 3. End-to-end tool dispatch updates total_bytes for inspect + validate reports.
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let cfg = WordxConfig::default();
+        let mut tool_cache = McpDocCache::new();
+        let p1_str = p1.display().to_string();
+        let _ = dispatch_tool(
+            "wordx_read",
+            &serde_json::json!({ "file": p1_str }),
+            &sandbox,
+            &cfg,
+            &mut tool_cache,
+        )
+        .unwrap();
+        let after_read_bytes = tool_cache.total_bytes;
+
+        let _ = dispatch_tool(
+            "wordx_inspect",
+            &serde_json::json!({ "file": p1_str }),
+            &sandbox,
+            &cfg,
+            &mut tool_cache,
+        )
+        .unwrap();
+        let after_inspect_bytes = tool_cache.total_bytes;
+        assert!(after_inspect_bytes > after_read_bytes);
+
+        let _ = dispatch_tool(
+            "wordx_validate",
+            &serde_json::json!({ "file": p1_str }),
+            &sandbox,
+            &cfg,
+            &mut tool_cache,
+        )
+        .unwrap();
+        let after_validate_bytes = tool_cache.total_bytes;
+        assert!(after_validate_bytes > after_inspect_bytes);
+        assert_eq!(
+            tool_cache.total_bytes,
+            tool_cache
+                .entries
+                .iter()
+                .map(|e| e.tracked_bytes)
+                .sum::<usize>()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

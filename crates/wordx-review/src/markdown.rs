@@ -277,7 +277,8 @@ struct ExportCtx<'a, P: MergePackageRead> {
     style_headings: &'a HashMap<String, u8>,
     numbering_lookup: &'a NumberingLookup,
     rels_map: &'a HashMap<String, RelMeta>,
-    media_seen: BTreeMap<String, ExtractedMedia>,
+    media_seen: BTreeSet<String>,
+    media_sink: &'a mut dyn FnMut(&str, &str, &[u8]) -> Result<(), ReviewError>,
     referenced_footnotes: BTreeSet<u64>,
     referenced_endnotes: BTreeSet<u64>,
     math_count: usize,
@@ -309,16 +310,10 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
             } else {
                 format!("{trimmed_prefix}/{filename}")
             };
-            if !self.media_seen.contains_key(&media_part) && self.pkg.has_part(&media_part) {
+            if !self.media_seen.contains(&media_part) && self.pkg.has_part(&media_part) {
                 let bytes = self.pkg.read_part_bytes(&media_part)?;
-                self.media_seen.insert(
-                    media_part.clone(),
-                    ExtractedMedia {
-                        part_path: media_part,
-                        rel_path: rel_path.clone(),
-                        bytes,
-                    },
-                );
+                (self.media_sink)(&media_part, &rel_path, &bytes)?;
+                self.media_seen.insert(media_part);
             }
             Ok(format!("![{alt_clean}]({rel_path})"))
         } else {
@@ -879,10 +874,46 @@ fn render_table_markdown(doc_xml: &str, tbl_span: ByteSpan) -> Result<Option<Str
 /// Exports a `.docx` package into clean GitHub-Flavored Markdown (GFM) preserving headings,
 /// nested bullet/numbered lists, pipe tables, `$...$` / `$$...$$` OMML math, hyperlinks,
 /// footnotes/endnotes, revision views (`final`/`original`/`markup`), optional YAML frontmatter,
+/// and streaming extracted `word/media/*` assets directly to `media_sink` without buffering
+/// payloads in [`ExportMarkdownResult::media_extracted`].
+pub fn export_markdown_with_media_sink<P: MergePackageRead>(
+    pkg: &P,
+    opts: &ExportMarkdownOptions,
+    media_sink: &mut dyn FnMut(&str, &[u8]) -> Result<(), ReviewError>,
+) -> Result<ExportMarkdownResult, ReviewError> {
+    export_markdown_impl(pkg, opts, &mut |_part_path, rel_path, bytes| {
+        media_sink(rel_path, bytes)
+    })
+}
+
+/// Exports a `.docx` package into clean GitHub-Flavored Markdown (GFM) preserving headings,
+/// nested bullet/numbered lists, pipe tables, `$...$` / `$$...$$` OMML math, hyperlinks,
+/// footnotes/endnotes, revision views (`final`/`original`/`markup`), optional YAML frontmatter,
 /// and extracted `word/media/*` assets.
 pub fn export_markdown<P: MergePackageRead>(
     pkg: &P,
     opts: &ExportMarkdownOptions,
+) -> Result<ExportMarkdownResult, ReviewError> {
+    let mut media_by_part: BTreeMap<String, ExtractedMedia> = BTreeMap::new();
+    let mut res = export_markdown_impl(pkg, opts, &mut |part_path, rel_path, bytes| {
+        media_by_part.insert(
+            part_path.to_string(),
+            ExtractedMedia {
+                part_path: part_path.to_string(),
+                rel_path: rel_path.to_string(),
+                bytes: bytes.to_vec(),
+            },
+        );
+        Ok(())
+    })?;
+    res.media_extracted = media_by_part.into_values().collect();
+    Ok(res)
+}
+
+fn export_markdown_impl<P: MergePackageRead>(
+    pkg: &P,
+    opts: &ExportMarkdownOptions,
+    media_sink: &mut dyn FnMut(&str, &str, &[u8]) -> Result<(), ReviewError>,
 ) -> Result<ExportMarkdownResult, ReviewError> {
     let doc_xml = pkg.read_part_string("word/document.xml")?;
     let _ = DocumentIndex::parse(&doc_xml)?;
@@ -1028,7 +1059,8 @@ pub fn export_markdown<P: MergePackageRead>(
         style_headings: &style_headings,
         numbering_lookup: &numbering_lookup,
         rels_map: &rels_map,
-        media_seen: BTreeMap::new(),
+        media_seen: BTreeSet::new(),
+        media_sink,
         referenced_footnotes: BTreeSet::new(),
         referenced_endnotes: BTreeSet::new(),
         math_count: 0,
@@ -1145,7 +1177,7 @@ pub fn export_markdown<P: MergePackageRead>(
         lists_exported,
         math_exported: ctx.math_count,
         footnotes_exported,
-        media_extracted: ctx.media_seen.into_values().collect(),
+        media_extracted: Vec::new(),
     })
 }
 
@@ -2373,5 +2405,69 @@ mod tests {
         assert_eq!(res.footnotes_exported, 1);
         assert_eq!(res.media_extracted.len(), 1);
         assert_eq!(res.media_extracted[0].part_path, "word/media/chart1.png");
+    }
+
+    #[test]
+    fn export_markdown_with_media_sink_streams_without_buffering() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig1" descr="First figure"/><a:graphic><a:graphicData><a:blip r:embed="rId5"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="2" name="Fig2" descr="Second figure"/><a:graphic><a:graphicData><a:blip r:embed="rId6"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="3" name="Fig1Again" descr="Duplicate figure"/><a:graphic><a:graphicData><a:blip r:embed="rId5"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/chart1.png"/>"#,
+            r#"<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/diagram2.jpg"/>"#,
+            r#"</Relationships>"#,
+        );
+
+        let chart_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let diagram_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 5, 6];
+        let pkg = MemPkg::new()
+            .with_str("word/document.xml", doc)
+            .with_str("word/_rels/document.xml.rels", rels)
+            .with_bytes("word/media/chart1.png", chart_bytes.clone())
+            .with_bytes("word/media/diagram2.jpg", diagram_bytes.clone())
+            .with_bytes("word/media/unused.png", vec![9, 9, 9]);
+
+        let opts = ExportMarkdownOptions {
+            view: MarkdownView::Final,
+            frontmatter: false,
+            extract_media_prefix: Some("assets/".to_string()),
+        };
+
+        let buffered = export_markdown(&pkg, &opts).unwrap();
+        let mut streamed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut sink_calls = 0usize;
+        let streamed_res = export_markdown_with_media_sink(&pkg, &opts, &mut |rel_path, bytes| {
+            sink_calls += 1;
+            streamed.insert(rel_path.to_string(), bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(streamed_res.media_extracted.is_empty());
+        assert_eq!(streamed_res.markdown, buffered.markdown);
+        assert_eq!(
+            streamed_res.paragraphs_exported,
+            buffered.paragraphs_exported
+        );
+        assert_eq!(sink_calls, 2);
+        assert_eq!(buffered.media_extracted.len(), 2);
+        for item in &buffered.media_extracted {
+            assert_eq!(streamed.get(&item.rel_path), Some(&item.bytes));
+        }
+        assert!(!streamed.contains_key("assets/unused.png"));
+
+        let err = export_markdown_with_media_sink(&pkg, &opts, &mut |_rel_path, _bytes| {
+            Err(ReviewError::Edit("sink failure".to_string()))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("sink failure"));
     }
 }

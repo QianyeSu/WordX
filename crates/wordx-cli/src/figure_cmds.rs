@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use wordx_cite::redact_home_path;
-use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex};
+use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex, validate_part_name};
 use wordx_review::{
     CrossDocRenumberOptions, CrossDocRenumberReport, EditOptions, FigureAuditOptions,
     FigureAuditReport, FigureHAlign, FigureReorderReport, FigureScope, FigureSyncReport,
@@ -1265,10 +1265,27 @@ pub fn apply_figure_audit(
     if !min_dpi.is_finite() || min_dpi <= 0.0 {
         return Err("--min-dpi must be a positive finite number".to_string());
     }
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
+    let mut batch = pkg
+        .read_parts_batch_strings(&["word/document.xml", "word/_rels/document.xml.rels"])
         .map_err(|e| e.to_string())?;
-    let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
+    let doc_xml = batch
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let rels_xml = batch.remove("word/_rels/document.xml.rels");
+
+    let figs = list_figures(&doc_xml, rels_xml.as_deref()).map_err(|e| e.to_string())?;
+    let unique_targets: BTreeSet<String> = figs
+        .iter()
+        .filter_map(|f| f.media_target.as_deref())
+        .filter_map(|t| validate_part_name(t).ok())
+        .collect();
+    let target_refs: Vec<&str> = unique_targets.iter().map(String::as_str).collect();
+    let media_map: BTreeMap<String, Vec<u8>> = if target_refs.is_empty() {
+        BTreeMap::new()
+    } else {
+        pkg.read_parts_batch(&target_refs)
+            .map_err(|e| e.to_string())?
+    };
 
     let (source_dir_redacted, candidates) = match source_dir {
         Some(dir) => (
@@ -1287,7 +1304,11 @@ pub fn apply_figure_audit(
             min_dpi,
             require_opaque,
         },
-        |part| pkg.read_part_bytes(part).ok(),
+        |part| {
+            validate_part_name(part)
+                .ok()
+                .and_then(|norm| media_map.get(&norm).map(Vec::as_slice))
+        },
         sha256_hex,
     )
     .map_err(|e| e.to_string())
@@ -1428,5 +1449,127 @@ mod tests {
         assert!(doc_after_rep.contains(r#"<wp:wrapSquare wrapText="bothSides"/>"#));
         assert!(doc_after_rep.contains(r#"<wp:align>right</wp:align>"#));
         assert!(doc_after_rep.contains("<asvg:svgBlip"));
+    }
+
+    #[test]
+    fn apply_figure_audit_matches_per_part_reads_with_single_batch_zip_access() {
+        use wordx_pkg::SaveOptions;
+        use wordx_review::FigureSourceStatus;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_figure_audit_batch_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("sources");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // 1) PNG RGBA (color_type=6) 600x300 at 3x1 in -> low DPI + aspect distortion + alpha
+        let mut png_rgba = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_rgba.extend_from_slice(&600u32.to_be_bytes());
+        png_rgba.extend_from_slice(&300u32.to_be_bytes());
+        png_rgba.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+
+        // 2) JPEG SOF0 1200x600 at 2x1 in -> 600 DPI, opaque, 0% distortion
+        let jpg_sof0: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0x58, 0x04, 0xB0, 0x03, 0x01, 0x11,
+            0x00, 0xFF, 0xD9,
+        ];
+
+        // 3) SVG vector
+        let svg_bytes =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"/>"#.to_vec();
+
+        // Disk sources: fig1.png differs (stale), photo.jpg matches (fresh)
+        let mut stale_png = png_rgba.clone();
+        stale_png.push(0xAA);
+        std::fs::write(src_dir.join("fig1.png"), &stale_png).unwrap();
+        std::fs::write(src_dir.join("photo.jpg"), &jpg_sof0).unwrap();
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut mem_pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        mem_pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Default Extension="jpg" ContentType="image/jpeg"/><Default Extension="svg" ContentType="image/svg+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        mem_pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig1.png"/>"#,
+                r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/photo.jpg"/>"#,
+                r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/plot.svg"/>"#,
+                r#"<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/missing.png"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        // Includes duplicate reference to rId1 (media/fig1.png) and missing target rId4
+        mem_pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="2743200" cy="914400"/><wp:docPr id="1" name="Figure 1"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="1828800" cy="914400"/><wp:docPr id="2" name="Figure 2"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId2"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="3" name="Figure 3"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId3"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="2743200" cy="914400"/><wp:docPr id="4" name="Figure 4"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/><wp:docPr id="5" name="Figure 5"/><a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:blipFill><a:blip r:embed="rId4"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        mem_pkg.set_part_bytes("word/media/fig1.png", png_rgba);
+        mem_pkg.set_part_bytes("word/media/photo.jpg", jpg_sof0);
+        mem_pkg.set_part_bytes("word/media/plot.svg", svg_bytes);
+
+        let docx_path = dir.join("audit_batch.docx");
+        mem_pkg
+            .save_atomic(&docx_path, SaveOptions::default())
+            .unwrap();
+
+        let pkg = DocxPackage::open(&docx_path).unwrap();
+        let batch_report = apply_figure_audit(&pkg, Some(&src_dir), 300.0, true).unwrap();
+
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
+        let candidates = scan_source_dir_candidates(&src_dir).unwrap();
+        let per_part_report = audit_figures_with_sources(
+            &doc_xml,
+            rels_xml.as_deref(),
+            Some(redact_home_path(&src_dir.display().to_string())),
+            Some(&candidates),
+            &FigureAuditOptions {
+                min_dpi: 300.0,
+                require_opaque: true,
+            },
+            |part| pkg.read_part_bytes(part).ok(),
+            sha256_hex,
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(batch_report, per_part_report);
+        assert_eq!(batch_report.total_figures, 5);
+        assert_eq!(batch_report.stale_count, 2);
+        assert_eq!(batch_report.low_dpi_count, 2);
+        assert_eq!(batch_report.alpha_count, 2);
+        assert_eq!(batch_report.distortion_count, 2);
+        assert_eq!(
+            batch_report.figures[1].source_status,
+            FigureSourceStatus::Fresh
+        );
+        assert_eq!(
+            batch_report.figures[2].source_status,
+            FigureSourceStatus::Unmatched
+        );
+        assert!(
+            batch_report.figures[4]
+                .issues
+                .iter()
+                .any(|i| i.code == "FIG_MISSING_MEDIA")
+        );
     }
 }

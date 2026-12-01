@@ -28,7 +28,8 @@ use wordx_review::{
     find_duplicate_docpr_ids, infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
     lint_font_table_parts, lint_submission_package_parts, list_textboxes, merge_packages,
     parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
-    replace_textbox_text, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
+    replace_textbox_text, resolve_rel_target, source_part_for_rels, sync_app_xml_stats,
+    validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, index::decode_w_sym_elem,
@@ -1915,12 +1916,141 @@ fn validate_rels_targets(rels_part: &str, rels_xml: &str, part_errors: &mut Vec<
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CHECK_SINGLE_DOCX_OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHECK_SINGLE_DOC_INDEX_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn open_docx_counted(path: &Path) -> Result<DocxPackage, String> {
+    #[cfg(test)]
+    CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.set(c.get() + 1));
+    DocxPackage::open(path).map_err(|e| e.to_string())
+}
+
+fn parse_doc_index_counted(doc_xml: &str) -> Result<DocumentIndex, String> {
+    #[cfg(test)]
+    CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.set(c.get() + 1));
+    DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())
+}
+
+fn is_core_validate_part(part_name: &str) -> bool {
+    part_name.ends_with(".rels")
+        || matches!(
+            part_name,
+            "[Content_Types].xml"
+                | "word/document.xml"
+                | "word/footnotes.xml"
+                | "word/endnotes.xml"
+                | "word/settings.xml"
+                | "word/styles.xml"
+                | "word/numbering.xml"
+                | "docProps/custom.xml"
+        )
+        || ((part_name.starts_with("word/header")
+            || part_name.starts_with("word/footer")
+            || part_name.starts_with("word/comments"))
+            && part_name.ends_with(".xml"))
+}
+
+fn rels_references_media_or_external(owner_part: &str, rels_xml: &str) -> bool {
+    let mut reader = Reader::from_str(rels_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() != "Relationship" {
+                    continue;
+                }
+                let mut target: Option<String> = None;
+                let mut is_external = false;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        "Target" => target = Some(attr.value.trim().to_string()),
+                        "TargetMode" => {
+                            is_external = attr.value.trim().eq_ignore_ascii_case("External");
+                        }
+                        _ => {}
+                    }
+                }
+                if is_external {
+                    return true;
+                }
+                if let Some(t) = target {
+                    if resolve_rel_target(owner_part, &t).starts_with("word/media/") {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_extra_validate_xml_parts(
+    part_names: &[String],
+    decoded_parts: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let existing_parts: std::collections::HashSet<&str> =
+        part_names.iter().map(String::as_str).collect();
+    let mut extra = BTreeSet::new();
+    for (rels_path, rels_xml) in decoded_parts {
+        if !rels_path.ends_with(".rels") {
+            continue;
+        }
+        let Some(owner_part) = source_part_for_rels(rels_path) else {
+            continue;
+        };
+        if owner_part.is_empty()
+            || !owner_part.ends_with(".xml")
+            || is_core_validate_part(&owner_part)
+            || !existing_parts.contains(owner_part.as_str())
+        {
+            continue;
+        }
+        if rels_references_media_or_external(&owner_part, rels_xml) {
+            extra.insert(owner_part);
+        }
+    }
+    extra.into_iter().collect()
+}
+
+fn decode_batch_into_maps(
+    raw_parts: BTreeMap<String, Vec<u8>>,
+    decoded_parts: &mut BTreeMap<String, String>,
+    decode_errors: &mut BTreeMap<String, String>,
+) {
+    for (part, bytes) in raw_parts {
+        match decode_xml_bytes_to_string(&part, bytes) {
+            Ok(text) => {
+                decoded_parts.insert(part, text);
+            }
+            Err(err) => {
+                decode_errors.insert(part, err.to_string());
+            }
+        }
+    }
+}
+
+struct ValidateArtifacts {
+    report: ValidateOut,
+    part_names: Vec<String>,
+    doc_xml: String,
+    idx: DocumentIndex,
+    decoded_parts: BTreeMap<String, String>,
+    decode_errors: BTreeMap<String, String>,
+}
+
 pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
-    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let pkg = open_docx_counted(path)?;
+    Ok(build_validate_report_from_pkg(&pkg)?.report)
+}
+
+fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts, String> {
     let part_names = pkg.part_names();
     let batch_targets: Vec<&str> = part_names
         .iter()
-        .filter(|p| p.ends_with(".xml") || p.ends_with(".rels"))
+        .filter(|p| is_core_validate_part(p))
         .map(String::as_str)
         .collect();
     let mut raw_parts = pkg
@@ -1935,18 +2065,18 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
 
     let mut decoded_parts: BTreeMap<String, String> = BTreeMap::new();
     let mut decode_errors: BTreeMap<String, String> = BTreeMap::new();
-    for (part, bytes) in raw_parts {
-        match decode_xml_bytes_to_string(&part, bytes) {
-            Ok(text) => {
-                decoded_parts.insert(part, text);
-            }
-            Err(err) => {
-                decode_errors.insert(part, err.to_string());
-            }
-        }
+    decode_batch_into_maps(raw_parts, &mut decoded_parts, &mut decode_errors);
+
+    let extra_xml_targets = collect_extra_validate_xml_parts(&part_names, &decoded_parts);
+    if !extra_xml_targets.is_empty() {
+        let extra_refs: Vec<&str> = extra_xml_targets.iter().map(String::as_str).collect();
+        let extra_raw = pkg
+            .read_parts_batch(&extra_refs)
+            .map_err(|e| e.to_string())?;
+        decode_batch_into_maps(extra_raw, &mut decoded_parts, &mut decode_errors);
     }
 
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let idx = parse_doc_index_counted(&doc_xml)?;
     let mut cite_rep = validate_citations(&doc_xml, &idx);
     let mut zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
 
@@ -2180,7 +2310,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         && bookmark_errors.is_empty()
         && part_errors.is_empty()
         && security_audit.is_clean;
-    Ok(ValidateOut {
+    let report = ValidateOut {
         ok,
         ignorable_ok: idx.ignorable_ok,
         missing_ignorable_prefixes: idx.missing_ignorable_prefixes.clone(),
@@ -2196,6 +2326,14 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         unused_media_parts,
         security_audit,
         warnings,
+    };
+    Ok(ValidateArtifacts {
+        report,
+        part_names,
+        doc_xml,
+        idx,
+        decoded_parts,
+        decode_errors,
     })
 }
 
@@ -2307,11 +2445,8 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
     }
 }
 
-pub fn build_lint_issues(
-    pkg: &DocxPackage,
-    profile: LintProfile,
-) -> Result<Vec<LintIssue>, String> {
-    let part_names: &[&str] = if profile == LintProfile::Submission {
+fn lint_part_names_for_profile(profile: LintProfile) -> &'static [&'static str] {
+    if profile == LintProfile::Submission {
         &[
             "word/document.xml",
             "word/styles.xml",
@@ -2331,45 +2466,52 @@ pub fn build_lint_issues(
             "word/fontTable.xml",
             "word/_rels/fontTable.xml.rels",
         ]
-    };
-    let batch = pkg
-        .read_parts_batch_strings(part_names)
-        .map_err(|e| e.to_string())?;
-    let doc_xml = batch
-        .get("word/document.xml")
-        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
-    let idx = DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_lint_issues_from_parts(
+    pkg_parts: &[String],
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    styles_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    font_table_xml: Option<&str>,
+    font_table_rels_xml: Option<&str>,
+    core_xml: Option<&str>,
+    app_xml: Option<&str>,
+    comments_xml: Option<&str>,
+    comments_ext_xml: Option<&str>,
+    profile: LintProfile,
+) -> Vec<LintIssue> {
     let mut issues = wordx_review::lint::lint_document_with_numbering(
         doc_xml,
-        batch.get("word/styles.xml").map(String::as_str),
-        batch.get("word/numbering.xml").map(String::as_str),
-        &idx,
+        styles_xml,
+        numbering_xml,
+        idx,
         profile,
     );
-    let pkg_parts = pkg.part_names();
     issues.extend(lint_font_table_parts(
-        batch.get("word/fontTable.xml").map(String::as_str),
-        batch
-            .get("word/_rels/fontTable.xml.rels")
-            .map(String::as_str),
+        font_table_xml,
+        font_table_rels_xml,
         doc_xml,
-        batch.get("word/styles.xml").map(String::as_str),
-        &pkg_parts,
+        styles_xml,
+        pkg_parts,
         profile,
     ));
 
     if profile == LintProfile::Submission {
         issues.extend(lint_submission_package_parts(
             doc_xml,
-            &idx,
-            batch.get("docProps/core.xml").map(String::as_str),
-            batch.get("docProps/app.xml").map(String::as_str),
-            batch.get("word/comments.xml").map(String::as_str),
-            batch.get("word/commentsExtended.xml").map(String::as_str),
+            idx,
+            core_xml,
+            app_xml,
+            comments_xml,
+            comments_ext_xml,
         ));
     }
 
-    for h in detect_zotero_track_changes_hazards(doc_xml, &idx) {
+    for h in detect_zotero_track_changes_hazards(doc_xml, idx) {
         issues.push(LintIssue {
             code: "ZOTERO_TRACK_HAZARD".to_string(),
             severity: LintSeverity::Warning,
@@ -2382,7 +2524,89 @@ pub fn build_lint_issues(
         });
     }
 
-    Ok(issues)
+    issues
+}
+
+fn build_lint_issues_with_predecoded(
+    pkg: &DocxPackage,
+    profile: LintProfile,
+    pkg_parts: &[String],
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    predecoded_parts: &BTreeMap<String, String>,
+    decode_errors: &BTreeMap<String, String>,
+) -> Result<Vec<LintIssue>, String> {
+    let mut missing_parts: Vec<&str> = Vec::new();
+    for &part in lint_part_names_for_profile(profile) {
+        if part == "word/document.xml" {
+            continue;
+        }
+        if let Some(err) = decode_errors.get(part) {
+            return Err(err.clone());
+        }
+        if !predecoded_parts.contains_key(part) && pkg.has_part(part) {
+            missing_parts.push(part);
+        }
+    }
+
+    let extra_batch = if missing_parts.is_empty() {
+        BTreeMap::new()
+    } else {
+        pkg.read_parts_batch_strings(&missing_parts)
+            .map_err(|e| e.to_string())?
+    };
+    let get_part = |name: &str| -> Option<&str> {
+        predecoded_parts
+            .get(name)
+            .or_else(|| extra_batch.get(name))
+            .map(String::as_str)
+    };
+
+    Ok(collect_lint_issues_from_parts(
+        pkg_parts,
+        doc_xml,
+        idx,
+        get_part("word/styles.xml"),
+        get_part("word/numbering.xml"),
+        get_part("word/fontTable.xml"),
+        get_part("word/_rels/fontTable.xml.rels"),
+        get_part("docProps/core.xml"),
+        get_part("docProps/app.xml"),
+        get_part("word/comments.xml"),
+        get_part("word/commentsExtended.xml"),
+        profile,
+    ))
+}
+
+pub fn build_lint_issues(
+    pkg: &DocxPackage,
+    profile: LintProfile,
+) -> Result<Vec<LintIssue>, String> {
+    let part_names = lint_part_names_for_profile(profile);
+    let batch = pkg
+        .read_parts_batch_strings(part_names)
+        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .get("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let idx = parse_doc_index_counted(doc_xml)?;
+    let pkg_parts = pkg.part_names();
+    Ok(collect_lint_issues_from_parts(
+        &pkg_parts,
+        doc_xml,
+        &idx,
+        batch.get("word/styles.xml").map(String::as_str),
+        batch.get("word/numbering.xml").map(String::as_str),
+        batch.get("word/fontTable.xml").map(String::as_str),
+        batch
+            .get("word/_rels/fontTable.xml.rels")
+            .map(String::as_str),
+        batch.get("docProps/core.xml").map(String::as_str),
+        batch.get("docProps/app.xml").map(String::as_str),
+        batch.get("word/comments.xml").map(String::as_str),
+        batch.get("word/commentsExtended.xml").map(String::as_str),
+        profile,
+    ))
 }
 
 pub fn template_xml_parts(pkg: &DocxPackage) -> Vec<String> {
@@ -2742,8 +2966,23 @@ fn check_single_docx_bounded(
     strict: bool,
 ) -> CheckDirFileResult {
     let path_str = file_path.display().to_string();
-    let val = match build_validate_report(file_path) {
-        Ok(v) => v,
+    let pkg = match open_docx_counted(file_path) {
+        Ok(p) => p,
+        Err(err) => {
+            return CheckDirFileResult {
+                path: path_str,
+                status: "runtime_error".to_string(),
+                validate_ok: false,
+                validate_errors: 0,
+                validate_warnings: 0,
+                lint_errors: 0,
+                lint_warnings: 0,
+                error: Some(err),
+            };
+        }
+    };
+    let artifacts = match build_validate_report_from_pkg(&pkg) {
+        Ok(a) => a,
         Err(err) => {
             return CheckDirFileResult {
                 path: path_str,
@@ -2758,6 +2997,7 @@ fn check_single_docx_bounded(
         }
     };
 
+    let val = &artifacts.report;
     let validate_errors = usize::from(!val.ignorable_ok)
         + val.citation_report.errors.len()
         + val.broken_hyperlinks.len()
@@ -2768,24 +3008,16 @@ fn check_single_docx_bounded(
         + val.security_audit.findings.len();
     let validate_warnings = val.warnings.len() + val.zotero_track_changes_hazards.len();
     let validate_ok = val.ok && (!strict || validate_warnings == 0);
-    drop(val);
 
-    let pkg = match DocxPackage::open(file_path) {
-        Ok(p) => p,
-        Err(err) => {
-            return CheckDirFileResult {
-                path: path_str,
-                status: "runtime_error".to_string(),
-                validate_ok,
-                validate_errors,
-                validate_warnings,
-                lint_errors: 0,
-                lint_warnings: 0,
-                error: Some(err.to_string()),
-            };
-        }
-    };
-    let issues = match build_lint_issues(&pkg, profile) {
+    let issues = match build_lint_issues_with_predecoded(
+        &pkg,
+        profile,
+        &artifacts.part_names,
+        &artifacts.doc_xml,
+        &artifacts.idx,
+        &artifacts.decoded_parts,
+        &artifacts.decode_errors,
+    ) {
         Ok(i) => i,
         Err(err) => {
             return CheckDirFileResult {
@@ -2800,6 +3032,7 @@ fn check_single_docx_bounded(
             };
         }
     };
+    drop(artifacts);
     drop(pkg);
 
     let lint_errors = issues
@@ -5351,6 +5584,330 @@ mod tests {
         let disk_xml = disk_after.read_part_string("word/document.xml").unwrap();
         assert!(disk_xml.contains("Flushed Word Edit"), "{disk_xml}");
         assert!(!disk_xml.contains("CLI Stale Overwrite"), "{disk_xml}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_skips_unreferenced_extra_xml_and_keeps_media_security_audits_accurate() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_selective_val_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("selective.docx");
+        apply_new(
+            &path,
+            "blank",
+            "a4",
+            Some("Selective"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            let mut ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+            if !ct.contains(r#"Extension="png""#) {
+                ct = ct.replace(
+                    "</Types>",
+                    r#"<Default Extension="png" ContentType="image/png"/></Types>"#,
+                );
+                pkg.set_part_string("[Content_Types].xml", &ct);
+            }
+
+            // Add media parts: one referenced by word/charts/chart1.xml, one unused orphan.
+            pkg.set_part_bytes(
+                "word/media/chart_used.png",
+                vec![0x89, 0x50, 0x4E, 0x47, 1, 2],
+            );
+            pkg.set_part_bytes(
+                "word/media/unused_orphan.png",
+                vec![0x89, 0x50, 0x4E, 0x47, 3, 4],
+            );
+
+            // Chart part + its .rels referencing word/media/chart_used.png via ../media/...
+            pkg.set_part_string(
+                "word/charts/_rels/chart1.xml.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rIdChartImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/chart_used.png"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/charts/chart1.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                    r#"<a:blip r:embed="rIdChartImg"/>"#,
+                    r#"</c:chartSpace>"#,
+                ),
+            );
+
+            // Unreferenced extra XML parts with truncated UTF-16 bytes: if decoded during validate,
+            // decode_xml_bytes_to_string would fail and add part_errors. Skipping them avoids false positives.
+            let truncated_utf16 = vec![0xFF, 0xFE, b'<', 0x00, b'w'];
+            pkg.try_set_part_bytes("customXml/item1.xml", truncated_utf16.clone())
+                .unwrap();
+            pkg.set_part_string(
+                "customXml/_rels/item1.xml.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rIdProps" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="itemProps1.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.try_set_part_bytes("word/theme/theme1.xml", truncated_utf16.clone())
+                .unwrap();
+            pkg.try_set_part_bytes("word/fontTable.xml", truncated_utf16.clone())
+                .unwrap();
+            pkg.try_set_part_bytes("word/webSettings.xml", truncated_utf16.clone())
+                .unwrap();
+            pkg.try_set_part_bytes("word/glossary/document.xml", truncated_utf16)
+                .unwrap();
+
+            pkg.save_atomic(
+                &path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let rep = build_validate_report(&path).unwrap();
+        assert!(
+            rep.ok,
+            "expected validate to skip unreferenced extra XML parts without errors: part_errors={:?}, security={:?}",
+            rep.part_errors, rep.security_audit
+        );
+        assert!(rep.part_errors.is_empty(), "{:?}", rep.part_errors);
+        assert_eq!(
+            rep.unused_media_parts,
+            vec!["word/media/unused_orphan.png".to_string()],
+            "chart-referenced media must not be flagged as unused"
+        );
+        assert!(rep.security_audit.is_clean);
+
+        // Now verify an extra XML part whose .rels has TargetMode="External" IS decoded and audited.
+        let ext_path = dir.join("selective_external.docx");
+        std::fs::copy(&path, &ext_path).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&ext_path).unwrap();
+            pkg.set_part_string(
+                "customXml/_rels/item2.xml.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rIdExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/pixel.png" TargetMode="External"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "customXml/item2.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<root xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                    r#"<a:blip r:embed="rIdExt"/>"#,
+                    r#"</root>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &ext_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let ext_rep = build_validate_report(&ext_path).unwrap();
+        assert!(!ext_rep.ok);
+        assert!(!ext_rep.security_audit.is_clean);
+        assert!(
+            ext_rep.security_audit.findings.iter().any(|f| {
+                f.kind == wordx_review::SecurityThreatKind::ExternalTrackingLink
+                    && f.part == "customXml/item2.xml"
+            }),
+            "expected security finding from extra XML part with TargetMode=External: {:?}",
+            ext_rep.security_audit.findings
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_single_docx_bounded_opens_and_indexes_once_with_identical_results() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_single_pass_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let clean_doc = dir.join("clean.docx");
+        apply_new(
+            &clean_doc,
+            "blank",
+            "a4",
+            Some("Clean"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let warn_doc = dir.join("warn.docx");
+        apply_new(
+            &warn_doc,
+            "blank",
+            "a4",
+            Some("Warn"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        {
+            let mut pkg = DocxPackage::open(&warn_doc).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Span 2020-2025 here.</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &warn_doc,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let sub_doc = dir.join("submission_pii.docx");
+        apply_new(
+            &sub_doc,
+            "blank",
+            "a4",
+            Some("Submission"),
+            Some("Author Name"),
+            false,
+        )
+        .unwrap();
+
+        let bad_styles_doc = dir.join("bad_styles.docx");
+        std::fs::copy(&clean_doc, &bad_styles_doc).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&bad_styles_doc).unwrap();
+            pkg.try_set_part_bytes("word/styles.xml", vec![0xFF, 0xFE, b'<', 0x00, b'w'])
+                .unwrap();
+            pkg.save_atomic(
+                &bad_styles_doc,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        for file in [&clean_doc, &warn_doc, &sub_doc, &bad_styles_doc] {
+            for (profile, fail_on, strict) in [
+                (LintProfile::Academic, FailOn::Warning, false),
+                (LintProfile::Submission, FailOn::Error, true),
+            ] {
+                CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.set(0));
+                CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.set(0));
+                let actual = check_single_docx_bounded(file, profile, fail_on, strict);
+                let opens = CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.get());
+                let indexes = CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.get());
+                assert_eq!(
+                    opens,
+                    1,
+                    "expected 1 DocxPackage::open for {}",
+                    file.display()
+                );
+                assert_eq!(
+                    indexes,
+                    1,
+                    "expected 1 DocumentIndex::parse for {}",
+                    file.display()
+                );
+
+                // Reference calculation via independent build_validate_report + build_lint_issues.
+                let ref_val = build_validate_report(file).unwrap();
+                let ref_validate_errors = usize::from(!ref_val.ignorable_ok)
+                    + ref_val.citation_report.errors.len()
+                    + ref_val.broken_hyperlinks.len()
+                    + ref_val.bookmark_errors.len()
+                    + ref_val.part_errors.len()
+                    + ref_val.duplicate_zip_entries.len()
+                    + ref_val.duplicate_docpr_ids.len()
+                    + ref_val.security_audit.findings.len();
+                let ref_validate_warnings =
+                    ref_val.warnings.len() + ref_val.zotero_track_changes_hazards.len();
+                let ref_validate_ok = ref_val.ok && (!strict || ref_validate_warnings == 0);
+
+                let ref_pkg = DocxPackage::open(file).unwrap();
+                match build_lint_issues(&ref_pkg, profile) {
+                    Ok(issues) => {
+                        let ref_lint_errors = issues
+                            .iter()
+                            .filter(|i| i.severity == LintSeverity::Error)
+                            .count();
+                        let ref_lint_warnings = issues
+                            .iter()
+                            .filter(|i| i.severity == LintSeverity::Warning)
+                            .count();
+                        let ref_passed =
+                            ref_validate_ok && !lint_exceeds_threshold(&issues, fail_on);
+                        let ref_status = if ref_passed { "passed" } else { "failed" };
+
+                        assert_eq!(actual.path, file.display().to_string());
+                        assert_eq!(actual.status, ref_status);
+                        assert_eq!(actual.validate_ok, ref_validate_ok);
+                        assert_eq!(actual.validate_errors, ref_validate_errors);
+                        assert_eq!(actual.validate_warnings, ref_validate_warnings);
+                        assert_eq!(actual.lint_errors, ref_lint_errors);
+                        assert_eq!(actual.lint_warnings, ref_lint_warnings);
+                        assert_eq!(actual.error, None);
+                    }
+                    Err(ref_err) => {
+                        assert_eq!(actual.path, file.display().to_string());
+                        assert_eq!(actual.status, "runtime_error");
+                        assert_eq!(actual.validate_ok, ref_validate_ok);
+                        assert_eq!(actual.validate_errors, ref_validate_errors);
+                        assert_eq!(actual.validate_warnings, ref_validate_warnings);
+                        assert_eq!(actual.lint_errors, 0);
+                        assert_eq!(actual.lint_warnings, 0);
+                        assert_eq!(actual.error.as_deref(), Some(ref_err.as_str()));
+                    }
+                }
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

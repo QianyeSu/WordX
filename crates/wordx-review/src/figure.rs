@@ -535,7 +535,7 @@ fn match_source_candidate<'a>(
 
 /// Audits all DrawingML figures in `doc_xml` against embedded media bytes, optional
 /// `--source-dir` SHA-256 candidates, minimum DPI, aspect ratio tolerance (3%), and PNG alpha channels.
-pub fn audit_figures_with_sources<R, H>(
+pub fn audit_figures_with_sources<R, B, H>(
     doc_xml: &str,
     rels_xml: Option<&str>,
     source_dir_redacted: Option<String>,
@@ -545,7 +545,8 @@ pub fn audit_figures_with_sources<R, H>(
     mut sha256_fn: H,
 ) -> Result<FigureAuditReport, ReviewError>
 where
-    R: FnMut(&str) -> Option<Vec<u8>>,
+    R: FnMut(&str) -> Option<B>,
+    B: AsRef<[u8]>,
     H: FnMut(&[u8]) -> String,
 {
     let figures = list_figures(doc_xml, rels_xml)?;
@@ -579,7 +580,8 @@ where
         let mut matched_source_path = None;
         let mut matched_source_sha256 = None;
 
-        if let Some(ref bytes) = media_bytes {
+        if let Some(ref media_buf) = media_bytes {
+            let bytes = media_buf.as_ref();
             let hash = sha256_fn(bytes);
             embedded_sha256 = Some(hash.clone());
 
@@ -2309,5 +2311,26 @@ mod tests {
         assert!(f2.is_vector);
         assert_eq!(f2.source_status, FigureSourceStatus::Unmatched);
         assert!(f2.issues.is_empty());
+
+        // Borrowed &[u8] slices from a preloaded map must yield the exact same report without cloning.
+        let mut preloaded = std::collections::BTreeMap::new();
+        preloaded.insert("word/media/fig4.png".to_string(), png_rgba);
+        preloaded.insert("word/media/photo.jpg".to_string(), jpg_sof0);
+        preloaded.insert("word/media/plot.svg".to_string(), svg_bytes);
+
+        let rep_borrowed = audit_figures_with_sources(
+            doc,
+            Some(rels),
+            Some("~/figs".to_string()),
+            Some(&cands),
+            &FigureAuditOptions {
+                min_dpi: 300.0,
+                require_opaque: true,
+            },
+            |p| preloaded.get(p).map(Vec::as_slice),
+            |b| format!("len:{}", b.len()),
+        )
+        .unwrap();
+        assert_eq!(rep_borrowed, rep);
     }
 }
