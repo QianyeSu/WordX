@@ -1,0 +1,1714 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::Serialize;
+use wordx_pkg::DocxPackage;
+use wordx_review::{
+    AlignKind, DocGridKind, FontTableAuditReport, FormatPreset, FormatReport, HeaderFooterKind,
+    HeaderFooterListReport, HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec,
+    LineSpacingSpec, MathFormatOptions, MathFormatReport, OrientationKind, PageBorderResult,
+    PageBorderSpec, PageBorderStyle, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec,
+    ParaScope, ParaSelector, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec,
+    StyleDef, StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult, WatermarkResult,
+    WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
+    clear_direct_formatting, create_or_update_style, default_minimal_styles_xml,
+    ensure_styles_in_content_types, ensure_styles_in_rels, format_math, format_para, format_preset,
+    format_text, insert_section_break, insert_toc_field, inspect_formatting, list_headers_footers,
+    list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
+    resolve_style_id, set_header_footer, set_page_border, set_section_page_numbers,
+    sync_line_number_character_style, unlink_header_footer, update_section_layout,
+    wrap_range_as_landscape_section,
+};
+use wordx_span::DocumentIndex;
+
+use crate::commands::{CommitOptions, commit_package, parse_range};
+use crate::figure_cmds::enable_update_fields_in_settings;
+
+pub fn build_para_scope(
+    total: usize,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    style: Option<&str>,
+) -> Result<ParaScope, String> {
+    let flags = [
+        all,
+        range.is_some(),
+        para.is_some() || anchor.is_some(),
+        style.is_some(),
+    ]
+    .into_iter()
+    .filter(|b| *b)
+    .count();
+
+    if flags == 0 {
+        return Err("must specify one scope: --all, --range, --para, --anchor, or --style".to_string());
+    }
+    if flags > 1 {
+        return Err("specify only one scope among --all, --range, --para/--anchor, and --style".to_string());
+    }
+
+    if all {
+        Ok(ParaScope::All { include_tables })
+    } else if let Some(r) = range {
+        let (s, e) = parse_range(Some(r), total)?;
+        Ok(ParaScope::Range(s, e))
+    } else if let Some(st) = style {
+        Ok(ParaScope::Style(st.to_string()))
+    } else {
+        let sel = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+        Ok(ParaScope::Single(sel))
+    }
+}
+
+pub fn cmd_format_inspect(path: &Path, range: Option<&str>, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let range_tuple = if range.is_some() {
+        Some(parse_range(range, idx.paragraphs.len())?)
+    } else {
+        None
+    };
+
+    let rep = inspect_formatting(&doc_xml, &idx, range_tuple).map_err(|e| e.to_string())?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        if let Some(pg) = &rep.page_layout {
+            println!(
+                "Page: w={:?} h={:?} orient={} margins(T/B/L/R)={:?}/{:?}/{:?}/{:?} twips lineNums={:?} docGrid={:?} linePitch={:?} charSpace={:?}",
+                pg.width_twips,
+                pg.height_twips,
+                pg.orientation,
+                pg.margin_top_twips,
+                pg.margin_bottom_twips,
+                pg.margin_left_twips,
+                pg.margin_right_twips,
+                pg.line_numbers,
+                pg.doc_grid_type,
+                pg.doc_grid_line_pitch,
+                pg.doc_grid_char_space
+            );
+        }
+        println!("Fonts: {:?}", rep.font_counts);
+        println!("Sizes (pt): {:?}", rep.size_pt_counts);
+        println!("Colors: {:?}", rep.color_counts);
+        for p in rep.paragraphs.iter().take(30) {
+            println!(
+                "  [p{}] style={:?} align={:?} line={:?}({:?}) ind={:?} fonts={:?} sizes={:?} colors={:?}",
+                p.index, p.style, p.align, p.line, p.line_rule, p.first_line, p.fonts, p.sizes_pt, p.colors
+            );
+        }
+        if rep.paragraphs.len() > 30 {
+            println!("  ... ({} more paragraphs; pass --range or --json)", rep.paragraphs.len() - 30);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_text(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    style: Option<&str>,
+    font: Option<&str>,
+    east_asia: Option<&str>,
+    size: Option<&str>,
+    color: Option<&str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<&str>,
+    highlight: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let scope = build_para_scope(idx.paragraphs.len(), all, include_tables, range, para, anchor, style)?;
+
+    let spec = TextFormatSpec {
+        font: font.map(|s| s.to_string()),
+        east_asia: east_asia.map(|s| s.to_string()),
+        size_pt: size.map(parse_font_size_pt).transpose().map_err(|e| e.to_string())?,
+        color: color.map(normalize_color).transpose().map_err(|e| e.to_string())?,
+        bold,
+        italic,
+        underline: underline.map(|u| {
+            let low = u.trim().to_ascii_lowercase();
+            if low == "none" || low == "off" { None } else { Some(u.to_string()) }
+        }),
+        highlight: highlight.map(|h| {
+            let low = h.trim().to_ascii_lowercase();
+            if low == "none" || low == "off" { None } else { Some(h.to_string()) }
+        }),
+    };
+
+    let (updated, rep) = format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+    } else if let Some(sr) = save_rep {
+        println!("[OK] Formatted {} text run(s) -> {}", rep.items_updated, sr.destination.display());
+    } else {
+        println!("[DRY-RUN] Would format {} text run(s).", rep.items_updated);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_para(
+    input: &Path,
+    output: Option<&Path>,
+    all: bool,
+    include_tables: bool,
+    range: Option<&str>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    style: Option<&str>,
+    align: Option<&str>,
+    line_spacing: Option<&str>,
+    space_before: Option<f32>,
+    space_after: Option<f32>,
+    first_line: Option<&str>,
+    hanging: Option<&str>,
+    left_indent: Option<&str>,
+    right_indent: Option<&str>,
+    set_style: Option<&str>,
+    keep_next: Option<bool>,
+    keep_lines: Option<bool>,
+    page_break_before: Option<bool>,
+    widow_control: Option<bool>,
+    auto_space_cjk: Option<bool>,
+    kinsoku: Option<bool>,
+    overflow_punct: Option<bool>,
+    bidi: Option<bool>,
+    suppress_line_numbers: Option<bool>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let scope = build_para_scope(idx.paragraphs.len(), all, include_tables, range, para, anchor, style)?;
+
+    let spec = ParaFormatSpec {
+        align: align.map(AlignKind::parse).transpose().map_err(|e| e.to_string())?,
+        line_spacing: line_spacing.map(LineSpacingSpec::parse).transpose().map_err(|e| e.to_string())?,
+        space_before_pt: space_before,
+        space_after_pt: space_after,
+        first_line: first_line.map(IndentSpec::parse).transpose().map_err(|e| e.to_string())?,
+        hanging: hanging.map(IndentSpec::parse).transpose().map_err(|e| e.to_string())?,
+        left_indent: left_indent.map(IndentSpec::parse).transpose().map_err(|e| e.to_string())?,
+        right_indent: right_indent.map(IndentSpec::parse).transpose().map_err(|e| e.to_string())?,
+        set_style: set_style.map(|s| s.to_string()),
+        keep_next,
+        keep_lines,
+        page_break_before,
+        widow_control,
+        auto_space_cjk,
+        kinsoku,
+        overflow_punct,
+        bidi,
+        suppress_line_numbers,
+    };
+
+    let (updated, rep) = format_para(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+    } else if let Some(sr) = save_rep {
+        println!("[OK] Formatted {} paragraph(s) -> {}", rep.items_updated, sr.destination.display());
+    } else {
+        println!("[DRY-RUN] Would format {} paragraph(s).", rep.items_updated);
+    }
+    Ok(())
+}
+
+pub fn parse_twips_or_length(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if let Ok(twips) = trimmed.parse::<u32>() {
+        return Ok(twips);
+    }
+    parse_length_twips(trimmed).map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_format_page_pkg(
+    pkg: &mut DocxPackage,
+    section: Option<usize>,
+    spec: &PageLayoutSpec,
+) -> Result<FormatReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated_doc, rep) =
+        update_section_layout(&doc_xml, section, spec).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated_doc);
+
+    if let Some(ref ln_style) = spec.line_number_style {
+        if !ln_style.is_empty() {
+            let styles_existed = pkg.has_part("word/styles.xml");
+            let base_styles = if styles_existed {
+                pkg.read_part_string("word/styles.xml")
+                    .map_err(|e| e.to_string())?
+            } else {
+                default_minimal_styles_xml().to_string()
+            };
+            let updated_styles = sync_line_number_character_style(&base_styles, ln_style)
+                .map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/styles.xml", &updated_styles);
+
+            if !styles_existed {
+                if pkg.has_part("[Content_Types].xml") {
+                    let ct = pkg
+                        .read_part_string("[Content_Types].xml")
+                        .map_err(|e| e.to_string())?;
+                    let (updated_ct, ct_changed) =
+                        ensure_styles_in_content_types(&ct).map_err(|e| e.to_string())?;
+                    if ct_changed {
+                        pkg.set_part_string("[Content_Types].xml", &updated_ct);
+                    }
+                }
+                if pkg.has_part("word/_rels/document.xml.rels") {
+                    let rels = pkg
+                        .read_part_string("word/_rels/document.xml.rels")
+                        .map_err(|e| e.to_string())?;
+                    let (updated_rels, rels_changed) =
+                        ensure_styles_in_rels(&rels).map_err(|e| e.to_string())?;
+                    if rels_changed {
+                        pkg.set_part_string("word/_rels/document.xml.rels", &updated_rels);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(rep)
+}
+
+pub fn cmd_format_page(
+    input: &Path,
+    output: Option<&Path>,
+    paper: Option<&str>,
+    orientation: Option<&str>,
+    margin: Option<&str>,
+    margin_top: Option<&str>,
+    margin_bottom: Option<&str>,
+    margin_left: Option<&str>,
+    margin_right: Option<&str>,
+    line_numbers: Option<&str>,
+    line_number_font: Option<&str>,
+    line_number_size: Option<&str>,
+    line_number_color: Option<&str>,
+    doc_grid: Option<&str>,
+    lines_per_page: Option<u32>,
+    chars_per_line: Option<u32>,
+    columns: Option<u32>,
+    col_space: Option<&str>,
+    col_sep: Option<bool>,
+    section: Option<usize>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+
+    let all_m = margin.map(parse_length_twips).transpose().map_err(|e| e.to_string())?;
+    let ln_spec = LineNumberStyleSpec {
+        font: line_number_font
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        east_asia: None,
+        size_pt: line_number_size
+            .map(parse_font_size_pt)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        color: line_number_color
+            .map(normalize_color)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+    };
+    let line_number_style = (!ln_spec.is_empty()).then_some(ln_spec);
+
+    let spec = PageLayoutSpec {
+        paper: paper.map(PaperKind::parse).transpose().map_err(|e| e.to_string())?,
+        orientation: orientation.map(OrientationKind::parse).transpose().map_err(|e| e.to_string())?,
+        margin_top: margin_top.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
+        margin_bottom: margin_bottom.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
+        margin_left: margin_left.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
+        margin_right: margin_right.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
+        line_numbers: line_numbers.map(LineNumberMode::parse).transpose().map_err(|e| e.to_string())?,
+        line_number_style,
+        doc_grid: doc_grid.map(DocGridKind::parse).transpose().map_err(|e| e.to_string())?,
+        lines_per_page,
+        chars_per_line,
+        columns,
+        col_space_twips: col_space.map(parse_twips_or_length).transpose()?,
+        col_sep,
+    };
+
+    let rep = apply_format_page_pkg(&mut pkg, section, &spec)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+    } else if let Some(sr) = save_rep {
+        println!("[OK] Updated {} section(s) page layout -> {}", rep.items_updated, sr.destination.display());
+    } else {
+        println!("[DRY-RUN] Would update {} section(s) page layout.", rep.items_updated);
+    }
+    Ok(())
+}
+
+pub fn cmd_format_preset(
+    input: &Path,
+    output: Option<&Path>,
+    preset_name: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let preset = FormatPreset::parse(preset_name).map_err(|e| e.to_string())?;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+
+    let (updated, rep) = format_preset(&doc_xml, preset).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+    } else if let Some(sr) = save_rep {
+        println!(
+            "[OK] Applied preset '{preset_name}' ({} updates) -> {}",
+            rep.items_updated,
+            sr.destination.display()
+        );
+    } else {
+        println!(
+            "[DRY-RUN] Would apply preset '{preset_name}' ({} updates).",
+            rep.items_updated
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_format_sections(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let sections = list_sections(&doc_xml).map_err(|e| e.to_string())?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&sections).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Found {} section(s):", sections.len());
+        for s in sections {
+            println!(
+                "  [section {} | {} | para={:?}] orient={} size={:?}x{:?} titlePg={} numFmt={:?} start={:?}",
+                s.index,
+                if s.is_body_trailing { "body" } else { "inline" },
+                s.para_idx,
+                s.orientation,
+                s.width_twips,
+                s.height_twips,
+                s.title_pg,
+                s.page_num_format,
+                s.page_num_start
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_flex_selector(raw: &str) -> Result<ParaSelector, String> {
+    let t = raw.trim();
+    let is_para = t.starts_with("id:")
+        || t.starts_with("bm:")
+        || (t.starts_with('p') && t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit()))
+        || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+    if is_para {
+        ParaSelector::from_args(Some(t), None).map_err(|e| e.to_string())
+    } else {
+        ParaSelector::from_args(None, Some(t)).map_err(|e| e.to_string())
+    }
+}
+
+pub fn apply_format_break(pkg: &mut DocxPackage, after: &str, kind: &str) -> Result<(), String> {
+    let sel = parse_flex_selector(after)?;
+    let break_kind = SectionBreakKind::parse(kind).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let updated = insert_section_break(&doc_xml, &sel, break_kind).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(())
+}
+
+pub fn apply_format_page_break(pkg: &mut DocxPackage, after: &str) -> Result<(), String> {
+    apply_format_break(pkg, after, "page")
+}
+
+pub fn cmd_format_break(
+    input: &Path,
+    output: Option<&Path>,
+    after: &str,
+    kind: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    apply_format_break(&mut pkg, after, kind)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct BreakReport {
+        after: String,
+        kind: String,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let rep = BreakReport {
+        after: after.to_string(),
+        kind: SectionBreakKind::parse(kind)
+            .map(|k| k.as_str().to_string())
+            .unwrap_or_else(|_| kind.to_string()),
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let tail = rep
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!("{prefix} Inserted {} break after '{}'{tail}", rep.kind, rep.after);
+    }
+    Ok(())
+}
+
+pub fn cmd_format_page_break(
+    input: &Path,
+    output: Option<&Path>,
+    after: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    apply_format_page_break(&mut pkg, after)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct PageBreakReport {
+        after: String,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let rep = PageBreakReport {
+        after: after.to_string(),
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Inserted page break after '{after}'{}",
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_format_landscape(pkg: &mut DocxPackage, range: &str) -> Result<(usize, usize), String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let (start_p, end_excl) = parse_range(Some(range), idx.paragraphs.len())?;
+    if start_p >= end_excl || start_p >= idx.paragraphs.len() {
+        return Err(format!("invalid or empty landscape range '{range}'"));
+    }
+    let end_p = end_excl.saturating_sub(1).max(start_p);
+    let updated = wrap_range_as_landscape_section(
+        &doc_xml,
+        &ParaSelector::Index(start_p),
+        &ParaSelector::Index(end_p),
+    )
+    .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok((start_p, end_p))
+}
+
+pub fn cmd_format_landscape(
+    input: &Path,
+    output: Option<&Path>,
+    range: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let (start_p, end_p) = apply_format_landscape(&mut pkg, range)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct LandscapeReport {
+        start_para: usize,
+        end_para: usize,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let rep = LandscapeReport {
+        start_para: start_p,
+        end_para: end_p,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Wrapped p{start_p}..p{end_p} in landscape section{}",
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_format_page_num(
+    pkg: &mut DocxPackage,
+    section_idx: usize,
+    format: Option<&str>,
+    restart_at: Option<u32>,
+    title_pg: Option<bool>,
+) -> Result<(), String> {
+    let parsed_fmt = format
+        .map(PageNumberFormat::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let updated = set_section_page_numbers(&doc_xml, section_idx, parsed_fmt, restart_at, title_pg)
+        .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_page_num(
+    input: &Path,
+    output: Option<&Path>,
+    section_idx: usize,
+    format: Option<&str>,
+    restart_at: Option<u32>,
+    title_pg: Option<bool>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    apply_format_page_num(&mut pkg, section_idx, format, restart_at, title_pg)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct PageNumReport {
+        section: usize,
+        format: Option<String>,
+        restart: Option<u32>,
+        title_pg: Option<bool>,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let rep = PageNumReport {
+        section: section_idx,
+        format: format.map(str::to_string),
+        restart: restart_at,
+        title_pg,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated section {section_idx} page numbering{}",
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_format_styles(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let styles: Vec<StyleDef> = if pkg.has_part("word/styles.xml") {
+        let styles_xml = pkg
+            .read_part_string("word/styles.xml")
+            .map_err(|e| e.to_string())?;
+        list_styles(&styles_xml).map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&styles).map_err(|e| e.to_string())?
+        );
+    } else if styles.is_empty() {
+        println!("No styles found (word/styles.xml missing or empty).");
+    } else {
+        println!("Found {} style(s):", styles.len());
+        for s in styles {
+            println!(
+                "  [{}] type={} name={:?} basedOn={:?} default={}",
+                s.style_id, s.style_type, s.name, s.based_on, s.is_default
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_format_fonts(pkg: &DocxPackage) -> Result<FontTableAuditReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let ft_xml = if pkg.has_part("word/fontTable.xml") {
+        Some(
+            pkg.read_part_string("word/fontTable.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let ft_rels_xml = if pkg.has_part("word/_rels/fontTable.xml.rels") {
+        Some(
+            pkg.read_part_string("word/_rels/fontTable.xml.rels")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let parts = pkg.part_names();
+    audit_font_table(
+        ft_xml.as_deref(),
+        ft_rels_xml.as_deref(),
+        &doc_xml,
+        styles_xml.as_deref(),
+        &parts,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn cmd_format_fonts(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_format_fonts(&pkg)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "fontTable.xml: {} | declared={} | used={} | embedded={} | unembedded_non_standard={} | broken_embeds={}",
+            if rep.has_font_table { "present" } else { "absent" },
+            rep.declared_fonts.len(),
+            rep.used_fonts.len(),
+            rep.embedded_fonts.len(),
+            rep.unembedded_non_standard_fonts.len(),
+            rep.broken_embeds.len()
+        );
+        for f in &rep.declared_fonts {
+            println!(
+                "  - {} (embedded={}, doc={}, styles={}, embeds={})",
+                f.name,
+                f.is_embedded,
+                f.used_in_document,
+                f.used_in_styles,
+                f.embeds.len()
+            );
+        }
+        if !rep.unembedded_non_standard_fonts.is_empty() {
+            println!(
+                "Unembedded non-standard fonts: {}",
+                rep.unembedded_non_standard_fonts.join(", ")
+            );
+        }
+        if !rep.broken_embeds.is_empty() {
+            println!("Broken embeds: {}", rep.broken_embeds.join("; "));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct StyleSetReport {
+    pub requested_style: String,
+    pub resolved_style_id: String,
+    pub style_updated: bool,
+    pub paragraphs_updated: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_format_style_set(
+    pkg: &mut DocxPackage,
+    requested_style: &str,
+    range: Option<&str>,
+    font: Option<&str>,
+    east_asia: Option<&str>,
+    size_str: Option<&str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    color: Option<&str>,
+    align: Option<&str>,
+) -> Result<StyleSetReport, String> {
+    let has_style_props = font.is_some()
+        || east_asia.is_some()
+        || size_str.is_some()
+        || bold.is_some()
+        || italic.is_some()
+        || color.is_some()
+        || align.is_some();
+
+    let resolved_id = if pkg.has_part("word/styles.xml") {
+        let styles_xml = pkg
+            .read_part_string("word/styles.xml")
+            .map_err(|e| e.to_string())?;
+        let rid = resolve_style_id(&styles_xml, requested_style)
+            .unwrap_or_else(|| requested_style.trim().to_string());
+        if has_style_props {
+            let spec = StyleSpec {
+                style_id: rid.clone(),
+                style_type: "paragraph".to_string(),
+                name: None,
+                based_on: None,
+                font: font.map(str::to_string),
+                east_asia_font: east_asia.map(str::to_string),
+                size_pt: size_str
+                    .map(parse_font_size_pt)
+                    .transpose()
+                    .map_err(|e| e.to_string())?,
+                bold,
+                italic,
+                color: color
+                    .map(normalize_color)
+                    .transpose()
+                    .map_err(|e| e.to_string())?,
+                align: align
+                    .map(AlignKind::parse)
+                    .transpose()
+                    .map_err(|e| e.to_string())?,
+                ..Default::default()
+            };
+            let updated_styles =
+                create_or_update_style(&styles_xml, &spec).map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/styles.xml", &updated_styles);
+        }
+        rid
+    } else {
+        if has_style_props {
+            return Err("word/styles.xml not found in package; cannot define style properties".to_string());
+        }
+        requested_style.trim().to_string()
+    };
+
+    let paragraphs_updated = if let Some(r) = range {
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        let (s, e) = parse_range(Some(r), idx.paragraphs.len())?;
+        let updated_doc =
+            apply_paragraph_style(&doc_xml, s, e, &resolved_id).map_err(|e| e.to_string())?;
+        pkg.set_part_string("word/document.xml", &updated_doc);
+        e.saturating_sub(s)
+    } else {
+        0
+    };
+
+    Ok(StyleSetReport {
+        requested_style: requested_style.to_string(),
+        resolved_style_id: resolved_id,
+        style_updated: has_style_props,
+        paragraphs_updated,
+        dry_run: false,
+        destination: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_style_set(
+    input: &Path,
+    output: Option<&Path>,
+    style_id: &str,
+    range: Option<&str>,
+    font: Option<&str>,
+    east_asia: Option<&str>,
+    size_str: Option<&str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    color: Option<&str>,
+    align: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut rep = apply_format_style_set(
+        &mut pkg,
+        style_id,
+        range,
+        font,
+        east_asia,
+        size_str,
+        bold,
+        italic,
+        color,
+        align,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    rep.dry_run = dry_run;
+    rep.destination = save_rep.map(|r| r.destination.display().to_string());
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Style '{}' -> '{}' (style_updated={}, paragraphs_updated={}){}",
+            rep.requested_style,
+            rep.resolved_style_id,
+            rep.style_updated,
+            rep.paragraphs_updated,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_format_clear(pkg: &mut DocxPackage, range: &str) -> Result<usize, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let (s, e) = parse_range(Some(range), idx.paragraphs.len())?;
+    let updated = clear_direct_formatting(&doc_xml, s, e).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(e.saturating_sub(s))
+}
+
+pub fn cmd_format_clear(
+    input: &Path,
+    output: Option<&Path>,
+    range: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let count = apply_format_clear(&mut pkg, range)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct ClearReport {
+        range: String,
+        paragraphs_cleared: usize,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let rep = ClearReport {
+        range: range.to_string(),
+        paragraphs_cleared: count,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Cleared direct formatting across {count} paragraph(s){}",
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_format_toc(
+    pkg: &mut DocxPackage,
+    kind_raw: &str,
+    after: Option<&str>,
+    title: Option<&str>,
+) -> Result<TocKind, String> {
+    let kind = TocKind::parse(kind_raw).map_err(|e| e.to_string())?;
+    let sel = match after.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(a) => parse_flex_selector(a)?,
+        None => ParaSelector::Index(0),
+    };
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let updated = insert_toc_field(&doc_xml, &sel, kind, title).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    enable_update_fields_in_settings(pkg)?;
+    Ok(kind)
+}
+
+pub fn cmd_format_toc(
+    input: &Path,
+    output: Option<&Path>,
+    kind_raw: &str,
+    after: Option<&str>,
+    title: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let kind = apply_format_toc(&mut pkg, kind_raw, after, title)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct TocReport {
+        kind: TocKind,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let rep = TocReport {
+        kind,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Inserted {:?} field (updateFields=true){}",
+            rep.kind,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn collect_hf_parts(pkg: &DocxPackage) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for name in pkg.part_names() {
+        if name.starts_with("word/header")
+            || name.starts_with("word/footer")
+            || name.starts_with("word/_rels/header")
+            || name.starts_with("word/_rels/footer")
+        {
+            if let Ok(xml) = pkg.read_part_string(&name) {
+                map.insert(name, xml);
+            }
+        }
+    }
+    map
+}
+
+const MINIMAL_DOC_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+
+pub fn apply_header_footer_list(pkg: &DocxPackage) -> Result<HeaderFooterListReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+    let parts = collect_hf_parts(pkg);
+    list_headers_footers(
+        &doc_xml,
+        rels_xml.as_deref(),
+        settings_xml.as_deref(),
+        &parts,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_header_footer_set(
+    pkg: &mut DocxPackage,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind_raw: &str,
+    text: Option<&str>,
+    align: Option<&str>,
+    page_num: bool,
+    num_pages: bool,
+    style_ref: Option<&str>,
+    title_pg: Option<bool>,
+) -> Result<SetHeaderFooterResult, String> {
+    let kind = HeaderFooterKind::parse(kind_raw).map_err(|e| e.to_string())?;
+    let align_kind = align
+        .map(AlignKind::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg
+        .read_part_string("word/_rels/document.xml.rels")
+        .unwrap_or_else(|_| MINIMAL_DOC_RELS.to_string());
+    let ct_xml = pkg
+        .read_part_string("[Content_Types].xml")
+        .map_err(|e| e.to_string())?;
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+    let part_names = pkg.part_names();
+    let parts = collect_hf_parts(pkg);
+
+    let spec = SetHeaderFooterSpec {
+        text: text.map(str::to_string),
+        align: align_kind,
+        page_num,
+        num_pages,
+        style_ref: style_ref.map(str::to_string),
+        title_pg,
+    };
+
+    let res = set_header_footer(
+        &doc_xml,
+        &rels_xml,
+        &ct_xml,
+        settings_xml.as_deref(),
+        &part_names,
+        &parts,
+        section_idx,
+        slot,
+        kind,
+        &spec,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string(&res.part_path, &res.updated_part_xml);
+    if let Some(ref ct) = res.updated_content_types_xml {
+        pkg.set_part_string("[Content_Types].xml", ct);
+    }
+    if let Some(ref rels) = res.updated_rels_xml {
+        pkg.set_part_string("word/_rels/document.xml.rels", rels);
+    }
+    if let Some(ref settings) = res.updated_settings_xml {
+        pkg.set_part_string("word/settings.xml", settings);
+    }
+
+    Ok(res)
+}
+
+pub fn apply_header_footer_unlink(
+    pkg: &mut DocxPackage,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind_raw: &str,
+) -> Result<UnlinkHeaderFooterResult, String> {
+    let kind = HeaderFooterKind::parse(kind_raw).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg
+        .read_part_string("word/_rels/document.xml.rels")
+        .unwrap_or_else(|_| MINIMAL_DOC_RELS.to_string());
+    let ct_xml = pkg
+        .read_part_string("[Content_Types].xml")
+        .map_err(|e| e.to_string())?;
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok();
+    let part_names = pkg.part_names();
+    let parts = collect_hf_parts(pkg);
+
+    let res = unlink_header_footer(
+        &doc_xml,
+        &rels_xml,
+        &ct_xml,
+        settings_xml.as_deref(),
+        &part_names,
+        &parts,
+        section_idx,
+        slot,
+        kind,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string(&res.new_part_path, &res.new_part_xml);
+    if let Some((ref rels_path, ref rels_content)) = res.cloned_rels_part {
+        pkg.set_part_string(rels_path, rels_content);
+    }
+    if let Some(ref ct) = res.updated_content_types_xml {
+        pkg.set_part_string("[Content_Types].xml", ct);
+    }
+    if let Some(ref rels) = res.updated_rels_xml {
+        pkg.set_part_string("word/_rels/document.xml.rels", rels);
+    }
+    if let Some(ref settings) = res.updated_settings_xml {
+        pkg.set_part_string("word/settings.xml", settings);
+    }
+
+    Ok(res)
+}
+
+pub fn cmd_header_footer_list(
+    path: &Path,
+    slot: HeaderFooterSlot,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_header_footer_list(&pkg)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    let slot_label = match slot {
+        HeaderFooterSlot::Header => "Headers",
+        HeaderFooterSlot::Footer => "Footers",
+    };
+    println!(
+        "{slot_label} across {} section(s) (evenAndOddHeaders={}):",
+        rep.sections.len(),
+        rep.even_and_odd_headers
+    );
+    for sec in &rep.sections {
+        println!(
+            "  [section {}] trailing={} titlePg={}",
+            sec.section_idx, sec.is_body_trailing, sec.title_pg
+        );
+        let refs = match slot {
+            HeaderFooterSlot::Header => &sec.headers,
+            HeaderFooterSlot::Footer => &sec.footers,
+        };
+        if refs.is_empty() {
+            println!("    (none)");
+        } else {
+            for r in refs {
+                println!(
+                    "    type={:?} rId={} part={:?} shared={} ({:?}) preview={:?}",
+                    r.kind, r.r_id, r.part_path, r.shared, r.shared_sections, r.text_preview
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_header_footer_set(
+    input: &Path,
+    output: Option<&Path>,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind_raw: &str,
+    text: Option<&str>,
+    align: Option<&str>,
+    page_num: bool,
+    num_pages: bool,
+    style_ref: Option<&str>,
+    title_pg: Option<bool>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_header_footer_set(
+        &mut pkg,
+        section_idx,
+        slot,
+        kind_raw,
+        text,
+        align,
+        page_num,
+        num_pages,
+        style_ref,
+        title_pg,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct SetCliReport {
+        section_idx: usize,
+        slot: HeaderFooterSlot,
+        kind: HeaderFooterKind,
+        r_id: String,
+        part_path: String,
+        created_new_part: bool,
+        title_pg_enabled: bool,
+        even_and_odd_enabled: bool,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = SetCliReport {
+        section_idx: res.section_idx,
+        slot: res.slot,
+        kind: res.kind,
+        r_id: res.r_id,
+        part_path: res.part_path,
+        created_new_part: res.created_new_part,
+        title_pg_enabled: res.title_pg_enabled,
+        even_and_odd_enabled: res.even_and_odd_enabled,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Set section {} {:?} ({:?}) -> {} ({}){}",
+            out.section_idx,
+            out.slot,
+            out.kind,
+            out.part_path,
+            out.r_id,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_header_footer_unlink(
+    input: &Path,
+    output: Option<&Path>,
+    section_idx: usize,
+    slot: HeaderFooterSlot,
+    kind_raw: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_header_footer_unlink(&mut pkg, section_idx, slot, kind_raw)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct UnlinkCliReport {
+        section_idx: usize,
+        slot: HeaderFooterSlot,
+        kind: HeaderFooterKind,
+        old_r_id: Option<String>,
+        old_part_path: Option<String>,
+        new_r_id: String,
+        new_part_path: String,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = UnlinkCliReport {
+        section_idx: res.section_idx,
+        slot: res.slot,
+        kind: res.kind,
+        old_r_id: res.old_r_id,
+        old_part_path: res.old_part_path,
+        new_r_id: res.new_r_id,
+        new_part_path: res.new_part_path,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Unlinked section {} {:?} ({:?}) -> {} ({}){}",
+            out.section_idx,
+            out.slot,
+            out.kind,
+            out.new_part_path,
+            out.new_r_id,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_format_math(
+    pkg: &mut DocxPackage,
+    font: &str,
+    fix_minus: bool,
+    normalize_sty: bool,
+) -> Result<MathFormatReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = MathFormatOptions {
+        font: font.to_string(),
+        fix_minus,
+        normalize_sty,
+    };
+    let (updated, rep) = format_math(&doc_xml, &opts).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_math(
+    input: &Path,
+    output: Option<&Path>,
+    font: &str,
+    fix_minus: bool,
+    normalize_sty: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let report = apply_format_math(&mut pkg, font, fix_minus, normalize_sty)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct MathCliReport {
+        report: MathFormatReport,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = MathCliReport {
+        report,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Normalized math ({} block(s), {} run(s)): font='{}' (updated={}, inserted={}), sty={}, minus_fixed={}{}",
+            out.report.math_blocks_scanned,
+            out.report.runs_scanned,
+            out.report.font,
+            out.report.fonts_updated,
+            out.report.fonts_inserted,
+            out.report.sty_normalized,
+            out.report.minus_fixed,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_format_watermark(
+    pkg: &mut DocxPackage,
+    text: Option<&str>,
+    color: &str,
+    angle: i32,
+    font: &str,
+    size_pt: u16,
+    clear: bool,
+    section: Option<usize>,
+) -> Result<WatermarkResult, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg
+        .read_part_string("word/_rels/document.xml.rels")
+        .unwrap_or_else(|_| {
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+        });
+    let ct_xml = pkg
+        .read_part_string("[Content_Types].xml")
+        .map_err(|e| e.to_string())?;
+    let part_names = pkg.part_names();
+    let mut parts = BTreeMap::new();
+    for p in &part_names {
+        if p.starts_with("word/header") && p.ends_with(".xml") {
+            if let Ok(xml) = pkg.read_part_string(p) {
+                parts.insert(p.clone(), xml);
+            }
+        }
+    }
+
+    let spec = WatermarkSpec {
+        text: text.unwrap_or_default().to_string(),
+        color: color.to_string(),
+        angle,
+        font: font.to_string(),
+        size_pt,
+        clear,
+        section,
+    };
+    let res = apply_watermark(
+        &doc_xml,
+        &rels_xml,
+        &ct_xml,
+        &part_names,
+        &parts,
+        &spec,
+    )
+    .map_err(|e| e.to_string())?;
+
+    if let Some(ref updated_doc) = res.updated_doc_xml {
+        pkg.set_part_string("word/document.xml", updated_doc);
+    }
+    for (p, xml) in &res.updated_parts {
+        pkg.set_part_string(p, xml);
+    }
+    if let Some(ref ct) = res.updated_content_types_xml {
+        pkg.set_part_string("[Content_Types].xml", ct);
+    }
+    if let Some(ref rels) = res.updated_rels_xml {
+        pkg.set_part_string("word/_rels/document.xml.rels", rels);
+    }
+
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_watermark(
+    input: &Path,
+    output: Option<&Path>,
+    text: Option<&str>,
+    color: &str,
+    angle: i32,
+    font: &str,
+    size_pt: u16,
+    clear: bool,
+    section: Option<usize>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let report = apply_format_watermark(&mut pkg, text, color, angle, font, size_pt, clear, section)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct WatermarkCliReport {
+        #[serde(flatten)]
+        report: WatermarkResult,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = WatermarkCliReport {
+        report,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} {} watermark across {} section(s) (parts: {}){}",
+            if out.report.cleared { "Cleared" } else { "Applied" },
+            out.report.sections_updated.len(),
+            out.report.updated_header_parts.join(", "),
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_format_page_border(
+    pkg: &mut DocxPackage,
+    style_raw: &str,
+    color: &str,
+    sz: u32,
+    space: u32,
+    offset_from: Option<&str>,
+    clear: bool,
+    section: Option<usize>,
+) -> Result<PageBorderResult, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let style = PageBorderStyle::parse(style_raw).map_err(|e| e.to_string())?;
+    let spec = PageBorderSpec {
+        style,
+        color: color.to_string(),
+        sz,
+        space,
+        offset_from: offset_from.map(str::to_string),
+        clear,
+        section,
+    };
+    let res = set_page_border(&doc_xml, &spec).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_page_border(
+    input: &Path,
+    output: Option<&Path>,
+    style_raw: &str,
+    color: &str,
+    sz: u32,
+    space: u32,
+    offset_from: Option<&str>,
+    clear: bool,
+    section: Option<usize>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let report = apply_format_page_border(
+        &mut pkg,
+        style_raw,
+        color,
+        sz,
+        space,
+        offset_from,
+        clear,
+        section,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct PageBorderCliReport {
+        #[serde(flatten)]
+        report: PageBorderResult,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = PageBorderCliReport {
+        report,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} {} page border across {} section(s){}",
+            if out.report.cleared { "Cleared" } else { "Applied" },
+            out.report.sections_updated.len(),
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}

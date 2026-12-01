@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280" role="img" aria-label="Offline Zotero SQLite to native Word field flow">
+  <defs>
+    <marker id="zoteroArrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1E4E8C"/>
+    </marker>
+  </defs>
+
+  <!-- Archival plate -->
+  <rect x="1" y="1" width="958" height="278" rx="8" fill="#faf9f6" stroke="#111113" stroke-opacity="0.14" stroke-width="1.2"/>
+  <rect x="1" y="1" width="958" height="38" rx="8" fill="#f2f1ee"/>
+  <rect x="1" y="30" width="958" height="9" fill="#f2f1ee"/>
+  <line x1="1" y1="39" x2="959" y2="39" stroke="#111113" stroke-opacity="0.12" stroke-width="1"/>
+  <circle cx="22" cy="20" r="4" fill="#2B579A"/>
+  <text x="36" y="24" font-family="Menlo, Monaco, monospace" font-size="11.5" font-weight="600" fill="#111113">FIG. 02 — OFFLINE ZOTERO CITATION INJECTION</text>
+  <text x="924" y="24" text-anchor="end" font-family="Menlo, Monaco, monospace" font-size="11" fill="#55555a">READ-ONLY SQLITE · ZERO API KEYS</text>
+
+  <!-- Node 1: Zotero SQLite -->
+  <rect x="36" y="68" width="183" height="136" rx="8" fill="#ffffff" stroke="#111113" stroke-opacity="0.18" stroke-width="1.2"/>
+  <text x="127.5" y="126" text-anchor="middle" font-family="Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#111113">Zotero SQLite</text>
+  <text x="127.5" y="152" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="12" fill="#55555a">6-level RO lookup</text>
+
+  <!-- Connector 1 -> 2 (52px gap) -->
+  <line x1="221" y1="136" x2="269" y2="136" stroke="#1E4E8C" stroke-width="1.6" marker-end="url(#zoteroArrow)"/>
+
+  <!-- Node 2: CSL Payload -->
+  <rect x="271" y="68" width="183" height="136" rx="8" fill="#ffffff" stroke="#2B579A" stroke-opacity="0.45" stroke-width="1.4"/>
+  <text x="362.5" y="126" text-anchor="middle" font-family="Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#1E4E8C">CSL Payload</text>
+  <text x="362.5" y="152" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="12" fill="#55555a">ZOTERO_ITEM &amp; BIBL</text>
+
+  <!-- Connector 2 -> 3 (52px gap) -->
+  <line x1="456" y1="136" x2="504" y2="136" stroke="#1E4E8C" stroke-width="1.6" marker-end="url(#zoteroArrow)"/>
+
+  <!-- Node 3: Field Injector (Hero Cobalt Accent) -->
+  <rect x="506" y="68" width="183" height="136" rx="8" fill="#1E4E8C" stroke="#1E4E8C" stroke-width="1.4"/>
+  <text x="597.5" y="126" text-anchor="middle" font-family="Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#faf9f6">Field Injector</text>
+  <text x="597.5" y="152" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="12" fill="#DBEAFE">JSON gate + preview</text>
+
+  <!-- Connector 3 -> 4 (52px gap) -->
+  <line x1="691" y1="136" x2="739" y2="136" stroke="#1E4E8C" stroke-width="1.6" marker-end="url(#zoteroArrow)"/>
+
+  <!-- Node 4: Zero-GUI .docx -->
+  <rect x="741" y="68" width="183" height="136" rx="8" fill="#111113" stroke="#111113" stroke-width="1.2"/>
+  <text x="832.5" y="126" text-anchor="middle" font-family="Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="600" fill="#faf9f6">Zero-GUI .docx</text>
+  <text x="832.5" y="152" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="12" fill="#93C5FD">1-click Word sync</text>
+
+  <!-- Quiet footer caption -->
+  <text x="480" y="246" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="12" fill="#55555a">Opens zotero.sqlite with mode=ro / immutable=1 — safe even while Zotero runs.</text>
+</svg>

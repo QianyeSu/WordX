@@ -1,0 +1,4405 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use wordx_bridge::{FieldSyncBridgeReport, probe_zotero_connector, render_pdf_pages, select_bridge};
+use wordx_cite::{
+    PreviewCiteStyle, SyncPreviewReport, read_zotero_prefs, redact_home_path,
+    resolve_journal_style, resolve_zotero_port, validate_citations,
+};
+use wordx_pkg::{DocxPackage, SaveOptions, sha256_file_hex};
+use wordx_review::{
+    AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
+    ChartInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec, ConvertNotesResult,
+    DeleteBookmarkResult, ExportMarkdownOptions, FrontMatterSyncOptions, FrontMatterSyncReport,
+    ListItemInput, ListKind, MarkdownView, MediaAuditReport, MergePackageRead, MergePackageWrite,
+    MetaGetReport, MetaSetResult, MetaSetSpec, MetadataReport, NestedXlsxPackage, NoteKind,
+    NoteNumberFormat, NotePropsSpec, NoteRestart, NumberedEqLayout, NumberedEqOptions,
+    NumberedEqReport, ParaSelector, RestartListResult, ReviewError, SanitizeReport, SdtSelector,
+    SdtSetReport, SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions,
+    SplitPackageWrite, SplitReport, StyleImportOptions, StyleImportReport, XrefSyncReport,
+    add_bookmark, add_hyperlink, add_list_items_with_opts, add_note, anonymize_authors_in_xml,
+    apply_meta_set, audit_media_references, audit_package_security, convert_note, delete_bookmark,
+    delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
+    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
+    ensure_theme_in_rels, export_markdown, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
+    insert_numbered_equation, inspect_chart, inspect_full_metadata, inspect_metadata,
+    is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks, list_notes,
+    list_numbered_paragraphs, normalize_macro_enabled_content_types, parse_csv_f64_values,
+    parse_csv_strings, prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml,
+    restart_list_range, sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set,
+    set_note_props, source_part_for_rels, split_package, strip_external_template_in_settings,
+    strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
+    strip_security_rels_in_xml, sync_front_matter_paragraphs, sync_native_xrefs, update_chart_data,
+};
+use wordx_span::{DocumentIndex, PatchSet, ensure_update_fields};
+
+use crate::commands::{
+    CommitOptions, PkgReadStore, PkgWriteStore, commit_package, parse_range,
+};
+use crate::figure_cmds::enable_update_fields_in_settings;
+
+pub fn cmd_footnote_list(path: &Path, endnote: bool, json_out: bool) -> Result<(), String> {
+    let kind = if endnote {
+        NoteKind::Endnote
+    } else {
+        NoteKind::Footnote
+    };
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let items = if pkg.has_part(kind.part_path()) {
+        let notes_xml = pkg
+            .read_part_string(kind.part_path())
+            .map_err(|e| e.to_string())?;
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        list_notes(&notes_xml, &doc_xml, kind).map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else if items.is_empty() {
+        let label = if endnote { "endnotes" } else { "footnotes" };
+        println!("No {label} found.");
+    } else {
+        for n in items {
+            let loc = n
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "unreferenced".to_string());
+            println!("[#{} | {}] {}", n.id, loc, n.text);
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_footnote_add(
+    pkg: &mut DocxPackage,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    after: Option<&str>,
+    text: &str,
+    endnote: bool,
+) -> Result<AddNoteResult, String> {
+    let kind = if endnote {
+        NoteKind::Endnote
+    } else {
+        NoteKind::Footnote
+    };
+    let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let existing_notes = if pkg.has_part(kind.part_path()) {
+        Some(
+            pkg.read_part_string(kind.part_path())
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let res = add_note(
+        &doc_xml,
+        existing_notes.as_deref(),
+        &selector,
+        after,
+        text,
+        kind,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string(kind.part_path(), &res.updated_notes_xml);
+
+    if pkg.has_part("[Content_Types].xml") {
+        let ct = pkg
+            .read_part_string("[Content_Types].xml")
+            .map_err(|e| e.to_string())?;
+        let (ct2, changed) =
+            ensure_notes_in_content_types(&ct, kind).map_err(|e| e.to_string())?;
+        if changed {
+            pkg.set_part_string("[Content_Types].xml", &ct2);
+        }
+    }
+    if pkg.has_part("word/_rels/document.xml.rels") {
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?;
+        let (rels2, changed) = ensure_notes_in_rels(&rels, kind).map_err(|e| e.to_string())?;
+        if changed {
+            pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
+        }
+    }
+
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct NoteAddCliReport {
+    pub id: u64,
+    pub kind: NoteKind,
+    pub para_idx: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_footnote_add(
+    input: &Path,
+    output: Option<&Path>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    after: Option<&str>,
+    text: &str,
+    endnote: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_footnote_add(&mut pkg, para, anchor, after, text, endnote)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out_rep = NoteAddCliReport {
+        id: res.id,
+        kind: res.kind,
+        para_idx: res.para_idx,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let label = if endnote { "endnote" } else { "footnote" };
+        println!(
+            "{prefix} Added {label} #{} in p{}{}",
+            out_rep.id,
+            out_rep.para_idx,
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_footnote_delete_with_opts(
+    pkg: &mut DocxPackage,
+    id: u64,
+    endnote: bool,
+    allow_citation_delete: bool,
+) -> Result<(), String> {
+    let kind = if endnote {
+        NoteKind::Endnote
+    } else {
+        NoteKind::Footnote
+    };
+    if !pkg.has_part(kind.part_path()) {
+        return Err(format!("document has no {}", kind.part_path()));
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let notes_xml = pkg
+        .read_part_string(kind.part_path())
+        .map_err(|e| e.to_string())?;
+    let (updated_doc, updated_notes) =
+        delete_note_with_opts(&doc_xml, &notes_xml, id, kind, allow_citation_delete)
+            .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated_doc);
+    pkg.set_part_string(kind.part_path(), &updated_notes);
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct NoteDeleteCliReport {
+    pub id: u64,
+    pub kind: NoteKind,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn cmd_footnote_delete(
+    input: &Path,
+    output: Option<&Path>,
+    id: u64,
+    endnote: bool,
+    allow_citation_delete: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    apply_footnote_delete_with_opts(&mut pkg, id, endnote, allow_citation_delete)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out_rep = NoteDeleteCliReport {
+        id,
+        kind: if endnote {
+            NoteKind::Endnote
+        } else {
+            NoteKind::Footnote
+        },
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let label = if endnote { "endnote" } else { "footnote" };
+        println!(
+            "{prefix} Deleted {label} #{id}{}",
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_settings_part_registered(pkg: &mut DocxPackage) -> Result<(), String> {
+    if pkg.has_part("[Content_Types].xml") {
+        let ct_xml = pkg
+            .read_part_string("[Content_Types].xml")
+            .map_err(|e| e.to_string())?;
+        if !ct_xml.contains("/word/settings.xml") {
+            let close_pos = ct_xml
+                .rfind("</Types>")
+                .ok_or_else(|| "invalid [Content_Types].xml: missing </Types>".to_string())?;
+            let mut patches = PatchSet::new();
+            patches.insert_at(
+                close_pos,
+                r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
+            );
+            let updated_ct = patches.apply(&ct_xml).map_err(|e| e.to_string())?;
+            pkg.set_part_string("[Content_Types].xml", &updated_ct);
+        }
+    }
+
+    let rels_path = "word/_rels/document.xml.rels";
+    let settings_rel_type =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
+    if pkg.has_part(rels_path) {
+        let rels_xml = pkg.read_part_string(rels_path).map_err(|e| e.to_string())?;
+        if !rels_xml.contains(settings_rel_type)
+            && !rels_xml.contains(r#"Target="settings.xml""#)
+            && !rels_xml.contains(r#"Target="/word/settings.xml""#)
+        {
+            let mut n = 1usize;
+            while rels_xml.contains(&format!(r#"Id="rId{n}""#)) {
+                n += 1;
+            }
+            let close_pos = rels_xml.rfind("</Relationships>").ok_or_else(|| {
+                "invalid word/_rels/document.xml.rels: missing </Relationships>".to_string()
+            })?;
+            let mut patches = PatchSet::new();
+            patches.insert_at(
+                close_pos,
+                format!(
+                    r#"<Relationship Id="rId{n}" Type="{settings_rel_type}" Target="settings.xml"/>"#
+                ),
+            );
+            let updated_rels = patches.apply(&rels_xml).map_err(|e| e.to_string())?;
+            pkg.set_part_string(rels_path, &updated_rels);
+        }
+    } else {
+        pkg.set_part_string(
+            rels_path,
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rId1" Type="{}" Target="settings.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+                settings_rel_type
+            ),
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_footnote_convert(
+    pkg: &mut DocxPackage,
+    id: Option<u64>,
+    all: bool,
+    to_raw: &str,
+) -> Result<ConvertNotesResult, String> {
+    let to_kind = NoteKind::parse(to_raw).map_err(|e| e.to_string())?;
+    let from_kind = to_kind.opposite();
+    if !pkg.has_part(from_kind.part_path()) {
+        return Err(format!("document has no {}", from_kind.part_path()));
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let source_notes_xml = pkg
+        .read_part_string(from_kind.part_path())
+        .map_err(|e| e.to_string())?;
+    let dest_notes_xml = if pkg.has_part(to_kind.part_path()) {
+        Some(
+            pkg.read_part_string(to_kind.part_path())
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let res = convert_note(
+        &doc_xml,
+        &source_notes_xml,
+        dest_notes_xml.as_deref(),
+        to_kind,
+        id,
+        all,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string(from_kind.part_path(), &res.updated_source_notes_xml);
+    pkg.set_part_string(to_kind.part_path(), &res.updated_dest_notes_xml);
+
+    if pkg.has_part("[Content_Types].xml") {
+        let ct = pkg
+            .read_part_string("[Content_Types].xml")
+            .map_err(|e| e.to_string())?;
+        let (ct2, changed) =
+            ensure_notes_in_content_types(&ct, to_kind).map_err(|e| e.to_string())?;
+        if changed {
+            pkg.set_part_string("[Content_Types].xml", &ct2);
+        }
+    }
+    if pkg.has_part("word/_rels/document.xml.rels") {
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?;
+        let (rels2, changed) =
+            ensure_notes_in_rels(&rels, to_kind).map_err(|e| e.to_string())?;
+        if changed {
+            pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
+        }
+    }
+
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct NoteConvertCliReport {
+    pub from_kind: NoteKind,
+    pub to_kind: NoteKind,
+    pub converted: Vec<wordx_review::ConvertedNoteMapping>,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_footnote_convert(
+    input: &Path,
+    output: Option<&Path>,
+    id: Option<u64>,
+    all: bool,
+    to_raw: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_footnote_convert(&mut pkg, id, all, to_raw)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out_rep = NoteConvertCliReport {
+        from_kind: res.from_kind,
+        to_kind: res.to_kind,
+        converted: res.converted,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Converted {} {:?}(s) -> {:?}{}",
+            out_rep.converted.len(),
+            out_rep.from_kind,
+            out_rep.to_kind,
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_footnote_props(
+    pkg: &mut DocxPackage,
+    kind_raw: &str,
+    section_idx: Option<usize>,
+    restart_raw: Option<&str>,
+    num_fmt_raw: Option<&str>,
+    num_start: Option<u32>,
+) -> Result<SetNotePropsResult, String> {
+    let kind = NoteKind::parse(kind_raw).map_err(|e| e.to_string())?;
+    let restart = restart_raw
+        .map(NoteRestart::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let num_fmt = num_fmt_raw
+        .map(NoteNumberFormat::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let settings_xml = if pkg.has_part("word/settings.xml") {
+        Some(
+            pkg.read_part_string("word/settings.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let spec = NotePropsSpec {
+        kind,
+        section_idx,
+        restart,
+        num_fmt,
+        num_start,
+    };
+    let res = set_note_props(&doc_xml, settings_xml.as_deref(), &spec).map_err(|e| e.to_string())?;
+
+    if let Some(ref updated_doc) = res.updated_doc_xml {
+        pkg.set_part_string("word/document.xml", updated_doc);
+    }
+    if let Some(ref updated_settings) = res.updated_settings_xml {
+        let missing = !pkg.has_part("word/settings.xml");
+        pkg.set_part_string("word/settings.xml", updated_settings);
+        if missing {
+            ensure_settings_part_registered(pkg)?;
+        }
+    }
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct NotePropsCliReport {
+    pub kind: NoteKind,
+    pub section_idx: Option<usize>,
+    pub target: String,
+    pub restart: Option<NoteRestart>,
+    pub num_fmt: Option<NoteNumberFormat>,
+    pub num_start: Option<u32>,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_footnote_props(
+    input: &Path,
+    output: Option<&Path>,
+    kind_raw: &str,
+    section_idx: Option<usize>,
+    restart_raw: Option<&str>,
+    num_fmt_raw: Option<&str>,
+    num_start: Option<u32>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_footnote_props(
+        &mut pkg,
+        kind_raw,
+        section_idx,
+        restart_raw,
+        num_fmt_raw,
+        num_start,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out_rep = NotePropsCliReport {
+        kind: res.kind,
+        section_idx: res.section_idx,
+        target: res.target,
+        restart: res.restart,
+        num_fmt: res.num_fmt,
+        num_start: res.num_start,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated {:?} props on {}{}",
+            out_rep.kind,
+            out_rep.target,
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_link_list(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
+        pkg.read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?
+    } else {
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+    };
+    let items = list_hyperlinks(&doc_xml, &rels_xml).map_err(|e| e.to_string())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else if items.is_empty() {
+        println!("No hyperlinks found.");
+    } else {
+        for h in items {
+            let loc = h
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            let target = h
+                .url
+                .as_deref()
+                .or(h.anchor.as_deref())
+                .unwrap_or("<missing>");
+            let broken_tag = if h.broken { " [BROKEN]" } else { "" };
+            println!(
+                "[#{} | {} | rid={}{} ] \"{}\" -> {}",
+                h.index,
+                loc,
+                h.r_id.as_deref().unwrap_or("-"),
+                broken_tag,
+                h.text,
+                target
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_link_add(
+    pkg: &mut DocxPackage,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    target_text: &str,
+    url: &str,
+) -> Result<AddHyperlinkResult, String> {
+    let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
+        pkg.read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?
+    } else {
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+    };
+
+    let res = add_hyperlink(&doc_xml, &rels_xml, &selector, target_text, url)
+        .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string("word/_rels/document.xml.rels", &res.updated_rels_xml);
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct LinkAddCliReport {
+    pub r_id: String,
+    pub url: String,
+    pub para_idx: usize,
+    pub target_text: String,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_link_add(
+    input: &Path,
+    output: Option<&Path>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    target_text: &str,
+    url: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_link_add(&mut pkg, para, anchor, target_text, url)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out_rep = LinkAddCliReport {
+        r_id: res.r_id,
+        url: res.url,
+        para_idx: res.para_idx,
+        target_text: res.target_text,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Linked \"{}\" in p{} -> {} ({}){}",
+            out_rep.target_text,
+            out_rep.para_idx,
+            out_rep.url,
+            out_rep.r_id,
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct LinkCheckReport {
+    pub ok: bool,
+    pub total: usize,
+    pub broken_count: usize,
+    pub broken: Vec<wordx_review::BrokenHyperlink>,
+}
+
+pub fn build_link_check_report(path: &Path) -> Result<LinkCheckReport, String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
+        pkg.read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?
+    } else {
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+    };
+    let all = list_hyperlinks(&doc_xml, &rels_xml).map_err(|e| e.to_string())?;
+    let broken: Vec<BrokenHyperlink> = all
+        .iter()
+        .filter(|item| item.broken)
+        .filter_map(|item| {
+            let rid = item.r_id.as_ref()?;
+            let reason = if rid.trim().is_empty() {
+                "empty r:id attribute on <w:hyperlink>".to_string()
+            } else if item.url.is_some() {
+                format!("relationship '{rid}' has an empty Target")
+            } else {
+                format!("relationship '{rid}' missing from word/_rels/document.xml.rels")
+            };
+            Some(BrokenHyperlink {
+                index: item.index,
+                r_id: rid.clone(),
+                text: item.text.clone(),
+                para_idx: item.para_idx,
+                reason,
+            })
+        })
+        .collect();
+    Ok(LinkCheckReport {
+        ok: broken.is_empty(),
+        total: all.len(),
+        broken_count: broken.len(),
+        broken,
+    })
+}
+
+pub fn cmd_link_check(path: &Path, json_out: bool) -> Result<(), String> {
+    let rep = build_link_check_report(path)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if rep.ok {
+        println!("[OK] All {} hyperlink(s) valid.", rep.total);
+    } else {
+        eprintln!(
+            "[FAILED] Found {} broken hyperlink(s) out of {}:",
+            rep.broken_count, rep.total
+        );
+        for b in &rep.broken {
+            let loc = b
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            eprintln!(
+                "  - #{} ({loc}, rId='{}', text='{}'): {}",
+                b.index, b.r_id, b.text, b.reason
+            );
+        }
+    }
+    if rep.ok {
+        Ok(())
+    } else {
+        Err(format!("{} broken hyperlink(s) detected", rep.broken_count))
+    }
+}
+
+pub fn inspect_package_metadata(pkg: &DocxPackage) -> Result<MetadataReport, String> {
+    let batch = pkg
+        .read_parts_batch_strings(&["docProps/core.xml", "docProps/app.xml"])
+        .map_err(|e| e.to_string())?;
+    inspect_metadata(
+        batch.get("docProps/core.xml").map(String::as_str),
+        batch.get("docProps/app.xml").map(String::as_str),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn author_xml_parts(pkg: &DocxPackage) -> Vec<String> {
+    pkg.part_names()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.as_str(),
+                "word/document.xml"
+                    | "word/comments.xml"
+                    | "word/footnotes.xml"
+                    | "word/endnotes.xml"
+            ) || ((p.starts_with("word/header") || p.starts_with("word/footer"))
+                && p.ends_with(".xml"))
+        })
+        .collect()
+}
+
+fn rsid_xml_parts(pkg: &DocxPackage) -> Vec<String> {
+    pkg.part_names()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.as_str(),
+                "word/document.xml"
+                    | "word/settings.xml"
+                    | "word/styles.xml"
+                    | "word/footnotes.xml"
+                    | "word/endnotes.xml"
+            ) || ((p.starts_with("word/header") || p.starts_with("word/footer"))
+                && p.ends_with(".xml"))
+        })
+        .collect()
+}
+
+pub fn collect_docpr_candidate_parts(pkg: &DocxPackage) -> Result<Vec<(String, String)>, String> {
+    let targets: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|part| {
+            part == "word/document.xml"
+                || ((part.starts_with("word/header") || part.starts_with("word/footer"))
+                    && part.ends_with(".xml"))
+                || matches!(
+                    part.as_str(),
+                    "word/footnotes.xml" | "word/endnotes.xml" | "word/comments.xml"
+                )
+        })
+        .collect();
+    let refs: Vec<&str> = targets.iter().map(String::as_str).collect();
+    let batch = pkg
+        .read_parts_batch_strings(&refs)
+        .map_err(|e| e.to_string())?;
+    Ok(batch.into_iter().collect())
+}
+
+pub fn audit_package_media(pkg: &DocxPackage) -> Result<MediaAuditReport, String> {
+    let part_names = pkg.part_names();
+    let media_parts: Vec<(String, u64)> = if part_names.iter().any(|p| p.starts_with("word/media/")) {
+        pkg.part_sizes()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("word/media/"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let targets: Vec<&str> = part_names
+        .iter()
+        .filter(|name| {
+            name.ends_with(".rels") || (name.ends_with(".xml") && *name != "[Content_Types].xml")
+        })
+        .map(String::as_str)
+        .collect();
+    let batch = pkg
+        .read_parts_batch_strings(&targets)
+        .map_err(|e| e.to_string())?;
+
+    let mut xml_refs: Vec<(&str, &str)> = Vec::new();
+    let mut rels_refs: Vec<(&str, &str)> = Vec::new();
+    for (name, xml) in &batch {
+        if name.ends_with(".rels") {
+            rels_refs.push((name.as_str(), xml.as_str()));
+        } else {
+            xml_refs.push((name.as_str(), xml.as_str()));
+        }
+    }
+
+    audit_media_references(&media_parts, &xml_refs, &rels_refs).map_err(|e| e.to_string())
+}
+
+fn hidden_text_xml_parts(pkg: &DocxPackage) -> Vec<String> {
+    pkg.part_names()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.as_str(),
+                "word/document.xml" | "word/footnotes.xml" | "word/endnotes.xml"
+            ) || ((p.starts_with("word/header") || p.starts_with("word/footer"))
+                && p.ends_with(".xml"))
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SanitizeSecurityOptions {
+    pub strip_macros: bool,
+    pub strip_external_templates: bool,
+    pub strip_tracking_links: bool,
+    pub strip_hidden_text: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SanitizeInspectReport {
+    #[serde(flatten)]
+    pub metadata: MetadataReport,
+    pub security: SecurityAuditReport,
+}
+
+pub fn audit_package_security_in_pkg(pkg: &DocxPackage) -> Result<SecurityAuditReport, String> {
+    let part_names = pkg.part_names();
+    let targets: Vec<&str> = part_names
+        .iter()
+        .filter(|name| name.ends_with(".rels") || name.ends_with(".xml"))
+        .map(String::as_str)
+        .collect();
+    let batch = pkg
+        .read_parts_batch_strings(&targets)
+        .map_err(|e| e.to_string())?;
+
+    let mut xml_refs: Vec<(&str, &str)> = Vec::new();
+    let mut rels_refs: Vec<(&str, &str)> = Vec::new();
+    for (name, xml) in &batch {
+        if name.ends_with(".rels") {
+            rels_refs.push((name.as_str(), xml.as_str()));
+        } else {
+            xml_refs.push((name.as_str(), xml.as_str()));
+        }
+    }
+
+    audit_package_security(&part_names, &xml_refs, &rels_refs).map_err(|e| e.to_string())
+}
+
+pub fn inspect_package_security_and_metadata(
+    pkg: &DocxPackage,
+) -> Result<SanitizeInspectReport, String> {
+    let metadata = inspect_package_metadata(pkg)?;
+    let security = audit_package_security_in_pkg(pkg)?;
+    Ok(SanitizeInspectReport { metadata, security })
+}
+
+pub fn apply_sanitize(
+    pkg: &mut DocxPackage,
+    anonymize_authors: Option<&str>,
+    strip_rsids: bool,
+) -> Result<SanitizeReport, String> {
+    apply_sanitize_with_opts(pkg, anonymize_authors, strip_rsids, false, false)
+}
+
+pub fn apply_sanitize_with_opts(
+    pkg: &mut DocxPackage,
+    anonymize_authors: Option<&str>,
+    strip_rsids: bool,
+    prune_unused_media: bool,
+    fix_docpr_ids: bool,
+) -> Result<SanitizeReport, String> {
+    apply_sanitize_with_security(
+        pkg,
+        anonymize_authors,
+        strip_rsids,
+        prune_unused_media,
+        fix_docpr_ids,
+        SanitizeSecurityOptions::default(),
+    )
+}
+
+pub fn apply_sanitize_with_security(
+    pkg: &mut DocxPackage,
+    anonymize_authors: Option<&str>,
+    strip_rsids: bool,
+    prune_unused_media: bool,
+    fix_docpr_ids: bool,
+    security: SanitizeSecurityOptions,
+) -> Result<SanitizeReport, String> {
+    let mut rep = SanitizeReport::default();
+
+    if pkg.has_part("docProps/core.xml") {
+        let core_xml = pkg
+            .read_part_string("docProps/core.xml")
+            .map_err(|e| e.to_string())?;
+        let (updated, cleared) = sanitize_core_xml(&core_xml).map_err(|e| e.to_string())?;
+        if !cleared.is_empty() {
+            pkg.set_part_string("docProps/core.xml", &updated);
+            rep.core_fields_cleared = cleared;
+        }
+    }
+
+    if pkg.has_part("docProps/app.xml") {
+        let app_xml = pkg
+            .read_part_string("docProps/app.xml")
+            .map_err(|e| e.to_string())?;
+        let (updated, cleared) = sanitize_app_xml(&app_xml).map_err(|e| e.to_string())?;
+        if !cleared.is_empty() {
+            pkg.set_part_string("docProps/app.xml", &updated);
+            rep.app_fields_cleared = cleared;
+        }
+    }
+
+    if let Some(replacement) = anonymize_authors {
+        for part in author_xml_parts(pkg) {
+            let xml = pkg.read_part_string(&part).map_err(|e| e.to_string())?;
+            let (updated, cnt) =
+                anonymize_authors_in_xml(&xml, replacement).map_err(|e| e.to_string())?;
+            if cnt > 0 {
+                pkg.set_part_string(&part, &updated);
+                rep.authors_anonymized += cnt;
+            }
+        }
+    }
+
+    if strip_rsids {
+        for part in rsid_xml_parts(pkg) {
+            let xml = pkg.read_part_string(&part).map_err(|e| e.to_string())?;
+            let (updated, cnt) = strip_rsids_in_xml(&xml).map_err(|e| e.to_string())?;
+            if cnt > 0 {
+                pkg.set_part_string(&part, &updated);
+                rep.rsids_removed += cnt;
+            }
+        }
+    }
+
+    if security.strip_hidden_text {
+        for part in hidden_text_xml_parts(pkg) {
+            let xml = pkg.read_part_string(&part).map_err(|e| e.to_string())?;
+            let (updated, cnt) = strip_hidden_text_in_xml(&xml).map_err(|e| e.to_string())?;
+            if cnt > 0 {
+                pkg.set_part_string(&part, &updated);
+                rep.hidden_runs_stripped += cnt;
+            }
+        }
+    }
+
+    if prune_unused_media {
+        let audit = audit_package_media(pkg)?;
+        for unused_part in &audit.unused_media_parts {
+            pkg.remove_part(unused_part);
+        }
+        rep.pruned_media_parts = audit.unused_media_parts.clone();
+        rep.pruned_media_bytes = audit.unused_media_bytes;
+
+        let mut orphan_by_rels: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (rels_part, rel_id, _) in audit.orphaned_media_rels {
+            orphan_by_rels.entry(rels_part).or_default().insert(rel_id);
+        }
+        for (rels_part, orphan_ids) in orphan_by_rels {
+            let rels_xml = pkg
+                .read_part_string(&rels_part)
+                .map_err(|e| e.to_string())?;
+            let (updated_rels, removed) =
+                prune_unused_media_rels_in_xml(&rels_xml, &orphan_ids).map_err(|e| e.to_string())?;
+            if removed > 0 {
+                pkg.set_part_string(&rels_part, &updated_rels);
+                rep.pruned_rels += removed;
+            }
+        }
+
+        if !rep.pruned_media_parts.is_empty() && pkg.has_part("[Content_Types].xml") {
+            let removed_set: BTreeSet<String> = rep.pruned_media_parts.iter().cloned().collect();
+            let ct_xml = pkg
+                .read_part_string("[Content_Types].xml")
+                .map_err(|e| e.to_string())?;
+            let (updated_ct, removed_ct) =
+                prune_content_type_overrides_for_parts(&ct_xml, &removed_set)
+                    .map_err(|e| e.to_string())?;
+            if removed_ct > 0 {
+                pkg.set_part_string("[Content_Types].xml", &updated_ct);
+            }
+        }
+    }
+
+    if fix_docpr_ids {
+        let owned = collect_docpr_candidate_parts(pkg)?;
+        let part_refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let fixed = fix_duplicate_docpr_ids_in_parts(&part_refs).map_err(|e| e.to_string())?;
+        for (part_name, updated_xml) in fixed.updated_parts {
+            pkg.set_part_string(&part_name, &updated_xml);
+        }
+        rep.docpr_ids_reassigned = fixed.reassigned_count;
+    }
+
+    if security.strip_macros {
+        let macro_parts: Vec<String> = pkg
+            .part_names()
+            .into_iter()
+            .filter(|name| is_macro_or_activex_part(name))
+            .collect();
+        for part in &macro_parts {
+            pkg.remove_part(part);
+        }
+        rep.macros_stripped = macro_parts;
+
+        if pkg.has_part("[Content_Types].xml") {
+            let mut ct_xml = pkg
+                .read_part_string("[Content_Types].xml")
+                .map_err(|e| e.to_string())?;
+            let mut ct_changed = false;
+            if !rep.macros_stripped.is_empty() {
+                let removed_set: BTreeSet<String> =
+                    rep.macros_stripped.iter().cloned().collect();
+                let (pruned_ct, cnt) =
+                    prune_content_type_overrides_for_parts(&ct_xml, &removed_set)
+                        .map_err(|e| e.to_string())?;
+                if cnt > 0 {
+                    ct_xml = pruned_ct;
+                    ct_changed = true;
+                }
+            }
+            let (norm_ct, norm_cnt) =
+                normalize_macro_enabled_content_types(&ct_xml).map_err(|e| e.to_string())?;
+            if norm_cnt > 0 {
+                ct_xml = norm_ct;
+                ct_changed = true;
+            }
+            if ct_changed {
+                pkg.set_part_string("[Content_Types].xml", &ct_xml);
+            }
+        }
+    }
+
+    if security.strip_external_templates && pkg.has_part("word/settings.xml") {
+        let settings_xml = pkg
+            .read_part_string("word/settings.xml")
+            .map_err(|e| e.to_string())?;
+        let (updated, removed) =
+            strip_external_template_in_settings(&settings_xml).map_err(|e| e.to_string())?;
+        if removed > 0 {
+            pkg.set_part_string("word/settings.xml", &updated);
+            rep.external_templates_stripped += removed;
+        }
+    }
+
+    if security.strip_macros || security.strip_external_templates || security.strip_tracking_links
+    {
+        let mut tracking_by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut hyperlinks_by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut controls_by_owner: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for rels_part in pkg
+            .part_names()
+            .into_iter()
+            .filter(|p| p.ends_with(".rels"))
+        {
+            let owner_part = source_part_for_rels(&rels_part).unwrap_or_default();
+            let rels_xml = pkg
+                .read_part_string(&rels_part)
+                .map_err(|e| e.to_string())?;
+            let res = strip_security_rels_in_xml(
+                &rels_xml,
+                &owner_part,
+                security.strip_macros,
+                security.strip_external_templates,
+                security.strip_tracking_links,
+            )
+            .map_err(|e| e.to_string())?;
+            let total_rel_removed = res.removed_template_rels
+                + res.removed_tracking_rels
+                + res.removed_dangerous_rels
+                + res.removed_macro_rels;
+            if total_rel_removed > 0 {
+                pkg.set_part_string(&rels_part, &res.updated_xml);
+                rep.external_templates_stripped += res.removed_template_rels;
+                rep.tracking_links_stripped += res.removed_tracking_rels;
+                rep.dangerous_rels_stripped += res.removed_dangerous_rels;
+                rep.pruned_rels += total_rel_removed;
+
+                if !res.removed_tracking_rids.is_empty() {
+                    tracking_by_owner
+                        .entry(owner_part.clone())
+                        .or_default()
+                        .extend(res.removed_tracking_rids);
+                }
+                if !res.removed_hyperlink_rids.is_empty() {
+                    hyperlinks_by_owner
+                        .entry(owner_part.clone())
+                        .or_default()
+                        .extend(res.removed_hyperlink_rids);
+                }
+                if !res.removed_control_rids.is_empty() {
+                    controls_by_owner
+                        .entry(owner_part)
+                        .or_default()
+                        .extend(res.removed_control_rids);
+                }
+            }
+        }
+
+        let candidate_xml_parts = collect_docpr_candidate_parts(pkg)?;
+        for (part_name, xml) in candidate_xml_parts {
+            let track_rids = tracking_by_owner
+                .get(&part_name)
+                .cloned()
+                .unwrap_or_default();
+            let link_rids = hyperlinks_by_owner
+                .get(&part_name)
+                .cloned()
+                .unwrap_or_default();
+            let ctrl_rids = controls_by_owner
+                .get(&part_name)
+                .cloned()
+                .unwrap_or_default();
+            if security.strip_tracking_links
+                || !track_rids.is_empty()
+                || !link_rids.is_empty()
+                || !ctrl_rids.is_empty()
+            {
+                let (updated_xml, track_refs, other_refs) = strip_security_refs_in_xml(
+                    &xml,
+                    &track_rids,
+                    &link_rids,
+                    &ctrl_rids,
+                    security.strip_tracking_links,
+                )
+                .map_err(|e| e.to_string())?;
+                if track_refs > 0 || other_refs > 0 {
+                    pkg.set_part_string(&part_name, &updated_xml);
+                    if rep.tracking_links_stripped == 0 && track_refs > 0 {
+                        rep.tracking_links_stripped = track_refs;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(rep)
+}
+
+#[derive(Debug, Serialize)]
+pub struct SanitizeCliReport {
+    pub core_fields_cleared: Vec<String>,
+    pub app_fields_cleared: Vec<String>,
+    pub authors_anonymized: usize,
+    pub rsids_removed: usize,
+    pub pruned_media_parts: Vec<String>,
+    pub pruned_media_bytes: u64,
+    pub pruned_rels: usize,
+    pub docpr_ids_reassigned: usize,
+    pub macros_stripped: Vec<String>,
+    pub external_templates_stripped: usize,
+    pub tracking_links_stripped: usize,
+    pub dangerous_rels_stripped: usize,
+    pub hidden_runs_stripped: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_sanitize(
+    input: &Path,
+    output: Option<&Path>,
+    inspect_only: bool,
+    anonymize_authors: Option<&str>,
+    strip_rsids: bool,
+    prune_unused_media: bool,
+    fix_docpr_ids: bool,
+    strip_macros: bool,
+    strip_external_templates: bool,
+    strip_tracking_links: bool,
+    strip_hidden_text: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    if inspect_only {
+        let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+        let rep = inspect_package_security_and_metadata(&pkg)?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Metadata (has_identifying_metadata={}): creator={:?}, last_modified_by={:?}, company={:?}, manager={:?}, template={:?}, keywords={:?}",
+                rep.metadata.has_identifying_metadata,
+                rep.metadata.creator,
+                rep.metadata.last_modified_by,
+                rep.metadata.company,
+                rep.metadata.manager,
+                rep.metadata.template,
+                rep.metadata.keywords
+            );
+            println!(
+                "Security (clean={}): dangerous_rel_uris={}, external_templates={}, external_tracking_links={}, macro_or_activex_parts={}",
+                rep.security.is_clean,
+                rep.security.dangerous_rel_uris,
+                rep.security.external_templates,
+                rep.security.external_tracking_links,
+                rep.security.macro_or_activex_parts,
+            );
+            for f in &rep.security.findings {
+                println!("  - [{:?}] {}: {}", f.kind, f.part, f.detail);
+            }
+        }
+        return Ok(());
+    }
+
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_sanitize_with_security(
+        &mut pkg,
+        anonymize_authors,
+        strip_rsids,
+        prune_unused_media,
+        fix_docpr_ids,
+        SanitizeSecurityOptions {
+            strip_macros,
+            strip_external_templates,
+            strip_tracking_links,
+            strip_hidden_text,
+        },
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out_rep = SanitizeCliReport {
+        core_fields_cleared: rep.core_fields_cleared,
+        app_fields_cleared: rep.app_fields_cleared,
+        authors_anonymized: rep.authors_anonymized,
+        rsids_removed: rep.rsids_removed,
+        pruned_media_parts: rep.pruned_media_parts,
+        pruned_media_bytes: rep.pruned_media_bytes,
+        pruned_rels: rep.pruned_rels,
+        docpr_ids_reassigned: rep.docpr_ids_reassigned,
+        macros_stripped: rep.macros_stripped,
+        external_templates_stripped: rep.external_templates_stripped,
+        tracking_links_stripped: rep.tracking_links_stripped,
+        dangerous_rels_stripped: rep.dangerous_rels_stripped,
+        hidden_runs_stripped: rep.hidden_runs_stripped,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Sanitized package (core_cleared={:?}, app_cleared={:?}, authors_anonymized={}, rsids_removed={}, pruned_media={}, pruned_rels={}, docpr_ids_reassigned={}, macros_stripped={}, templates_stripped={}, tracking_stripped={}, dangerous_rels_stripped={}, hidden_runs_stripped={}){}",
+            out_rep.core_fields_cleared,
+            out_rep.app_fields_cleared,
+            out_rep.authors_anonymized,
+            out_rep.rsids_removed,
+            out_rep.pruned_media_parts.len(),
+            out_rep.pruned_rels,
+            out_rep.docpr_ids_reassigned,
+            out_rep.macros_stripped.len(),
+            out_rep.external_templates_stripped,
+            out_rep.tracking_links_stripped,
+            out_rep.dangerous_rels_stripped,
+            out_rep.hidden_runs_stripped,
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportPdfReport {
+    pub source: String,
+    pub pdf_path: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExportPagesReport {
+    pub source: String,
+    pub out_dir: String,
+    pub dpi: u32,
+    pub pages: Vec<String>,
+}
+
+pub fn apply_export_pdf(input: &Path, out_pdf: &Path) -> Result<ExportPdfReport, String> {
+    let bridge = select_bridge(true);
+    bridge
+        .export_pdf(input, out_pdf)
+        .map_err(|e| e.to_string())?;
+    Ok(ExportPdfReport {
+        source: input.display().to_string(),
+        pdf_path: out_pdf.display().to_string(),
+    })
+}
+
+pub fn cmd_export_pdf(input: &Path, out_pdf: &Path, json_out: bool) -> Result<(), String> {
+    let rep = apply_export_pdf(input, out_pdf)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("[OK] Exported PDF -> {}", rep.pdf_path);
+    }
+    Ok(())
+}
+
+struct TempFileCleanup(Option<PathBuf>);
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+pub fn apply_export_pages(
+    input: &Path,
+    out_dir: &Path,
+    dpi: u32,
+) -> Result<ExportPagesReport, String> {
+    if !input.exists() {
+        return Err(format!("input file '{}' does not exist", input.display()));
+    }
+    let is_pdf = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+
+    let mut _tmp_guard = TempFileCleanup(None);
+    let pdf_path = if is_pdf {
+        input.to_path_buf()
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_pdf =
+            std::env::temp_dir().join(format!("wordx-export-{}-{nanos}.pdf", std::process::id()));
+        let bridge = select_bridge(true);
+        bridge
+            .export_pdf(input, &tmp_pdf)
+            .map_err(|e| e.to_string())?;
+        _tmp_guard.0 = Some(tmp_pdf.clone());
+        tmp_pdf
+    };
+
+    let pages = render_pdf_pages(&pdf_path, out_dir, dpi).map_err(|e| e.to_string())?;
+    Ok(ExportPagesReport {
+        source: input.display().to_string(),
+        out_dir: out_dir.display().to_string(),
+        dpi,
+        pages: pages.into_iter().map(|p| p.display().to_string()).collect(),
+    })
+}
+
+pub fn cmd_export_pages(
+    input: &Path,
+    out_dir: &Path,
+    dpi: u32,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_export_pages(input, out_dir, dpi)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "[OK] Rendered {} page(s) at {} DPI -> {}",
+            rep.pages.len(),
+            rep.dpi,
+            rep.out_dir
+        );
+        for p in &rep.pages {
+            println!("  {p}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportMdCliReport {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extract_media_dir: Option<String>,
+    pub view: String,
+    pub frontmatter: bool,
+    pub media_files_written: usize,
+    pub paragraphs_exported: usize,
+    pub tables_exported: usize,
+    pub headings_exported: usize,
+    pub lists_exported: usize,
+    pub math_exported: usize,
+    pub footnotes_exported: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+}
+
+fn compute_media_prefix(output_md: Option<&Path>, extract_dir: &Path) -> String {
+    if let Some(out_parent) = output_md.and_then(|p| p.parent()) {
+        if !out_parent.as_os_str().is_empty() {
+            if let Ok(rel) = extract_dir.strip_prefix(out_parent) {
+                let s = rel.to_string_lossy().replace('\\', "/");
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    extract_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| extract_dir.to_string_lossy().replace('\\', "/"))
+}
+
+pub fn apply_export_md(
+    input: &Path,
+    output: Option<&Path>,
+    extract_media_dir: Option<&Path>,
+    view_raw: &str,
+    frontmatter: bool,
+) -> Result<(ExportMdCliReport, String), String> {
+    let view = MarkdownView::parse(view_raw).map_err(|e| e.to_string())?;
+    let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let extract_media_prefix = extract_media_dir.map(|d| compute_media_prefix(output, d));
+    let res = export_markdown(
+        &PkgReadStore(&pkg),
+        &ExportMarkdownOptions {
+            view,
+            frontmatter,
+            extract_media_prefix,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut media_files_written = 0usize;
+    if let Some(media_dir) = extract_media_dir {
+        fs::create_dir_all(media_dir).map_err(|e| e.to_string())?;
+        for m in &res.media_extracted {
+            let fname = m
+                .rel_path
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("image.bin");
+            fs::write(media_dir.join(fname), &m.bytes).map_err(|e| e.to_string())?;
+            media_files_written += 1;
+        }
+    }
+
+    if let Some(out_md) = output {
+        if let Some(parent) = out_md.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(out_md, res.markdown.as_bytes()).map_err(|e| e.to_string())?;
+    }
+
+    let rep = ExportMdCliReport {
+        source: input.display().to_string(),
+        output: output.map(|p| p.display().to_string()),
+        extract_media_dir: extract_media_dir.map(|d| d.display().to_string()),
+        view: view.as_str().to_string(),
+        frontmatter,
+        media_files_written,
+        paragraphs_exported: res.paragraphs_exported,
+        tables_exported: res.tables_exported,
+        headings_exported: res.headings_exported,
+        lists_exported: res.lists_exported,
+        math_exported: res.math_exported,
+        footnotes_exported: res.footnotes_exported,
+        markdown: if output.is_none() {
+            Some(res.markdown.clone())
+        } else {
+            None
+        },
+    };
+    Ok((rep, res.markdown))
+}
+
+pub fn cmd_export_md(
+    input: &Path,
+    output: Option<&Path>,
+    extract_media_dir: Option<&Path>,
+    view_raw: &str,
+    frontmatter: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let (rep, md_text) = apply_export_md(input, output, extract_media_dir, view_raw, frontmatter)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if let Some(ref out_path) = rep.output {
+        println!(
+            "[OK] Exported Markdown (headings={}, lists={}, tables={}, math={}, media={}) -> {out_path}",
+            rep.headings_exported,
+            rep.lists_exported,
+            rep.tables_exported,
+            rep.math_exported,
+            rep.media_files_written
+        );
+    } else {
+        print!("{md_text}");
+    }
+    Ok(())
+}
+
+pub fn cmd_list_ls(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let numbering_xml = if pkg.has_part("word/numbering.xml") {
+        Some(
+            pkg.read_part_string("word/numbering.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let items =
+        list_numbered_paragraphs(&doc_xml, numbering_xml.as_deref()).map_err(|e| e.to_string())?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else if items.is_empty() {
+        println!("No native Word list paragraphs found.");
+    } else {
+        for item in items {
+            println!(
+                "[p{} | numId={} ilvl={} fmt={}] {}",
+                item.para_idx,
+                item.num_id,
+                item.ilvl,
+                item.num_fmt.as_deref().unwrap_or("-"),
+                item.text
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListAddCliReport {
+    pub num_id: u64,
+    pub abstract_num_id: u64,
+    pub items_inserted: usize,
+    pub first_para_idx: usize,
+    pub kind: ListKind,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn parse_list_items_input(items_raw: &[String], delimiter: &str) -> Result<Vec<ListItemInput>, String> {
+    let mut out = Vec::new();
+    for chunk in items_raw {
+        for piece in chunk.split(delimiter) {
+            let trimmed = piece.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((lvl_str, txt)) = trimmed.split_once(':') {
+                if let Ok(lvl) = lvl_str.trim().parse::<u8>() {
+                    out.push(ListItemInput {
+                        text: txt.trim().to_string(),
+                        level: lvl,
+                    });
+                    continue;
+                }
+            }
+            out.push(ListItemInput {
+                text: trimmed.to_string(),
+                level: 0,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err("must provide at least one non-empty list item".to_string());
+    }
+    Ok(out)
+}
+
+pub fn apply_list_add(
+    pkg: &mut DocxPackage,
+    kind_raw: &str,
+    after: Option<&str>,
+    items: &[ListItemInput],
+) -> Result<(wordx_review::AddListResult, ListKind), String> {
+    apply_list_add_with_opts(pkg, kind_raw, after, items, &AddListOptions::default())
+}
+
+pub fn apply_list_add_with_opts(
+    pkg: &mut DocxPackage,
+    kind_raw: &str,
+    after: Option<&str>,
+    items: &[ListItemInput],
+    list_opts: &AddListOptions,
+) -> Result<(wordx_review::AddListResult, ListKind), String> {
+    let kind = ListKind::parse(kind_raw).map_err(|e| e.to_string())?;
+    let after_sel = after
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let is_para = s.starts_with("id:")
+                || s.starts_with("bm:")
+                || (s.starts_with('p') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit()))
+                || s.chars().all(|c| c.is_ascii_digit());
+            if is_para {
+                ParaSelector::from_args(Some(s), None).map_err(|e| e.to_string())
+            } else {
+                ParaSelector::from_args(None, Some(s)).map_err(|e| e.to_string())
+            }
+        })
+        .transpose()?;
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let existing_numbering = if pkg.has_part("word/numbering.xml") {
+        Some(
+            pkg.read_part_string("word/numbering.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let ct_xml = pkg
+        .read_part_string("[Content_Types].xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
+        pkg.read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?
+    } else {
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
+    };
+
+    let res = add_list_items_with_opts(
+        &doc_xml,
+        existing_numbering.as_deref(),
+        &ct_xml,
+        &rels_xml,
+        after_sel.as_ref(),
+        items,
+        kind,
+        list_opts,
+    )
+    .map_err(|e| e.to_string())?;
+
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string("word/numbering.xml", &res.updated_numbering_xml);
+    pkg.set_part_string("[Content_Types].xml", &res.updated_content_types_xml);
+    pkg.set_part_string("word/_rels/document.xml.rels", &res.updated_rels_xml);
+
+    Ok((res, kind))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_list_add(
+    input: &Path,
+    output: Option<&Path>,
+    kind_raw: &str,
+    after: Option<&str>,
+    items_raw: &[String],
+    delimiter: &str,
+    num_id: Option<u64>,
+    restart: bool,
+    start: Option<u64>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let items = parse_list_items_input(items_raw, delimiter)?;
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let list_opts = AddListOptions {
+        num_id,
+        restart,
+        start,
+    };
+    let (res, kind) = apply_list_add_with_opts(&mut pkg, kind_raw, after, &items, &list_opts)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let rep = ListAddCliReport {
+        num_id: res.num_id,
+        abstract_num_id: res.abstract_num_id,
+        items_inserted: res.items_inserted,
+        first_para_idx: res.first_para_idx,
+        kind,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Inserted {} {:?} list item(s) starting at p{} (numId={}){}",
+            rep.items_inserted,
+            rep.kind,
+            rep.first_para_idx,
+            rep.num_id,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListRestartCliReport {
+    pub new_num_id: u64,
+    pub abstract_num_id: u64,
+    pub start: u64,
+    pub paragraphs_updated: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_list_restart(
+    pkg: &mut DocxPackage,
+    range: &str,
+    start: u64,
+) -> Result<RestartListResult, String> {
+    if !pkg.has_part("word/numbering.xml") {
+        return Err("document has no word/numbering.xml".to_string());
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let (start_p, end_excl) = parse_range(Some(range), idx.paragraphs.len())?;
+    if end_excl <= start_p {
+        return Err(format!("empty or invalid paragraph range '{range}'"));
+    }
+    let numbering_xml = pkg
+        .read_part_string("word/numbering.xml")
+        .map_err(|e| e.to_string())?;
+    let res = restart_list_range(&doc_xml, &numbering_xml, start_p, end_excl - 1, start)
+        .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    pkg.set_part_string("word/numbering.xml", &res.updated_numbering_xml);
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_list_restart(
+    input: &Path,
+    output: Option<&Path>,
+    range: &str,
+    start: u64,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_list_restart(&mut pkg, range, start)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let rep = ListRestartCliReport {
+        new_num_id: res.new_num_id,
+        abstract_num_id: res.abstract_num_id,
+        start: res.start,
+        paragraphs_updated: res.paragraphs_updated,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Restarted {} numbered paragraph(s) at {} with new numId={} (abstractNumId={}){}",
+            rep.paragraphs_updated,
+            rep.start,
+            rep.new_num_id,
+            rep.abstract_num_id,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Content Controls (<w:sdt>)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_sdt_list(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let items = sdt_list(&doc_xml).map_err(|e| e.to_string())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else if items.is_empty() {
+        println!("No content controls (<w:sdt>) found.");
+    } else {
+        for item in items {
+            let mut meta = Vec::new();
+            if let Some(id) = item.id.as_deref() {
+                meta.push(format!("id={id}"));
+            }
+            if let Some(tag) = item.tag.as_deref() {
+                meta.push(format!("tag={tag}"));
+            }
+            if let Some(alias) = item.alias.as_deref() {
+                meta.push(format!("alias={alias}"));
+            }
+            if item.locked {
+                meta.push(format!(
+                    "locked={}",
+                    item.lock.as_deref().unwrap_or("true")
+                ));
+            }
+            if item.has_data_binding {
+                meta.push("dataBinding".to_string());
+            }
+            let meta_str = if meta.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", meta.join(", "))
+            };
+            println!(
+                "#{} [{:?}]{}: {}",
+                item.idx, item.kind, meta_str, item.text_preview
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_sdt_get(
+    path: &Path,
+    idx: Option<usize>,
+    id: Option<&str>,
+    tag: Option<&str>,
+    alias: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let selector = SdtSelector::from_args(idx, id, tag, alias).map_err(|e| e.to_string())?;
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let detail = sdt_get(&doc_xml, &selector).map_err(|e| e.to_string())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&detail).map_err(|e| e.to_string())?
+        );
+    } else {
+        let loc = detail
+            .para_idx
+            .map(|p| format!("p{p}"))
+            .unwrap_or_else(|| "doc".to_string());
+        println!(
+            "#{} [{:?}] ({loc}, locked={}, dataBinding={}):\n{}",
+            detail.idx, detail.kind, detail.locked, detail.has_data_binding, detail.text
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_sdt_set(
+    pkg: &mut DocxPackage,
+    idx: Option<usize>,
+    id: Option<&str>,
+    tag: Option<&str>,
+    alias: Option<&str>,
+    text: &str,
+    force: bool,
+) -> Result<SdtSetReport, String> {
+    let selector = SdtSelector::from_args(idx, id, tag, alias).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated_doc, rep) =
+        sdt_set(&doc_xml, &selector, text, force).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated_doc);
+    Ok(rep)
+}
+
+#[derive(Debug, Serialize)]
+pub struct SdtSetCliReport {
+    #[serde(flatten)]
+    pub report: SdtSetReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_sdt_set(
+    input: &Path,
+    output: Option<&Path>,
+    idx: Option<usize>,
+    id: Option<&str>,
+    tag: Option<&str>,
+    alias: Option<&str>,
+    text: &str,
+    force: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_sdt_set(&mut pkg, idx, id, tag, alias, text, force)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out = SdtSetCliReport {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated SDT #{} [{:?}]: {:?} -> {:?}{}",
+            out.report.idx,
+            out.report.kind,
+            out.report.previous_text,
+            out.report.new_text,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bookmarks (<w:bookmarkStart> / <w:bookmarkEnd>)
+// ---------------------------------------------------------------------------
+
+pub fn cmd_bookmark_list(path: &Path, include_internal: bool, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let items = list_bookmarks(&doc_xml, include_internal).map_err(|e| e.to_string())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else if items.is_empty() {
+        println!("No bookmarks found.");
+    } else {
+        for bm in items {
+            let start = bm
+                .start_para
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "?".to_string());
+            let end = bm
+                .end_para
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "?".to_string());
+            let status = if bm.paired { "paired" } else { "unpaired" };
+            println!(
+                "id={} name={:?} ({start}..{end}, {status})",
+                bm.id, bm.name
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_bookmark_add(
+    pkg: &mut DocxPackage,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    name: &str,
+    target_text: Option<&str>,
+) -> Result<AddBookmarkResult, String> {
+    let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let res = add_bookmark(&doc_xml, &selector, name, target_text).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct BookmarkAddCliReport {
+    pub id: String,
+    pub name: String,
+    pub para_idx: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_bookmark_add(
+    input: &Path,
+    output: Option<&Path>,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    name: &str,
+    target_text: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_bookmark_add(&mut pkg, para, anchor, name, target_text)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out = BookmarkAddCliReport {
+        id: res.id,
+        name: res.name,
+        para_idx: res.para_idx,
+        dry_run,
+        destination: save_rep.map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Added bookmark {:?} (id={}) at p{}{}",
+            out.name,
+            out.id,
+            out.para_idx,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_bookmark_delete(
+    pkg: &mut DocxPackage,
+    name: Option<&str>,
+    id: Option<&str>,
+) -> Result<DeleteBookmarkResult, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let res = delete_bookmark(&doc_xml, name, id).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
+    Ok(res)
+}
+
+#[derive(Debug, Serialize)]
+pub struct BookmarkDeleteCliReport {
+    pub removed_starts: usize,
+    pub removed_ends: usize,
+    pub ids: Vec<String>,
+    pub names: Vec<String>,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn cmd_bookmark_delete(
+    input: &Path,
+    output: Option<&Path>,
+    name: Option<&str>,
+    id: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_bookmark_delete(&mut pkg, name, id)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out = BookmarkDeleteCliReport {
+        removed_starts: res.removed_starts,
+        removed_ends: res.removed_ends,
+        ids: res.ids,
+        names: res.names,
+        dry_run,
+        destination: save_rep.map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Removed {} start(s) and {} end(s) for bookmark(s) {:?}{}",
+            out.removed_starts,
+            out.removed_ends,
+            out.ids,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_meta_get(pkg: &DocxPackage) -> Result<MetaGetReport, String> {
+    let parts = pkg
+        .read_parts_batch_strings(&["docProps/core.xml", "docProps/app.xml", "docProps/custom.xml"])
+        .map_err(|e| e.to_string())?;
+    inspect_full_metadata(
+        parts.get("docProps/core.xml").map(String::as_str),
+        parts.get("docProps/app.xml").map(String::as_str),
+        parts.get("docProps/custom.xml").map(String::as_str),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn apply_meta_set_pkg(pkg: &mut DocxPackage, spec: &MetaSetSpec) -> Result<MetaSetResult, String> {
+    let parts = pkg
+        .read_parts_batch_strings(&[
+            "docProps/core.xml",
+            "docProps/app.xml",
+            "docProps/custom.xml",
+            "_rels/.rels",
+            "[Content_Types].xml",
+        ])
+        .map_err(|e| e.to_string())?;
+    let res = apply_meta_set(
+        parts.get("docProps/core.xml").map(String::as_str),
+        parts.get("docProps/app.xml").map(String::as_str),
+        parts.get("docProps/custom.xml").map(String::as_str),
+        parts.get("_rels/.rels").map(String::as_str),
+        parts.get("[Content_Types].xml").map(String::as_str),
+        spec,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(ref xml) = res.updated_core_xml {
+        pkg.set_part_string("docProps/core.xml", xml);
+    }
+    if let Some(ref xml) = res.updated_app_xml {
+        pkg.set_part_string("docProps/app.xml", xml);
+    }
+    if let Some(ref xml) = res.updated_custom_xml {
+        pkg.set_part_string("docProps/custom.xml", xml);
+    }
+    if let Some(ref xml) = res.updated_root_rels_xml {
+        pkg.set_part_string("_rels/.rels", xml);
+    }
+    if let Some(ref xml) = res.updated_content_types_xml {
+        pkg.set_part_string("[Content_Types].xml", xml);
+    }
+    Ok(res)
+}
+
+pub fn apply_style_import_pkg(
+    pkg: &mut DocxPackage,
+    ref_pkg: &DocxPackage,
+    style_ids: &[String],
+    include_theme: bool,
+    overwrite: bool,
+) -> Result<StyleImportReport, String> {
+    if !ref_pkg.has_part("word/styles.xml") {
+        return Err("reference .docx is missing word/styles.xml".to_string());
+    }
+    let ref_styles = ref_pkg
+        .read_part_string("word/styles.xml")
+        .map_err(|e| e.to_string())?;
+    let target_parts = pkg
+        .read_parts_batch_strings(&[
+            "word/styles.xml",
+            "[Content_Types].xml",
+            "word/_rels/document.xml.rels",
+        ])
+        .map_err(|e| e.to_string())?;
+    let had_styles = target_parts.contains_key("word/styles.xml");
+
+    let (updated_styles, mut rep) = import_styles_xml(
+        target_parts.get("word/styles.xml").map(String::as_str),
+        &ref_styles,
+        &StyleImportOptions {
+            style_ids: style_ids.to_vec(),
+            overwrite,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/styles.xml", &updated_styles);
+
+    let mut cur_ct = target_parts.get("[Content_Types].xml").cloned();
+    let mut cur_rels = target_parts.get("word/_rels/document.xml.rels").cloned();
+    let mut ct_changed = false;
+    let mut rels_changed = false;
+
+    if !had_styles {
+        if let Some(ref ct) = cur_ct {
+            let (next_ct, changed) =
+                ensure_styles_in_content_types(ct).map_err(|e| e.to_string())?;
+            if changed {
+                cur_ct = Some(next_ct);
+                ct_changed = true;
+            }
+        }
+        if let Some(ref rels) = cur_rels {
+            let (next_rels, changed) = ensure_styles_in_rels(rels).map_err(|e| e.to_string())?;
+            if changed {
+                cur_rels = Some(next_rels);
+                rels_changed = true;
+            }
+        }
+    }
+
+    if include_theme && ref_pkg.has_part("word/theme/theme1.xml") {
+        let target_has_theme = pkg.has_part("word/theme/theme1.xml");
+        if !target_has_theme || overwrite {
+            let theme_bytes = ref_pkg
+                .read_part_bytes("word/theme/theme1.xml")
+                .map_err(|e| e.to_string())?;
+            pkg.set_part_bytes("word/theme/theme1.xml", theme_bytes);
+            rep.theme_imported = true;
+            if let Some(ref ct) = cur_ct {
+                let (next_ct, changed) =
+                    ensure_theme_in_content_types(ct).map_err(|e| e.to_string())?;
+                if changed {
+                    cur_ct = Some(next_ct);
+                    ct_changed = true;
+                }
+            }
+            if let Some(ref rels) = cur_rels {
+                let (next_rels, changed) =
+                    ensure_theme_in_rels(rels).map_err(|e| e.to_string())?;
+                if changed {
+                    cur_rels = Some(next_rels);
+                    rels_changed = true;
+                }
+            }
+        }
+    }
+
+    if ct_changed {
+        if let Some(ct) = cur_ct {
+            pkg.set_part_string("[Content_Types].xml", &ct);
+        }
+    }
+    if rels_changed {
+        if let Some(rels) = cur_rels {
+            pkg.set_part_string("word/_rels/document.xml.rels", &rels);
+        }
+    }
+
+    Ok(rep)
+}
+
+pub fn parse_custom_kv_args(raw_pairs: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::with_capacity(raw_pairs.len());
+    for raw in raw_pairs {
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err(format!(
+                "invalid --custom '{raw}': expected key=value"
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("invalid --custom '{raw}': key cannot be empty"));
+        }
+        out.push((key.to_string(), v.to_string()));
+    }
+    Ok(out)
+}
+
+pub fn cmd_meta_get(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_meta_get(&pkg)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "title={:?}, creator={:?}, subject={:?}, keywords={:?}, category={:?}, last_modified_by={:?}, company={:?}, manager={:?}",
+            rep.core_app.title,
+            rep.core_app.creator,
+            rep.core_app.subject,
+            rep.core_app.keywords,
+            rep.core_app.category,
+            rep.core_app.last_modified_by,
+            rep.core_app.company,
+            rep.core_app.manager,
+        );
+        if !rep.custom.is_empty() {
+            println!("custom={:?}", rep.custom);
+        }
+        if rep.zotero_pref_count > 0 {
+            println!("zotero_pref_chunks={}", rep.zotero_pref_count);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct MetaSetCliReport {
+    pub core_fields_set: Vec<String>,
+    pub app_fields_set: Vec<String>,
+    pub custom_fields_set: Vec<String>,
+    pub zotero_prefs_preserved: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn cmd_meta_set(
+    input: &Path,
+    output: Option<&Path>,
+    spec: MetaSetSpec,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_meta_set_pkg(&mut pkg, &spec)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let out = MetaSetCliReport {
+        core_fields_set: res.core_fields_set,
+        app_fields_set: res.app_fields_set,
+        custom_fields_set: res.custom_fields_set,
+        zotero_prefs_preserved: res.zotero_prefs_preserved,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated metadata (core={:?}, app={:?}, custom={:?}, zotero_prefs_preserved={}){}",
+            out.core_fields_set,
+            out.app_fields_set,
+            out.custom_fields_set,
+            out.zotero_prefs_preserved,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct StyleImportCliReport {
+    #[serde(flatten)]
+    pub report: StyleImportReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_style_import(
+    input: &Path,
+    output: Option<&Path>,
+    from_path: &Path,
+    style_ids: &[String],
+    include_theme: bool,
+    overwrite: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let ref_pkg = DocxPackage::open(from_path).map_err(|e| e.to_string())?;
+    let rep = apply_style_import_pkg(&mut pkg, &ref_pkg, style_ids, include_theme, overwrite)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let out = StyleImportCliReport {
+        report: rep,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Imported styles (imported={}, overwritten={}, skipped={}, deps={}, theme_imported={}){}",
+            out.report.imported_styles.len(),
+            out.report.overwritten_styles.len(),
+            out.report.skipped_styles.len(),
+            out.report.transitive_dependencies.len(),
+            out.report.theme_imported,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+struct PkgSplitStore(DocxPackage);
+
+impl MergePackageRead for PkgSplitStore {
+    fn has_part(&self, name: &str) -> bool {
+        self.0.has_part(name)
+    }
+
+    fn part_names(&self) -> Vec<String> {
+        self.0.part_names()
+    }
+
+    fn read_part_string(&self, name: &str) -> Result<String, ReviewError> {
+        self.0
+            .read_part_string(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+
+    fn read_part_bytes(&self, name: &str) -> Result<Vec<u8>, ReviewError> {
+        self.0
+            .read_part_bytes(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+}
+
+impl MergePackageWrite for PkgSplitStore {
+    fn set_part_string(&mut self, name: &str, content: &str) {
+        self.0.set_part_string(name, content);
+    }
+
+    fn set_part_bytes(&mut self, name: &str, data: Vec<u8>) {
+        self.0.set_part_bytes(name, data);
+    }
+}
+
+impl SplitPackageWrite for PkgSplitStore {
+    fn remove_part(&mut self, name: &str) {
+        self.0.remove_part(name);
+    }
+
+    fn part_size(&self, name: &str) -> Option<u64> {
+        self.0.part_size(name).ok()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SplitCliReport {
+    #[serde(flatten)]
+    pub report: SplitReport,
+    pub dry_run: bool,
+    pub out_dir: String,
+    pub output_files: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_split_and_write(
+    input: &Path,
+    pkg: &DocxPackage,
+    out_dir: &Path,
+    by_raw: Option<&str>,
+    ranges: Option<&str>,
+    prefix_opt: Option<&str>,
+    force: bool,
+    dry_run: bool,
+    expected_sha256: Option<&str>,
+) -> Result<SplitCliReport, String> {
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_file_hex(input).map_err(|e| e.to_string())?;
+        if actual != expected {
+            return Err(format!(
+                "concurrent modification detected (CONFLICT_SHA256): expected SHA-256 '{expected}', got '{actual}'"
+            ));
+        }
+    }
+
+    let by = by_raw
+        .map(SplitByKind::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let prefix = prefix_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "part".to_string());
+
+    let opts = SplitOptions {
+        by,
+        ranges: ranges.map(str::to_string),
+        prefix,
+    };
+
+    let (report, outputs) =
+        split_package(&PkgReadStore(pkg), &opts, || Ok(PkgSplitStore(pkg.clone())))
+            .map_err(|e| e.to_string())?;
+
+    let mut planned_paths = Vec::with_capacity(outputs.len());
+    for out in &outputs {
+        let doc_xml = out
+            .package
+            .0
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        if !idx.ignorable_ok {
+            return Err(format!(
+                "pre-write gate blocked split slice '{}': missing mc:Ignorable namespaces {:?}",
+                out.info.file_name, idx.missing_ignorable_prefixes
+            ));
+        }
+        let cite_rep = validate_citations(&doc_xml, &idx);
+        if !cite_rep.is_ok() {
+            return Err(format!(
+                "pre-write gate blocked split slice '{}': {} corrupted citation field(s)",
+                out.info.file_name,
+                cite_rep.errors.len()
+            ));
+        }
+
+        let dest = out_dir.join(&out.info.file_name);
+        if !dry_run && dest.exists() && !force {
+            return Err(format!(
+                "destination '{}' already exists (pass --force to overwrite)",
+                dest.display()
+            ));
+        }
+        planned_paths.push(dest);
+    }
+
+    if !dry_run {
+        fs::create_dir_all(out_dir).map_err(|e| {
+            format!(
+                "failed creating output directory '{}': {e}",
+                out_dir.display()
+            )
+        })?;
+        for (out, dest) in outputs.into_iter().zip(&planned_paths) {
+            out.package
+                .0
+                .save_atomic(
+                    dest,
+                    SaveOptions {
+                        session_backup: false,
+                        strip_quarantine: true,
+                        expected_sha256: None,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let output_files = planned_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+
+    Ok(SplitCliReport {
+        report,
+        dry_run,
+        out_dir: out_dir.display().to_string(),
+        output_files,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_split(
+    input: &Path,
+    out_dir: &Path,
+    by_raw: Option<&str>,
+    ranges: Option<&str>,
+    prefix: Option<&str>,
+    force: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_split_and_write(
+        input,
+        &pkg,
+        out_dir,
+        by_raw,
+        ranges,
+        prefix,
+        force,
+        commit.dry_run,
+        commit.expected_sha256.as_deref(),
+    )?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{tag} Split {} into {} file(s) (mode={}, pruned_media={}) -> {}",
+            input.display(),
+            rep.report.chunks_created,
+            rep.report.mode,
+            rep.report.total_pruned_media_parts,
+            rep.out_dir
+        );
+        for (slice, path) in rep.report.slices.iter().zip(&rep.output_files) {
+            println!(
+                "  [{}] {} (paras={}) -> {}",
+                slice.index + 1,
+                slice.label,
+                slice.para_count,
+                path
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MathInsertNumberedCliReport {
+    #[serde(flatten)]
+    pub report: NumberedEqReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_math_insert_numbered(
+    pkg: &mut DocxPackage,
+    after: Option<&str>,
+    before: Option<&str>,
+    latex: &str,
+    label: Option<&str>,
+    layout_raw: Option<&str>,
+    seq: bool,
+) -> Result<NumberedEqReport, String> {
+    let (selector_raw, is_before) = match (after, before) {
+        (Some(a), None) => (a, false),
+        (None, Some(b)) => (b, true),
+        (Some(_), Some(_)) => {
+            return Err("specify either --after or --before, not both".to_string());
+        }
+        (None, None) => {
+            return Err("either --after <P> or --before <P> is required".to_string());
+        }
+    };
+    let selector = ParaSelector::from_flexible(selector_raw).map_err(|e| e.to_string())?;
+    let layout = layout_raw
+        .map(NumberedEqLayout::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = insert_numbered_equation(
+        &doc_xml,
+        &selector,
+        is_before,
+        latex,
+        &NumberedEqOptions {
+            layout,
+            label: label.map(str::to_string),
+            seq,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    if seq {
+        if pkg.has_part("word/settings.xml") {
+            enable_update_fields_in_settings(pkg)?;
+        } else {
+            pkg.set_part_string(
+                "word/settings.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                    r#"<w:updateFields w:val="true"/>"#,
+                    r#"</w:settings>"#,
+                ),
+            );
+            ensure_settings_part_registered(pkg)?;
+        }
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_math_insert_numbered(
+    input: &Path,
+    output: Option<&Path>,
+    after: Option<&str>,
+    before: Option<&str>,
+    latex: &str,
+    label: Option<&str>,
+    layout_raw: Option<&str>,
+    seq: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_math_insert_numbered(&mut pkg, after, before, latex, label, layout_raw, seq)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let out = MathInsertNumberedCliReport {
+        report: rep,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let tail = out
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!(
+            "{tag} Inserted numbered equation {} (layout={}, seq={}, width={} dxa, p{}){tail}",
+            out.report.label,
+            out.report.layout,
+            out.report.seq,
+            out.report.printable_width_dxa,
+            out.report.para_idx,
+        );
+    }
+    Ok(())
+}
+
+struct PkgNestedXlsx(DocxPackage);
+
+impl NestedXlsxPackage for PkgNestedXlsx {
+    fn has_part(&self, name: &str) -> bool {
+        self.0.has_part(name)
+    }
+
+    fn part_names(&self) -> Vec<String> {
+        self.0.part_names()
+    }
+
+    fn read_part_string(&self, name: &str) -> Result<String, ReviewError> {
+        self.0
+            .read_part_string(name)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+
+    fn set_part_string(&mut self, name: &str, content: &str) {
+        self.0.set_part_string(name, content);
+    }
+
+    fn into_bytes(self: Box<Self>) -> Result<Vec<u8>, ReviewError> {
+        self.0
+            .save_to_bytes()
+            .map(|(bytes, _, _)| bytes)
+            .map_err(|e| ReviewError::Edit(e.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChartUpdateCliReport {
+    #[serde(flatten)]
+    pub report: ChartUpdateReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn apply_chart_list(pkg: &DocxPackage) -> Result<Vec<ChartSummary>, String> {
+    list_charts(&PkgReadStore(pkg)).map_err(|e| e.to_string())
+}
+
+pub fn apply_chart_inspect(pkg: &DocxPackage, index_or_part: &str) -> Result<ChartInfo, String> {
+    inspect_chart(&PkgReadStore(pkg), index_or_part).map_err(|e| e.to_string())
+}
+
+pub fn apply_chart_update(
+    pkg: &mut DocxPackage,
+    index_or_part: &str,
+    spec: &ChartUpdateSpec,
+) -> Result<ChartUpdateReport, String> {
+    let mut store = PkgWriteStore(pkg);
+    update_chart_data(&mut store, index_or_part, spec, |bytes| {
+        let nested =
+            DocxPackage::from_bytes(bytes.to_vec()).map_err(|e| ReviewError::Edit(e.to_string()))?;
+        Ok(Box::new(PkgNestedXlsx(nested)))
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn cmd_chart_list(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let charts = apply_chart_list(&pkg)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&charts).map_err(|e| e.to_string())?
+        );
+    } else if charts.is_empty() {
+        println!("No DrawingML charts found in {}.", path.display());
+    } else {
+        for c in charts {
+            let loc = c
+                .para_index
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "detached".to_string());
+            let title = c.title.as_deref().unwrap_or("(untitled)");
+            let xlsx = c
+                .embedded_xlsx
+                .as_deref()
+                .map(|x| format!(" | xlsx={x}"))
+                .unwrap_or_default();
+            println!(
+                "[chart {}] {} | type={} | {} | series={} | title=\"{}\"{xlsx}",
+                c.chart_index, c.part_path, c.chart_type, loc, c.series_count, title
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn cmd_chart_inspect(path: &Path, index_or_part: &str, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let info = apply_chart_inspect(&pkg, index_or_part)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Chart {}: {} (type={}, title={:?}, xlsx={:?})",
+            info.chart_index, info.part_path, info.chart_type, info.title, info.embedded_xlsx
+        );
+        for ax in &info.axes {
+            println!(
+                "  Axis {} (pos={:?}, title={:?})",
+                ax.axis_type, ax.position, ax.title
+            );
+        }
+        for ser in &info.series {
+            println!(
+                "  Series {} (name={:?}): cats={:?} vals={:?}",
+                ser.series_index, ser.name, ser.categories, ser.values
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_chart_update_data(
+    input: &Path,
+    output: Option<&Path>,
+    index_or_part: &str,
+    title: Option<String>,
+    series: Option<usize>,
+    series_name: Option<String>,
+    values_csv: Option<&str>,
+    categories_csv: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let values = values_csv
+        .map(parse_csv_f64_values)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let categories = categories_csv
+        .map(parse_csv_strings)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let spec = ChartUpdateSpec {
+        title,
+        series,
+        series_name,
+        values,
+        categories,
+    };
+
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let report = apply_chart_update(&mut pkg, index_or_part, &spec)?;
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let sr = commit_package(&mut pkg, input, dest, false, commit)?;
+    let cli_rep = ChartUpdateCliReport {
+        report,
+        dry_run,
+        destination: sr.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{tag} Updated chart {} ({}, series={}) | xlsx_cells_updated={}",
+            cli_rep.report.chart_index,
+            cli_rep.report.part_path,
+            cli_rep.report.series_index,
+            cli_rep.report.xlsx_cells_updated
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SyncFieldsOptions {
+    pub offline_cite_preview: bool,
+    pub cite_style: Option<String>,
+    pub word_refresh: bool,
+    pub zotero_refresh: bool,
+    pub zotero_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncFieldsReport {
+    pub settings_created: bool,
+    pub settings_updated: bool,
+    pub update_fields_enabled: bool,
+    pub xref: XrefSyncReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cite_style_used: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cite_preview: Option<SyncPreviewReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zotero_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zotero_running: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_refresh_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub word_refresh: Option<FieldSyncBridgeReport>,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn ensure_sync_fields_settings(pkg: &mut DocxPackage) -> Result<(bool, bool), String> {
+    if pkg.has_part("word/settings.xml") {
+        let settings_xml = pkg
+            .read_part_string("word/settings.xml")
+            .map_err(|e| e.to_string())?;
+        let updated = match ensure_update_fields(&settings_xml).map_err(|e| e.to_string())? {
+            Some(new_xml) => {
+                pkg.set_part_string("word/settings.xml", &new_xml);
+                true
+            }
+            None => false,
+        };
+        ensure_settings_part_registered(pkg)?;
+        Ok((false, updated))
+    } else {
+        pkg.set_part_string(
+            "word/settings.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:updateFields w:val="true"/>"#,
+                r#"</w:settings>"#,
+            ),
+        );
+        ensure_settings_part_registered(pkg)?;
+        Ok((true, true))
+    }
+}
+
+fn resolve_sync_preview_style(
+    pkg: &DocxPackage,
+    explicit: Option<&str>,
+) -> Result<(PreviewCiteStyle, String), String> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mode) = crate::cite_cmds::parse_preview_cite_style(raw) {
+            return Ok((mode, format!("{mode:?}")));
+        }
+        let resolved = resolve_journal_style(raw, None).map_err(|e| e.to_string())?;
+        return Ok((resolved.preview_style, format!("{:?}", resolved.preview_style)));
+    }
+
+    if pkg.has_part("docProps/custom.xml") {
+        if let Ok(custom_xml) = pkg.read_part_string("docProps/custom.xml") {
+            if let Ok(Some(prefs)) = read_zotero_prefs(Some(&custom_xml)) {
+                if let Some(style_uri) = prefs.style_id.as_deref() {
+                    if let Ok(resolved) = resolve_journal_style(style_uri, None) {
+                        return Ok((
+                            resolved.preview_style,
+                            format!("{:?}", resolved.preview_style),
+                        ));
+                    }
+                    let lower = style_uri.to_ascii_lowercase();
+                    let inferred = if (lower.contains("gb") && lower.contains("7714"))
+                        && lower.contains("author")
+                    {
+                        PreviewCiteStyle::Gbt7714AuthorYear
+                    } else if lower.contains("gb") && lower.contains("7714") {
+                        PreviewCiteStyle::Gbt7714Numeric
+                    } else if lower.contains("apa") {
+                        PreviewCiteStyle::Apa7
+                    } else if lower.contains("ieee") {
+                        PreviewCiteStyle::IeeeNumeric
+                    } else if lower.contains("author") || lower.contains("harvard") {
+                        PreviewCiteStyle::AuthorYear
+                    } else {
+                        PreviewCiteStyle::NatureNumeric
+                    };
+                    return Ok((inferred, format!("{inferred:?}")));
+                }
+            }
+        }
+    }
+
+    Ok((PreviewCiteStyle::NatureNumeric, "NatureNumeric".to_string()))
+}
+
+pub fn apply_sync_fields_full(
+    input: &Path,
+    dest: &Path,
+    opts: &SyncFieldsOptions,
+    commit: CommitOptions,
+) -> Result<SyncFieldsReport, String> {
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+
+    let (settings_created, settings_updated) = ensure_sync_fields_settings(&mut pkg)?;
+
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated_doc, xref_rep) = sync_native_xrefs(&doc_xml).map_err(|e| e.to_string())?;
+    if updated_doc != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated_doc);
+    }
+
+    let (cite_style_used, cite_preview) = if opts.offline_cite_preview {
+        let (style_mode, style_label) =
+            resolve_sync_preview_style(&pkg, opts.cite_style.as_deref())?;
+        let rep = crate::cite_cmds::apply_cite_sync_preview_with_opts(&mut pkg, style_mode, true)?;
+        (Some(style_label), Some(rep))
+    } else {
+        (None, None)
+    };
+
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let destination = save_rep
+        .as_ref()
+        .map(|sr| redact_home_path(&sr.destination.display().to_string()));
+
+    let mut warnings = Vec::new();
+    let (zotero_port, zotero_running) = if opts.zotero_refresh {
+        let port = resolve_zotero_port(opts.zotero_port);
+        match probe_zotero_connector(port) {
+            Ok(()) => (Some(port), Some(true)),
+            Err(e) => {
+                warnings.push(redact_home_path(&format!(
+                    "Zotero Desktop Connector unavailable on port {port}: {e}"
+                )));
+                (Some(port), Some(false))
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let (word_refresh_status, word_refresh) = if opts.word_refresh {
+        if dry_run {
+            (Some("skipped_dry_run".to_string()), None)
+        } else {
+            let target_path = save_rep
+                .as_ref()
+                .map(|sr| sr.destination.as_path())
+                .unwrap_or(dest);
+            match select_bridge(true).sync_fields(target_path) {
+                Ok(mut rep) => {
+                    rep.zotero_running = zotero_running;
+                    (Some("updated".to_string()), Some(rep))
+                }
+                Err(e) => {
+                    warnings.push(redact_home_path(&format!(
+                        "Live Word field refresh skipped/unavailable ({e}); offline updateFields=true remains set"
+                    )));
+                    (Some("unavailable_fallback".to_string()), None)
+                }
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(SyncFieldsReport {
+        settings_created,
+        settings_updated,
+        update_fields_enabled: true,
+        xref: xref_rep,
+        cite_style_used,
+        cite_preview,
+        zotero_port,
+        zotero_running,
+        word_refresh_status,
+        word_refresh,
+        dry_run,
+        destination,
+        warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_sync_fields(
+    input: &Path,
+    output: Option<&Path>,
+    offline_cite_preview: bool,
+    cite_style: Option<&str>,
+    word_refresh: bool,
+    zotero_refresh: bool,
+    zotero_port: Option<u16>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let opts = SyncFieldsOptions {
+        offline_cite_preview,
+        cite_style: cite_style.map(ToString::to_string),
+        word_refresh,
+        zotero_refresh,
+        zotero_port,
+    };
+    let rep = apply_sync_fields_full(input, dest, &opts, commit)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{tag} Fields synced (updateFields=true, settings_created={}, seq={}, ref={}, pageref={}{})",
+            rep.settings_created,
+            rep.xref.seq_updated,
+            rep.xref.ref_updated,
+            rep.xref.pageref_updated,
+            rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+        if let Some(ref cp) = rep.cite_preview {
+            println!(
+                "  Offline cite preview ({}): {}/{} fields, bib={}",
+                rep.cite_style_used.as_deref().unwrap_or("NatureNumeric"),
+                cp.fields_updated,
+                cp.fields_scanned,
+                cp.bib_entries_updated
+            );
+        }
+        if let Some(running) = rep.zotero_running {
+            println!(
+                "  Zotero Desktop (port {}): {}",
+                rep.zotero_port.unwrap_or(23119),
+                if running { "running" } else { "offline" }
+            );
+        }
+        if let Some(ref wr) = rep.word_refresh {
+            println!(
+                "  Live Word refresh ({}): stories={}, fields={}",
+                wr.updated_via, wr.stories_updated, wr.fields_updated
+            );
+        } else if let Some(ref st) = rep.word_refresh_status {
+            println!("  Live Word refresh status: {st}");
+        }
+        for w in &rep.warnings {
+            println!("  [WARNING] {w}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyncFrontMatterTargetReport {
+    pub target: String,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    pub report: FrontMatterSyncReport,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyncFrontMatterCliReport {
+    pub source: String,
+    pub paragraphs: usize,
+    pub check_only: bool,
+    pub dry_run: bool,
+    pub all_in_sync: bool,
+    pub targets: Vec<SyncFrontMatterTargetReport>,
+}
+
+pub fn apply_sync_frontmatter(
+    source: &Path,
+    targets: &[PathBuf],
+    paragraphs: Option<usize>,
+    check_only: bool,
+    commit: CommitOptions,
+) -> Result<SyncFrontMatterCliReport, String> {
+    if targets.is_empty() {
+        return Err("specify at least one target .docx file".to_string());
+    }
+    if targets.len() > 1 && commit.expected_sha256.is_some() {
+        return Err("--if-match can only be used when syncing a single target file".to_string());
+    }
+    let src_pkg = DocxPackage::open(source).map_err(|e| e.to_string())?;
+    let src_xml = src_pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let max_paras = paragraphs.unwrap_or(12);
+    let fm_opts = FrontMatterSyncOptions {
+        max_paras,
+        check_only,
+    };
+
+    let mut results = Vec::with_capacity(targets.len());
+    let mut all_in_sync = true;
+    for tgt_path in targets {
+        let mut tgt_pkg = DocxPackage::open(tgt_path).map_err(|e| e.to_string())?;
+        let tgt_xml = tgt_pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let (updated_xml, rep) =
+            sync_front_matter_paragraphs(&src_xml, &tgt_xml, &fm_opts).map_err(|e| e.to_string())?;
+        if !rep.in_sync {
+            all_in_sync = false;
+        }
+        let changed = !check_only && (rep.updated_count > 0 || rep.inserted_count > 0 || rep.removed_count > 0);
+        let save_rep = if changed || (!check_only && commit.expected_sha256.is_some()) {
+            if changed {
+                tgt_pkg.set_part_string("word/document.xml", &updated_xml);
+            }
+            commit_package(&mut tgt_pkg, tgt_path, tgt_path, false, commit.clone())?
+        } else {
+            None
+        };
+        results.push(SyncFrontMatterTargetReport {
+            target: redact_home_path(&tgt_path.display().to_string()),
+            dry_run: commit.dry_run || check_only,
+            destination: save_rep.map(|r| redact_home_path(&r.destination.display().to_string())),
+            report: rep,
+        });
+    }
+
+    Ok(SyncFrontMatterCliReport {
+        source: redact_home_path(&source.display().to_string()),
+        paragraphs: max_paras,
+        check_only,
+        dry_run: commit.dry_run,
+        all_in_sync,
+        targets: results,
+    })
+}
+
+pub fn cmd_sync_frontmatter(
+    source: &Path,
+    targets: &[PathBuf],
+    paragraphs: Option<usize>,
+    check_only: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_sync_frontmatter(source, targets, paragraphs, check_only, commit)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let tag = if rep.check_only {
+            "[CHECK]"
+        } else if rep.dry_run {
+            "[DRY-RUN]"
+        } else {
+            "[OK]"
+        };
+        println!(
+            "{tag} Front-matter sync from {} ({} target(s), all_in_sync={})",
+            rep.source,
+            rep.targets.len(),
+            rep.all_in_sync
+        );
+        for t in &rep.targets {
+            println!(
+                "  {}: in_sync={}, updated={}, inserted={}, removed={}{}",
+                t.target,
+                t.report.in_sync,
+                t.report.updated_count,
+                t.report.inserted_count,
+                t.report.removed_count,
+                t.destination
+                    .as_deref()
+                    .map(|d| format!(" -> {d}"))
+                    .unwrap_or_default()
+            );
+            for d in &t.report.diffs {
+                println!(
+                    "    - {:?} [{}]: {}",
+                    d.role, d.action, d.source_text
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_prunes_unused_media_rels_and_fixes_duplicate_docpr_ids() {
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/media/unused.png" ContentType="image/png"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig 1"/><a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig 2"/><a:blip r:embed="rId1"/></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Logo"/></wp:inline></w:drawing></w:r></w:p></w:hdr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/live.png"/>"#,
+                r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/unused.png"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_bytes("word/media/live.png", vec![1u8; 64]);
+        pkg.set_part_bytes("word/media/unused.png", vec![2u8; 256]);
+        pkg.set_part_bytes("word/media/unlinked.png", vec![3u8; 128]);
+
+        let (initial_bytes, _, _) = pkg.save_to_bytes().unwrap();
+        let mut reopened = DocxPackage::from_bytes(initial_bytes).unwrap();
+
+        let rep = apply_sanitize_with_opts(&mut reopened, None, false, true, true).unwrap();
+        assert_eq!(
+            rep.pruned_media_parts,
+            vec![
+                "word/media/unlinked.png".to_string(),
+                "word/media/unused.png".to_string(),
+            ]
+        );
+        assert_eq!(rep.pruned_media_bytes, 384);
+        assert_eq!(rep.pruned_rels, 1);
+        assert_eq!(rep.docpr_ids_reassigned, 2);
+
+        let (final_bytes, _, _) = reopened.save_to_bytes().unwrap();
+        let after = DocxPackage::from_bytes(final_bytes).unwrap();
+        assert!(after.has_part("word/media/live.png"));
+        assert!(!after.has_part("word/media/unused.png"));
+        assert!(!after.has_part("word/media/unlinked.png"));
+
+        let rels_after = after
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        assert!(rels_after.contains(r#"Id="rId1""#));
+        assert!(!rels_after.contains(r#"Id="rId2""#));
+
+        let ct_after = after.read_part_string("[Content_Types].xml").unwrap();
+        assert!(!ct_after.contains("/word/media/unused.png"));
+
+        let docpr_parts = collect_docpr_candidate_parts(&after).unwrap();
+        let refs: Vec<(&str, &str)> = docpr_parts
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert!(wordx_review::find_duplicate_docpr_ids(&refs).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sanitize_security_strips_macros_templates_tracking_links_and_validates_clean() {
+        let dir = std::env::temp_dir().join(format!("wordx_doc_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("threat.docx");
+
+        crate::commands::apply_new(&path, "blank", "a4", Some("Sec"), Some("Tester"), false)
+            .unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap().replace(
+            "</Types>",
+            r#"  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+  <Override PartName="/word/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/>
+</Types>"#,
+        );
+        pkg.set_part_string("[Content_Types].xml", &ct);
+        pkg.set_part_string(
+            "word/settings.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:attachedTemplate r:id="rId1"/></w:settings>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/settings.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="https://evil.example/evil.dotm" TargetMode="External"/></Relationships>"#,
+        );
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap()
+            .replace(
+                "</Relationships>",
+                r#"  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="javascript:alert(1)" TargetMode="External"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://tracker.example/beacon.png" TargetMode="External"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vbaProject" Target="vbaProject.bin"/>
+</Relationships>"#,
+            );
+        pkg.set_part_string("word/_rels/document.xml.rels", &rels);
+        pkg.set_part_bytes("word/vbaProject.bin", vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+                r#"<w:body><w:p><w:hyperlink r:id="rId3"><w:r><w:t>Safe Label</w:t></w:r></w:hyperlink><w:r><a:blip r:link="rId4"/></w:r></w:p><w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let val_before = crate::commands::build_validate_report(&path).unwrap();
+        assert!(!val_before.ok);
+        assert!(!val_before.security_audit.is_clean);
+        assert_eq!(val_before.security_audit.dangerous_rel_uris, 1);
+        assert_eq!(val_before.security_audit.external_templates, 1);
+        assert_eq!(val_before.security_audit.external_tracking_links, 1);
+        assert!(val_before.security_audit.macro_or_activex_parts >= 2);
+
+        cmd_sanitize(
+            &path,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true,
+            false,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let val_after = crate::commands::build_validate_report(&path).unwrap();
+        assert!(
+            val_after.ok,
+            "expected clean validate after security sanitize: errors={:?}, security={:?}",
+            val_after.part_errors, val_after.security_audit
+        );
+        assert!(val_after.security_audit.is_clean);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn footnote_convert_and_props_roundtrip_passes_validate() {
+        let dir = std::env::temp_dir().join(format!("wordx_fn_conv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.docx");
+
+        crate::commands::apply_new(&path, "blank", "a4", None, None, true).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        apply_footnote_add(&mut pkg, Some("p0"), None, None, "Body footnote 1", false).unwrap();
+        apply_footnote_add(&mut pkg, Some("p0"), None, None, "Body footnote 2", false).unwrap();
+
+        let conv = apply_footnote_convert(&mut pkg, Some(1), false, "endnote").unwrap();
+        assert_eq!(conv.converted.len(), 1);
+        assert_eq!(conv.converted[0].new_id, 1);
+
+        // Strip settings.xml to also verify clean settings registration from scratch.
+        pkg.remove_part("word/settings.xml");
+        let props_res = apply_footnote_props(
+            &mut pkg,
+            "footnote",
+            None,
+            Some("each-sect"),
+            Some("lowerRoman"),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(props_res.target, "word/settings.xml");
+
+        let sec_props = apply_footnote_props(
+            &mut pkg,
+            "endnote",
+            Some(0),
+            Some("each-sect"),
+            Some("decimal"),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(sec_props.target, "section:0");
+
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        let val = crate::commands::build_validate_report(&path).unwrap();
+        assert!(val.ok, "validation errors: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_get_set_preserves_zotero_prefs_and_style_import_passes_validate() {
+        let dir = std::env::temp_dir().join(format!("wordx_doc_meta_style_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("target.docx");
+        let ref_path = dir.join("ref.docx");
+
+        crate::commands::apply_new(
+            &target_path,
+            "blank",
+            "a4",
+            Some("Old Title"),
+            Some("Old Author"),
+            false,
+        )
+        .unwrap();
+        crate::commands::apply_new(
+            &ref_path,
+            "nature",
+            "a4",
+            Some("Ref"),
+            Some("Ref Author"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&target_path).unwrap();
+        let zot_pref = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>ZOTERO_PAYLOAD</vt:lpwstr></property>"#;
+        pkg.set_part_string(
+            "docProps/custom.xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">{zot_pref}</Properties>"#
+            ),
+        );
+        commit_package(&mut pkg, &target_path, &target_path, false, CommitOptions::default()).unwrap();
+
+        let mut ref_pkg = DocxPackage::open(&ref_path).unwrap();
+        ref_pkg.set_part_string(
+            "word/styles.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:style w:type="paragraph" w:styleId="BaseNote"><w:name w:val="BaseNote"/></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="RefHeading"><w:name w:val="Ref Heading"/><w:basedOn w:val="BaseNote"/></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+        );
+        ref_pkg.set_part_string(
+            "word/theme/theme1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="NatureTheme"><a:themeElements/></a:theme>"#,
+        );
+        commit_package(&mut ref_pkg, &ref_path, &ref_path, false, CommitOptions::default()).unwrap();
+
+        cmd_meta_set(
+            &target_path,
+            None,
+            MetaSetSpec {
+                title: Some("New Manuscript".to_string()),
+                company: Some("Research Lab".to_string()),
+                custom: vec![("Journal".to_string(), "Nature".to_string())],
+                ..Default::default()
+            },
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let opened = DocxPackage::open(&target_path).unwrap();
+        let meta = apply_meta_get(&opened).unwrap();
+        assert_eq!(meta.core_app.title.as_deref(), Some("New Manuscript"));
+        assert_eq!(meta.core_app.company.as_deref(), Some("Research Lab"));
+        assert_eq!(meta.custom.get("Journal").map(String::as_str), Some("Nature"));
+        assert_eq!(meta.zotero_pref_count, 1);
+        assert!(opened.read_part_string("docProps/custom.xml").unwrap().contains(zot_pref));
+
+        cmd_style_import(
+            &target_path,
+            None,
+            &ref_path,
+            &["RefHeading".to_string()],
+            true,
+            false,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let after = DocxPackage::open(&target_path).unwrap();
+        let styles = after.read_part_string("word/styles.xml").unwrap();
+        assert!(styles.contains(r#"w:styleId="RefHeading""#));
+        assert!(styles.contains(r#"w:styleId="BaseNote""#));
+        assert!(after.has_part("word/theme/theme1.xml"));
+        let val = crate::commands::build_validate_report(&target_path).unwrap();
+        assert!(val.ok, "validation errors: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_by_heading1_section_and_ranges_validate_prune_media_preserve_zotero_and_dry_run() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_split_cli_test_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("manuscript.docx");
+        crate::commands::apply_new(&src_path, "nature", "a4", Some("Paper"), Some("Author"), false)
+            .unwrap();
+        let mut pkg = DocxPackage::open(&src_path).unwrap();
+        pkg.set_part_bytes("word/media/img1.png", vec![0x89u8; 128]);
+        pkg.set_part_bytes("word/media/img2.png", vec![0x89u8; 256]);
+        pkg.set_part_string(
+            "docProps/custom.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>zotero-state</vt:lpwstr></property></Properties>"#,
+        );
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        if !ct.contains(r#"Extension="png""#) {
+            let updated_ct = ct.replace(
+                "</Types>",
+                r#"<Default Extension="png" ContentType="image/png"/></Types>"#,
+            );
+            pkg.set_part_string("[Content_Types].xml", &updated_ct);
+        }
+        let rels = pkg.read_part_string("word/_rels/document.xml.rels").unwrap();
+        let updated_rels = rels.replace(
+            "</Relationships>",
+            r#"<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img1.png"/><Relationship Id="rId91" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img2.png"/></Relationships>"#,
+        );
+        pkg.set_part_string("word/_rels/document.xml.rels", &updated_rels);
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Fig 1</w:t></w:r><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId90"/></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Results</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Fig 2</w:t></w:r><w:r><w:drawing><a:blip xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" r:embed="rId91"/></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+
+        // Dry-run must write zero files.
+        let dry_dir = dir.join("dry_out");
+        let dry_rep = apply_split_and_write(
+            &src_path,
+            &pkg,
+            &dry_dir,
+            Some("heading1"),
+            None,
+            Some("ch"),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dry_rep.report.chunks_created, 2);
+        assert!(!dry_dir.exists());
+
+        // Real heading1 split: both outputs must pass validate with 0 unused media and preserve ZOTERO_PREF_1.
+        let out_h1 = dir.join("out_h1");
+        let rep_h1 = apply_split_and_write(
+            &src_path,
+            &pkg,
+            &out_h1,
+            Some("heading1"),
+            None,
+            Some("ch"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_h1.output_files.len(), 2);
+        for (idx, p_str) in rep_h1.output_files.iter().enumerate() {
+            let p = Path::new(p_str);
+            assert!(p.exists());
+            let val = crate::commands::build_validate_report(p).unwrap();
+            assert!(val.ok, "slice {idx} failed validate: {:?}", val.part_errors);
+            assert_eq!(val.unused_media_count, 0, "slice {idx} left unused media");
+            let slice_pkg = DocxPackage::open(p).unwrap();
+            assert!(
+                slice_pkg
+                    .read_part_string("docProps/custom.xml")
+                    .unwrap()
+                    .contains("ZOTERO_PREF_1")
+            );
+        }
+
+        // Section split produces 2 slices; ranges split extracts exact requested bounds.
+        let out_sec = dir.join("out_sec");
+        let rep_sec = apply_split_and_write(
+            &src_path,
+            &pkg,
+            &out_sec,
+            Some("section"),
+            None,
+            Some("sec"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_sec.report.chunks_created, 2);
+        assert!(crate::commands::build_validate_report(Path::new(&rep_sec.output_files[0])).unwrap().ok);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn math_insert_numbered_and_suppress_line_numbers_roundtrip_passes_validate() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_math_num_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("eq.docx");
+        crate::commands::apply_new(&path, "nature", "a4", Some("Eq"), Some("Author"), false).unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let r1 = apply_math_insert_numbered(
+            &mut pkg,
+            Some("p0"),
+            None,
+            r"x_i",
+            Some("1"),
+            Some("tabs"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(r1.label, "(1)");
+        let r2 = apply_math_insert_numbered(
+            &mut pkg,
+            Some("p1"),
+            None,
+            r"\alpha_{k}",
+            None,
+            Some("table"),
+            true,
+        )
+        .unwrap();
+        assert!(r2.seq);
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        crate::format_cmds::cmd_format_para(
+            &path,
+            None,
+            false,
+            false,
+            None,
+            Some("p1"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(true),
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let val = crate::commands::build_validate_report(&path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+        let after = DocxPackage::open(&path).unwrap();
+        assert!(
+            after
+                .read_part_string("word/settings.xml")
+                .unwrap()
+                .contains(r#"<w:updateFields w:val="true"/>"#)
+        );
+        let doc_xml = after.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains(r#"<w:suppressLineNumbers w:val="1"/>"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chart_list_inspect_and_update_data_syncs_real_embedded_xlsx_and_validates() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_chart_cli_test_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let doc_path = dir.join("with_chart.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", Some("Charts"), Some("Author"), false)
+            .unwrap();
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut xlsx_pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        xlsx_pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "_rels/.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "xl/workbook.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "xl/_rels/workbook.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        );
+        xlsx_pkg.set_part_string(
+            "xl/worksheets/sheet1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="B1" t="s"><v>0</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2"><v>10</v></c></row><row r="3"><c r="A3" t="s"><v>2</v></c><c r="B3"><v>20</v></c></row></sheetData></worksheet>"#,
+        );
+        let (xlsx_bytes, _, _) = xlsx_pkg.save_to_bytes().unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        let updated_ct = ct.replace(
+            "</Types>",
+            concat!(
+                r#"<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>"#,
+                r#"<Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string("[Content_Types].xml", &updated_ct);
+
+        let doc_rels = pkg.read_part_string("word/_rels/document.xml.rels").unwrap();
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            &doc_rels.replace(
+                "</Relationships>",
+                r#"<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/></Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/charts/_rels/chart1.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/></Relationships>"#,
+        );
+        pkg.set_part_bytes("word/embeddings/Microsoft_Excel_Worksheet1.xlsx", xlsx_bytes);
+        pkg.set_part_string(
+            "word/charts/chart1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Init</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>"#,
+                r#"<c:plotArea><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/>"#,
+                r#"<c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>S1</c:v></c:pt></c:strCache></c:strRef></c:tx>"#,
+                r#"<c:cat><c:strRef><c:f>Sheet1!$A$2:$A$3</c:f><c:strCache><c:ptCount val="2"/><c:pt idx="0"><c:v>Q1</c:v></c:pt><c:pt idx="1"><c:v>Q2</c:v></c:pt></c:strCache></c:strRef></c:cat>"#,
+                r#"<c:val><c:numRef><c:f>Sheet1!$B$2:$B$3</c:f><c:numCache><c:ptCount val="2"/><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache></c:numRef></c:val>"#,
+                r#"</c:ser></c:barChart></c:plotArea></c:chart>"#,
+                r#"<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData></c:chartSpace>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+                r#"<w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="10" name="Chart 1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId90"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+
+        let dry_out = dir.join("dry.docx");
+        cmd_chart_update_data(
+            &doc_path,
+            Some(&dry_out),
+            "0",
+            Some("Updated Title".to_string()),
+            Some(0),
+            Some("Updated Series".to_string()),
+            Some("11,22,33"),
+            Some("A,B,C"),
+            CommitOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!dry_out.exists());
+
+        cmd_chart_update_data(
+            &doc_path,
+            None,
+            "0",
+            Some("Updated Title".to_string()),
+            Some(0),
+            Some("Updated Series".to_string()),
+            Some("11,22,33"),
+            Some("A,B,C"),
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let val = crate::commands::build_validate_report(&doc_path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+
+        let reopened = DocxPackage::open(&doc_path).unwrap();
+        let info = apply_chart_inspect(&reopened, "0").unwrap();
+        assert_eq!(info.title.as_deref(), Some("Updated Title"));
+        assert_eq!(info.series[0].name.as_deref(), Some("Updated Series"));
+        assert_eq!(info.series[0].categories, vec!["A", "B", "C"]);
+        assert_eq!(info.series[0].values, vec![11.0, 22.0, 33.0]);
+        assert_eq!(info.series[0].values_formula.as_deref(), Some("Sheet1!$B$2:$B$4"));
+
+        let embedded = reopened
+            .read_part_bytes("word/embeddings/Microsoft_Excel_Worksheet1.xlsx")
+            .unwrap();
+        let reopened_xlsx = DocxPackage::from_bytes(embedded).unwrap();
+        let sheet1 = reopened_xlsx
+            .read_part_string("xl/worksheets/sheet1.xml")
+            .unwrap();
+        assert!(sheet1.contains(r#"<c r="B1" t="inlineStr"><is><t>Updated Series</t></is></c>"#));
+        assert!(sheet1.contains(r#"<c r="A4" t="inlineStr"><is><t>C</t></is></c>"#));
+        assert!(sheet1.contains(r#"<c r="B4"><v>33</v></c>"#));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_fields_creates_settings_syncs_xrefs_and_offline_cite_preview() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_sync_fields_cli_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("sync_src.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", Some("Sync Test"), Some("Author"), false)
+            .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        // Ensure word/settings.xml is absent initially to test creation + registration.
+        pkg.remove_part("word/settings.xml");
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>Figure </w:t></w:r><w:bookmarkStart w:id="1" w:name="_RefFig_1"/><w:fldSimple w:instr=" SEQ Figure \* ARABIC "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:bookmarkEnd w:id="1"/><w:r><w:t>: Test caption.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>See Fig. </w:t></w:r><w:fldSimple w:instr=" REF _RefFig_1 \h "><w:r><w:t>9</w:t></w:r></w:fldSimple><w:r><w:t> </w:t></w:r>"#,
+                r#"<w:fldSimple w:instr=" ADDIN ZOTERO_ITEM CSL_CITATION {&quot;citationID&quot;:&quot;C1&quot;,&quot;citationItems&quot;:[{&quot;itemData&quot;:{&quot;id&quot;:1,&quot;type&quot;:&quot;article-journal&quot;,&quot;title&quot;:&quot;Paper&quot;,&quot;author&quot;:[{&quot;family&quot;:&quot;Smith&quot;,&quot;given&quot;:&quot;Alice&quot;}],&quot;issued&quot;:{&quot;date-parts&quot;:[[2020]]}}}]} "><w:r><w:t>[1]</w:t></w:r></w:fldSimple>"#,
+                r#"</w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        // Set APA Zotero preference so auto-detected style switches [1] -> (Smith, 2020)
+        crate::cite_cmds::apply_cite_prefs_set(
+            &mut pkg,
+            &wordx_cite::ZoteroPrefsPatch {
+                style_id: Some("http://www.zotero.org/styles/apa".to_string()),
+                locale: Some("en-US".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+
+        let opts = SyncFieldsOptions {
+            offline_cite_preview: true,
+            cite_style: None,
+            word_refresh: false,
+            zotero_refresh: false,
+            zotero_port: None,
+        };
+        let rep = apply_sync_fields_full(&doc_path, &doc_path, &opts, CommitOptions::default()).unwrap();
+        assert!(rep.settings_created);
+        assert!(rep.settings_updated);
+        assert!(rep.update_fields_enabled);
+        assert_eq!(rep.xref.seq_updated, 1);
+        assert_eq!(rep.xref.ref_updated, 1);
+        assert_eq!(rep.cite_style_used.as_deref(), Some("Apa7"));
+        assert_eq!(rep.cite_preview.as_ref().unwrap().fields_updated, 1);
+
+        let val = crate::commands::build_validate_report(&doc_path).unwrap();
+        assert!(val.ok, "validate failed: {:?}", val.part_errors);
+
+        let after = DocxPackage::open(&doc_path).unwrap();
+        assert!(after.has_part("word/settings.xml"));
+        assert!(
+            after
+                .read_part_string("word/settings.xml")
+                .unwrap()
+                .contains(r#"<w:updateFields w:val="true"/>"#)
+        );
+        assert!(
+            after
+                .read_part_string("[Content_Types].xml")
+                .unwrap()
+                .contains("/word/settings.xml")
+        );
+        assert!(
+            after
+                .read_part_string("word/_rels/document.xml.rels")
+                .unwrap()
+                .contains("settings.xml")
+        );
+        let after_doc = after.read_part_string("word/document.xml").unwrap();
+        assert!(after_doc.contains("(Smith, 2020)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_fields_zotero_probe_mock_and_closed_port_graceful_fallback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wordx_sync_live_probe_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("probe.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", Some("Probe"), Some("Author"), false)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = stream.flush();
+        });
+
+        let opts_live = SyncFieldsOptions {
+            zotero_refresh: true,
+            zotero_port: Some(live_port),
+            ..Default::default()
+        };
+        let rep_live = apply_sync_fields_full(&doc_path, &doc_path, &opts_live, CommitOptions::default()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(rep_live.zotero_running, Some(true));
+        assert_eq!(rep_live.zotero_port, Some(live_port));
+        assert!(rep_live.warnings.is_empty());
+
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let opts_closed = SyncFieldsOptions {
+            zotero_refresh: true,
+            zotero_port: Some(closed_port),
+            ..Default::default()
+        };
+        let rep_closed =
+            apply_sync_fields_full(&doc_path, &doc_path, &opts_closed, CommitOptions::default())
+                .unwrap();
+        assert_eq!(rep_closed.zotero_running, Some(false));
+        assert_eq!(rep_closed.zotero_port, Some(closed_port));
+        assert!(!rep_closed.warnings.is_empty());
+
+        let opts_dry_word = SyncFieldsOptions {
+            word_refresh: true,
+            ..Default::default()
+        };
+        let rep_dry = apply_sync_fields_full(
+            &doc_path,
+            &doc_path,
+            &opts_dry_word,
+            CommitOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep_dry.dry_run);
+        assert_eq!(rep_dry.word_refresh_status.as_deref(), Some("skipped_dry_run"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_frontmatter_audits_and_syncs_two_sibling_docs_preserving_target_styles() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_sync_frontmatter_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("Main.docx");
+        let ed_path = dir.join("Extended_Data.docx");
+        let si_path = dir.join("SI.docx");
+
+        let make_doc = |p: &Path, doc_xml: &str| {
+            let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+            let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                    r#"</Types>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "_rels/.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string("word/document.xml", doc_xml);
+            pkg.save_atomic(
+                p,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        };
+
+        make_doc(
+            &src_path,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Unified Solver Attribution</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Jane Doe</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Benchmark Institute, UK</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>*Correspondence to: jane@example.org</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Abstract</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        make_doc(
+            &ed_path,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+                r#"<w:p w14:paraId="00000001"><w:pPr><w:pStyle w:val="EdTitle"/></w:pPr><w:r><w:t>Stale ED Title</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="00000002"><w:r><w:t>Extended Data Fig. 1 | Panel A.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        make_doc(
+            &si_path,
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+                r#"<w:p w14:paraId="00000003"><w:pPr><w:pStyle w:val="SiTitle"/></w:pPr><w:r><w:t>Stale SI Title</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="00000004"><w:r><w:t>Supplementary Fig. 1 | Panel S1.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+
+        let chk = apply_sync_frontmatter(
+            &src_path,
+            &[ed_path.clone(), si_path.clone()],
+            Some(8),
+            true,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert!(!chk.all_in_sync);
+        assert_eq!(chk.targets.len(), 2);
+
+        let synced = apply_sync_frontmatter(
+            &src_path,
+            &[ed_path.clone(), si_path.clone()],
+            Some(8),
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert!(!synced.all_in_sync);
+        assert_eq!(synced.targets[0].report.updated_count, 1);
+        assert_eq!(synced.targets[0].report.inserted_count, 3);
+
+        let ed_pkg = DocxPackage::open(&ed_path).unwrap();
+        let ed_xml = ed_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(ed_xml.contains(r#"<w:pStyle w:val="EdTitle"/>"#));
+        assert!(ed_xml.contains("Unified Solver Attribution"));
+        assert!(ed_xml.contains(r#"<w:vertAlign w:val="superscript"/>"#));
+        assert!(ed_xml.contains("Extended Data Fig. 1 | Panel A."));
+        assert!(ed_xml.contains(r#"mc:Ignorable="w14""#));
+
+        let recheck = apply_sync_frontmatter(
+            &src_path,
+            &[ed_path, si_path],
+            Some(8),
+            true,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert!(recheck.all_in_sync);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

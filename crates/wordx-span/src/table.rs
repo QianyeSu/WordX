@@ -1,0 +1,392 @@
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
+
+use crate::{ByteSpan, SpanError};
+
+/// Metadata for a single `<w:tr>` table row with absolute byte offsets into `word/document.xml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableRowSpan {
+    pub row_idx: usize,
+    pub span: ByteSpan,
+    pub cells: Vec<TableCellSpan>,
+}
+
+fn default_grid_span() -> usize {
+    1
+}
+
+/// Metadata for a single `<w:tc>` table cell with absolute byte offsets into `word/document.xml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableCellSpan {
+    pub row_idx: usize,
+    pub col_idx: usize,
+    #[serde(default = "default_grid_span")]
+    pub grid_span: usize,
+    #[serde(default)]
+    pub v_merge: Option<String>,
+    #[serde(default)]
+    pub has_nested_table: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_table_spans: Vec<ByteSpan>,
+    pub span: ByteSpan,
+    pub tc_pr_end: Option<usize>,
+    pub paragraph_spans: Vec<ByteSpan>,
+    pub text: String,
+}
+
+fn read_w_val(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == b"w:val" {
+            if let Ok(v) = attr.unescape_value() {
+                return Some(v.into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Parses rows, cells, `<w:tcPr>` boundaries, and paragraph spans inside `table_span`
+/// while isolating nested `<w:tbl>` elements so outer row/column indices stay exact.
+pub fn parse_table_structure(
+    doc_xml: &str,
+    table_span: ByteSpan,
+) -> Result<Vec<TableRowSpan>, SpanError> {
+    if table_span.end > doc_xml.len() || table_span.start > table_span.end {
+        return Err(SpanError::InvalidSpan {
+            start: table_span.start,
+            end: table_span.end,
+            len: doc_xml.len(),
+        });
+    }
+
+    let base = table_span.start;
+    let tbl_xml = table_span.slice(doc_xml);
+    let mut reader = Reader::from_str(tbl_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut rows = Vec::new();
+    let mut tbl_depth = 0usize;
+
+    let mut cur_row_start: Option<usize> = None;
+    let mut cur_cells: Vec<TableCellSpan> = Vec::new();
+
+    let mut cur_cell_start: Option<usize> = None;
+    let mut cur_tc_pr_end: Option<usize> = None;
+    let mut in_tc_pr = false;
+    let mut cur_grid_span: usize = 1;
+    let mut cur_v_merge: Option<String> = None;
+    let mut cur_has_nested_table = false;
+    let mut cur_nested_table_spans: Vec<ByteSpan> = Vec::new();
+    let mut nested_tbl_start: Option<usize> = None;
+    let mut cur_para_spans: Vec<ByteSpan> = Vec::new();
+    let mut cur_cell_text = String::new();
+
+    let mut para_depth = 0usize;
+    let mut cur_para_start = 0usize;
+    let mut in_wt = false;
+    let mut del_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: base + ev_start,
+            detail: e.to_string(),
+        })?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == b"w:tbl" {
+                    tbl_depth += 1;
+                    if tbl_depth == 2 && cur_cell_start.is_some() {
+                        cur_has_nested_table = true;
+                        nested_tbl_start = Some(base + ev_start);
+                    }
+                    continue;
+                }
+                if tbl_depth != 1 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:tr" => {
+                        cur_row_start = Some(base + ev_start);
+                        cur_cells.clear();
+                    }
+                    b"w:tc" => {
+                        cur_cell_start = Some(base + ev_start);
+                        cur_tc_pr_end = None;
+                        in_tc_pr = false;
+                        cur_grid_span = 1;
+                        cur_v_merge = None;
+                        cur_has_nested_table = false;
+                        cur_nested_table_spans.clear();
+                        nested_tbl_start = None;
+                        cur_para_spans.clear();
+                        cur_cell_text.clear();
+                    }
+                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                        in_tc_pr = true;
+                    }
+                    b"w:gridSpan" if in_tc_pr => {
+                        if let Some(val) = read_w_val(e) {
+                            if let Ok(n) = val.trim().parse::<usize>() {
+                                cur_grid_span = n.max(1);
+                            }
+                        }
+                    }
+                    b"w:vMerge" if in_tc_pr => {
+                        let val = read_w_val(e).unwrap_or_else(|| "continue".to_string());
+                        cur_v_merge = Some(if val.eq_ignore_ascii_case("restart") {
+                            "restart".to_string()
+                        } else {
+                            "continue".to_string()
+                        });
+                    }
+                    b"w:p" if cur_cell_start.is_some() => {
+                        if para_depth == 0 {
+                            cur_para_start = base + ev_start;
+                            if !cur_cell_text.is_empty() && !cur_cell_text.ends_with('\n') {
+                                cur_cell_text.push('\n');
+                            }
+                        }
+                        para_depth += 1;
+                    }
+                    b"w:del" if cur_cell_start.is_some() => del_depth += 1,
+                    b"w:t" if cur_cell_start.is_some() => in_wt = true,
+                    b"w:noBreakHyphen" if cur_cell_start.is_some() && del_depth == 0 => {
+                        cur_cell_text.push('\u{2011}');
+                    }
+                    b"w:softHyphen" => {}
+                    b"w:sym" if cur_cell_start.is_some() && del_depth == 0 => {
+                        if let Some(ch) = crate::index::decode_w_sym_elem(e) {
+                            cur_cell_text.push(ch);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if e.name().as_ref() == b"w:tbl" {
+                    if tbl_depth == 1 && cur_cell_start.is_some() {
+                        cur_has_nested_table = true;
+                        cur_nested_table_spans.push(ByteSpan {
+                            start: base + ev_start,
+                            end: base + ev_end,
+                        });
+                    }
+                    continue;
+                }
+                if tbl_depth != 1 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                        cur_tc_pr_end = Some(base + ev_end);
+                    }
+                    b"w:gridSpan" if in_tc_pr => {
+                        if let Some(val) = read_w_val(e) {
+                            if let Ok(n) = val.trim().parse::<usize>() {
+                                cur_grid_span = n.max(1);
+                            }
+                        }
+                    }
+                    b"w:vMerge" if in_tc_pr => {
+                        let val = read_w_val(e).unwrap_or_else(|| "continue".to_string());
+                        cur_v_merge = Some(if val.eq_ignore_ascii_case("restart") {
+                            "restart".to_string()
+                        } else {
+                            "continue".to_string()
+                        });
+                    }
+                    b"w:p" if cur_cell_start.is_some() && para_depth == 0 => {
+                        if !cur_cell_text.is_empty() && !cur_cell_text.ends_with('\n') {
+                            cur_cell_text.push('\n');
+                        }
+                        cur_para_spans.push(ByteSpan {
+                            start: base + ev_start,
+                            end: base + ev_end,
+                        });
+                    }
+                    b"w:br" | b"w:cr" if cur_cell_start.is_some() && del_depth == 0 => {
+                        cur_cell_text.push('\n');
+                    }
+                    b"w:tab" if cur_cell_start.is_some() && del_depth == 0 => {
+                        cur_cell_text.push('\t');
+                    }
+                    b"w:noBreakHyphen" if cur_cell_start.is_some() && del_depth == 0 => {
+                        cur_cell_text.push('\u{2011}');
+                    }
+                    b"w:softHyphen" => {}
+                    b"w:sym" if cur_cell_start.is_some() && del_depth == 0 => {
+                        if let Some(ch) = crate::index::decode_w_sym_elem(e) {
+                            cur_cell_text.push(ch);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(ref e) => {
+                if tbl_depth == 1 && cur_cell_start.is_some() && in_wt && del_depth == 0 {
+                    if let Ok(t) = e.unescape() {
+                        cur_cell_text.push_str(&t);
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == b"w:tbl" {
+                    if tbl_depth == 2 && cur_cell_start.is_some() {
+                        if let Some(ns) = nested_tbl_start.take() {
+                            cur_nested_table_spans.push(ByteSpan {
+                                start: ns,
+                                end: base + ev_end,
+                            });
+                        }
+                    }
+                    tbl_depth = tbl_depth.saturating_sub(1);
+                    continue;
+                }
+                if tbl_depth != 1 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:t" => in_wt = false,
+                    b"w:del" => del_depth = del_depth.saturating_sub(1),
+                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                        in_tc_pr = false;
+                        cur_tc_pr_end = Some(base + ev_end);
+                    }
+                    b"w:p" if cur_cell_start.is_some() && para_depth > 0 => {
+                        para_depth -= 1;
+                        if para_depth == 0 {
+                            cur_para_spans.push(ByteSpan {
+                                start: cur_para_start,
+                                end: base + ev_end,
+                            });
+                        }
+                    }
+                    b"w:tc" => {
+                        if let Some(c_start) = cur_cell_start.take() {
+                            in_tc_pr = false;
+                            let row_idx = rows.len();
+                            let col_idx = cur_cells.len();
+                            cur_cells.push(TableCellSpan {
+                                row_idx,
+                                col_idx,
+                                grid_span: cur_grid_span,
+                                v_merge: cur_v_merge.take(),
+                                has_nested_table: cur_has_nested_table,
+                                nested_table_spans: std::mem::take(&mut cur_nested_table_spans),
+                                span: ByteSpan {
+                                    start: c_start,
+                                    end: base + ev_end,
+                                },
+                                tc_pr_end: cur_tc_pr_end.take(),
+                                paragraph_spans: std::mem::take(&mut cur_para_spans),
+                                text: cur_cell_text.trim_end_matches('\n').to_string(),
+                            });
+                            cur_grid_span = 1;
+                            cur_has_nested_table = false;
+                            cur_cell_text.clear();
+                        }
+                    }
+                    b"w:tr" => {
+                        if let Some(r_start) = cur_row_start.take() {
+                            let row_idx = rows.len();
+                            rows.push(TableRowSpan {
+                                row_idx,
+                                span: ByteSpan {
+                                    start: r_start,
+                                    end: base + ev_end,
+                                },
+                                cells: std::mem::take(&mut cur_cells),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DocumentIndex;
+
+    #[test]
+    fn parses_grid_span_and_v_merge_with_defaults() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Merged</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:tcPr><w:tcW w:w="1200"/></w:tcPr><w:p><w:r><w:t>Right</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"#,
+            r#"<w:tc><w:tcPr><w:vMerge w:val="continue"/></w:tcPr><w:p><w:r><w:t>B2</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>C2</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let rows = parse_table_structure(doc, idx.tables[0].span).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells[0].grid_span, 2);
+        assert_eq!(rows[0].cells[0].v_merge.as_deref(), Some("restart"));
+        assert_eq!(rows[0].cells[1].grid_span, 1);
+        assert_eq!(rows[0].cells[1].v_merge, None);
+        assert_eq!(rows[1].cells[0].grid_span, 1);
+        assert_eq!(rows[1].cells[0].v_merge.as_deref(), Some("continue"));
+        assert_eq!(rows[1].cells[1].v_merge.as_deref(), Some("continue"));
+        assert_eq!(rows[1].cells[2].v_merge, None);
+    }
+
+    #[test]
+    fn parses_nested_table_cell_flags_without_double_counting_outer_paragraphs() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Inner2</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t>After</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Sibling</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let outer_rows = parse_table_structure(doc, idx.tables[0].span).unwrap();
+        assert_eq!(outer_rows.len(), 1);
+        assert_eq!(outer_rows[0].cells.len(), 2);
+        let c0 = &outer_rows[0].cells[0];
+        assert!(c0.has_nested_table);
+        assert_eq!(c0.nested_table_spans.len(), 1);
+        assert_eq!(c0.paragraph_spans.len(), 2);
+        assert_eq!(c0.text, "Before\nAfter");
+        assert!(!outer_rows[0].cells[1].has_nested_table);
+
+        let inner_rows = parse_table_structure(doc, idx.tables[1].span).unwrap();
+        assert_eq!(inner_rows.len(), 1);
+        assert_eq!(inner_rows[0].cells.len(), 2);
+        assert_eq!(inner_rows[0].cells[0].text, "Inner1");
+        assert_eq!(inner_rows[0].cells[1].text, "Inner2");
+    }
+
+    #[test]
+    fn extracts_sym_nobreak_hyphen_soft_hyphen_and_cjk_in_table_cells() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr>"#,
+            r#"<w:tc><w:p><w:r><w:t>温度</w:t><w:noBreakHyphen/><w:t>指数</w:t><w:softHyphen/><w:sym w:font="Symbol" w:char="F061"/><w:sym w:font="Symbol" w:char="F0B1"></w:sym><w:t>0.5</w:t></w:r>"#,
+            r#"<w:del w:id="1" w:author="Ed"><w:r><w:sym w:font="Symbol" w:char="F062"/></w:r></w:del></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let rows = parse_table_structure(doc, idx.tables[0].span).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells[0].text, "温度\u{2011}指数α±0.5");
+    }
+}

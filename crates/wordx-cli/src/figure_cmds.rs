@@ -1,0 +1,1421 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use wordx_cite::redact_home_path;
+use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex};
+use wordx_review::{
+    CrossDocRenumberOptions, CrossDocRenumberReport, EditOptions, FigureAuditOptions,
+    FigureAuditReport, FigureHAlign, FigureReorderReport, FigureScope, FigureSyncReport,
+    FigureWrapMode, ImageFormat, LinkXrefReport, NumberingMode, ParaSelector, RenumberReport,
+    RenumberRule, RichMode, SourceMediaCandidate, XrefOptions, XrefSyncReport,
+    append_image_relationship, audit_figures_with_sources, build_drawing_xml,
+    build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width, ensure_image_content_type,
+    ensure_svg_content_type, insert_figure_paragraph, link_figure_xrefs_with_opts, list_figures,
+    list_xrefs, next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions,
+    read_image_info, renumber_cross_doc_mentions, renumber_figures, reorder_figures_by_label,
+    replace_figure_media_in_drawing, resolve_paragraph, section_textwidth_emu,
+    sync_figures_auto_with_opts, sync_native_xrefs,
+};
+use wordx_span::{DocumentIndex, ensure_update_fields};
+
+use crate::commands::{CommitOptions, commit_package};
+
+#[derive(Debug, Serialize)]
+pub struct FigureListItem {
+    pub index: usize,
+    pub para_index: usize,
+    pub blip_rid: Option<String>,
+    pub media_target: Option<String>,
+    pub name: Option<String>,
+    pub descr: Option<String>,
+    pub width_cm: Option<f64>,
+    pub height_cm: Option<f64>,
+    pub cx_emu: Option<u64>,
+    pub cy_emu: Option<u64>,
+    pub is_floating: bool,
+    pub wrap_mode: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FigureActionReport {
+    pub action: String,
+    pub figure_index: usize,
+    pub para_index: usize,
+    pub media_path: String,
+    pub rid: String,
+    pub cx_emu: u64,
+    pub cy_emu: u64,
+    pub is_floating: bool,
+    pub wrap_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h_align: Option<String>,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn cmd_figure_list(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let mut batch = pkg
+        .read_parts_batch_strings(&["word/document.xml", "word/_rels/document.xml.rels"])
+        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let rels_xml = batch.remove("word/_rels/document.xml.rels");
+    let figs = list_figures(&doc_xml, rels_xml.as_deref()).map_err(|e| e.to_string())?;
+
+    let items: Vec<FigureListItem> = figs
+        .into_iter()
+        .map(|f| FigureListItem {
+            index: f.index,
+            para_index: f.para_index,
+            blip_rid: f.blip_rid,
+            media_target: f.media_target,
+            name: f.name,
+            descr: f.descr,
+            width_cm: f.cx_emu.map(|cx| ((cx as f64 / 360_000.0) * 100.0).round() / 100.0),
+            height_cm: f.cy_emu.map(|cy| ((cy as f64 / 360_000.0) * 100.0).round() / 100.0),
+            cx_emu: f.cx_emu,
+            cy_emu: f.cy_emu,
+            is_floating: f.is_floating,
+            wrap_mode: f.wrap_mode,
+        })
+        .collect();
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("Found {} figure(s) in {}:", items.len(), path.display());
+        for it in &items {
+            println!(
+                "  [fig {} | p{}] rid={} media={} size={:.2}x{:.2} cm{}",
+                it.index,
+                it.para_index,
+                it.blip_rid.as_deref().unwrap_or("-"),
+                it.media_target.as_deref().unwrap_or("-"),
+                it.width_cm.unwrap_or(0.0),
+                it.height_cm.unwrap_or(0.0),
+                it.name
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_figure_replace(
+    pkg: &mut DocxPackage,
+    figure_idx: usize,
+    image_path: &Path,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+) -> Result<FigureActionReport, String> {
+    let image_bytes =
+        fs::read(image_path).map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
+    let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
+
+    let mut batch = pkg
+        .read_parts_batch_strings(&[
+            "word/document.xml",
+            "word/_rels/document.xml.rels",
+            "[Content_Types].xml",
+        ])
+        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let rels_xml = batch
+        .remove("word/_rels/document.xml.rels")
+        .ok_or_else(|| "missing required OOXML part: word/_rels/document.xml.rels".to_string())?;
+    let ct_xml = batch
+        .remove("[Content_Types].xml")
+        .ok_or_else(|| "missing required OOXML part: [Content_Types].xml".to_string())?;
+
+    let figs = list_figures(&doc_xml, Some(&rels_xml)).map_err(|e| e.to_string())?;
+    let fig = figs.get(figure_idx).ok_or_else(|| {
+        format!(
+            "figure index {figure_idx} out of range (document has {} figures)",
+            figs.len()
+        )
+    })?;
+
+    // Compute dimensions: if neither width_cm nor height_cm was specified and
+    // existing figure has a width, preserve existing width and adapt height by aspect ratio.
+    let max_width_emu = section_textwidth_emu(&doc_xml, Some(fig.para_index));
+    let (cx_emu, cy_emu) = if width_cm.is_none() && height_cm.is_none() {
+        if let Some(old_cx) = fig.cx_emu {
+            let aspect = info.width_px as f64 / info.height_px as f64;
+            let new_cy = ((old_cx as f64) / aspect).round().max(1.0) as u64;
+            (old_cx, new_cy)
+        } else {
+            compute_target_emu_with_max_width(&info, None, None, max_width_emu)
+        }
+    } else {
+        compute_target_emu_with_max_width(&info, width_cm, height_cm, max_width_emu)
+    };
+
+    let (ct2, ct_changed) = if info.format == ImageFormat::Svg {
+        ensure_svg_content_type(&ct_xml).map_err(|e| e.to_string())?
+    } else {
+        ensure_image_content_type(&ct_xml, info.format.ext(), info.format.content_type())
+            .map_err(|e| e.to_string())?
+    };
+    if ct_changed {
+        pkg.set_part_string("[Content_Types].xml", &ct2);
+    }
+
+    let rid_use_count = fig
+        .blip_rid
+        .as_ref()
+        .map(|rid| {
+            figs.iter()
+                .filter(|other| other.blip_rid.as_ref() == Some(rid))
+                .count()
+        })
+        .unwrap_or(0);
+
+    let same_ext = fig
+        .media_target
+        .as_deref()
+        .and_then(|t| Path::new(t).extension().and_then(|e| e.to_str()))
+        .is_some_and(|e| e.eq_ignore_ascii_case(info.format.ext()));
+
+    let (media_path, used_rid, updated_doc_after_rid, rels_latest) =
+        if rid_use_count == 1 && same_ext && fig.media_target.is_some() && fig.blip_rid.is_some()
+        {
+            let mpath = fig.media_target.clone().unwrap();
+            let rid = fig.blip_rid.clone().unwrap();
+            pkg.set_part_bytes(&mpath, image_bytes);
+            (mpath, rid, doc_xml, rels_xml)
+        } else {
+            let names = pkg.part_names();
+            let (mpath, rel_target) = next_media_paths(&names, info.format.ext());
+            pkg.set_part_bytes(&mpath, image_bytes);
+            let (rels2, new_rid) =
+                append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
+
+            let updated_doc = replace_figure_media_in_drawing(
+                &doc_xml,
+                fig,
+                &new_rid,
+                info.format == ImageFormat::Svg,
+            )
+            .map_err(|e| e.to_string())?;
+            (mpath, new_rid, updated_doc, rels2)
+        };
+
+    // Re-locate figure using already-loaded/updated rels XML to update extents without re-opening ZIP
+    let figs_after = list_figures(&updated_doc_after_rid, Some(&rels_latest))
+        .map_err(|e| e.to_string())?;
+    let fig_after = figs_after
+        .get(figure_idx)
+        .ok_or_else(|| "figure index disappeared after rId update".to_string())?;
+    let final_doc = patch_drawing_dimensions(&updated_doc_after_rid, fig_after, cx_emu, cy_emu)
+        .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &final_doc);
+
+    Ok(FigureActionReport {
+        action: "replace".to_string(),
+        figure_index: figure_idx,
+        para_index: fig_after.para_index,
+        media_path,
+        rid: used_rid,
+        cx_emu,
+        cy_emu,
+        is_floating: fig_after.is_floating,
+        wrap_mode: fig_after
+            .wrap_mode
+            .clone()
+            .unwrap_or_else(|| if fig_after.is_floating { "anchor" } else { "inline" }.to_string()),
+        h_align: None,
+        dry_run: false,
+        destination: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_figure_insert(
+    pkg: &mut DocxPackage,
+    image_path: &Path,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+    caption: Option<&str>,
+    descr: Option<&str>,
+) -> Result<FigureActionReport, String> {
+    apply_figure_insert_with_opts(
+        pkg,
+        image_path,
+        para,
+        anchor,
+        width_cm,
+        height_cm,
+        caption,
+        descr,
+        FigureWrapMode::Inline,
+        FigureHAlign::Center,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_figure_insert_with_opts(
+    pkg: &mut DocxPackage,
+    image_path: &Path,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+    caption: Option<&str>,
+    descr: Option<&str>,
+    wrap: FigureWrapMode,
+    h_align: FigureHAlign,
+) -> Result<FigureActionReport, String> {
+    let image_bytes =
+        fs::read(image_path).map_err(|e| format!("failed reading {}: {e}", image_path.display()))?;
+    let info = read_image_info(&image_bytes).map_err(|e| e.to_string())?;
+
+    let names = pkg.part_names();
+    let mut batch_targets: Vec<&str> = vec![
+        "word/document.xml",
+        "word/_rels/document.xml.rels",
+        "[Content_Types].xml",
+    ];
+    for part_name in &names {
+        if (part_name.starts_with("word/header") || part_name.starts_with("word/footer"))
+            && part_name.ends_with(".xml")
+        {
+            batch_targets.push(part_name.as_str());
+        }
+    }
+    let mut batch = pkg
+        .read_parts_batch_strings(&batch_targets)
+        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let rels_xml = batch
+        .remove("word/_rels/document.xml.rels")
+        .ok_or_else(|| "missing required OOXML part: word/_rels/document.xml.rels".to_string())?;
+    let ct_xml = batch
+        .remove("[Content_Types].xml")
+        .ok_or_else(|| "missing required OOXML part: [Content_Types].xml".to_string())?;
+
+    let after_para_idx = if para.is_some() || anchor.is_some() {
+        let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        let sel = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
+        let target = resolve_paragraph(&idx, &sel).map_err(|e| e.to_string())?;
+        Some(target.index)
+    } else {
+        None
+    };
+
+    let max_width_emu = section_textwidth_emu(&doc_xml, after_para_idx);
+    let (cx_emu, cy_emu) =
+        compute_target_emu_with_max_width(&info, width_cm, height_cm, max_width_emu);
+
+    let (ct2, ct_changed) = if info.format == ImageFormat::Svg {
+        ensure_svg_content_type(&ct_xml).map_err(|e| e.to_string())?
+    } else {
+        ensure_image_content_type(&ct_xml, info.format.ext(), info.format.content_type())
+            .map_err(|e| e.to_string())?
+    };
+    if ct_changed {
+        pkg.set_part_string("[Content_Types].xml", &ct2);
+    }
+
+    let (media_path, rel_target) = next_media_paths(&names, info.format.ext());
+    pkg.set_part_bytes(&media_path, image_bytes);
+
+    let (rels2, rid) =
+        append_image_relationship(&rels_xml, &rel_target).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/_rels/document.xml.rels", &rels2);
+
+    let extra_parts: Vec<String> = batch
+        .into_iter()
+        .filter(|(k, _)| {
+            (k.starts_with("word/header") || k.starts_with("word/footer")) && k.ends_with(".xml")
+        })
+        .map(|(_, v)| v)
+        .collect();
+    let mut part_refs = Vec::with_capacity(1 + extra_parts.len());
+    part_refs.push(doc_xml.as_str());
+    for s in &extra_parts {
+        part_refs.push(s.as_str());
+    }
+    let doc_pr_id = next_doc_pr_id_across_parts(&part_refs);
+    let fig_name = image_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Figure");
+    let drawing_xml = if info.format == ImageFormat::Svg {
+        build_svg_drawing_xml_with_wrap(
+            None, &rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr, wrap, h_align,
+        )
+    } else {
+        build_drawing_xml(
+            &rid, cx_emu, cy_emu, doc_pr_id, fig_name, descr, wrap, h_align,
+        )
+    };
+    let (final_doc, inserted_para_idx) =
+        insert_figure_paragraph(&doc_xml, &drawing_xml, caption, after_para_idx)
+            .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &final_doc);
+
+    let figs_now = list_figures(&final_doc, Some(&rels2)).map_err(|e| e.to_string())?;
+    let new_fig_idx = figs_now
+        .iter()
+        .position(|f| f.para_index == inserted_para_idx)
+        .unwrap_or_else(|| figs_now.len().saturating_sub(1));
+    let is_floating = wrap != FigureWrapMode::Inline;
+
+    Ok(FigureActionReport {
+        action: "insert".to_string(),
+        figure_index: new_fig_idx,
+        para_index: inserted_para_idx,
+        media_path,
+        rid,
+        cx_emu,
+        cy_emu,
+        is_floating,
+        wrap_mode: wrap.as_str().to_string(),
+        h_align: is_floating.then(|| h_align.as_wp_align().to_string()),
+        dry_run: false,
+        destination: None,
+    })
+}
+
+pub fn parse_renumber_rule(
+    shift_from: Option<usize>,
+    shift_delta: Option<isize>,
+    map_spec: Option<&str>,
+) -> Result<RenumberRule, String> {
+    if let Some(raw_map) = map_spec {
+        let mut map = HashMap::new();
+        for pair in raw_map.split(',') {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (a, b) = trimmed.split_once("->").or_else(|| trimmed.split_once(':')).ok_or_else(|| {
+                format!("invalid map entry '{trimmed}' (expected OLD->NEW, e.g. 3->4,4->3)")
+            })?;
+            let old_n = a
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid figure number '{a}'"))?;
+            let new_n = b
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid figure number '{b}'"))?;
+            map.insert(old_n, new_n);
+        }
+        if map.is_empty() {
+            return Err("renumber map cannot be empty".to_string());
+        }
+        Ok(RenumberRule::Map(map))
+    } else if let (Some(from), Some(delta)) = (shift_from, shift_delta) {
+        if delta == 0 {
+            return Err("--delta must be non-zero".to_string());
+        }
+        Ok(RenumberRule::Shift { from, delta })
+    } else {
+        Err("must specify either (--from N --delta D) or (--map \"3->4,4->3\")".to_string())
+    }
+}
+
+pub fn apply_figure_renumber(
+    pkg: &mut DocxPackage,
+    rule: &RenumberRule,
+    track: bool,
+    author: &str,
+) -> Result<RenumberReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: RichMode::Markup,
+        allow_citation_delete: false,
+        word_diff: true,
+    };
+    let (updated, rep) = renumber_figures(&doc_xml, rule, &opts).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_replace(
+    input: &Path,
+    output: Option<&Path>,
+    figure_idx: usize,
+    image_path: &Path,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut rep = apply_figure_replace(&mut pkg, figure_idx, image_path, width_cm, height_cm)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
+    rep.dry_run = commit.dry_run;
+    rep.destination = save_rep.map(|r| r.destination.display().to_string());
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Replaced figure {} (p{}) with {} (rid={}, {:.2}x{:.2} cm)",
+            rep.figure_index,
+            rep.para_index,
+            rep.media_path,
+            rep.rid,
+            rep.cx_emu as f64 / 360_000.0,
+            rep.cy_emu as f64 / 360_000.0
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_insert(
+    input: &Path,
+    output: Option<&Path>,
+    image_path: &Path,
+    para: Option<&str>,
+    anchor: Option<&str>,
+    width_cm: Option<f64>,
+    height_cm: Option<f64>,
+    caption: Option<&str>,
+    descr: Option<&str>,
+    wrap_raw: &str,
+    h_align_raw: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let wrap = FigureWrapMode::parse(wrap_raw).map_err(|e| e.to_string())?;
+    let h_align = FigureHAlign::parse(h_align_raw).map_err(|e| e.to_string())?;
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let mut rep = apply_figure_insert_with_opts(
+        &mut pkg,
+        image_path,
+        para,
+        anchor,
+        width_cm,
+        height_cm,
+        caption,
+        descr,
+        wrap,
+        h_align,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
+    rep.dry_run = commit.dry_run;
+    rep.destination = save_rep.map(|r| r.destination.display().to_string());
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Inserted figure {} at p{} ({}, rid={}, {:.2}x{:.2} cm)",
+            rep.figure_index,
+            rep.para_index,
+            rep.media_path,
+            rep.rid,
+            rep.cx_emu as f64 / 360_000.0,
+            rep.cy_emu as f64 / 360_000.0
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct CrossDocUpdateOutcome {
+    pub file: String,
+    pub dry_run: bool,
+    pub report: CrossDocRenumberReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+}
+
+pub(crate) fn slice_is_empty<T>(s: &&[T]) -> bool {
+    s.is_empty()
+}
+
+#[derive(Debug, Serialize)]
+struct WithCrossDocsReport<'a, T: Serialize> {
+    #[serde(flatten)]
+    primary: &'a T,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    cross_docs: &'a [CrossDocUpdateOutcome],
+}
+
+pub(crate) fn rule_to_old_new_pairs(rule: &RenumberRule, doc_xml: &str) -> Vec<(usize, usize)> {
+    match rule {
+        RenumberRule::Map(m) => {
+            let mut pairs: Vec<(usize, usize)> = m
+                .iter()
+                .filter(|(o, n)| o != n)
+                .map(|(&o, &n)| (o, n))
+                .collect();
+            pairs.sort_unstable();
+            pairs
+        }
+        RenumberRule::Shift { from, .. } => {
+            let mut max_n = 200usize;
+            if let Ok(idx) = DocumentIndex::parse(doc_xml) {
+                for p in &idx.paragraphs {
+                    let mut cur = 0usize;
+                    let mut in_digits = false;
+                    for b in p.final_text.bytes() {
+                        if b.is_ascii_digit() {
+                            in_digits = true;
+                            cur = cur.saturating_mul(10).saturating_add((b - b'0') as usize);
+                        } else if in_digits {
+                            max_n = max_n.max(cur.min(10_000));
+                            cur = 0;
+                            in_digits = false;
+                        }
+                    }
+                    if in_digits {
+                        max_n = max_n.max(cur.min(10_000));
+                    }
+                }
+            }
+            let mut pairs = Vec::new();
+            for n in *from..=max_n {
+                if let Some(new_n) = rule.apply_num(n) {
+                    pairs.push((n, new_n));
+                }
+            }
+            pairs
+        }
+    }
+}
+
+pub(crate) fn apply_cross_docs_renumber(
+    cross_docs: &[PathBuf],
+    label: &str,
+    old_to_new: &[(usize, usize)],
+    opts: &CrossDocRenumberOptions,
+    commit: &CommitOptions,
+) -> Result<Vec<CrossDocUpdateOutcome>, String> {
+    let mut out = Vec::with_capacity(cross_docs.len());
+    for sib_path in cross_docs {
+        let mut sib_pkg = DocxPackage::open(sib_path).map_err(|e| e.to_string())?;
+        let sib_xml = sib_pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let (updated, rep) =
+            renumber_cross_doc_mentions(&sib_xml, label, old_to_new, opts).map_err(|e| e.to_string())?;
+        let changed = rep.replacements > 0 || rep.native_xrefs_updated > 0;
+        let save_rep = if changed {
+            sib_pkg.set_part_string("word/document.xml", &updated);
+            if rep.native_xrefs_updated > 0 {
+                enable_update_fields_in_settings(&mut sib_pkg)?;
+            }
+            commit_package(
+                &mut sib_pkg,
+                sib_path,
+                sib_path,
+                opts.track_changes,
+                CommitOptions {
+                    dry_run: commit.dry_run,
+                    word_sync: commit.word_sync,
+                    session_backup: commit.session_backup,
+                    expected_sha256: None,
+                    diff: commit.diff,
+                },
+            )?
+        } else {
+            None
+        };
+        out.push(CrossDocUpdateOutcome {
+            file: redact_home_path(&sib_path.display().to_string()),
+            dry_run: commit.dry_run,
+            report: rep,
+            destination: save_rep.map(|r| redact_home_path(&r.destination.display().to_string())),
+        });
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_renumber(
+    input: &Path,
+    output: Option<&Path>,
+    from: Option<usize>,
+    delta: Option<isize>,
+    map_spec: Option<&str>,
+    cross_docs: &[PathBuf],
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let rule = parse_renumber_rule(from, delta, map_spec)?;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let pre_doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let pairs = rule_to_old_new_pairs(&rule, &pre_doc_xml);
+    let rep = apply_figure_renumber(&mut pkg, &rule, track, author)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let cross_reports = if cross_docs.is_empty() {
+        Vec::new()
+    } else {
+        apply_cross_docs_renumber(
+            cross_docs,
+            "figure",
+            &pairs,
+            &CrossDocRenumberOptions {
+                track_changes: track,
+                author: author.to_string(),
+                ..Default::default()
+            },
+            &commit,
+        )?
+    };
+
+    if json_out {
+        if cross_reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&WithCrossDocsReport {
+                    primary: &rep,
+                    cross_docs: &cross_reports,
+                })
+                .map_err(|e| e.to_string())?
+            );
+        }
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Renumbered {} figure reference(s) across {} paragraph(s)",
+            rep.replacements, rep.paragraphs_modified
+        );
+        for c in &rep.changes {
+            println!("  p{}: '{}' -> '{}'", c.para_index, c.before, c.after);
+        }
+        for cd in &cross_reports {
+            println!(
+                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
+                cd.file, cd.report.replacements, cd.report.paragraphs_modified
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn enable_update_fields_in_settings(pkg: &mut DocxPackage) -> Result<(), String> {
+    if pkg.has_part("word/settings.xml") {
+        let settings_xml = pkg
+            .read_part_string("word/settings.xml")
+            .map_err(|e| e.to_string())?;
+        if let Some(updated) = ensure_update_fields(&settings_xml).map_err(|e| e.to_string())? {
+            pkg.set_part_string("word/settings.xml", &updated);
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_label_list(spec: Option<&str>) -> Vec<String> {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn build_xref_opts(
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
+) -> Result<XrefOptions, String> {
+    let mode = match numbering {
+        Some(n) => NumberingMode::parse(n).map_err(|e| e.to_string())?,
+        None => NumberingMode::Auto,
+    };
+    Ok(XrefOptions {
+        numbering: mode,
+        chapter: chapter.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        custom_label: custom_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    })
+}
+
+pub fn apply_figure_sync(
+    pkg: &mut DocxPackage,
+    scope: &str,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
+    track: bool,
+    author: &str,
+) -> Result<FigureSyncReport, String> {
+    let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+    let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: RichMode::Markup,
+        allow_citation_delete: false,
+        word_diff: true,
+    };
+    let (updated, rep) = sync_figures_auto_with_opts(&doc_xml, parsed_scope, &opts, &xref_opts)
+        .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    if rep.native_xrefs_updated > 0 {
+        enable_update_fields_in_settings(pkg)?;
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_sync(
+    input: &Path,
+    output: Option<&Path>,
+    scope: &str,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
+    cross_docs: &[PathBuf],
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_figure_sync(&mut pkg, scope, numbering, chapter, custom_label, track, author)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let cross_reports = if cross_docs.is_empty() {
+        Vec::new()
+    } else {
+        let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+        apply_cross_docs_renumber(
+            cross_docs,
+            "figure",
+            &rep.number_mapping,
+            &CrossDocRenumberOptions {
+                figure_scope: Some(parsed_scope),
+                numbering: xref_opts.numbering,
+                chapter: xref_opts.chapter,
+                custom_label: xref_opts.custom_label,
+                track_changes: track,
+                author: author.to_string(),
+                ..Default::default()
+            },
+            &commit,
+        )?
+    };
+
+    if json_out {
+        if cross_reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&WithCrossDocsReport {
+                    primary: &rep,
+                    cross_docs: &cross_reports,
+                })
+                .map_err(|e| e.to_string())?
+            );
+        }
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Synced {:?} scope ({}): {} figure(s), {} replacement(s) across {} paragraph(s), {} native xref(s), {} dangling ref(s)",
+            rep.scope,
+            rep.numbering_mode,
+            rep.figures_detected,
+            rep.replacements,
+            rep.paragraphs_modified,
+            rep.native_xrefs_updated,
+            rep.dangling_refs.len()
+        );
+        if !rep.label_mapping.is_empty() {
+            for (old_l, new_l) in &rep.label_mapping {
+                println!("  mapping: {old_l} -> {new_l}");
+            }
+        } else {
+            for (old_n, new_n) in &rep.number_mapping {
+                println!("  mapping: {old_n} -> {new_n}");
+            }
+        }
+        for d in &rep.dangling_refs {
+            println!(
+                "  [DANGLING] p{}: ref '{}' ({})",
+                d.para_index, d.text, d.reason
+            );
+        }
+        for cd in &cross_reports {
+            println!(
+                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
+                cd.file, cd.report.replacements, cd.report.paragraphs_modified
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_figure_reorder(
+    pkg: &mut DocxPackage,
+    scope: &str,
+    order_spec: Option<&str>,
+    delete_spec: Option<&str>,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
+    track: bool,
+    author: &str,
+) -> Result<FigureReorderReport, String> {
+    let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+    let order_vec = parse_label_list(order_spec);
+    let delete_vec = parse_label_list(delete_spec);
+    if order_vec.is_empty() && delete_vec.is_empty() {
+        return Err("specify at least one of --order <comma-list> or --delete <comma-list>".to_string());
+    }
+    let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+    let new_order = if order_vec.is_empty() {
+        None
+    } else {
+        Some(order_vec.as_slice())
+    };
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let opts = EditOptions {
+        track_changes: track,
+        author: author.to_string(),
+        date_iso: None,
+        mode: RichMode::Markup,
+        allow_citation_delete: false,
+        word_diff: true,
+    };
+    let (updated, rep) = reorder_figures_by_label(
+        &doc_xml,
+        parsed_scope,
+        new_order,
+        &delete_vec,
+        &opts,
+        &xref_opts,
+    )
+    .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    if rep.sync.native_xrefs_updated > 0 {
+        enable_update_fields_in_settings(pkg)?;
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_reorder(
+    input: &Path,
+    output: Option<&Path>,
+    scope: &str,
+    order_spec: Option<&str>,
+    delete_spec: Option<&str>,
+    numbering: Option<&str>,
+    chapter: Option<&str>,
+    custom_label: Option<&str>,
+    cross_docs: &[PathBuf],
+    track: bool,
+    author: &str,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_figure_reorder(
+        &mut pkg,
+        scope,
+        order_spec,
+        delete_spec,
+        numbering,
+        chapter,
+        custom_label,
+        track,
+        author,
+    )?;
+    let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
+    let cross_reports = if cross_docs.is_empty() {
+        Vec::new()
+    } else {
+        let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+        let xref_opts = build_xref_opts(numbering, chapter, custom_label)?;
+        apply_cross_docs_renumber(
+            cross_docs,
+            "figure",
+            &rep.sync.number_mapping,
+            &CrossDocRenumberOptions {
+                deleted_numbers: rep.deleted.clone(),
+                figure_scope: Some(parsed_scope),
+                numbering: xref_opts.numbering,
+                chapter: xref_opts.chapter,
+                custom_label: xref_opts.custom_label,
+                track_changes: track,
+                author: author.to_string(),
+                ..Default::default()
+            },
+            &commit,
+        )?
+    };
+
+    if json_out {
+        if cross_reports.is_empty() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&WithCrossDocsReport {
+                    primary: &rep,
+                    cross_docs: &cross_reports,
+                })
+                .map_err(|e| e.to_string())?
+            );
+        }
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Reordered figures ({}, deleted={:?}, remaining={}, sync replacements={})",
+            rep.sync.numbering_mode,
+            rep.deleted_labels,
+            rep.sync.figures_detected,
+            rep.sync.replacements
+        );
+        for d in &rep.sync.dangling_refs {
+            println!(
+                "  [DANGLING] p{}: ref '{}' ({})",
+                d.para_index, d.text, d.reason
+            );
+        }
+        for cd in &cross_reports {
+            println!(
+                "  [cross-doc] {}: {} replacement(s) across {} paragraph(s)",
+                cd.file, cd.report.replacements, cd.report.paragraphs_modified
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_figure_link(
+    pkg: &mut DocxPackage,
+    scope: &str,
+    numbering: Option<&str>,
+    custom_label: Option<&str>,
+) -> Result<LinkXrefReport, String> {
+    let parsed_scope = FigureScope::parse(scope).map_err(|e| e.to_string())?;
+    let xref_opts = build_xref_opts(numbering, None, custom_label)?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) =
+        link_figure_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    enable_update_fields_in_settings(pkg)?;
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_link(
+    input: &Path,
+    output: Option<&Path>,
+    scope: &str,
+    numbering: Option<&str>,
+    custom_label: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_figure_link(&mut pkg, scope, numbering, custom_label)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Linked {} caption SEQ field(s) and {} prose REF field(s) (updateFields=true)",
+            rep.captions_linked, rep.prose_refs_linked
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_xref_list(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let entries = list_xrefs(&idx);
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?
+        );
+    } else if entries.is_empty() {
+        println!("No native Word SEQ/REF cross-reference fields found.");
+    } else {
+        println!("Found {} native cross-reference field(s):", entries.len());
+        for e in entries {
+            let p_str = e
+                .para_index
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            let broken_tag = if e.broken { " [BROKEN]" } else { "" };
+            println!(
+                "  [{p_str} | {} | target={}{} ] display='{}'",
+                e.kind, e.target, broken_tag, e.display_text
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_xref_sync(pkg: &mut DocxPackage) -> Result<XrefSyncReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated, rep) = sync_native_xrefs(&doc_xml).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated);
+    enable_update_fields_in_settings(pkg)?;
+    Ok(rep)
+}
+
+pub fn cmd_xref_sync(
+    input: &Path,
+    output: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_xref_sync(&mut pkg)?;
+    let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated {} SEQ field(s), {} REF field(s), and {} PAGEREF field(s) ({} broken ref(s))",
+            rep.seq_updated,
+            rep.ref_updated,
+            rep.pageref_updated,
+            rep.broken_refs.len()
+        );
+        for d in &rep.broken_refs {
+            println!(
+                "  [BROKEN] p{}: '{}' ({})",
+                d.para_index, d.text, d.reason
+            );
+        }
+    }
+    Ok(())
+}
+
+fn scan_source_dir_candidates(source_dir: &Path) -> Result<Vec<SourceMediaCandidate>, String> {
+    if !source_dir.exists() {
+        return Err(format!(
+            "source directory '{}' does not exist",
+            redact_home_path(&source_dir.display().to_string())
+        ));
+    }
+    if !source_dir.is_dir() {
+        return Err(format!(
+            "source path '{}' is not a directory",
+            redact_home_path(&source_dir.display().to_string())
+        ));
+    }
+
+    let mut out = Vec::new();
+    let mut dirs_to_scan = vec![(source_dir.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = dirs_to_scan.pop() {
+        let rd = fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "failed reading source directory '{}': {e}",
+                redact_home_path(&dir.display().to_string())
+            )
+        })?;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() && depth == 0 {
+                let is_hidden = entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with('.'));
+                if !is_hidden {
+                    dirs_to_scan.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "svg" | "webp") {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let sha256 = sha256_file_hex(&path).map_err(|e| {
+                format!(
+                    "failed hashing source image '{}': {e}",
+                    redact_home_path(&path.display().to_string())
+                )
+            })?;
+            out.push(SourceMediaCandidate {
+                redacted_path: redact_home_path(&path.display().to_string()),
+                file_name,
+                stem,
+                ext,
+                sha256,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.redacted_path.cmp(&b.redacted_path));
+    Ok(out)
+}
+
+pub fn apply_figure_audit(
+    pkg: &DocxPackage,
+    source_dir: Option<&Path>,
+    min_dpi: f64,
+    require_opaque: bool,
+) -> Result<FigureAuditReport, String> {
+    if !min_dpi.is_finite() || min_dpi <= 0.0 {
+        return Err("--min-dpi must be a positive finite number".to_string());
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let rels_xml = pkg.read_part_string("word/_rels/document.xml.rels").ok();
+
+    let (source_dir_redacted, candidates) = match source_dir {
+        Some(dir) => (
+            Some(redact_home_path(&dir.display().to_string())),
+            Some(scan_source_dir_candidates(dir)?),
+        ),
+        None => (None, None),
+    };
+
+    audit_figures_with_sources(
+        &doc_xml,
+        rels_xml.as_deref(),
+        source_dir_redacted,
+        candidates.as_deref(),
+        &FigureAuditOptions {
+            min_dpi,
+            require_opaque,
+        },
+        |part| pkg.read_part_bytes(part).ok(),
+        sha256_hex,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn cmd_figure_audit(
+    path: &Path,
+    source_dir: Option<&Path>,
+    min_dpi: f64,
+    require_opaque: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_figure_audit(&pkg, source_dir, min_dpi, require_opaque)?;
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "Figure Audit ({} figures, min_dpi={:.0}, require_opaque={}, stale={}, low_dpi={}, alpha={}, distorted={}, issues={}):",
+            rep.total_figures,
+            rep.min_dpi,
+            rep.require_opaque,
+            rep.stale_count,
+            rep.low_dpi_count,
+            rep.alpha_count,
+            rep.distortion_count,
+            rep.total_issues
+        );
+        for f in &rep.figures {
+            let dpi_str = match (f.dpi_x, f.dpi_y) {
+                (Some(dx), Some(dy)) => format!("{dx:.1}x{dy:.1} DPI"),
+                _ if f.is_vector => "vector".to_string(),
+                _ => "n/a".to_string(),
+            };
+            println!(
+                "  [fig {} | p{}] {} | {} | alpha={} | status={:?} | issues={}",
+                f.index,
+                f.para_index,
+                f.media_target.as_deref().unwrap_or("-"),
+                dpi_str,
+                f.has_alpha,
+                f.source_status,
+                f.issues.len()
+            );
+            for iss in &f.issues {
+                println!("    [{}] {}", iss.code, iss.message);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn insert_floating_anchor_and_replace_preserving_anchor_in_landscape_section() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_figure_anchor_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1200x600 PNG header (96 DPI -> natural width 12.5" = 11,430,000 EMUs)
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&1200u32.to_be_bytes());
+        png_bytes.extend_from_slice(&600u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        let png_path = dir.join("wide.png");
+        std::fs::write(&png_path, &png_bytes).unwrap();
+
+        let svg_path = dir.join("wide.svg");
+        std::fs::write(
+            &svg_path,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 500"><rect width="1000" height="500"/></svg>"#,
+        )
+        .unwrap();
+
+        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#,
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#,
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:pPr><w:r><w:t>Portrait</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Landscape</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+
+        let ins = apply_figure_insert_with_opts(
+            &mut pkg,
+            &png_path,
+            Some("p1"),
+            None,
+            None,
+            None,
+            Some("Figure 1 | Wide landscape panel."),
+            Some("Wide diagram"),
+            FigureWrapMode::Square,
+            FigureHAlign::Right,
+        )
+        .unwrap();
+        assert!(ins.is_floating);
+        assert_eq!(ins.wrap_mode, "square");
+        assert_eq!(ins.h_align.as_deref(), Some("right"));
+        assert_eq!(ins.cx_emu, (16838 - 2880) * 635); // 8,863,330 EMUs (> 5.94M portrait cap!)
+
+        let doc_after_ins = pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_after_ins.contains("<wp:anchor "));
+        assert!(doc_after_ins.contains(r#"<wp:wrapSquare wrapText="bothSides"/>"#));
+        assert!(doc_after_ins.contains(r#"<wp:align>right</wp:align>"#));
+
+        // Replace PNG anchor with SVG -> must preserve <wp:anchor>, wrapSquare, align right!
+        let rep = apply_figure_replace(&mut pkg, 0, &svg_path, None, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(rep.is_floating);
+        let doc_after_rep = pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_after_rep.contains("<wp:anchor "));
+        assert!(doc_after_rep.contains(r#"<wp:wrapSquare wrapText="bothSides"/>"#));
+        assert!(doc_after_rep.contains(r#"<wp:align>right</wp:align>"#));
+        assert!(doc_after_rep.contains("<asvg:svgBlip"));
+    }
+}

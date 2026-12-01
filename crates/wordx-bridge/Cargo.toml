@@ -1,0 +1,11 @@
+[package]
+name = "wordx-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Cross-platform Microsoft Word coordination bridge (macOS AppleScript, Windows COM, Linux offline) for wordx"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

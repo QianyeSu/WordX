@@ -1,0 +1,12 @@
+[package]
+name = "wordx-span"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-copy byte-span OOXML indexer, descending patcher, and safe RunBuilder for wordx"
+
+[dependencies]
+quick-xml.workspace = true
+serde.workspace = true
+thiserror.workspace = true

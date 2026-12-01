@@ -1,0 +1,1804 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
+use wordx_span::{
+    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text, verify_well_formed_xml,
+};
+
+use crate::ReviewError;
+use crate::edit::{ParaSelector, resolve_paragraph};
+use crate::format::{
+    AlignKind, LineNumberStyleSpec, LineSpacingSpec, normalize_color, pt_to_half_pt,
+};
+use crate::meta::{ensure_override_in_ct, ensure_rel_in_rels};
+
+/// Style definition parsed from `word/styles.xml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleDef {
+    pub style_id: String,
+    pub style_type: String,
+    pub name: Option<String>,
+    pub based_on: Option<String>,
+    pub is_default: bool,
+}
+
+/// Specification for creating or updating a named style in `word/styles.xml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StyleSpec {
+    pub style_id: String,
+    pub style_type: String,
+    pub name: Option<String>,
+    pub based_on: Option<String>,
+    pub font: Option<String>,
+    pub east_asia_font: Option<String>,
+    pub size_pt: Option<f32>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub color: Option<String>,
+    pub align: Option<AlignKind>,
+    pub line_spacing: Option<LineSpacingSpec>,
+    pub space_before_twips: Option<u32>,
+    pub space_after_twips: Option<u32>,
+    pub first_line_twips: Option<u32>,
+}
+
+/// Supported Word table-of-contents / list-of-figures / list-of-tables fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TocKind {
+    Toc,
+    Tof,
+    Lot,
+}
+
+impl TocKind {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "toc" | "contents" => Ok(Self::Toc),
+            "tof" | "figures" | "figure" => Ok(Self::Tof),
+            "lot" | "tables" | "table" => Ok(Self::Lot),
+            other => Err(ReviewError::Edit(format!(
+                "unsupported TOC kind '{other}' (expected toc, tof, or lot)"
+            ))),
+        }
+    }
+
+    pub fn field_instruction(self) -> &'static str {
+        match self {
+            Self::Toc => r#" TOC \o "1-3" \h \z \u "#,
+            Self::Tof => r#" TOC \h \z \c "Figure" "#,
+            Self::Lot => r#" TOC \h \z \c "Table" "#,
+        }
+    }
+}
+
+const STYLE_ALIAS_GROUPS: &[&[&str]] = &[
+    &["标题 1", "标题1", "heading 1", "heading1"],
+    &["标题 2", "标题2", "heading 2", "heading2"],
+    &["标题 3", "标题3", "heading 3", "heading3"],
+    &["标题 4", "标题4", "heading 4", "heading4"],
+    &["标题", "title"],
+    &["副标题", "subtitle"],
+    &["正文", "normal"],
+    &["题注", "caption"],
+    &["参考文献", "bibliography", "references"],
+    &["摘要", "abstract"],
+    &["关键词", "keywords"],
+    &["目录 1", "toc 1", "toc1"],
+    &["目录 2", "toc 2", "toc2"],
+    &["目录 3", "toc 3", "toc3"],
+    &["页眉", "header"],
+    &["页脚", "footer"],
+    &["脚注文本", "footnote text", "footnotetext"],
+    &["尾注文本", "endnote text", "endnotetext"],
+];
+
+fn normalize_style_key(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+fn read_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == key {
+            if let Ok(v) = attr.unescape_value() {
+                return Some(v.into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Parses all `<w:style>` entries from `word/styles.xml`.
+pub fn list_styles(styles_xml: &str) -> Result<Vec<StyleDef>, ReviewError> {
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut styles = Vec::new();
+    let mut in_style = false;
+    let mut style_depth = 0usize;
+    let mut cur_id = String::new();
+    let mut cur_type = String::new();
+    let mut cur_default = false;
+    let mut cur_name: Option<String> = None;
+    let mut cur_based_on: Option<String> = None;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"w:style" && !in_style {
+                    in_style = true;
+                    style_depth = 1;
+                    cur_id = read_attr(e, b"w:styleId").unwrap_or_default();
+                    cur_type = read_attr(e, b"w:type").unwrap_or_default();
+                    cur_default = read_attr(e, b"w:default")
+                        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+                    cur_name = None;
+                    cur_based_on = None;
+                } else if in_style {
+                    style_depth += 1;
+                    if style_depth == 2 {
+                        match qn.as_ref() {
+                            b"w:name" => cur_name = read_attr(e, b"w:val"),
+                            b"w:basedOn" => cur_based_on = read_attr(e, b"w:val"),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"w:style" && !in_style {
+                    let id = read_attr(e, b"w:styleId").unwrap_or_default();
+                    if !id.is_empty() {
+                        styles.push(StyleDef {
+                            style_id: id,
+                            style_type: read_attr(e, b"w:type").unwrap_or_default(),
+                            name: None,
+                            based_on: None,
+                            is_default: read_attr(e, b"w:default")
+                                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
+                        });
+                    }
+                } else if in_style && style_depth == 1 {
+                    match qn.as_ref() {
+                        b"w:name" => cur_name = read_attr(e, b"w:val"),
+                        b"w:basedOn" => cur_based_on = read_attr(e, b"w:val"),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(_)) if in_style => {
+                style_depth -= 1;
+                if style_depth == 0 {
+                    in_style = false;
+                    if !cur_id.is_empty() {
+                        styles.push(StyleDef {
+                            style_id: std::mem::take(&mut cur_id),
+                            style_type: std::mem::take(&mut cur_type),
+                            name: cur_name.take(),
+                            based_on: cur_based_on.take(),
+                            is_default: cur_default,
+                        });
+                    }
+                }
+            }
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+            _ => {}
+        }
+    }
+
+    Ok(styles)
+}
+
+/// Resolves a requested style ID or display name (supporting bidirectional Chinese<->English
+/// academic aliases such as `标题 1` <-> `Heading 1`/`Heading1`, `正文` <-> `Normal`,
+/// `题注` <-> `Caption`, `参考文献` <-> `Bibliography`/`References`) to the document's
+/// actual `w:styleId`.
+pub fn resolve_style_id(styles_xml: &str, requested: &str) -> Option<String> {
+    let styles = list_styles(styles_xml).ok()?;
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Exact styleId match, then case-insensitive styleId match.
+    if let Some(s) = styles.iter().find(|s| s.style_id == trimmed) {
+        return Some(s.style_id.clone());
+    }
+    let req_norm = normalize_style_key(trimmed);
+    if let Some(s) = styles
+        .iter()
+        .find(|s| normalize_style_key(&s.style_id) == req_norm)
+    {
+        return Some(s.style_id.clone());
+    }
+
+    // 2. Exact name match, then case-insensitive name match.
+    if let Some(s) = styles
+        .iter()
+        .find(|s| s.name.as_deref() == Some(trimmed))
+    {
+        return Some(s.style_id.clone());
+    }
+    if let Some(s) = styles.iter().find(|s| {
+        s.name
+            .as_deref()
+            .is_some_and(|n| normalize_style_key(n) == req_norm)
+    }) {
+        return Some(s.style_id.clone());
+    }
+
+    // 3. Bidirectional Chinese <-> English alias resolution.
+    let req_compact = req_norm.replace(' ', "");
+    for group in STYLE_ALIAS_GROUPS {
+        let in_group = group.iter().any(|alias| {
+            let a_norm = normalize_style_key(alias);
+            a_norm == req_norm || a_norm.replace(' ', "") == req_compact
+        });
+        if !in_group {
+            continue;
+        }
+        // Prefer styleId match across group aliases, then name match.
+        for alias in *group {
+            let a_norm = normalize_style_key(alias);
+            let a_compact = a_norm.replace(' ', "");
+            if let Some(s) = styles.iter().find(|s| {
+                let id_n = normalize_style_key(&s.style_id);
+                id_n == a_norm || id_n.replace(' ', "") == a_compact
+            }) {
+                return Some(s.style_id.clone());
+            }
+        }
+        for alias in *group {
+            let a_norm = normalize_style_key(alias);
+            let a_compact = a_norm.replace(' ', "");
+            if let Some(s) = styles.iter().find(|s| {
+                s.name.as_deref().is_some_and(|n| {
+                    let nn = normalize_style_key(n);
+                    nn == a_norm || nn.replace(' ', "") == a_compact
+                })
+            }) {
+                return Some(s.style_id.clone());
+            }
+        }
+    }
+
+    None
+}
+
+fn find_style_span(styles_xml: &str, style_id: &str) -> Result<Option<ByteSpan>, ReviewError> {
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut target_start: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if depth == 1 && e.name().as_ref() == b"w:style" {
+                    if read_attr(e, b"w:styleId").as_deref() == Some(style_id) {
+                        target_start = Some(ev_start);
+                    }
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 1 && e.name().as_ref() == b"w:style" {
+                    if read_attr(e, b"w:styleId").as_deref() == Some(style_id) {
+                        return Ok(Some(ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        }));
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 && e.name().as_ref() == b"w:style" {
+                    if let Some(st) = target_start.take() {
+                        return Ok(Some(ByteSpan {
+                            start: st,
+                            end: ev_end,
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(None)
+}
+
+fn find_styles_close_offset(styles_xml: &str) -> Option<usize> {
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:styles" => {
+                return Some(ev_start);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn build_style_ppr_inner(spec: &StyleSpec) -> String {
+    let mut out = String::new();
+    if spec.line_spacing.is_some()
+        || spec.space_before_twips.is_some()
+        || spec.space_after_twips.is_some()
+    {
+        let mut attrs = Vec::new();
+        if let Some(b) = spec.space_before_twips {
+            attrs.push(format!(r#"w:before="{b}""#));
+        }
+        if let Some(a) = spec.space_after_twips {
+            attrs.push(format!(r#"w:after="{a}""#));
+        }
+        if let Some(ls) = spec.line_spacing {
+            match ls {
+                LineSpacingSpec::Multiple(m) => {
+                    let val = (m * 240.0).round() as u32;
+                    attrs.push(format!(r#"w:line="{val}" w:lineRule="auto""#));
+                }
+                LineSpacingSpec::ExactPt(pt) => {
+                    let val = (pt * 20.0).round() as u32;
+                    attrs.push(format!(r#"w:line="{val}" w:lineRule="exact""#));
+                }
+                LineSpacingSpec::AtLeastPt(pt) => {
+                    let val = (pt * 20.0).round() as u32;
+                    attrs.push(format!(r#"w:line="{val}" w:lineRule="atLeast""#));
+                }
+            }
+        }
+        out.push_str(&format!("<w:spacing {}/>", attrs.join(" ")));
+    }
+    if let Some(fl) = spec.first_line_twips {
+        out.push_str(&format!(r#"<w:ind w:firstLine="{fl}"/>"#));
+    }
+    if let Some(al) = spec.align {
+        let jc = al.as_w_val();
+        out.push_str(&format!(r#"<w:jc w:val="{jc}"/>"#));
+    }
+    out
+}
+
+fn build_style_rpr_inner(spec: &StyleSpec) -> Result<String, ReviewError> {
+    let mut out = String::new();
+    if spec.font.is_some() || spec.east_asia_font.is_some() {
+        let mut attrs = Vec::new();
+        if let Some(ref f) = spec.font {
+            let ef = escape_xml_attr(f);
+            attrs.push(format!(r#"w:ascii="{ef}" w:hAnsi="{ef}" w:cs="{ef}""#));
+        }
+        if let Some(ref ea) = spec.east_asia_font {
+            attrs.push(format!(r#"w:eastAsia="{}""#, escape_xml_attr(ea)));
+        }
+        out.push_str(&format!("<w:rFonts {}/>", attrs.join(" ")));
+    }
+    if let Some(b) = spec.bold {
+        if b {
+            out.push_str("<w:b/><w:bCs/>");
+        } else {
+            out.push_str(r#"<w:b w:val="0"/><w:bCs w:val="0"/>"#);
+        }
+    }
+    if let Some(i) = spec.italic {
+        if i {
+            out.push_str("<w:i/><w:iCs/>");
+        } else {
+            out.push_str(r#"<w:i w:val="0"/><w:iCs w:val="0"/>"#);
+        }
+    }
+    if let Some(ref c) = spec.color {
+        let hex = normalize_color(c)?;
+        out.push_str(&format!(r#"<w:color w:val="{}"/>"#, escape_xml_attr(&hex)));
+    }
+    if let Some(pt) = spec.size_pt {
+        let hp = pt_to_half_pt(pt);
+        out.push_str(&format!(r#"<w:sz w:val="{hp}"/><w:szCs w:val="{hp}"/>"#));
+    }
+    Ok(out)
+}
+
+fn build_new_style_xml(spec: &StyleSpec) -> Result<String, ReviewError> {
+    let st_type = if spec.style_type.trim().is_empty() {
+        "paragraph"
+    } else {
+        spec.style_type.trim()
+    };
+    let name = spec.name.as_deref().unwrap_or(&spec.style_id);
+    let mut xml = format!(
+        r#"<w:style w:type="{}" w:styleId="{}"><w:name w:val="{}"/>"#,
+        escape_xml_attr(st_type),
+        escape_xml_attr(&spec.style_id),
+        escape_xml_attr(name)
+    );
+    if let Some(ref base) = spec.based_on {
+        xml.push_str(&format!(r#"<w:basedOn w:val="{}"/>"#, escape_xml_attr(base)));
+    }
+    xml.push_str("<w:qFormat/>");
+    let ppr_inner = build_style_ppr_inner(spec);
+    if !ppr_inner.is_empty() {
+        xml.push_str(&format!("<w:pPr>{ppr_inner}</w:pPr>"));
+    }
+    let rpr_inner = build_style_rpr_inner(spec)?;
+    if !rpr_inner.is_empty() {
+        xml.push_str(&format!("<w:rPr>{rpr_inner}</w:rPr>"));
+    }
+    xml.push_str("</w:style>");
+    Ok(xml)
+}
+
+/// Creates a new named style or updates an existing `<w:style>` in `word/styles.xml`
+/// via `PatchSet`.
+pub fn create_or_update_style(styles_xml: &str, spec: &StyleSpec) -> Result<String, ReviewError> {
+    if spec.style_id.trim().is_empty() {
+        return Err(ReviewError::Edit("style_id cannot be empty".to_string()));
+    }
+    let style_type = if spec.style_type.trim().is_empty() {
+        "paragraph"
+    } else {
+        spec.style_type.trim()
+    };
+    if !matches!(style_type, "paragraph" | "character" | "table" | "numbering") {
+        return Err(ReviewError::Edit(format!(
+            "invalid style_type '{style_type}' (expected paragraph, character, table, or numbering)"
+        )));
+    }
+
+    let mut patches = PatchSet::new();
+    if let Some(existing_span) = find_style_span(styles_xml, &spec.style_id)? {
+        let existing = existing_span.slice(styles_xml);
+        let merged = merge_existing_style(existing, spec)?;
+        patches.replace(existing_span, merged);
+    } else {
+        let close_pos = find_styles_close_offset(styles_xml).ok_or_else(|| {
+            ReviewError::Edit("missing </w:styles> closing tag in styles.xml".to_string())
+        })?;
+        let new_style = build_new_style_xml(spec)?;
+        patches.insert_at(close_pos, new_style);
+    }
+
+    Ok(patches.apply(styles_xml)?)
+}
+
+fn merge_existing_style(existing_style_xml: &str, spec: &StyleSpec) -> Result<String, ReviewError> {
+    let mut reader = Reader::from_str(existing_style_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut open_tag = String::new();
+    let mut children: Vec<(String, String)> = Vec::new();
+    let mut depth = 0usize;
+    let mut child_start = 0usize;
+    let mut child_name = String::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if depth == 0 {
+                    open_tag = existing_style_xml[ev_start..ev_end].to_string();
+                } else if depth == 1 {
+                    child_start = ev_start;
+                    child_name = crate::bytes_to_string(e.name().as_ref());
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 0 && e.name().as_ref() == b"w:style" {
+                    open_tag = existing_style_xml[ev_start..ev_end]
+                        .trim_end_matches("/>")
+                        .trim_end()
+                        .to_string()
+                        + ">";
+                    break;
+                } else if depth == 1 {
+                    children.push((
+                        crate::bytes_to_string(e.name().as_ref()),
+                        existing_style_xml[ev_start..ev_end].to_string(),
+                    ));
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    children.push((
+                        std::mem::take(&mut child_name),
+                        existing_style_xml[child_start..ev_end].to_string(),
+                    ));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    fn style_child_rank(name: &str) -> u8 {
+        match name {
+            "w:name" => 1,
+            "w:aliases" => 2,
+            "w:basedOn" => 3,
+            "w:next" => 4,
+            "w:link" => 5,
+            "w:autoRedefine" => 6,
+            "w:hidden" => 7,
+            "w:uiPriority" => 8,
+            "w:semiHidden" => 9,
+            "w:unhideWhenUsed" => 10,
+            "w:qFormat" => 11,
+            "w:rsid" => 12,
+            "w:pPr" => 20,
+            "w:rPr" => 21,
+            "w:tblPr" => 22,
+            _ => 15,
+        }
+    }
+
+    fn upsert_raw(children: &mut Vec<(String, String)>, name: &str, raw: String) {
+        if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
+            *existing_raw = raw;
+        } else {
+            let rank = style_child_rank(name);
+            let pos = children
+                .iter()
+                .position(|(n, _)| style_child_rank(n) > rank)
+                .unwrap_or(children.len());
+            children.insert(pos, (name.to_string(), raw));
+        }
+    }
+
+    if let Some(ref name) = spec.name {
+        upsert_raw(
+            &mut children,
+            "w:name",
+            format!(r#"<w:name w:val="{}"/>"#, escape_xml_attr(name)),
+        );
+    }
+    if let Some(ref base) = spec.based_on {
+        upsert_raw(
+            &mut children,
+            "w:basedOn",
+            format!(r#"<w:basedOn w:val="{}"/>"#, escape_xml_attr(base)),
+        );
+    }
+    let ppr_inner = build_style_ppr_inner(spec);
+    if !ppr_inner.is_empty() {
+        upsert_raw(&mut children, "w:pPr", format!("<w:pPr>{ppr_inner}</w:pPr>"));
+    }
+    let rpr_inner = build_style_rpr_inner(spec)?;
+    if !rpr_inner.is_empty() {
+        upsert_raw(&mut children, "w:rPr", format!("<w:rPr>{rpr_inner}</w:rPr>"));
+    }
+
+    let inner: String = children.into_iter().map(|(_, r)| r).collect();
+    Ok(format!("{open_tag}{inner}</w:style>"))
+}
+
+fn patch_para_pstyle(para_xml: &str, para_base: usize, style_id: &str, patches: &mut PatchSet) -> Result<(), ReviewError> {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut depth = 0usize;
+    let mut p_open_end: Option<usize> = None;
+    let mut p_is_empty = false;
+    let mut p_open_str = String::new();
+    let mut ppr_open_end: Option<usize> = None;
+    let mut ppr_span: Option<ByteSpan> = None;
+    let mut ppr_is_empty = false;
+    let mut ppr_open_str = String::new();
+    let mut pstyle_span: Option<ByteSpan> = None;
+    let mut ppr_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if depth == 0 && qn.as_ref() == b"w:p" {
+                    p_open_end = Some(para_base + ev_end);
+                } else if depth == 1 && qn.as_ref() == b"w:pPr" && ppr_span.is_none() {
+                    ppr_depth = 1;
+                    ppr_open_end = Some(para_base + ev_end);
+                    ppr_span = Some(ByteSpan {
+                        start: para_base + ev_start,
+                        end: para_base + ev_end,
+                    });
+                } else if ppr_depth == 1 && qn.as_ref() == b"w:pStyle" {
+                    pstyle_span = Some(ByteSpan {
+                        start: para_base + ev_start,
+                        end: para_base + ev_end,
+                    });
+                } else if ppr_depth > 0 {
+                    ppr_depth += 1;
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                if depth == 0 && qn.as_ref() == b"w:p" {
+                    p_is_empty = true;
+                    p_open_str = para_xml[ev_start..ev_end].to_string();
+                    break;
+                } else if depth == 1 && qn.as_ref() == b"w:pPr" && ppr_span.is_none() {
+                    ppr_is_empty = true;
+                    ppr_open_str = para_xml[ev_start..ev_end].to_string();
+                    ppr_span = Some(ByteSpan {
+                        start: para_base + ev_start,
+                        end: para_base + ev_end,
+                    });
+                } else if ppr_depth == 1 && qn.as_ref() == b"w:pStyle" {
+                    pstyle_span = Some(ByteSpan {
+                        start: para_base + ev_start,
+                        end: para_base + ev_end,
+                    });
+                }
+            }
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if ppr_depth > 0 {
+                    if ppr_depth == 1 && e.name().as_ref() == b"w:pPr" {
+                        if let Some(ref mut sp) = ppr_span {
+                            sp.end = para_base + ev_end;
+                        }
+                    }
+                    ppr_depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let pstyle_tag = format!(r#"<w:pStyle w:val="{}"/>"#, escape_xml_attr(style_id));
+    if p_is_empty {
+        let prefix = p_open_str.trim_end_matches("/>").trim_end();
+        patches.replace(
+            ByteSpan {
+                start: para_base,
+                end: para_base + para_xml.len(),
+            },
+            format!("{prefix}><w:pPr>{pstyle_tag}</w:pPr></w:p>"),
+        );
+    } else if let Some(ps_span) = pstyle_span {
+        patches.replace(ps_span, pstyle_tag);
+    } else if let Some(sp) = ppr_span {
+        if ppr_is_empty {
+            let prefix = ppr_open_str.trim_end_matches("/>").trim_end();
+            patches.replace(sp, format!("{prefix}>{pstyle_tag}</w:pPr>"));
+        } else if let Some(open_end) = ppr_open_end {
+            patches.insert_at(open_end, pstyle_tag);
+        }
+    } else if let Some(open_end) = p_open_end {
+        patches.insert_at(open_end, format!("<w:pPr>{pstyle_tag}</w:pPr>"));
+    }
+
+    Ok(())
+}
+
+/// Applies `<w:pStyle w:val="{style_id}"/>` to paragraphs in `[range_start .. range_end)`
+/// using `PatchSet`.
+pub fn apply_paragraph_style(
+    doc_xml: &str,
+    range_start: usize,
+    range_end: usize,
+    style_id: &str,
+) -> Result<String, ReviewError> {
+    if style_id.trim().is_empty() {
+        return Err(ReviewError::Edit("style_id cannot be empty".to_string()));
+    }
+    if range_start > range_end {
+        return Err(ReviewError::Edit(format!(
+            "invalid paragraph range {range_start}..{range_end}"
+        )));
+    }
+    let index = DocumentIndex::parse(doc_xml)?;
+    if range_start >= index.paragraphs.len() {
+        return Err(ReviewError::Edit(format!(
+            "range_start p{range_start} out of range (0..{})",
+            index.paragraphs.len()
+        )));
+    }
+    if range_start == range_end {
+        return Ok(doc_xml.to_string());
+    }
+
+    let end = range_end.min(index.paragraphs.len());
+    let mut patches = PatchSet::new();
+    for para in &index.paragraphs[range_start..end] {
+        patch_para_pstyle(para.span.slice(doc_xml), para.span.start, style_id, &mut patches)?;
+    }
+    Ok(patches.apply(doc_xml)?)
+}
+
+/// Strips direct run formatting overrides (`w:b`, `w:i`, `w:color`, `w:sz`, `w:rFonts`,
+/// `w:highlight`, etc.) from paragraphs `[range_start .. range_end)` while preserving
+/// `<m:oMath>`, `<w:fldChar>` complex fields, footnote/endnote/comment references,
+/// drawings, and `<w:vertAlign>` (superscript/subscript).
+pub fn clear_direct_formatting(
+    doc_xml: &str,
+    range_start: usize,
+    range_end: usize,
+) -> Result<String, ReviewError> {
+    if range_start > range_end {
+        return Err(ReviewError::Edit(format!(
+            "invalid paragraph range {range_start}..{range_end}"
+        )));
+    }
+    let index = DocumentIndex::parse(doc_xml)?;
+    if range_start >= index.paragraphs.len() {
+        return Err(ReviewError::Edit(format!(
+            "range_start p{range_start} out of range (0..{})",
+            index.paragraphs.len()
+        )));
+    }
+    if range_start == range_end {
+        return Ok(doc_xml.to_string());
+    }
+
+    let end = range_end.min(index.paragraphs.len());
+    let mut patches = PatchSet::new();
+
+    for para in &index.paragraphs[range_start..end] {
+        let p_xml = para.span.slice(doc_xml);
+        let p_base = para.span.start;
+        let mut reader = Reader::from_str(p_xml);
+        reader.config_mut().trim_text(false);
+
+        let mut math_depth = 0usize;
+        let mut ppr_depth = 0usize;
+        let mut mc_fallback_depth = 0usize;
+        let mut fld_depth = 0usize;
+
+        let mut in_run = false;
+        let mut run_protected = false;
+        let mut rpr_depth = 0usize;
+        let mut rpr_start = 0usize;
+        let mut vert_align_xml: Option<String> = None;
+        let mut run_rpr_target: Option<(ByteSpan, Option<String>)> = None;
+
+        loop {
+            let ev_start = reader.buffer_position() as usize;
+            let ev = reader
+                .read_event()
+                .map_err(|e| ReviewError::Xml(e.to_string()))?;
+            let ev_end = reader.buffer_position() as usize;
+
+            match ev {
+                Event::Eof => break,
+                Event::Start(ref e) => {
+                    let qn = e.name();
+                    if qn.as_ref() == b"mc:Fallback" {
+                        mc_fallback_depth += 1;
+                        continue;
+                    }
+                    if mc_fallback_depth > 0 {
+                        continue;
+                    }
+                    if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
+                        math_depth += 1;
+                        continue;
+                    }
+                    if math_depth > 0 {
+                        continue;
+                    }
+                    if qn.as_ref() == b"w:pPr" && !in_run {
+                        ppr_depth += 1;
+                        continue;
+                    }
+                    if ppr_depth > 0 {
+                        continue;
+                    }
+
+                    match qn.as_ref() {
+                        b"w:r" if !in_run => {
+                            in_run = true;
+                            run_protected = fld_depth > 0;
+                            run_rpr_target = None;
+                            vert_align_xml = None;
+                        }
+                        b"w:rPr" if in_run && !run_protected && rpr_depth == 0 => {
+                            rpr_depth = 1;
+                            rpr_start = p_base + ev_start;
+                            vert_align_xml = None;
+                        }
+                        b"w:vertAlign" if rpr_depth == 1 => {
+                            vert_align_xml = Some(p_xml[ev_start..ev_end].to_string());
+                        }
+                        b"w:footnoteReference"
+                        | b"w:endnoteReference"
+                        | b"w:commentReference"
+                        | b"w:drawing"
+                        | b"w:pict"
+                        | b"w:instrText"
+                            if in_run =>
+                        {
+                            run_protected = true;
+                        }
+                        _ if rpr_depth > 0 => rpr_depth += 1,
+                        _ => {}
+                    }
+                }
+                Event::Empty(ref e) => {
+                    if mc_fallback_depth > 0 || math_depth > 0 || ppr_depth > 0 {
+                        continue;
+                    }
+                    match e.name().as_ref() {
+                        b"w:fldChar" => {
+                            if let Some(ft) = read_attr(e, b"w:fldCharType") {
+                                if ft == "begin" {
+                                    fld_depth += 1;
+                                    run_protected = true;
+                                } else if ft == "end" {
+                                    fld_depth = fld_depth.saturating_sub(1);
+                                    run_protected = true;
+                                }
+                            }
+                        }
+                        b"w:vertAlign" if rpr_depth == 1 => {
+                            vert_align_xml = Some(p_xml[ev_start..ev_end].to_string());
+                        }
+                        b"w:rPr" if in_run && !run_protected && rpr_depth == 0 => {
+                            run_rpr_target = Some((
+                                ByteSpan {
+                                    start: p_base + ev_start,
+                                    end: p_base + ev_end,
+                                },
+                                None,
+                            ));
+                        }
+                        b"w:footnoteReference"
+                        | b"w:endnoteReference"
+                        | b"w:commentReference"
+                        | b"w:drawing"
+                        | b"w:pict"
+                            if in_run =>
+                        {
+                            run_protected = true;
+                        }
+                        _ => {}
+                    }
+                }
+                Event::End(ref e) => {
+                    let qn = e.name();
+                    if qn.as_ref() == b"mc:Fallback" {
+                        mc_fallback_depth = mc_fallback_depth.saturating_sub(1);
+                        continue;
+                    }
+                    if mc_fallback_depth > 0 {
+                        continue;
+                    }
+                    if matches!(qn.as_ref(), b"m:oMath" | b"m:oMathPara") {
+                        math_depth = math_depth.saturating_sub(1);
+                        continue;
+                    }
+                    if math_depth > 0 {
+                        continue;
+                    }
+                    if qn.as_ref() == b"w:pPr" && ppr_depth > 0 {
+                        ppr_depth -= 1;
+                        continue;
+                    }
+                    if ppr_depth > 0 {
+                        continue;
+                    }
+
+                    if rpr_depth > 0 {
+                        if rpr_depth == 1 && qn.as_ref() == b"w:rPr" {
+                            run_rpr_target = Some((
+                                ByteSpan {
+                                    start: rpr_start,
+                                    end: p_base + ev_end,
+                                },
+                                vert_align_xml.take(),
+                            ));
+                        }
+                        rpr_depth -= 1;
+                    } else if qn.as_ref() == b"w:r" && in_run {
+                        in_run = false;
+                        if !run_protected {
+                            if let Some((sp, va)) = run_rpr_target.take() {
+                                match va {
+                                    Some(v) => patches.replace(sp, format!("<w:rPr>{v}</w:rPr>")),
+                                    None => patches.delete(sp),
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if patches.is_empty() {
+        return Ok(doc_xml.to_string());
+    }
+    Ok(patches.apply(doc_xml)?)
+}
+
+/// Inserts a Word `TOC`, `TOF` (List of Figures), or `LOT` (List of Tables) complex
+/// field (`w:dirty="true"`) after `after_para`, with an optional heading/title paragraph.
+pub fn insert_toc_field(
+    doc_xml: &str,
+    after_para: &ParaSelector,
+    kind: TocKind,
+    title: Option<&str>,
+) -> Result<String, ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let para = resolve_paragraph(&index, after_para)?;
+    if para.in_textbox || para.in_table {
+        return Err(ReviewError::Edit(format!(
+            "cannot insert TOC/TOF/LOT field inside table or textbox paragraph p{}",
+            para.index
+        )));
+    }
+
+    let mut insert_xml = String::new();
+    if let Some(t) = title {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            insert_xml.push_str(&format!(
+                r#"<w:p><w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
+                escape_xml_text(trimmed)
+            ));
+        }
+    }
+
+    let instr = escape_xml_text(kind.field_instruction());
+    insert_xml.push_str(&format!(
+        concat!(
+            r#"<w:p>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>Update fields in Microsoft Word to populate.</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p>"#,
+        ),
+        instr
+    ));
+
+    let mut patches = PatchSet::new();
+    patches.insert_at(para.span.end, insert_xml);
+    Ok(patches.apply(doc_xml)?)
+}
+
+const DEFAULT_STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:styles>"#;
+const STYLES_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
+const STYLES_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+const THEME_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
+const THEME_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+
+/// Options controlling [`import_styles_xml`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleImportOptions {
+    pub style_ids: Vec<String>,
+    pub overwrite: bool,
+}
+
+/// Summary of style and theme import across `word/styles.xml` and `word/theme/theme1.xml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleImportReport {
+    pub imported_styles: Vec<String>,
+    pub overwritten_styles: Vec<String>,
+    pub skipped_styles: Vec<String>,
+    pub transitive_dependencies: Vec<String>,
+    pub theme_imported: bool,
+}
+
+struct ParsedStyleItem {
+    style_id: String,
+    deps: Vec<String>,
+    raw_xml: String,
+}
+
+struct ParsedStylesContainer {
+    open_tag: String,
+    doc_defaults: Option<String>,
+    latent_styles: Option<String>,
+    styles: Vec<ParsedStyleItem>,
+}
+
+fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, ReviewError> {
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut open_tag = String::new();
+    let mut doc_defaults: Option<String> = None;
+    let mut latent_styles: Option<String> = None;
+    let mut styles = Vec::new();
+
+    let mut depth = 0usize;
+    let mut active_kind: Option<&'static str> = None;
+    let mut active_start = 0usize;
+    let mut active_style_id = String::new();
+    let mut active_deps: Vec<String> = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if depth == 0 && qn.as_ref() == b"w:styles" {
+                    open_tag = styles_xml[ev_start..ev_end].to_string();
+                } else if depth == 1 {
+                    match qn.as_ref() {
+                        b"w:docDefaults" => {
+                            active_kind = Some("docDefaults");
+                            active_start = ev_start;
+                        }
+                        b"w:latentStyles" => {
+                            active_kind = Some("latentStyles");
+                            active_start = ev_start;
+                        }
+                        b"w:style" => {
+                            active_kind = Some("style");
+                            active_start = ev_start;
+                            active_style_id = read_attr(e, b"w:styleId").unwrap_or_default();
+                            active_deps.clear();
+                        }
+                        _ => {}
+                    }
+                } else if depth == 2
+                    && active_kind == Some("style")
+                    && matches!(qn.as_ref(), b"w:basedOn" | b"w:link" | b"w:next")
+                {
+                    if let Some(dep) = read_attr(e, b"w:val") {
+                        if !dep.is_empty() && !active_deps.contains(&dep) {
+                            active_deps.push(dep);
+                        }
+                    }
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                if depth == 0 && qn.as_ref() == b"w:styles" {
+                    open_tag = format!(
+                        "{}>",
+                        styles_xml[ev_start..ev_end]
+                            .trim_end_matches("/>")
+                            .trim_end()
+                    );
+                    break;
+                } else if depth == 1 {
+                    let raw = styles_xml[ev_start..ev_end].to_string();
+                    match qn.as_ref() {
+                        b"w:docDefaults" => doc_defaults = Some(raw),
+                        b"w:latentStyles" => latent_styles = Some(raw),
+                        b"w:style" => {
+                            let id = read_attr(e, b"w:styleId").unwrap_or_default();
+                            if !id.is_empty() {
+                                styles.push(ParsedStyleItem {
+                                    style_id: id,
+                                    deps: Vec::new(),
+                                    raw_xml: raw,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if depth == 2
+                    && active_kind == Some("style")
+                    && matches!(qn.as_ref(), b"w:basedOn" | b"w:link" | b"w:next")
+                {
+                    if let Some(dep) = read_attr(e, b"w:val") {
+                        if !dep.is_empty() && !active_deps.contains(&dep) {
+                            active_deps.push(dep);
+                        }
+                    }
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    if let Some(kind) = active_kind.take() {
+                        let raw = styles_xml[active_start..ev_end].to_string();
+                        match kind {
+                            "docDefaults" => doc_defaults = Some(raw),
+                            "latentStyles" => latent_styles = Some(raw),
+                            "style" => {
+                                let id = std::mem::take(&mut active_style_id);
+                                let deps = std::mem::take(&mut active_deps);
+                                if !id.is_empty() {
+                                    styles.push(ParsedStyleItem {
+                                        style_id: id,
+                                        deps,
+                                        raw_xml: raw,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    if open_tag.is_empty() {
+        return Err(ReviewError::Xml("missing <w:styles> root element".to_string()));
+    }
+
+    Ok(ParsedStylesContainer {
+        open_tag,
+        doc_defaults,
+        latent_styles,
+        styles,
+    })
+}
+
+fn merge_styles_open_tag_xmlns(target_open_tag: &str, ref_open_tag: &str) -> String {
+    let mut reader = Reader::from_str(ref_open_tag);
+    let mut extra_attrs = String::new();
+    if let Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) = reader.read_event() {
+        for attr in e.attributes().flatten() {
+            let key = crate::bytes_to_cow_str(attr.key.as_ref());
+            if key == "xmlns" || key.starts_with("xmlns:") {
+                let needle_eq = format!("{key}=");
+                if !target_open_tag.contains(&needle_eq) {
+                    let val = crate::bytes_to_cow_str(&attr.value);
+                    extra_attrs.push_str(&format!(r#" {key}="{}""#, escape_xml_attr(val.as_ref())));
+                }
+            }
+        }
+    }
+    if extra_attrs.is_empty() {
+        return target_open_tag.to_string();
+    }
+    let trimmed = target_open_tag.trim_end();
+    if let Some(prefix) = trimmed.strip_suffix('>') {
+        format!("{prefix}{extra_attrs}>")
+    } else {
+        target_open_tag.to_string()
+    }
+}
+
+/// Imports missing or overwritten `<w:style>` definitions (including transitive `basedOn`,
+/// `link`, and `next` dependencies) from `ref_styles_xml` into `target_styles_xml` in strict
+/// ECMA-376 `CT_Styles` element order (`docDefaults`, `latentStyles`, `style`).
+pub fn import_styles_xml(
+    target_styles_xml: Option<&str>,
+    ref_styles_xml: &str,
+    opts: &StyleImportOptions,
+) -> Result<(String, StyleImportReport), ReviewError> {
+    let ref_parsed = parse_styles_container(ref_styles_xml)?;
+    let mut ref_by_id: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, st) in ref_parsed.styles.iter().enumerate() {
+        ref_by_id.insert(st.style_id.clone(), idx);
+    }
+
+    let mut initial_ids = Vec::new();
+    if opts.style_ids.is_empty() {
+        for st in &ref_parsed.styles {
+            initial_ids.push(st.style_id.clone());
+        }
+    } else {
+        for req in &opts.style_ids {
+            let trimmed = req.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resolved = if ref_by_id.contains_key(trimmed) {
+                Some(trimmed.to_string())
+            } else if let Some(ci) = ref_parsed
+                .styles
+                .iter()
+                .find(|s| s.style_id.eq_ignore_ascii_case(trimmed))
+            {
+                Some(ci.style_id.clone())
+            } else {
+                resolve_style_id(ref_styles_xml, trimmed)
+            };
+            let Some(id) = resolved else {
+                return Err(ReviewError::Edit(format!(
+                    "requested style '{trimmed}' not found in reference styles.xml"
+                )));
+            };
+            if !initial_ids.contains(&id) {
+                initial_ids.push(id);
+            }
+        }
+    }
+
+    // Transitive BFS over basedOn / link / next dependencies with cycle protection.
+    let initial_set: BTreeSet<String> = initial_ids.iter().cloned().collect();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for id in &initial_ids {
+        if visited.insert(id.clone()) {
+            queue.push_back(id.clone());
+        }
+    }
+    let mut closure_ids: Vec<String> = Vec::new();
+    let mut transitive_deps: Vec<String> = Vec::new();
+    while let Some(cur_id) = queue.pop_front() {
+        closure_ids.push(cur_id.clone());
+        if !initial_set.contains(&cur_id) {
+            transitive_deps.push(cur_id.clone());
+        }
+        if let Some(&idx) = ref_by_id.get(&cur_id) {
+            for dep in &ref_parsed.styles[idx].deps {
+                if ref_by_id.contains_key(dep) && visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+
+    let mut target_parsed = parse_styles_container(target_styles_xml.unwrap_or(DEFAULT_STYLES_XML))?;
+    let merged_open = merge_styles_open_tag_xmlns(&target_parsed.open_tag, &ref_parsed.open_tag);
+    if opts.style_ids.is_empty() {
+        if target_parsed.doc_defaults.is_none() {
+            target_parsed.doc_defaults = ref_parsed.doc_defaults.clone();
+        }
+        if target_parsed.latent_styles.is_none() {
+            target_parsed.latent_styles = ref_parsed.latent_styles.clone();
+        }
+    }
+
+    let mut report = StyleImportReport {
+        transitive_dependencies: transitive_deps,
+        ..Default::default()
+    };
+
+    for id in closure_ids {
+        let Some(&ref_idx) = ref_by_id.get(&id) else {
+            continue;
+        };
+        let ref_raw = ref_parsed.styles[ref_idx].raw_xml.clone();
+        if let Some(pos) = target_parsed.styles.iter().position(|s| s.style_id == id) {
+            if opts.overwrite {
+                target_parsed.styles[pos].raw_xml = ref_raw;
+                report.overwritten_styles.push(id);
+            } else {
+                report.skipped_styles.push(id);
+            }
+        } else {
+            target_parsed.styles.push(ParsedStyleItem {
+                style_id: id.clone(),
+                deps: Vec::new(),
+                raw_xml: ref_raw,
+            });
+            report.imported_styles.push(id);
+        }
+    }
+
+    let mut out = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
+    out.push_str(&merged_open);
+    if let Some(ref dd) = target_parsed.doc_defaults {
+        out.push_str(dd);
+    }
+    if let Some(ref ls) = target_parsed.latent_styles {
+        out.push_str(ls);
+    }
+    for st in target_parsed.styles {
+        out.push_str(&st.raw_xml);
+    }
+    out.push_str("</w:styles>");
+    verify_well_formed_xml(&out)?;
+    Ok((out, report))
+}
+
+/// Ensures `[Content_Types].xml` registers `word/styles.xml`.
+pub fn ensure_styles_in_content_types(ct_xml: &str) -> Result<(String, bool), ReviewError> {
+    ensure_override_in_ct(ct_xml, "/word/styles.xml", STYLES_CONTENT_TYPE)
+}
+
+/// Ensures `word/_rels/document.xml.rels` links `styles.xml`.
+pub fn ensure_styles_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewError> {
+    ensure_rel_in_rels(rels_xml, STYLES_REL_TYPE, "styles.xml")
+}
+
+/// Ensures `[Content_Types].xml` registers `word/theme/theme1.xml`.
+pub fn ensure_theme_in_content_types(ct_xml: &str) -> Result<(String, bool), ReviewError> {
+    ensure_override_in_ct(ct_xml, "/word/theme/theme1.xml", THEME_CONTENT_TYPE)
+}
+
+/// Ensures `word/_rels/document.xml.rels` links `theme/theme1.xml`.
+pub fn ensure_theme_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewError> {
+    ensure_rel_in_rels(rels_xml, THEME_REL_TYPE, "theme/theme1.xml")
+}
+
+/// Minimal valid `word/styles.xml` skeleton used when syncing `LineNumber` on a package
+/// without an existing `word/styles.xml`.
+pub fn default_minimal_styles_xml() -> &'static str {
+    concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont">"#,
+        r#"<w:name w:val="Default Paragraph Font"/><w:uiPriority w:val="1"/><w:semiHidden/><w:unhideWhenUsed/>"#,
+        r#"</w:style></w:styles>"#,
+    )
+}
+
+fn ln_rpr_child_rank(name: &str) -> u8 {
+    match name {
+        "w:rStyle" => 1,
+        "w:rFonts" => 2,
+        "w:b" => 3,
+        "w:bCs" => 4,
+        "w:i" => 5,
+        "w:iCs" => 6,
+        "w:caps" => 7,
+        "w:smallCaps" => 8,
+        "w:strike" => 9,
+        "w:dstrike" => 10,
+        "w:outline" => 11,
+        "w:shadow" => 12,
+        "w:emboss" => 13,
+        "w:imprint" => 14,
+        "w:noProof" => 15,
+        "w:snapToGrid" => 16,
+        "w:vanish" => 17,
+        "w:webHidden" => 18,
+        "w:color" => 19,
+        "w:spacing" => 20,
+        "w:w" => 21,
+        "w:kern" => 22,
+        "w:position" => 23,
+        "w:sz" => 24,
+        "w:szCs" => 25,
+        "w:highlight" => 26,
+        "w:u" => 27,
+        "w:effect" => 28,
+        "w:bdr" => 29,
+        "w:shd" => 30,
+        "w:vertAlign" => 31,
+        _ => 25,
+    }
+}
+
+fn parse_direct_children(container_xml: &str) -> Result<(String, Vec<(String, String)>), ReviewError> {
+    let mut reader = Reader::from_str(container_xml);
+    reader.config_mut().trim_text(false);
+    let mut open_tag = String::new();
+    let mut children: Vec<(String, String)> = Vec::new();
+    let mut depth = 0usize;
+    let mut child_start = 0usize;
+    let mut child_name = String::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let name = std::str::from_utf8(qn.as_ref())
+                    .map_err(|err| ReviewError::Xml(err.to_string()))?
+                    .to_string();
+                if depth == 0 {
+                    open_tag = container_xml[ev_start..ev_end].to_string();
+                } else if depth == 1 {
+                    child_start = ev_start;
+                    child_name = name;
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                let name = std::str::from_utf8(qn.as_ref())
+                    .map_err(|err| ReviewError::Xml(err.to_string()))?
+                    .to_string();
+                if depth == 0 {
+                    open_tag = format!(
+                        "{}>",
+                        container_xml[ev_start..ev_end]
+                            .trim_end_matches("/>")
+                            .trim_end()
+                    );
+                    break;
+                } else if depth == 1 {
+                    children.push((name, container_xml[ev_start..ev_end].to_string()));
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    children.push((
+                        std::mem::take(&mut child_name),
+                        container_xml[child_start..ev_end].to_string(),
+                    ));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok((open_tag, children))
+}
+
+fn merge_rfonts_tag(existing: Option<&str>, font: Option<&str>, east_asia: Option<&str>) -> String {
+    let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(raw) = existing {
+        let mut reader = Reader::from_str(raw);
+        if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+            for attr in e.attributes().flatten() {
+                if let (Ok(k), Ok(v)) = (
+                    std::str::from_utf8(attr.key.as_ref()),
+                    std::str::from_utf8(&attr.value),
+                ) {
+                    attrs.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+    if let Some(f) = font {
+        let trimmed = f.trim();
+        attrs.insert("w:ascii".to_string(), trimmed.to_string());
+        attrs.insert("w:hAnsi".to_string(), trimmed.to_string());
+        attrs.insert("w:cs".to_string(), trimmed.to_string());
+    }
+    if let Some(ea) = east_asia {
+        attrs.insert("w:eastAsia".to_string(), ea.trim().to_string());
+    }
+    let rendered: Vec<String> = attrs
+        .into_iter()
+        .map(|(k, v)| format!(r#"{k}="{}""#, escape_xml_attr(&v)))
+        .collect();
+    format!("<w:rFonts {}/>", rendered.join(" "))
+}
+
+fn build_line_number_rpr(existing_rpr: Option<&str>, spec: &LineNumberStyleSpec) -> Result<String, ReviewError> {
+    let mut children = if let Some(raw) = existing_rpr {
+        parse_direct_children(raw)?.1
+    } else {
+        Vec::new()
+    };
+
+    let upsert_rpr = |children: &mut Vec<(String, String)>, name: &str, raw: String| {
+        if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
+            *existing_raw = raw;
+        } else {
+            let rank = ln_rpr_child_rank(name);
+            let pos = children
+                .iter()
+                .position(|(n, _)| ln_rpr_child_rank(n) > rank)
+                .unwrap_or(children.len());
+            children.insert(pos, (name.to_string(), raw));
+        }
+    };
+
+    if spec.font.is_some() || spec.east_asia.is_some() {
+        let existing_rfonts = children
+            .iter()
+            .find(|(n, _)| n == "w:rFonts")
+            .map(|(_, r)| r.as_str());
+        let new_rfonts = merge_rfonts_tag(
+            existing_rfonts,
+            spec.font.as_deref(),
+            spec.east_asia.as_deref(),
+        );
+        upsert_rpr(&mut children, "w:rFonts", new_rfonts);
+    }
+    if let Some(ref c) = spec.color {
+        let hex = normalize_color(c)?;
+        upsert_rpr(
+            &mut children,
+            "w:color",
+            format!(r#"<w:color w:val="{}"/>"#, escape_xml_attr(&hex)),
+        );
+    }
+    if let Some(pt) = spec.size_pt {
+        if !pt.is_finite() || pt <= 0.0 || pt > 1638.0 {
+            return Err(ReviewError::Edit(format!(
+                "invalid line-number font size {pt} pt"
+            )));
+        }
+        let hp = pt_to_half_pt(pt);
+        upsert_rpr(&mut children, "w:sz", format!(r#"<w:sz w:val="{hp}"/>"#));
+        upsert_rpr(&mut children, "w:szCs", format!(r#"<w:szCs w:val="{hp}"/>"#));
+    }
+
+    let inner: String = children.into_iter().map(|(_, r)| r).collect();
+    if inner.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("<w:rPr>{inner}</w:rPr>"))
+    }
+}
+
+/// Creates or updates the `<w:style w:type="character" w:styleId="LineNumber">`
+/// character style in `word/styles.xml` using strict ECMA-376 `CT_Style` and `CT_RPr` ordering.
+pub fn sync_line_number_character_style(
+    styles_xml: &str,
+    spec: &LineNumberStyleSpec,
+) -> Result<String, ReviewError> {
+    let mut patches = PatchSet::new();
+    if let Some(existing_span) = find_style_span(styles_xml, "LineNumber")? {
+        let existing = existing_span.slice(styles_xml);
+        let (open_tag, mut children) = parse_direct_children(existing)?;
+
+        fn ln_style_rank(name: &str) -> u8 {
+            match name {
+                "w:name" => 1,
+                "w:aliases" => 2,
+                "w:basedOn" => 3,
+                "w:next" => 4,
+                "w:link" => 5,
+                "w:autoRedefine" => 6,
+                "w:hidden" => 7,
+                "w:uiPriority" => 8,
+                "w:semiHidden" => 9,
+                "w:unhideWhenUsed" => 10,
+                "w:qFormat" => 11,
+                "w:rsid" => 12,
+                "w:pPr" => 20,
+                "w:rPr" => 21,
+                "w:tblPr" => 22,
+                _ => 15,
+            }
+        }
+        let upsert_child = |children: &mut Vec<(String, String)>, name: &str, raw: String| {
+            if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
+                *existing_raw = raw;
+            } else {
+                let rank = ln_style_rank(name);
+                let pos = children
+                    .iter()
+                    .position(|(n, _)| ln_style_rank(n) > rank)
+                    .unwrap_or(children.len());
+                children.insert(pos, (name.to_string(), raw));
+            }
+        };
+
+        if !children.iter().any(|(n, _)| n == "w:name") {
+            upsert_child(&mut children, "w:name", r#"<w:name w:val="line number"/>"#.to_string());
+        }
+        if !children.iter().any(|(n, _)| n == "w:basedOn") {
+            upsert_child(
+                &mut children,
+                "w:basedOn",
+                r#"<w:basedOn w:val="DefaultParagraphFont"/>"#.to_string(),
+            );
+        }
+        let existing_rpr = children
+            .iter()
+            .find(|(n, _)| n == "w:rPr")
+            .map(|(_, r)| r.as_str());
+        let new_rpr = build_line_number_rpr(existing_rpr, spec)?;
+        if !new_rpr.is_empty() {
+            upsert_child(&mut children, "w:rPr", new_rpr);
+        }
+        let inner: String = children.into_iter().map(|(_, r)| r).collect();
+        patches.replace(existing_span, format!("{open_tag}{inner}</w:style>"));
+    } else {
+        let close_pos = find_styles_close_offset(styles_xml).ok_or_else(|| {
+            ReviewError::Edit("missing </w:styles> closing tag in styles.xml".to_string())
+        })?;
+        let rpr_xml = build_line_number_rpr(None, spec)?;
+        let new_style = format!(
+            r#"<w:style w:type="character" w:styleId="LineNumber"><w:name w:val="line number"/><w:basedOn w:val="DefaultParagraphFont"/>{rpr_xml}</w:style>"#
+        );
+        patches.insert_at(close_pos, new_style);
+    }
+
+    let out = patches.apply(styles_xml)?;
+    verify_well_formed_xml(&out)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordx_cite::validate_citations;
+
+    const SAMPLE_STYLES: &str = concat!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+        r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+        r#"<w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="a"/></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/></w:style>"#,
+        r#"</w:styles>"#,
+    );
+
+    #[test]
+    fn lists_and_resolves_styles_with_cn_en_aliases() {
+        let styles = list_styles(SAMPLE_STYLES).unwrap();
+        assert_eq!(styles.len(), 3);
+        assert!(styles[0].is_default);
+        assert_eq!(styles[1].based_on.as_deref(), Some("a"));
+
+        assert_eq!(resolve_style_id(SAMPLE_STYLES, "正文").as_deref(), Some("a"));
+        assert_eq!(
+            resolve_style_id(SAMPLE_STYLES, "Normal").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            resolve_style_id(SAMPLE_STYLES, "标题 1").as_deref(),
+            Some("Heading1")
+        );
+        assert_eq!(
+            resolve_style_id(SAMPLE_STYLES, "Heading 1").as_deref(),
+            Some("Heading1")
+        );
+        assert_eq!(
+            resolve_style_id(SAMPLE_STYLES, "题注").as_deref(),
+            Some("Caption")
+        );
+        assert_eq!(resolve_style_id(SAMPLE_STYLES, "NonExistent"), None);
+    }
+
+    #[test]
+    fn creates_and_updates_named_style() {
+        let spec = StyleSpec {
+            style_id: "NatureHeading".to_string(),
+            style_type: "paragraph".to_string(),
+            name: Some("Nature Heading".to_string()),
+            based_on: Some("Heading1".to_string()),
+            font: Some("Arial".to_string()),
+            size_pt: Some(11.0),
+            bold: Some(true),
+            color: Some("1F4E79".to_string()),
+            ..Default::default()
+        };
+        let created = create_or_update_style(SAMPLE_STYLES, &spec).unwrap();
+        assert!(created.contains(r#"w:styleId="NatureHeading""#));
+        assert!(created.contains(r#"<w:sz w:val="22"/>"#));
+        assert!(created.contains(r#"<w:color w:val="1F4E79"/>"#));
+
+        let mut updated_spec = spec;
+        updated_spec.color = Some("000000".to_string());
+        let updated = create_or_update_style(&created, &updated_spec).unwrap();
+        assert!(updated.contains(r#"<w:color w:val="000000"/>"#));
+        assert!(!updated.contains("1F4E79"));
+    }
+
+    #[test]
+    fn applies_style_clears_direct_formatting_safely_and_inserts_toc() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:b/><w:color w:val="FF0000"/></w:rPr><w:t>Title</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:i/><w:sz w:val="28"/></w:rPr><w:t>Body</w:t></w:r><w:r><w:rPr><w:b/><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><m:oMath><m:r><w:rPr><w:rFonts w:ascii="Cambria Math"/></w:rPr><m:t>x</m:t></m:r></m:oMath><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[{"id":1}]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let d1 = apply_paragraph_style(doc, 0, 1, "Heading1").unwrap();
+        assert!(d1.contains(r#"<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>"#));
+
+        let d2 = clear_direct_formatting(&d1, 0, 2).unwrap();
+        assert!(!d2.contains("FF0000"));
+        assert!(!d2.contains(r#"<w:sz w:val="28"/>"#));
+        // Preserves superscript vertAlign and Cambria Math inside oMath and citation fields.
+        assert!(d2.contains(r#"<w:rPr><w:vertAlign w:val="superscript"/></w:rPr>"#));
+        assert!(d2.contains(r#"<w:rFonts w:ascii="Cambria Math"/>"#));
+        let idx2 = DocumentIndex::parse(&d2).unwrap();
+        assert!(validate_citations(&d2, &idx2).is_ok());
+
+        let d3 = insert_toc_field(&d2, &ParaSelector::Index(0), TocKind::Toc, Some("Contents")).unwrap();
+        let d4 = insert_toc_field(&d3, &ParaSelector::Index(0), TocKind::Tof, None).unwrap();
+        let d5 = insert_toc_field(&d4, &ParaSelector::Index(0), TocKind::Lot, None).unwrap();
+        assert!(d5.contains(r#"TOC \o "1-3" \h \z \u"#));
+        assert!(d5.contains(r#"TOC \h \z \c "Figure""#));
+        assert!(d5.contains(r#"TOC \h \z \c "Table""#));
+        assert!(d5.contains(r#"w:dirty="true""#));
+    }
+
+    #[test]
+    fn imports_styles_with_transitive_dependencies_and_cycle_guard_in_ct_styles_order() {
+        let target = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="NatureBody"><w:name w:val="NatureBody"/><w:rPr><w:sz w:val="20"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let reference = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+            r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+            r#"<w:latentStyles w:count="1"/>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="Heading1Char"><w:name w:val="Heading 1 Char"/><w:link w:val="Heading1"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="NatureBody"><w:name w:val="NatureBody"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="22"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="NatureBody"/><w:next w:val="NatureBody"/><w:link w:val="Heading1Char"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+
+        let opts_no_overwrite = StyleImportOptions {
+            style_ids: vec!["Heading1".to_string()],
+            overwrite: false,
+        };
+        let (merged1, rep1) = import_styles_xml(Some(target), reference, &opts_no_overwrite).unwrap();
+        assert_eq!(rep1.imported_styles, vec!["Heading1", "Heading1Char"]);
+        assert_eq!(rep1.skipped_styles, vec!["NatureBody", "Normal"]);
+        assert!(rep1.transitive_dependencies.contains(&"Heading1Char".to_string()));
+        assert!(merged1.contains(r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#));
+        assert!(merged1.contains(r#"<w:sz w:val="20"/>"#));
+        // Strict CT_Styles order: docDefaults precedes all <w:style> elements
+        assert!(merged1.find("<w:docDefaults>").unwrap() < merged1.find("<w:style ").unwrap());
+
+        let opts_overwrite = StyleImportOptions {
+            style_ids: vec!["Heading1".to_string()],
+            overwrite: true,
+        };
+        let (merged2, rep2) = import_styles_xml(Some(target), reference, &opts_overwrite).unwrap();
+        assert_eq!(rep2.imported_styles, vec!["Heading1", "Heading1Char"]);
+        assert_eq!(rep2.overwritten_styles, vec!["NatureBody", "Normal"]);
+        assert!(merged2.contains(r#"<w:sz w:val="22"/>"#));
+    }
+
+    #[test]
+    fn sync_line_number_character_style_creates_and_merges_in_strict_ct_style_and_rpr_order() {
+        let base = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph Font"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let created = sync_line_number_character_style(
+            base,
+            &LineNumberStyleSpec {
+                font: Some("Times New Roman".to_string()),
+                east_asia: None,
+                size_pt: Some(9.0),
+                color: Some("666666".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert!(created.contains(r#"<w:style w:type="character" w:styleId="LineNumber">"#));
+        let st_slice = &created[created.find(r#"w:styleId="LineNumber""#).unwrap()..];
+        let pos = |t: &str| st_slice.find(t).unwrap();
+        assert!(pos("<w:name ") < pos("<w:basedOn "));
+        assert!(pos("<w:basedOn ") < pos("<w:rPr>"));
+        assert!(pos("<w:rFonts ") < pos("<w:color "));
+        assert!(pos("<w:color ") < pos("<w:sz "));
+        assert!(pos("<w:sz ") < pos("<w:szCs "));
+        assert!(st_slice.contains(r#"<w:sz w:val="18"/>"#));
+        assert!(st_slice.contains(r#"<w:color w:val="666666"/>"#));
+
+        // Second sync updating ONLY color preserves existing rFonts and sz/szCs.
+        let updated = sync_line_number_character_style(
+            &created,
+            &LineNumberStyleSpec {
+                color: Some("#888888".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(updated.contains(r#"w:ascii="Times New Roman""#));
+        assert!(updated.contains(r#"<w:sz w:val="18"/>"#));
+        assert!(updated.contains(r#"<w:color w:val="888888"/>"#));
+    }
+}
