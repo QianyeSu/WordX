@@ -265,7 +265,7 @@ fn strip_json_nulls(val: Value) -> Value {
 fn mcp_commit_opts(args: &Value, cfg: &WordxConfig, dry_run: bool) -> CommitOptions {
     CommitOptions {
         dry_run,
-        word_sync: false,
+        word_sync: opt_bool(args, "word_sync", false),
         session_backup: cfg.session_backup,
         expected_sha256: opt_str(args, "if_match").map(str::to_string),
         diff: false,
@@ -4199,8 +4199,7 @@ fn dispatch_tool(
                 let style_mode = opt_str(args, "style_mode");
                 let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                 let rep = apply_cite_merge(&mut pkg, &merge_fields, merge_adjacent, style_mode)?;
-                let mut commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                commit_opts.word_sync = opt_bool(args, "word_sync", false);
+                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                 let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                 return Ok(json!({
                     "report": rep,
@@ -4556,8 +4555,7 @@ fn dispatch_tool(
                         .unwrap_or_else(|| input.clone());
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
-                    let mut commit_opts = mcp_commit_opts(args, cfg, dry_run);
-                    commit_opts.word_sync = opt_bool(args, "word_sync", false);
+                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                     let switch_opts = CiteSwitchStyleOptions {
                         style: style_checked,
                         locale: opt_str(args, "locale").map(str::to_string),
@@ -5233,6 +5231,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "include_footnotes": { "type": "boolean" },
                 "sync_app_xml": { "type": "boolean" },
                 "output": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5415,6 +5414,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "label": { "type": "string" },
                 "layout": { "type": "string", "enum": ["tabs", "table"] },
                 "seq": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5446,6 +5446,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "template_data_file": { "type": "string" },
                 "strict": { "type": "boolean" },
                 "rich": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5467,6 +5468,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "plain": { "type": "boolean" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5483,6 +5485,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "allow_citation_delete": { "type": "boolean" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5546,6 +5549,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "allow_citation_delete": { "type": "boolean" },
                     "track": { "type": "boolean" },
                     "author": { "type": "string" },
+                    "word_sync": { "type": "boolean" },
                     "if_match": { "type": "string" },
                     "dry_run": { "type": "boolean" }
                 }) {
@@ -5587,6 +5591,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "superscript": { "type": "boolean" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5599,6 +5604,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "kinds": { "type": "string", "enum": ["all", "zotero", "endnote", "mendeley", "noteexpress"] },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5633,6 +5639,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "cross_docs": { "type": "array", "items": { "type": "string" } },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5652,6 +5659,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "author": { "type": "string" },
                 "initials": { "type": "string" },
                 "reply_to": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5664,6 +5672,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "action": { "type": "string", "enum": ["list", "sync"] },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5751,6 +5760,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "sz": { "type": "integer", "minimum": 1 },
                     "space": { "type": "integer", "minimum": 0 },
                     "offset_from": { "type": "string", "enum": ["page", "text"] },
+                    "word_sync": { "type": "boolean" },
                     "if_match": { "type": "string" },
                     "dry_run": { "type": "boolean" }
                 }) {
@@ -5768,6 +5778,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "output": { "type": "string" },
                 "action": { "type": "string", "enum": ["accept", "reject"] },
                 "strip_comments": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5782,6 +5793,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "ops": { "type": "array" },
                 "track_changes": { "type": "boolean" },
                 "author": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5813,6 +5825,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "zotero_port": { "type": "integer" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5845,6 +5858,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "strip_hidden": { "type": "boolean" },
                 "strip_comments": { "type": "boolean" },
                 "normalize_review_colors": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5859,6 +5873,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "ids": { "type": "array", "items": { "type": "string" } },
                 "author": { "type": "string" },
                 "all": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5872,6 +5887,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "new_file": { "type": "string" },
                 "output": { "type": "string" },
                 "author": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5896,6 +5912,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "preserve_styles": { "type": "boolean" },
                 "comments_only": { "type": "boolean" },
                 "force": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5922,6 +5939,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "num_start": { "type": "integer", "minimum": 1 },
                 "endnote": { "type": "boolean" },
                 "allow_citation_delete": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5935,6 +5953,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "output": { "type": "string" },
                 "id": { "type": "string" },
                 "reopen": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5948,6 +5967,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "output": { "type": "string" },
                 "id": { "type": "string" },
                 "cascade": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5968,6 +5988,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "strip_external_templates": { "type": "boolean" },
                 "strip_tracking_links": { "type": "boolean" },
                 "strip_hidden_text": { "type": "boolean" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -5984,6 +6005,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "anchor": { "type": "string" },
                 "target_text": { "type": "string" },
                 "url": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -6012,6 +6034,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "output": { "type": "string" },
                 "after": { "type": "string" },
                 "style": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -6097,6 +6120,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "restart": { "type": "boolean" },
                 "start": { "type": "integer", "minimum": 0 },
                 "range": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -6118,6 +6142,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "style_ref": { "type": "string" },
                 "title_pg": { "type": "boolean" },
                 "output": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -6136,6 +6161,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "text": { "type": "string" },
                 "force": { "type": "boolean" },
                 "output": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -6154,6 +6180,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "id": { "type": "string" },
                 "text": { "type": "string" },
                 "output": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -6180,6 +6207,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "include_theme": { "type": "boolean" },
                 "overwrite": { "type": "boolean" },
                 "output": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
@@ -12703,6 +12731,66 @@ mod tests {
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true, "{val}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_word_sync_schemas_and_commit_opts_plumbing() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 50);
+
+        let mut mutating_count = 0usize;
+        for def in defs {
+            let name = def["name"].as_str().unwrap();
+            let props = def["inputSchema"]["properties"].as_object().unwrap();
+            let is_mutating_schema = props.contains_key("dry_run")
+                || (props.contains_key("output") && !matches!(name, "wordx_export" | "wordx_cite_list"));
+            if is_mutating_schema {
+                mutating_count += 1;
+                assert!(
+                    props.contains_key("word_sync"),
+                    "mutating MCP schema '{name}' missing 'word_sync' property"
+                );
+                assert_eq!(props["word_sync"]["type"], "boolean");
+            }
+        }
+        assert!(mutating_count >= 30);
+
+        let cfg = WordxConfig::default();
+        assert!(!mcp_commit_opts(&json!({}), &cfg, false).word_sync);
+        assert!(!mcp_commit_opts(&json!({ "word_sync": false }), &cfg, false).word_sync);
+        assert!(mcp_commit_opts(&json!({ "word_sync": true }), &cfg, false).word_sync);
+
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_word_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("doc.docx");
+        apply_new(&doc, "nature", "a4", Some("Title"), Some("Author"), false).unwrap();
+
+        let p = doc.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "wordx_meta",
+                "arguments": {
+                    "file": &p,
+                    "action": "set",
+                    "title": "Updated via word_sync",
+                    "word_sync": true,
+                    "dry_run": true
+                }
+            }
+        });
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(format!("{req}\n").as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resp: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
 
         let _ = fs::remove_dir_all(&dir);
     }

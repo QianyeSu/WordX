@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod offline;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub mod windows;
 
 use std::fs;
@@ -87,7 +87,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
@@ -242,19 +242,15 @@ pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<
     let mut last_err: Option<String> = None;
 
     for bin in candidates {
-        let status = Command::new(bin)
-            .args(["--headless", "--convert-to", "pdf", "--outdir"])
+        let mut cmd = Command::new(bin);
+        cmd.args(["--headless", "--convert-to", "pdf", "--outdir"])
             .arg(&tmp_dir)
-            .arg(&abs_doc)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .arg(&abs_doc);
 
-        match status {
-            Ok(st) => {
+        match run_command_with_timeout(cmd, Duration::from_secs(60)) {
+            Ok(out) => {
                 any_binary_found = true;
-                if st.success() {
+                if out.status.success() {
                     let expected = abs_doc
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -277,10 +273,14 @@ pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<
                         tmp_dir.display()
                     ));
                 } else {
-                    last_err = Some(format!("{bin} exited with status {st}"));
+                    last_err = Some(format!("{bin} exited with status {}", out.status));
                 }
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(BridgeError::Io(e)) if e.kind() == ErrorKind::NotFound => continue,
+            Err(BridgeError::Automation(msg)) => {
+                any_binary_found = true;
+                last_err = Some(format!("{bin} PDF conversion timed out: {msg}"));
+            }
             Err(e) => {
                 last_err = Some(format!("failed to launch {bin}: {e}"));
             }
@@ -506,5 +506,23 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["page-1.png", "page-2.png", "page-10.png"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_handles_success_and_timeout() {
+        let mut ok_cmd = Command::new("sh");
+        ok_cmd.args(["-c", "printf 'hello'"]);
+        let out = run_command_with_timeout(ok_cmd, Duration::from_secs(2)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello");
+
+        let mut slow_cmd = Command::new("sh");
+        slow_cmd.args(["-c", "sleep 2"]);
+        let err = run_command_with_timeout(slow_cmd, Duration::from_millis(80)).unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Automation(ref m) if m.contains("timed out")),
+            "unexpected timeout error: {err:?}"
+        );
     }
 }
