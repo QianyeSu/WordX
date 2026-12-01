@@ -39,6 +39,13 @@ struct DelimExpr {
 }
 
 #[derive(Debug, Clone)]
+struct GroupChrExpr {
+    chr: &'static str,
+    pos: &'static str,
+    inner: Expr,
+}
+
+#[derive(Debug, Clone)]
 struct NaryExpr {
     chr: &'static str,
     lim_loc: NaryLimLoc,
@@ -96,11 +103,7 @@ enum Expr {
         deg: Option<Box<Expr>>,
         inner: Box<Expr>,
     },
-    GroupChr {
-        chr: &'static str,
-        pos: &'static str,
-        inner: Box<Expr>,
-    },
+    GroupChr(Box<GroupChrExpr>),
     Nary(Box<NaryExpr>),
     LimLow {
         base: Box<Expr>,
@@ -462,7 +465,7 @@ impl<'a> Parser<'a> {
         let mut base = self.parse_atom()?;
         if matches!(
             base,
-            Expr::Nary { .. } | Expr::LimLow { .. } | Expr::LimUpp { .. } | Expr::GroupChr { .. }
+            Expr::Nary(..) | Expr::LimLow { .. } | Expr::LimUpp { .. } | Expr::GroupChr(..)
         ) {
             // Nary/Lim/Brace operators already consumed their _sub/^sup limits directly.
             return Ok(base);
@@ -693,11 +696,7 @@ impl<'a> Parser<'a> {
     ) -> Result<Expr, OmmlError> {
         let inner = self.parse_group()?;
         let (sub, sup) = self.parse_optional_sub_sup()?;
-        let grp = Expr::GroupChr {
-            chr,
-            pos,
-            inner: Box::new(inner),
-        };
+        let grp = Expr::GroupChr(Box::new(GroupChrExpr { chr, pos, inner }));
         Ok(wrap_lim_low_upp(grp, sub, sup))
     }
 
@@ -1224,11 +1223,11 @@ fn apply_run_style(expr: Expr, new_style: MathRunStyle) -> Expr {
             deg: deg.map(|d| Box::new(apply_run_style(*d, new_style))),
             inner: Box::new(apply_run_style(*inner, new_style)),
         },
-        Expr::GroupChr { chr, pos, inner } => Expr::GroupChr {
-            chr,
-            pos,
-            inner: Box::new(apply_run_style(*inner, new_style)),
-        },
+        Expr::GroupChr(g) => Expr::GroupChr(Box::new(GroupChrExpr {
+            chr: g.chr,
+            pos: g.pos,
+            inner: apply_run_style(g.inner, new_style),
+        })),
         Expr::Nary(n) => Expr::Nary(Box::new(NaryExpr {
             chr: n.chr,
             lim_loc: n.lim_loc,
@@ -1755,15 +1754,15 @@ fn emit_into(expr: &Expr, out: &mut String) {
             out.push_str("</m:e></m:acc>");
         }
         Expr::Rad { deg, inner } => emit_rad_into(deg.as_deref(), inner, out),
-        Expr::GroupChr { chr, pos, inner } => {
+        Expr::GroupChr(g) => {
             out.push_str(r#"<m:groupChr><m:groupChrPr><m:chr m:val=""#);
-            out.push_str(&escape_xml_attr(chr));
+            out.push_str(&escape_xml_attr(g.chr));
             out.push_str(r#""/><m:pos m:val=""#);
-            out.push_str(pos);
+            out.push_str(g.pos);
             out.push_str(r#""/>"#);
             out.push_str(CTRL_PR);
             out.push_str("</m:groupChrPr><m:e>");
-            emit_into(inner, out);
+            emit_into(&g.inner, out);
             out.push_str("</m:e></m:groupChr>");
         }
         Expr::Nary(n) => emit_nary_into(
