@@ -12,12 +12,13 @@ pub enum RichMode {
 }
 
 #[derive(Debug, Clone)]
-enum InlinePiece {
+pub(crate) enum InlinePiece {
     Run {
         text: String,
         bold: bool,
         italic: bool,
         sup: bool,
+        sub: bool,
     },
     Math(String),
     DisplayMath(String),
@@ -26,6 +27,7 @@ enum InlinePiece {
 /// Compiles inline text into WordprocessingML `<w:r>` + `<m:oMath>` nodes.
 /// When `track` is `Some`, non-math runs are wrapped in `<w:ins ...>` while
 /// `<m:oMath>` nodes are emitted outside `<w:ins>` as direct `<w:p>` siblings.
+#[allow(dead_code)]
 pub(crate) fn is_plain_text_for_mode(text: &str, mode: RichMode) -> bool {
     if mode == RichMode::Plain {
         return true;
@@ -39,10 +41,25 @@ pub(crate) fn is_plain_text_for_mode(text: &str, mode: RichMode) -> bool {
                 bold: false,
                 italic: false,
                 sup: false,
+                sub: false,
             } if parsed == text
         ),
         _ => false,
     }
+}
+
+pub(crate) fn compile_omml_piece(latex: &str, display: bool) -> Result<String, ReviewError> {
+    let kind = if display { "display" } else { "inline" };
+    let omml = compile_latex_to_omml(latex, display)
+        .map_err(|e| ReviewError::Edit(format!("invalid {kind} math '{latex}': {e}")))?;
+    let issues = lint_omml(&omml);
+    if !issues.is_empty() {
+        return Err(ReviewError::Edit(format!(
+            "{kind} math '{latex}' failed OMML lint: {}",
+            issues[0].message
+        )));
+    }
+    Ok(omml)
 }
 
 pub fn compile_inline_xml(
@@ -82,6 +99,7 @@ pub fn compile_inline_xml(
                 bold,
                 italic,
                 sup,
+                sub,
             } => {
                 if text.is_empty() {
                     continue;
@@ -89,34 +107,17 @@ pub fn compile_inline_xml(
                 let rb = RunBuilder::from_style(text, style)
                     .bold(bold)
                     .italic(italic)
-                    .superscript(sup);
+                    .superscript(sup)
+                    .subscript(sub);
                 buffered_runs.push_str(&rb.build_xml());
             }
             InlinePiece::Math(latex) => {
                 flush_runs(&mut buffered_runs, &mut out, &mut track)?;
-                let omml = compile_latex_to_omml(&latex, false)
-                    .map_err(|e| ReviewError::Edit(format!("invalid inline math '{latex}': {e}")))?;
-                let issues = lint_omml(&omml);
-                if !issues.is_empty() {
-                    return Err(ReviewError::Edit(format!(
-                        "inline math '{latex}' failed OMML lint: {}",
-                        issues[0].message
-                    )));
-                }
-                out.push_str(&omml);
+                out.push_str(&compile_omml_piece(&latex, false)?);
             }
             InlinePiece::DisplayMath(latex) => {
                 flush_runs(&mut buffered_runs, &mut out, &mut track)?;
-                let omml = compile_latex_to_omml(&latex, true)
-                    .map_err(|e| ReviewError::Edit(format!("invalid display math '{latex}': {e}")))?;
-                let issues = lint_omml(&omml);
-                if !issues.is_empty() {
-                    return Err(ReviewError::Edit(format!(
-                        "display math '{latex}' failed OMML lint: {}",
-                        issues[0].message
-                    )));
-                }
-                out.push_str(&omml);
+                out.push_str(&compile_omml_piece(&latex, true)?);
             }
         }
     }
@@ -125,7 +126,7 @@ pub fn compile_inline_xml(
     Ok(out)
 }
 
-fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, ReviewError> {
+pub(crate) fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, ReviewError> {
     let mut pieces = Vec::new();
     let mut plain = String::new();
     let chars: Vec<char> = input.chars().collect();
@@ -138,13 +139,15 @@ fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, ReviewError> {
                 bold: false,
                 italic: false,
                 sup: false,
+                sub: false,
             });
         }
     };
 
     while i < chars.len() {
         let c = chars[i];
-        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '*' | '^' | '\\') {
+        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '*' | '^' | '~' | '\\')
+        {
             plain.push(chars[i + 1]);
             i += 2;
             continue;
@@ -176,6 +179,7 @@ fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, ReviewError> {
                     bold: true,
                     italic: false,
                     sup: false,
+                    sub: false,
                 });
                 i = i + 2 + end_rel + 2;
                 continue;
@@ -190,6 +194,7 @@ fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, ReviewError> {
                     bold: false,
                     italic: true,
                     sup: false,
+                    sub: false,
                 });
                 i = i + 1 + end_rel + 1;
                 continue;
@@ -204,6 +209,27 @@ fn parse_inline_markup(input: &str) -> Result<Vec<InlinePiece>, ReviewError> {
                     bold: false,
                     italic: false,
                     sup: true,
+                    sub: false,
+                });
+                i = i + 1 + end_rel + 1;
+                continue;
+            }
+        }
+        if c == '~' {
+            if i + 1 < chars.len() && chars[i + 1] == '~' {
+                plain.push_str("~~");
+                i += 2;
+                continue;
+            }
+            if let Some(end_rel) = find_closing_unescaped(&chars[i + 1..], '~') {
+                flush_plain(&mut plain, &mut pieces);
+                let inner: String = chars[i + 1..i + 1 + end_rel].iter().collect();
+                pieces.push(InlinePiece::Run {
+                    text: inner,
+                    bold: false,
+                    italic: false,
+                    sup: false,
+                    sub: true,
                 });
                 i = i + 1 + end_rel + 1;
                 continue;
@@ -268,5 +294,25 @@ mod tests {
         let ins_end = xml.find("</w:ins>").unwrap();
         let math_start = xml.find("<m:oMathPara>").unwrap();
         assert!(math_start > ins_end);
+    }
+
+    #[test]
+    fn parses_and_compiles_subscript_ignoring_double_tilde_and_escapes() {
+        let mut tb = TrackChangeBuilder::new("Tester", "2026-12-01T00:00:00Z", 1);
+        let xml = compile_inline_xml(
+            r"CO~2~, PM~2.5~, X~1.5-2.0~, ~~literal~~ and \~tilde",
+            &RunStyle::default(),
+            RichMode::Markup,
+            Some(&mut tb),
+        )
+        .unwrap();
+        assert_eq!(xml.matches(r#"<w:vertAlign w:val="subscript"/>"#).count(), 3);
+        assert!(xml.contains("<w:t>2</w:t>"));
+        assert!(xml.contains("<w:t>2.5</w:t>"));
+        assert!(xml.contains("<w:t>1.5-2.0</w:t>"));
+        assert!(xml.contains("~~literal~~"));
+        assert!(xml.contains("~tilde"));
+        assert!(!is_plain_text_for_mode("CO~2~", RichMode::Markup));
+        assert!(is_plain_text_for_mode("~~approx~~", RichMode::Markup));
     }
 }
