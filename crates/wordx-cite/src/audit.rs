@@ -598,7 +598,7 @@ fn ends_with_prose_sentence(para_text: &str) -> bool {
     if last != '.' {
         return false;
     }
-    let without_dot = t[..t.len() - 1].trim_end();
+    let without_dot = t.strip_suffix('.').unwrap_or(t).trim_end();
     let prev_word = without_dot
         .split(|c: char| c.is_whitespace() || c == ',')
         .next_back()
@@ -658,10 +658,10 @@ fn is_ordinal_superscript(sup: &str, preceding_raw: &str) -> bool {
             .last()
             .is_some_and(|c| c.is_ascii_digit());
     }
-    if lower.len() >= 3 && matches!(&lower[lower.len() - 2..], "st" | "nd" | "rd" | "th") {
-        return lower[..lower.len() - 2]
-            .chars()
-            .all(|c| c.is_ascii_digit());
+    for suf in ["st", "nd", "rd", "th"] {
+        if let Some(stem) = lower.strip_suffix(suf) {
+            return !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit());
+        }
     }
     false
 }
@@ -718,8 +718,8 @@ fn is_missing_citation_placeholder(sup: &str) -> bool {
 
 fn is_naked_numeric_citation(sup: &str) -> bool {
     let mut inner = sup.trim();
-    if inner.starts_with('[') && inner.ends_with(']') && inner.len() >= 2 {
-        inner = inner[1..inner.len() - 1].trim();
+    if let Some(stripped) = inner.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner = stripped.trim();
     }
     if inner.is_empty() {
         return false;
@@ -1617,5 +1617,38 @@ mod tests {
         let audit_rep = audit_citations_in_parts(&[("word/document.xml", doc)], None, None, None).unwrap();
         assert_eq!(audit_rep.naked_superscripts.len(), 3);
         assert!(!audit_rep.is_clean);
+    }
+
+    #[test]
+    fn handles_single_digit_en_dash_ranges_and_cjk_superscripts_without_panics() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Single-digit ranges</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1–2</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> and </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,2,4–6</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> and CJK </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>这是意外泄露到正文中的上标长句子</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> on the </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2nd</w:t></w:r>"#,
+            r#"<w:r><w:t> attempt.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let findings = scan_superscript_findings_in_part("word/document.xml", doc, &idx);
+        let naked: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::NakedCitation)
+            .map(|f| f.text.as_str())
+            .collect();
+        let leaks: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::SuperscriptLeak)
+            .map(|f| f.text.as_str())
+            .collect();
+
+        assert_eq!(naked, vec!["1–2", "1,2,4–6"]);
+        assert_eq!(leaks, vec!["这是意外泄露到正文中的上标长句子"]);
     }
 }
