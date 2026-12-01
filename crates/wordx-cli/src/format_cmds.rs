@@ -4,18 +4,20 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AlignKind, DocGridKind, FontTableAuditReport, FormatPreset, HeaderFooterKind,
-    HeaderFooterListReport, HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec,
-    MathFormatOptions, MathFormatReport, OrientationKind, PageBorderResult, PageBorderSpec,
-    PageBorderStyle, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope,
-    ParaSelector, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef,
-    StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult, WatermarkResult, WatermarkSpec,
-    apply_paragraph_style, apply_watermark, audit_font_table, clear_direct_formatting,
-    create_or_update_style, format_math, format_para, format_preset, format_text,
-    insert_section_break, insert_toc_field, inspect_formatting, list_headers_footers,
+    AlignKind, DocGridKind, FontTableAuditReport, FormatPreset, FormatReport, HeaderFooterKind,
+    HeaderFooterListReport, HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec,
+    LineSpacingSpec, MathFormatOptions, MathFormatReport, OrientationKind, PageBorderResult,
+    PageBorderSpec, PageBorderStyle, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec,
+    ParaScope, ParaSelector, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec,
+    StyleDef, StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult, WatermarkResult,
+    WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
+    clear_direct_formatting, create_or_update_style, default_minimal_styles_xml,
+    ensure_styles_in_content_types, ensure_styles_in_rels, format_math, format_para, format_preset,
+    format_text, insert_section_break, insert_toc_field, inspect_formatting, list_headers_footers,
     list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
     resolve_style_id, set_header_footer, set_page_border, set_section_page_numbers,
-    unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
+    sync_line_number_character_style, unlink_header_footer, update_section_layout,
+    wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 
@@ -255,6 +257,59 @@ pub fn parse_twips_or_length(raw: &str) -> Result<u32, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn apply_format_page_pkg(
+    pkg: &mut DocxPackage,
+    section: Option<usize>,
+    spec: &PageLayoutSpec,
+) -> Result<FormatReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated_doc, rep) =
+        update_section_layout(&doc_xml, section, spec).map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/document.xml", &updated_doc);
+
+    if let Some(ref ln_style) = spec.line_number_style {
+        if !ln_style.is_empty() {
+            let styles_existed = pkg.has_part("word/styles.xml");
+            let base_styles = if styles_existed {
+                pkg.read_part_string("word/styles.xml")
+                    .map_err(|e| e.to_string())?
+            } else {
+                default_minimal_styles_xml().to_string()
+            };
+            let updated_styles = sync_line_number_character_style(&base_styles, ln_style)
+                .map_err(|e| e.to_string())?;
+            pkg.set_part_string("word/styles.xml", &updated_styles);
+
+            if !styles_existed {
+                if pkg.has_part("[Content_Types].xml") {
+                    let ct = pkg
+                        .read_part_string("[Content_Types].xml")
+                        .map_err(|e| e.to_string())?;
+                    let (updated_ct, ct_changed) =
+                        ensure_styles_in_content_types(&ct).map_err(|e| e.to_string())?;
+                    if ct_changed {
+                        pkg.set_part_string("[Content_Types].xml", &updated_ct);
+                    }
+                }
+                if pkg.has_part("word/_rels/document.xml.rels") {
+                    let rels = pkg
+                        .read_part_string("word/_rels/document.xml.rels")
+                        .map_err(|e| e.to_string())?;
+                    let (updated_rels, rels_changed) =
+                        ensure_styles_in_rels(&rels).map_err(|e| e.to_string())?;
+                    if rels_changed {
+                        pkg.set_part_string("word/_rels/document.xml.rels", &updated_rels);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(rep)
+}
+
 pub fn cmd_format_page(
     input: &Path,
     output: Option<&Path>,
@@ -266,6 +321,9 @@ pub fn cmd_format_page(
     margin_left: Option<&str>,
     margin_right: Option<&str>,
     line_numbers: Option<&str>,
+    line_number_font: Option<&str>,
+    line_number_size: Option<&str>,
+    line_number_color: Option<&str>,
     doc_grid: Option<&str>,
     lines_per_page: Option<u32>,
     chars_per_line: Option<u32>,
@@ -278,11 +336,25 @@ pub fn cmd_format_page(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
 
     let all_m = margin.map(parse_length_twips).transpose().map_err(|e| e.to_string())?;
+    let ln_spec = LineNumberStyleSpec {
+        font: line_number_font
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        east_asia: None,
+        size_pt: line_number_size
+            .map(parse_font_size_pt)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        color: line_number_color
+            .map(normalize_color)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+    };
+    let line_number_style = (!ln_spec.is_empty()).then_some(ln_spec);
+
     let spec = PageLayoutSpec {
         paper: paper.map(PaperKind::parse).transpose().map_err(|e| e.to_string())?,
         orientation: orientation.map(OrientationKind::parse).transpose().map_err(|e| e.to_string())?,
@@ -291,6 +363,7 @@ pub fn cmd_format_page(
         margin_left: margin_left.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
         margin_right: margin_right.map(parse_length_twips).transpose().map_err(|e| e.to_string())?.or(all_m),
         line_numbers: line_numbers.map(LineNumberMode::parse).transpose().map_err(|e| e.to_string())?,
+        line_number_style,
         doc_grid: doc_grid.map(DocGridKind::parse).transpose().map_err(|e| e.to_string())?,
         lines_per_page,
         chars_per_line,
@@ -299,8 +372,7 @@ pub fn cmd_format_page(
         col_sep,
     };
 
-    let (updated, rep) = update_section_layout(&doc_xml, section, &spec).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
+    let rep = apply_format_page_pkg(&mut pkg, section, &spec)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {

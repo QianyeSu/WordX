@@ -30,11 +30,12 @@ pub mod xref;
 use thiserror::Error;
 
 pub use accept::{
-    AcceptHazard, AcceptReport, AuthorRevisionSummary, RejectReport, RevisionEntry,
-    RevisionFilter, RevisionHotspot, RevisionSummaryReport, accept_all_revisions,
-    accept_revisions, format_revision_summary_markdown, list_revisions, reject_all_revisions,
-    reject_revisions, strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_comments_from_document_xml, summarize_revisions,
+    AcceptHazard, AcceptReport, AuthorRevisionSummary, ExportCleanOptions, ExportCleanReport,
+    REVIEW_MARKUP_HEX_COLORS, RejectReport, RevisionEntry, RevisionFilter, RevisionHotspot,
+    RevisionSummaryReport, accept_all_revisions, accept_revisions,
+    format_revision_summary_markdown, list_revisions, reject_all_revisions, reject_revisions,
+    scan_and_clean_review_colors, strip_comment_entries_from_content_types,
+    strip_comment_entries_from_rels, strip_comments_from_document_xml, summarize_revisions,
 };
 pub use comments::{
     AddCommentResult, CommentExportFormat, CommentExportOptions, CommentExportReport, CommentItem,
@@ -123,9 +124,10 @@ pub use meta::{
 };
 pub use styles::{
     StyleDef, StyleImportOptions, StyleImportReport, StyleSpec, TocKind, apply_paragraph_style,
-    clear_direct_formatting, create_or_update_style, ensure_styles_in_content_types,
-    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels, import_styles_xml,
-    insert_toc_field, list_styles, resolve_style_id,
+    clear_direct_formatting, create_or_update_style, default_minimal_styles_xml,
+    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
+    ensure_theme_in_rels, import_styles_xml, insert_toc_field, list_styles, resolve_style_id,
+    sync_line_number_character_style,
 };
 pub use xref::{
     CrossDocRenumberOptions, CrossDocRenumberReport, DanglingRef, EquationBlock, EquationKind,
@@ -146,11 +148,11 @@ pub use xref::{
 };
 pub use format::{
     AlignKind, DocGridKind, EmbeddedFontRef, FontTableAuditReport, FontTableEntry,
-    FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode, LineSpacingSpec,
-    OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, TextFormatSpec,
-    audit_font_table, format_math, format_page, format_para, format_preset, format_text,
-    inspect_formatting, is_safe_standard_font, normalize_color, parse_font_size_pt,
-    parse_length_twips,
+    FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode,
+    LineNumberStyleSpec, LineSpacingSpec, OrientationKind, PageLayoutSpec, PaperKind,
+    ParaFormatSpec, ParaScope, TextFormatSpec, audit_font_table, format_math, format_page,
+    format_para, format_preset, format_text, inspect_formatting, is_safe_standard_font,
+    normalize_color, parse_font_size_pt, parse_length_twips,
 };
 pub use wordx_omml::{MathFormatOptions, MathFormatReport};
 pub use lint::{
