@@ -1173,7 +1173,11 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
     let mut unique_refs: Vec<UniqueRef> = Vec::new();
     let mut next_num = 1usize;
 
-    for (part_idx, &(_, xml)) in parts.iter().enumerate() {
+    for (part_idx, &(part_name, xml)) in parts.iter().enumerate() {
+        if part_name == "word/styles.xml" {
+            part_para_spans.push(Vec::new());
+            continue;
+        }
         let index = DocumentIndex::parse(xml)?;
         part_para_spans.push(index.paragraphs.iter().map(|p| p.span).collect());
         for field in index.fields {
@@ -2670,8 +2674,22 @@ fn patch_bibliography_style_snap_to_grid(styles_xml: &str) -> Option<String> {
             },
             ensure_ppr_snap_to_grid_zero(&style_slice[ppr_rel..ppr_end_rel]),
         );
-    } else if let Some(open_end) = style_slice.find('>') {
-        let ins = style_start + open_end + 1;
+    } else {
+        const AFTER_STYLE_PPR: &[&str] = &[
+            "<w:rPr",
+            "<w:tblPr",
+            "<w:trPr",
+            "<w:tcPr",
+            "<w:tblStylePr",
+            "</w:style>",
+        ];
+        let mut insert_rel = style_slice.len();
+        for marker in AFTER_STYLE_PPR {
+            if let Some(pos) = style_slice.find(marker) {
+                insert_rel = insert_rel.min(pos);
+            }
+        }
+        let ins = style_start + insert_rel;
         patches.replace(
             ByteSpan {
                 start: ins,
@@ -3515,5 +3533,52 @@ mod tests {
         let idx = DocumentIndex::parse(&updated).unwrap();
         assert!(validate_citations(&updated, &idx).is_ok());
         assert_eq!(idx.paragraphs.len(), 3);
+    }
+
+    #[test]
+    fn sync_in_parts_with_styles_xml_inserts_bibliography_snaptogrid_in_ct_style_order() {
+        let e1 = sample_entry("K1", &["Smith"], "2024");
+        let f1 = ZoteroLiveBuilder::build_field_xml("cidS1", &[e1], "[1]", false).unwrap();
+        let bibl = build_zotero_bib_field_xml(&RunStyle::default());
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Ref </w:t></w:r>{f1}</w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>{bibl}</w:p>"#,
+                r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr></w:body></w:document>"#,
+            ),
+            f1 = f1,
+            bibl = bibl,
+        );
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Bibliography"><w:name w:val="Bibliography"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="21"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+
+        let (updated_parts, _) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc), ("word/styles.xml", styles)],
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: false,
+            },
+        )
+        .unwrap();
+
+        let updated_styles = updated_parts
+            .iter()
+            .find(|(p, _)| p == "word/styles.xml")
+            .map(|(_, s)| s.as_str())
+            .expect("word/styles.xml should be patched");
+        let name_pos = updated_styles.find("<w:name").unwrap();
+        let based_pos = updated_styles.find("<w:basedOn").unwrap();
+        let ppr_pos = updated_styles
+            .find(r#"<w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#)
+            .unwrap();
+        let rpr_pos = updated_styles.find("<w:rPr>").unwrap();
+        assert!(name_pos < based_pos && based_pos < ppr_pos && ppr_pos < rpr_pos);
     }
 }
