@@ -1254,7 +1254,24 @@ fn strip_section_tags_from_row(
     }
 }
 
-fn strip_duplicate_para_ids_in_cloned_row(row_xml: &str) -> Result<String, ReviewError> {
+fn alloc_unique_para_id(used: &mut BTreeSet<String>, seed: &mut u32) -> String {
+    loop {
+        if *seed == 0 || *seed > 0x7FFF_FFFF {
+            *seed = 0x1000_0001;
+        }
+        let hex = format!("{:08X}", *seed);
+        *seed = if *seed >= 0x7FFF_FFFF { 1 } else { *seed + 1 };
+        if used.insert(hex.clone()) {
+            return hex;
+        }
+    }
+}
+
+fn mint_unique_para_ids_in_cloned_row(
+    row_xml: &str,
+    used_para_ids: &mut BTreeSet<String>,
+    seed: &mut u32,
+) -> Result<String, ReviewError> {
     let mut reader = Reader::from_str(row_xml);
     reader.config_mut().trim_text(false);
     let mut patches = PatchSet::new();
@@ -1271,19 +1288,19 @@ fn strip_duplicate_para_ids_in_cloned_row(row_xml: &str) -> Result<String, Revie
             Event::Start(ref e) | Event::Empty(ref e) if e.name().as_ref() == b"w:p" => {
                 let tag = &row_xml[ev_start..ev_end];
                 if let Some(pos) = tag.find("w14:paraId=") {
-                    let ws_start = if pos > 0 && tag.as_bytes()[pos - 1].is_ascii_whitespace() {
-                        pos - 1
-                    } else {
-                        pos
-                    };
                     let after = &tag[pos + "w14:paraId=".len()..];
                     if let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
                         if let Some(end_rel) = after[1..].find(q) {
-                            let attr_end = pos + "w14:paraId=".len() + 1 + end_rel + 1;
-                            patches.delete(ByteSpan {
-                                start: ev_start + ws_start,
-                                end: ev_start + attr_end,
-                            });
+                            let val_start = pos + "w14:paraId=".len() + 1;
+                            let val_end = val_start + end_rel;
+                            let fresh = alloc_unique_para_id(used_para_ids, seed);
+                            patches.replace(
+                                ByteSpan {
+                                    start: ev_start + val_start,
+                                    end: ev_start + val_end,
+                                },
+                                fresh,
+                            );
                         }
                     }
                 }
@@ -1297,6 +1314,44 @@ fn strip_duplicate_para_ids_in_cloned_row(row_xml: &str) -> Result<String, Revie
     } else {
         Ok(patches.apply(row_xml)?)
     }
+}
+
+fn ensure_part_xmlns(xml: &str, attr_name: &str, uri: &str) -> Result<String, ReviewError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut root_span: Option<(usize, usize)> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(_) | Event::Empty(_) => {
+                root_span = Some((ev_start, ev_end));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let Some((b_start, b_end)) = root_span else {
+        return Ok(xml.to_string());
+    };
+    let tag = &xml[b_start..b_end];
+    if tag.contains(&format!("{attr_name}=")) {
+        return Ok(xml.to_string());
+    }
+    let insert_at = if tag.ends_with("/>") {
+        b_end - 2
+    } else {
+        b_end - 1
+    };
+    let mut patches = PatchSet::new();
+    patches.insert_at(insert_at, format!(r#" {attr_name}="{uri}""#));
+    Ok(patches.apply(xml)?)
 }
 
 enum ArrayRowMatch {
@@ -1476,6 +1531,12 @@ fn fill_single_part(
 
     let mut patches = PatchSet::new();
     let mut handled_row_spans: Vec<ByteSpan> = Vec::new();
+    let mut used_para_ids: BTreeSet<String> = idx
+        .paragraphs
+        .iter()
+        .filter_map(|p| p.para_id.as_deref().map(|s| s.to_ascii_uppercase()))
+        .collect();
+    let mut para_id_seed: u32 = 0x1000_0001;
 
     // 1. Array table-row cloning pass
     for tbl in &idx.tables {
@@ -1512,7 +1573,11 @@ fn fill_single_part(
             let mut cloned_xml = String::new();
             for (elem_idx, item) in arr_val.iter().enumerate() {
                 let row_src = if elem_idx > 0 {
-                    strip_duplicate_para_ids_in_cloned_row(&base_row_xml)?
+                    mint_unique_para_ids_in_cloned_row(
+                        &base_row_xml,
+                        &mut used_para_ids,
+                        &mut para_id_seed,
+                    )?
                 } else {
                     base_row_xml.clone()
                 };
@@ -1559,7 +1624,14 @@ fn fill_single_part(
     if patches.is_empty() {
         return Ok(None);
     }
-    let updated = patches.apply(xml)?;
+    let mut updated = patches.apply(xml)?;
+    if updated.contains("<m:") {
+        updated = ensure_part_xmlns(
+            &updated,
+            "xmlns:m",
+            "http://schemas.openxmlformats.org/officeDocument/2006/math",
+        )?;
+    }
     verify_well_formed_xml(&updated)?;
     Ok(Some(updated))
 }
@@ -1760,7 +1832,58 @@ mod tests {
         assert_eq!(rows[1].cells[1].text, "1013 (hPa)");
         assert_eq!(rows[3].cells[0].text, "U200");
         assert_eq!(rows[3].cells[1].text, "24.5 (hPa)");
-        // Cloned rows must not duplicate w14:paraId="12345678"
+        // Cloned rows must preserve unique w14:paraId values (1 original + 2 freshly minted)
         assert_eq!(updated.matches(r#"w14:paraId="12345678""#).count(), 1);
+        let row_para_ids: BTreeSet<String> = idx
+            .paragraphs
+            .iter()
+            .filter_map(|p| p.para_id.clone())
+            .collect();
+        assert_eq!(row_para_ids.len(), 3);
+    }
+
+    #[test]
+    fn fill_rich_math_injects_xmlns_m_into_document_and_header_without_math_ns() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:body><w:p><w:r><w:t>{{summary}}</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
+        let hdr = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:p><w:r><w:t>{{hdr_eq}}</w:t></w:r></w:p></w:hdr>"#
+        );
+        let data = tv_obj(vec![
+            ("summary", tv_str("We find **strong scaling** following $x^2$.")),
+            ("hdr_eq", tv_str("Model $y = ax + b$")),
+        ]);
+        let opts = TemplateFillOptions {
+            strict: true,
+            rich: true,
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-01T00:00:00Z".to_string()),
+            include_sdt: false,
+        };
+
+        let (modified, rep) = fill_templates_in_parts(
+            &[("word/document.xml", doc), ("word/header1.xml", hdr)],
+            &data,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep.placeholders_replaced, 2);
+        assert_eq!(modified.len(), 2);
+
+        for (part, xml) in &modified {
+            assert!(
+                xml.contains(r#"xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math""#),
+                "missing xmlns:m on {part}: {xml}"
+            );
+            assert!(xml.contains("<m:oMath>"), "missing <m:oMath> on {part}");
+            let idx = DocumentIndex::parse(xml).unwrap();
+            assert!(idx.math_spans.iter().all(|m| !m.wrapped_in_revision));
+        }
     }
 }
