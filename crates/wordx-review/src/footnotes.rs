@@ -460,24 +460,23 @@ fn extract_source_notes_for_convert(
             Event::Eof => break,
             Event::Start(ref e) if e.name().as_ref() == note_tag => {
                 let mut id_val: Option<i64> = None;
-                let mut note_type: Option<String> = None;
+                let mut is_separator = false;
                 for attr in e.attributes().flatten() {
                     match attr.key.as_ref() {
                         b"w:id" => {
-                            id_val = String::from_utf8_lossy(&attr.value).parse::<i64>().ok();
+                            id_val = std::str::from_utf8(crate::trim_ascii_bytes(&attr.value))
+                                .ok()
+                                .and_then(|s| s.parse::<i64>().ok());
                         }
                         b"w:type" => {
-                            note_type = Some(String::from_utf8_lossy(&attr.value).into_owned());
+                            is_separator = matches!(
+                                attr.value.as_ref(),
+                                b"separator" | b"continuationSeparator" | b"continuationNotice"
+                            );
                         }
                         _ => {}
                     }
                 }
-                let is_separator = note_type.as_deref().is_some_and(|t| {
-                    matches!(
-                        t,
-                        "separator" | "continuationSeparator" | "continuationNotice"
-                    )
-                });
                 if !is_separator {
                     if let Some(v) = id_val.filter(|&v| v > 0) {
                         active_id = Some(v as u64);
@@ -630,11 +629,10 @@ fn rewrite_doc_note_refs(
         let mut extra_attrs = String::new();
         for attr in e.attributes().flatten() {
             if attr.key.as_ref() != b"w:id" {
-                let k = String::from_utf8_lossy(attr.key.as_ref());
+                let k = crate::bytes_to_cow_str(attr.key.as_ref());
                 let v = attr
                     .unescape_value()
-                    .map(|s| s.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+                    .unwrap_or_else(|_| crate::bytes_to_cow_str(&attr.value));
                 extra_attrs.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(&v)));
             }
         }

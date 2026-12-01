@@ -2018,13 +2018,13 @@ fn parse_direct_xml_children(container_xml: &str) -> Result<Vec<(String, String)
             Event::Start(ref e) => {
                 if depth == 1 {
                     child_start = ev_start;
-                    child_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    child_name = crate::bytes_to_string(e.name().as_ref());
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
                 if depth == 1 {
-                    let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                    let name = crate::bytes_to_string(e.name().as_ref());
                     children.push((name, container_xml[ev_start..ev_end].to_string()));
                 }
             }
