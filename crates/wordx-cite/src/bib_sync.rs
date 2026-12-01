@@ -6,14 +6,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_text,
-    verify_well_formed_xml,
+    extract_para_style_template, verify_well_formed_xml,
 };
 
 use crate::CiteError;
 use crate::backend::{BibEntry, CitationItemSpec, ResolvedCitationItem, resolved_item_to_citation_item};
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
 use crate::validate::validate_citations;
-use crate::zotero_db::normalize_doi_value;
+use crate::zotero_db::{normalize_doi_value, parse_zotero_extra};
 
 /// Offline citation preview formatting mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,16 @@ pub enum PreviewCiteStyle {
     Gbt7714AuthorYear,
     IeeeNumeric,
     Apa7,
+}
+
+/// Options controlling `sync_zotero_citation_previews_with_options` and
+/// `sync_zotero_citation_previews_in_parts_with_options`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPreviewOptions {
+    #[serde(default)]
+    pub with_bib: bool,
+    #[serde(default)]
+    pub bilingual: bool,
 }
 
 /// A single citation field updated during `sync_zotero_citation_previews`.
@@ -1071,10 +1081,27 @@ pub fn sync_zotero_citation_previews_with_opts(
     style_mode: PreviewCiteStyle,
     with_bib: bool,
 ) -> Result<(String, SyncPreviewReport), CiteError> {
-    let (mut updated_parts, mut report) = sync_zotero_citation_previews_in_parts_with_opts(
+    sync_zotero_citation_previews_with_options(
+        doc_xml,
+        style_mode,
+        SyncPreviewOptions {
+            with_bib,
+            bilingual: false,
+        },
+    )
+}
+
+/// Recomputes `ZOTERO_ITEM` (and optionally `ADDIN ZOTERO_BIBL`) previews with full options
+/// including bilingual GB/T 7714 translation rendering.
+pub fn sync_zotero_citation_previews_with_options(
+    doc_xml: &str,
+    style_mode: PreviewCiteStyle,
+    opts: SyncPreviewOptions,
+) -> Result<(String, SyncPreviewReport), CiteError> {
+    let (mut updated_parts, mut report) = sync_zotero_citation_previews_in_parts_with_options(
         &[("word/document.xml", doc_xml)],
         style_mode,
-        with_bib,
+        opts,
     )?;
     for c in &mut report.changes {
         c.part = None;
@@ -1110,6 +1137,24 @@ pub fn sync_zotero_citation_previews_in_parts_with_opts(
     style_mode: PreviewCiteStyle,
     with_bib: bool,
 ) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
+    sync_zotero_citation_previews_in_parts_with_options(
+        parts,
+        style_mode,
+        SyncPreviewOptions {
+            with_bib,
+            bilingual: false,
+        },
+    )
+}
+
+/// Multi-part version of `sync_zotero_citation_previews_with_options`.
+pub fn sync_zotero_citation_previews_in_parts_with_options(
+    parts: &[(&str, &str)],
+    style_mode: PreviewCiteStyle,
+    opts: SyncPreviewOptions,
+) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
+    let with_bib = opts.with_bib;
+    let bilingual = opts.bilingual;
     struct ParsedPartField {
         part_idx: usize,
         field: wordx_span::FieldSpan,
@@ -1123,12 +1168,14 @@ pub fn sync_zotero_citation_previews_in_parts_with_opts(
 
     let mut parsed_fields = Vec::new();
     let mut bib_fields = Vec::new();
+    let mut part_para_spans: Vec<Vec<ByteSpan>> = Vec::with_capacity(parts.len());
     let mut ref_to_num: HashMap<String, usize> = HashMap::new();
     let mut unique_refs: Vec<UniqueRef> = Vec::new();
     let mut next_num = 1usize;
 
     for (part_idx, &(_, xml)) in parts.iter().enumerate() {
         let index = DocumentIndex::parse(xml)?;
+        part_para_spans.push(index.paragraphs.iter().map(|p| p.span).collect());
         for field in index.fields {
             match classify_instr(&field.instr_text) {
                 CitationKind::ZoteroItem => {
@@ -1283,21 +1330,53 @@ pub fn sync_zotero_citation_previews_in_parts_with_opts(
     }
 
     let mut bib_entries_updated = 0usize;
+    let doc_has_grid = parts.iter().any(|(_, xml)| xml.contains("<w:docGrid"));
     if with_bib && !bib_fields.is_empty() {
-        let bib_lines = format_bibliography_entries(&unique_refs, style_mode, &year_disambig);
+        let bib_lines =
+            format_bibliography_entries(&unique_refs, style_mode, &year_disambig, bilingual);
         for bf in bib_fields {
             let (Some(sep), Some(end)) = (bf.field.separate_run_span, bf.field.end_run_span) else {
                 continue;
             };
             let part_xml = parts[bf.part_idx].1;
+            let part_has_grid = doc_has_grid || part_xml.contains("<w:docGrid");
             let run_style = extract_field_run_style(bf.field.full_span.slice(part_xml));
             let rpr = RunBuilder::from_style("", &run_style).build_rpr_xml();
             let same_para = bf.field.para_idx == bf.field.end_para_idx;
+
+            if part_has_grid {
+                if let Some(p_idx) = bf.field.para_idx
+                    && let Some(&para_span) = part_para_spans[bf.part_idx].get(p_idx)
+                {
+                    patch_para_snap_to_grid_zero(
+                        part_xml,
+                        para_span,
+                        sep.end,
+                        &mut part_patches[bf.part_idx],
+                    );
+                }
+            }
+
+            let mut para_ppr = if same_para {
+                String::new()
+            } else {
+                extract_bib_para_ppr_template(
+                    part_xml,
+                    &part_para_spans[bf.part_idx],
+                    bf.field.para_idx,
+                    sep.end,
+                    end.start,
+                )
+            };
+            if !same_para && part_has_grid {
+                para_ppr = ensure_ppr_snap_to_grid_zero(&para_ppr);
+            }
+
             let replacement_xml = if bib_lines.is_empty() {
                 if same_para {
                     RunBuilder::from_style(" ", &run_style).build_xml()
                 } else {
-                    "</w:p><w:p>".to_string()
+                    format!("</w:p><w:p>{para_ppr}")
                 }
             } else {
                 let runs: Vec<String> = bib_lines
@@ -1312,7 +1391,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_opts(
                 let joiner = if same_para {
                     format!("<w:r>{rpr}<w:br/></w:r>")
                 } else {
-                    "</w:p><w:p>".to_string()
+                    format!("</w:p><w:p>{para_ppr}")
                 };
                 runs.join(&joiner)
             };
@@ -1332,8 +1411,17 @@ pub fn sync_zotero_citation_previews_in_parts_with_opts(
     let fields_updated = changes.len();
     let mut updated_parts = Vec::new();
     for (idx, patches) in part_patches.into_iter().enumerate() {
+        let mut part_out: Option<String> = None;
         if !patches.is_empty() {
-            let updated = patches.apply(parts[idx].1)?;
+            part_out = Some(patches.apply(parts[idx].1)?);
+        }
+        if with_bib && doc_has_grid && parts[idx].0 == "word/styles.xml" {
+            let cur_xml = part_out.as_deref().unwrap_or(parts[idx].1);
+            if let Some(updated_styles) = patch_bibliography_style_snap_to_grid(cur_xml) {
+                part_out = Some(updated_styles);
+            }
+        }
+        if let Some(updated) = part_out {
             updated_parts.push((parts[idx].0.to_string(), updated));
         }
     }
@@ -1920,6 +2008,7 @@ fn format_bibliography_entries(
     unique_refs: &[UniqueRef],
     style: PreviewCiteStyle,
     year_disambig: &HashMap<String, String>,
+    bilingual: bool,
 ) -> Vec<String> {
     let mut ordered: Vec<&UniqueRef> = unique_refs.iter().collect();
     if matches!(
@@ -2000,6 +2089,22 @@ fn format_bibliography_entries(
                         out.push_str(&format!(": {page}"));
                     }
                     out.push('.');
+                    if bilingual
+                        && let Some(parallel) = format_bilingual_gbt_parallel(
+                            data,
+                            true,
+                            &author_str,
+                            &title,
+                            &container,
+                            &marker,
+                            &year,
+                            &volume,
+                            &issue,
+                            &page,
+                        )
+                    {
+                        out.push_str(&format!(" {parallel}"));
+                    }
                     out
                 }
                 PreviewCiteStyle::Gbt7714AuthorYear => {
@@ -2016,6 +2121,22 @@ fn format_bibliography_entries(
                         out.push_str(&format!(": {page}"));
                     }
                     out.push('.');
+                    if bilingual
+                        && let Some(parallel) = format_bilingual_gbt_parallel(
+                            data,
+                            false,
+                            &author_str,
+                            &title,
+                            &container,
+                            &marker,
+                            &year,
+                            &volume,
+                            &issue,
+                            &page,
+                        )
+                    {
+                        out.push_str(&format!(" {parallel}"));
+                    }
                     out
                 }
                 PreviewCiteStyle::IeeeNumeric => {
@@ -2149,43 +2270,505 @@ pub(crate) fn build_field_xml_from_payload(
 }
 
 pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
-    let mut style = RunStyle::default();
     let mut reader = Reader::from_str(field_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut fallback_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut ppr_depth = 0usize;
+
+    let mut saw_separate = false;
+    let mut saw_visible_display_run = false;
+
+    let mut in_run = false;
     let mut in_rpr = false;
-    let mut saw_east_asia = false;
-    let mut found_any_font = false;
-    let mut found_size = false;
+    let mut cur_style = RunStyle::default();
+    let mut cur_has_rpr = false;
+    let mut cur_found_any_font = false;
+    let mut cur_saw_east_asia = false;
+    let mut cur_found_size = false;
+    let mut cur_is_super = false;
+    let mut cur_has_fld_or_instr = false;
+    let mut cur_has_wt = false;
+
+    let mut display_after_sep_style: Option<RunStyle> = None;
+    let mut any_visible_rpr_style: Option<RunStyle> = None;
+    let mut fldchar_fallback_style: Option<RunStyle> = None;
+
+    let finalize_cur_style = |mut st: RunStyle, found_font: bool, saw_ea: bool| -> RunStyle {
+        if found_font && !saw_ea {
+            st.east_asia_font = None;
+        }
+        st
+    };
 
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:rPr" => in_rpr = true,
-                b"w:rFonts" if in_rpr => parse_rfonts(e, &mut style, &mut found_any_font, &mut saw_east_asia),
-                b"w:sz" if in_rpr => parse_sz(e, &mut style, &mut found_size),
-                b"w:color" if in_rpr => parse_color(e, &mut style),
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) if in_rpr => match e.name().as_ref() {
-                b"w:rFonts" => parse_rfonts(e, &mut style, &mut found_any_font, &mut saw_east_asia),
-                b"w:sz" => parse_sz(e, &mut style, &mut found_size),
-                b"w:color" => parse_color(e, &mut style),
-                _ => {}
-            },
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:rPr" => {
-                in_rpr = false;
-                if found_any_font || found_size {
-                    break;
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:pPr" => ppr_depth += 1,
+                    b"w:del" | b"w:moveFrom" => del_depth += 1,
+                    b"w:r" if ppr_depth == 0 && del_depth == 0 => {
+                        in_run = true;
+                        in_rpr = false;
+                        cur_style = RunStyle::default();
+                        cur_has_rpr = false;
+                        cur_found_any_font = false;
+                        cur_saw_east_asia = false;
+                        cur_found_size = false;
+                        cur_is_super = false;
+                        cur_has_fld_or_instr = false;
+                        cur_has_wt = false;
+                    }
+                    b"w:rPr" if in_run => in_rpr = true,
+                    b"w:rFonts" if in_run && in_rpr => {
+                        parse_rfonts(
+                            e,
+                            &mut cur_style,
+                            &mut cur_found_any_font,
+                            &mut cur_saw_east_asia,
+                        );
+                        cur_has_rpr = true;
+                    }
+                    b"w:sz" if in_run && in_rpr => {
+                        parse_sz(e, &mut cur_style, &mut cur_found_size);
+                        cur_has_rpr = true;
+                    }
+                    b"w:color" if in_run && in_rpr => {
+                        parse_color(e, &mut cur_style);
+                        cur_has_rpr = true;
+                    }
+                    b"w:vertAlign" if in_run && in_rpr => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"w:val"
+                                && attr.value.as_ref() == b"superscript"
+                            {
+                                cur_is_super = true;
+                            }
+                        }
+                    }
+                    b"w:fldChar" if in_run => {
+                        cur_has_fld_or_instr = true;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"w:fldCharType"
+                                && attr.value.as_ref() == b"separate"
+                            {
+                                saw_separate = true;
+                            }
+                        }
+                    }
+                    b"w:instrText" if in_run => cur_has_fld_or_instr = true,
+                    b"w:t" if in_run => cur_has_wt = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 || ppr_depth > 0 || del_depth > 0 || !in_run {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    b"w:rFonts" if in_rpr => {
+                        parse_rfonts(
+                            e,
+                            &mut cur_style,
+                            &mut cur_found_any_font,
+                            &mut cur_saw_east_asia,
+                        );
+                        cur_has_rpr = true;
+                    }
+                    b"w:sz" if in_rpr => {
+                        parse_sz(e, &mut cur_style, &mut cur_found_size);
+                        cur_has_rpr = true;
+                    }
+                    b"w:color" if in_rpr => {
+                        parse_color(e, &mut cur_style);
+                        cur_has_rpr = true;
+                    }
+                    b"w:vertAlign" if in_rpr => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"w:val"
+                                && attr.value.as_ref() == b"superscript"
+                            {
+                                cur_is_super = true;
+                            }
+                        }
+                    }
+                    b"w:fldChar" => {
+                        cur_has_fld_or_instr = true;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"w:fldCharType"
+                                && attr.value.as_ref() == b"separate"
+                            {
+                                saw_separate = true;
+                            }
+                        }
+                    }
+                    b"w:instrText" => cur_has_fld_or_instr = true,
+                    b"w:t" => cur_has_wt = true,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:pPr" => ppr_depth = ppr_depth.saturating_sub(1),
+                    b"w:del" | b"w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                    b"w:rPr" if in_run => in_rpr = false,
+                    b"w:r" if in_run => {
+                        in_run = false;
+                        in_rpr = false;
+                        if !cur_has_fld_or_instr && cur_has_wt {
+                            if saw_separate {
+                                saw_visible_display_run = true;
+                            }
+                            if cur_has_rpr && (cur_found_any_font || cur_found_size || cur_style.color.is_some()) {
+                                let finalized = finalize_cur_style(
+                                    cur_style.clone(),
+                                    cur_found_any_font,
+                                    cur_saw_east_asia,
+                                );
+                                if saw_separate {
+                                    display_after_sep_style = Some(finalized);
+                                    break;
+                                } else if any_visible_rpr_style.is_none() {
+                                    any_visible_rpr_style = Some(finalized);
+                                }
+                            }
+                        } else if cur_has_fld_or_instr
+                            && cur_has_rpr
+                            && (cur_found_any_font || cur_found_size || cur_style.color.is_some())
+                            && fldchar_fallback_style.is_none()
+                            && !cur_is_super
+                            && (!cur_found_size || cur_style.size_half_pt > 16)
+                        {
+                            fldchar_fallback_style = Some(finalize_cur_style(
+                                cur_style.clone(),
+                                cur_found_any_font,
+                                cur_saw_east_asia,
+                            ));
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
         }
     }
 
-    if found_any_font && !saw_east_asia {
-        style.east_asia_font = None;
+    display_after_sep_style
+        .or(any_visible_rpr_style)
+        .or_else(|| {
+            if !saw_visible_display_run || fldchar_fallback_style.is_some() {
+                fldchar_fallback_style
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn extract_bib_para_ppr_template(
+    part_xml: &str,
+    para_spans: &[ByteSpan],
+    bf_para_idx: Option<usize>,
+    sep_end: usize,
+    end_start: usize,
+) -> String {
+    if let Some(pi) = bf_para_idx
+        && let Some(&span) = para_spans.get(pi)
+    {
+        let tmpl = extract_para_style_template(span.slice(part_xml));
+        if !tmpl.p_pr_xml.is_empty() {
+            return strip_ppr_change(&tmpl.p_pr_xml);
+        }
     }
-    style
+    if sep_end < end_start && end_start <= part_xml.len() {
+        let inner = &part_xml[sep_end..end_start];
+        if let Some(p_start) = inner.find("<w:p>").or_else(|| inner.find("<w:p "))
+            && let Some(p_rel_end) = inner[p_start..].find("</w:p>")
+        {
+            let para_slice = &inner[p_start..p_start + p_rel_end + "</w:p>".len()];
+            let tmpl = extract_para_style_template(para_slice);
+            if !tmpl.p_pr_xml.is_empty() {
+                return strip_ppr_change(&tmpl.p_pr_xml);
+            }
+        }
+    }
+    String::new()
+}
+
+fn strip_ppr_change(ppr_xml: &str) -> String {
+    if !ppr_xml.contains("<w:pPrChange") {
+        return ppr_xml.to_string();
+    }
+    let mut reader = Reader::from_str(ppr_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) if e.name().as_ref() == b"w:pPrChange" => {
+                if depth == 0 {
+                    start = ev_start;
+                }
+                depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == b"w:pPrChange" => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        patches.delete(ByteSpan { start, end: ev_end });
+                    }
+                }
+            }
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == b"w:pPrChange" => {
+                patches.delete(ByteSpan {
+                    start: ev_start,
+                    end: ev_end,
+                });
+            }
+            _ => {}
+        }
+    }
+    if patches.is_empty() {
+        ppr_xml.to_string()
+    } else {
+        patches.apply(ppr_xml).unwrap_or_else(|_| ppr_xml.to_string())
+    }
+}
+
+fn ensure_ppr_snap_to_grid_zero(ppr_xml: &str) -> String {
+    let trimmed = ppr_xml.trim();
+    if trimmed.is_empty() || trimmed == "<w:pPr/>" {
+        return r#"<w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#.to_string();
+    }
+    if trimmed.contains("<w:snapToGrid") {
+        return ppr_xml.to_string();
+    }
+    const AFTER_SNAP_TO_GRID: &[&str] = &[
+        "<w:spacing",
+        "<w:ind",
+        "<w:contextualSpacing",
+        "<w:mirrorIndents",
+        "<w:suppressOverlap",
+        "<w:jc",
+        "<w:textDirection",
+        "<w:textAlignment",
+        "<w:textboxTightWrap",
+        "<w:outlineLvl",
+        "<w:divId",
+        "<w:cnfStyle",
+        "<w:rPr",
+        "<w:sectPr",
+        "</w:pPr>",
+    ];
+    let mut insert_at = ppr_xml.len();
+    for marker in AFTER_SNAP_TO_GRID {
+        if let Some(pos) = ppr_xml.find(marker) {
+            insert_at = insert_at.min(pos);
+        }
+    }
+    let mut out = String::with_capacity(ppr_xml.len() + 24);
+    out.push_str(&ppr_xml[..insert_at]);
+    out.push_str(r#"<w:snapToGrid w:val="0"/>"#);
+    out.push_str(&ppr_xml[insert_at..]);
+    out
+}
+
+fn patch_para_snap_to_grid_zero(
+    part_xml: &str,
+    para_span: ByteSpan,
+    max_end: usize,
+    patches: &mut PatchSet,
+) {
+    let para_xml = para_span.slice(part_xml);
+    if let Some(ppr_start) = para_xml.find("<w:pPr") {
+        let after_ppr = &para_xml[ppr_start..];
+        let Some(tag_close) = after_ppr.find('>') else {
+            return;
+        };
+        let ppr_end = if after_ppr.as_bytes().get(tag_close.saturating_sub(1)) == Some(&b'/') {
+            ppr_start + tag_close + 1
+        } else if let Some(close_rel) = after_ppr.find("</w:pPr>") {
+            ppr_start + close_rel + "</w:pPr>".len()
+        } else {
+            return;
+        };
+        let abs_start = para_span.start + ppr_start;
+        let abs_end = para_span.start + ppr_end;
+        if abs_end <= max_end && !para_xml[ppr_start..ppr_end].contains("<w:snapToGrid") {
+            patches.replace(
+                ByteSpan {
+                    start: abs_start,
+                    end: abs_end,
+                },
+                ensure_ppr_snap_to_grid_zero(&para_xml[ppr_start..ppr_end]),
+            );
+        }
+    } else if let Some(open_end) = para_xml.find('>') {
+        let abs_pos = para_span.start + open_end + 1;
+        if abs_pos <= max_end {
+            patches.replace(
+                ByteSpan {
+                    start: abs_pos,
+                    end: abs_pos,
+                },
+                r#"<w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#,
+            );
+        }
+    }
+}
+
+fn patch_bibliography_style_snap_to_grid(styles_xml: &str) -> Option<String> {
+    let id_pos = styles_xml
+        .find(r#"w:styleId="Bibliography""#)
+        .or_else(|| styles_xml.find(r#"w:styleId='Bibliography'"#))?;
+    let style_start = styles_xml[..id_pos].rfind("<w:style")?;
+    let style_close_rel = styles_xml[style_start..].find("</w:style>")?;
+    let style_end = style_start + style_close_rel + "</w:style>".len();
+    let style_slice = &styles_xml[style_start..style_end];
+    if style_slice.contains("<w:snapToGrid") {
+        return None;
+    }
+
+    let mut patches = PatchSet::new();
+    if let Some(ppr_rel) = style_slice.find("<w:pPr") {
+        let after = &style_slice[ppr_rel..];
+        let close = after.find('>')?;
+        let ppr_end_rel = if after.as_bytes().get(close.saturating_sub(1)) == Some(&b'/') {
+            ppr_rel + close + 1
+        } else {
+            ppr_rel + after.find("</w:pPr>")? + "</w:pPr>".len()
+        };
+        patches.replace(
+            ByteSpan {
+                start: style_start + ppr_rel,
+                end: style_start + ppr_end_rel,
+            },
+            ensure_ppr_snap_to_grid_zero(&style_slice[ppr_rel..ppr_end_rel]),
+        );
+    } else if let Some(open_end) = style_slice.find('>') {
+        let ins = style_start + open_end + 1;
+        patches.replace(
+            ByteSpan {
+                start: ins,
+                end: ins,
+            },
+            r#"<w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#,
+        );
+    }
+    let updated = patches.apply(styles_xml).ok()?;
+    verify_well_formed_xml(&updated).ok()?;
+    Some(updated)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_bilingual_gbt_parallel(
+    data: &Value,
+    numeric: bool,
+    fallback_author: &str,
+    fallback_title: &str,
+    fallback_container: &str,
+    marker: &str,
+    year: &str,
+    volume: &str,
+    issue: &str,
+    page: &str,
+) -> Option<String> {
+    let mut orig_author = data
+        .get("original-author")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut orig_title = data
+        .get("original-title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut orig_container = data
+        .get("original-container-title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    for key in ["note", "extra"] {
+        if let Some(raw_extra) = data.get(key).and_then(|v| v.as_str()) {
+            let parsed = parse_zotero_extra(raw_extra);
+            if orig_author.is_none() {
+                orig_author = parsed.csl_vars.get("original-author").cloned();
+            }
+            if orig_title.is_none() {
+                orig_title = parsed.csl_vars.get("original-title").cloned();
+            }
+            if orig_container.is_none() {
+                orig_container = parsed.csl_vars.get("original-container-title").cloned();
+            }
+        }
+    }
+
+    if orig_author.is_none() && orig_title.is_none() && orig_container.is_none() {
+        return None;
+    }
+
+    let tr_author = orig_author
+        .as_deref()
+        .map(|s| s.replace(';', ", "))
+        .unwrap_or_else(|| fallback_author.to_string());
+    let tr_title = orig_title.unwrap_or_else(|| fallback_title.to_string());
+    let tr_container = orig_container.unwrap_or_else(|| fallback_container.to_string());
+
+    let mut en = if numeric {
+        let mut s = format!("{tr_author}. {tr_title}{marker}.");
+        if !tr_container.is_empty() {
+            s.push_str(&format!(" {tr_container}, {year}"));
+        } else {
+            s.push_str(&format!(" {year}"));
+        }
+        s
+    } else {
+        let mut s = format!("{tr_author}, {year}. {tr_title}{marker}.");
+        if !tr_container.is_empty() {
+            s.push_str(&format!(" {tr_container}"));
+        }
+        s
+    };
+
+    if !volume.is_empty() && !issue.is_empty() {
+        en.push_str(&format!(", {volume}({issue})"));
+    } else if !volume.is_empty() {
+        en.push_str(&format!(", {volume}"));
+    }
+    if !page.is_empty() {
+        en.push_str(&format!(": {page}"));
+    }
+    en.push('.');
+    Some(format!("({en})"))
 }
 
 fn parse_rfonts(
@@ -2848,5 +3431,89 @@ mod tests {
         assert_eq!(idx.fields[0].display_text, "1\u{2013}3");
         assert_eq!(idx.fields[1].display_text, "1,4");
         assert!(merged_doc.contains(" and "));
+    }
+
+    #[test]
+    fn multi_para_zotero_bibl_preserves_ppr_display_run_style_snaptogrid_and_bilingual_gbt7714() {
+        let mut zh_entry = rich_entry(
+            "ZH1",
+            "article-journal",
+            "实验样本稳定性分析",
+            &[("张", "三"), ("李", "四")],
+            "物理学报",
+            "2024",
+            "73",
+            "4",
+            "100-108",
+        );
+        zh_entry.csl_json["note"] = json!(
+            "original-author: Zhang San, Li Si\noriginal-title: Experimental sample stability analysis\noriginal-container-title: Acta Physica Sinica"
+        );
+        let en_entry = rich_entry(
+            "EN2",
+            "article-journal",
+            "Adaptive Solver Convergence",
+            &[("Smith", "Alice")],
+            "Journal of Computing",
+            "2023",
+            "12",
+            "2",
+            "45-58",
+        );
+
+        let f1 = ZoteroLiveBuilder::build_field_xml("cidZ1", &[zh_entry], "[1]", false).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("cidZ2", &[en_entry], "[2]", false).unwrap();
+
+        let multi_bibl = concat!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:spacing w:line="312" w:lineRule="exact"/><w:ind w:hanging="420"/><w:pPrChange w:id="99" w:author="OldEd" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr>"#,
+            r#"<w:r><w:rPr><w:sz w:val="15"/><w:vertAlign w:val="superscript"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL {"uncited":[]} CSL_BIBLIOGRAPHY </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="SimSun" w:hAnsi="Times New Roman"/><w:sz w:val="21"/></w:rPr><w:t>[1] Stale 1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:spacing w:line="312" w:lineRule="exact"/><w:ind w:hanging="420"/></w:pPr>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="SimSun" w:hAnsi="Times New Roman"/><w:sz w:val="21"/></w:rPr><w:t>[2] Stale 2</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        );
+
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Body </w:t></w:r>{f1}<w:r><w:t xml:space="preserve"> and </w:t></w:r>{f2}</w:p>"#,
+                r#"{bib}"#,
+                r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr></w:body></w:document>"#
+            ),
+            f1 = f1,
+            f2 = f2,
+            bib = multi_bibl,
+        );
+
+        let (updated, rep) = sync_zotero_citation_previews_with_options(
+            &doc,
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.bib_entries_updated, 2);
+        // Must preserve <w:pStyle w:val="Bibliography"/> + hanging indent on every bibliography paragraph,
+        // NOT duplicate <w:pPrChange> onto newly emitted paragraphs, and inject <w:snapToGrid w:val="0"/>.
+        assert_eq!(updated.matches(r#"<w:pStyle w:val="Bibliography"/>"#).count(), 2);
+        assert_eq!(updated.matches(r#"<w:ind w:hanging="420"/>"#).count(), 2);
+        assert_eq!(updated.matches(r#"<w:snapToGrid w:val="0"/>"#).count(), 2);
+        assert_eq!(updated.matches("<w:pPrChange").count(), 1);
+        // Visible display run uses 21 half-pt (10.5pt) from display run, NOT 15 half-pt superscript begin run!
+        assert!(updated.contains(r#"<w:sz w:val="21"/>"#));
+        assert!(!updated.contains(r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="SimSun" w:hAnsi="Times New Roman" w:cs="Times New Roman"/><w:sz w:val="15"/>"#));
+        assert!(updated.contains("Experimental sample stability analysis[J]. Acta Physica Sinica, 2024, 73(4): 100-108."));
+        assert!(updated.contains("Zhang San, Li Si."));
+        assert!(updated.contains("[2] SMITH A. Adaptive Solver Convergence[J]. Journal of Computing, 2023, 12(2): 45-58."));
+
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        assert!(validate_citations(&updated, &idx).is_ok());
+        assert_eq!(idx.paragraphs.len(), 3);
     }
 }

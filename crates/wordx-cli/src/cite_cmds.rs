@@ -9,8 +9,8 @@ use wordx_cite::{
     CitationKind, CiteAuditReport, CiteMergeOptions, CiteMergeReport, CiteRepairReport,
     CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder,
     ExportedBibReport, MutateCitationResult, PreviewCiteStyle, ResolvedCitationItem,
-    StyleInstallReport, StyleListReport, StyleSearchReport, SyncPreviewItem, SyncPreviewReport,
-    UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions, ZoteroImportReport,
+    StyleInstallReport, StyleListReport, StyleSearchReport, SyncPreviewItem, SyncPreviewOptions,
+    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions, ZoteroImportReport,
     ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter,
     ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
     collect_cited_keys_and_dois, detect_citations_in_part, discover_zotero_styles_dir,
@@ -21,7 +21,7 @@ use wordx_cite::{
     merge_zotero_citation_fields_in_parts, mutate_zotero_citation_items_with_specs,
     parse_bib_export_format, read_zotero_prefs, redact_home_path, repair_citations_in_parts,
     resolve_journal_style, resolved_item_to_citation_item, scan_word_sources_in_parts,
-    search_csl_styles, sync_zotero_citation_previews_in_parts_with_opts,
+    search_csl_styles, sync_zotero_citation_previews_in_parts_with_options,
     unformat_endnote_citations_in_parts, upgrade_temp_citations_in_parts, validate_citations,
     write_zotero_prefs,
 };
@@ -1570,10 +1570,10 @@ pub fn parse_preview_cite_style(raw: &str) -> Result<PreviewCiteStyle, String> {
     }
 }
 
-pub fn apply_cite_sync_preview_with_opts(
+pub fn apply_cite_sync_preview_with_options(
     pkg: &mut DocxPackage,
     style_mode: PreviewCiteStyle,
-    with_bib: bool,
+    opts: SyncPreviewOptions,
 ) -> Result<SyncPreviewReport, String> {
     let mut part_pairs = Vec::new();
     for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
@@ -1587,7 +1587,7 @@ pub fn apply_cite_sync_preview_with_opts(
         .map(|(n, x)| (n.as_str(), x.as_str()))
         .collect();
     let (updated_parts, rep) =
-        sync_zotero_citation_previews_in_parts_with_opts(&parts_ref, style_mode, with_bib)
+        sync_zotero_citation_previews_in_parts_with_options(&parts_ref, style_mode, opts)
             .map_err(|e| e.to_string())?;
     for (part_name, updated_xml) in updated_parts {
         pkg.set_part_string(&part_name, &updated_xml);
@@ -1595,11 +1595,27 @@ pub fn apply_cite_sync_preview_with_opts(
     Ok(rep)
 }
 
+pub fn apply_cite_sync_preview_with_opts(
+    pkg: &mut DocxPackage,
+    style_mode: PreviewCiteStyle,
+    with_bib: bool,
+) -> Result<SyncPreviewReport, String> {
+    apply_cite_sync_preview_with_options(
+        pkg,
+        style_mode,
+        SyncPreviewOptions {
+            with_bib,
+            bilingual: false,
+        },
+    )
+}
+
 pub fn cmd_cite_sync_preview(
     input: &Path,
     output: Option<&Path>,
     style_mode_raw: &str,
     with_bib: bool,
+    bilingual: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -1607,7 +1623,14 @@ pub fn cmd_cite_sync_preview(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_cite_sync_preview_with_opts(&mut pkg, style_mode, with_bib)?;
+    let rep = apply_cite_sync_preview_with_options(
+        &mut pkg,
+        style_mode,
+        SyncPreviewOptions {
+            with_bib,
+            bilingual,
+        },
+    )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {

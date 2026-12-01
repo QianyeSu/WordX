@@ -85,6 +85,8 @@ pub struct FieldSpan {
     pub end_para_idx: Option<usize>,
     pub instr_text: String,
     pub display_text: String,
+    #[serde(default)]
+    pub fld_data: Option<String>,
     pub balanced: bool,
     pub in_revision: bool,
 }
@@ -261,6 +263,7 @@ struct ActiveRun {
     is_fld_char_separate: bool,
     is_fld_char_end: bool,
     has_instr_text: bool,
+    fld_data: Option<String>,
 }
 
 #[derive(Debug)]
@@ -271,6 +274,7 @@ struct ActiveField {
     para_idx: Option<usize>,
     instr_text: String,
     display_text: String,
+    fld_data: Option<String>,
     in_revision: bool,
 }
 
@@ -1098,6 +1102,7 @@ impl DocumentIndex {
         let mut in_text = false;
         let mut in_del_text = false;
         let mut in_instr_text = false;
+        let mut in_fld_data = false;
         let mut in_math_text = false;
         let mut seen_rev_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut open_move_from_ranges: std::collections::HashSet<String> =
@@ -1438,6 +1443,7 @@ impl DocumentIndex {
                                 is_fld_char_separate: false,
                                 is_fld_char_end: false,
                                 has_instr_text: false,
+                                fld_data: None,
                             });
                         }
                         b"w:t" => {
@@ -1451,6 +1457,9 @@ impl DocumentIndex {
                             if let Some(r) = current_run.as_mut() {
                                 r.has_instr_text = true;
                             }
+                        }
+                        b"w:fldData" => {
+                            in_fld_data = true;
                         }
                         b"w:fldChar" => {
                             for attr in e.attributes().flatten() {
@@ -1587,12 +1596,12 @@ impl DocumentIndex {
                                     p.original_text.push('\u{2011}');
                                 }
                             }
-                            if let Some(active_f) = field_stack.last_mut() {
-                                if active_f.separate_run_span.is_some() {
-                                    active_f.display_text.push('\u{2011}');
-                                }
-                            }
                             if del_depth == 0 {
+                                if let Some(active_f) = field_stack.last_mut() {
+                                    if active_f.separate_run_span.is_some() {
+                                        active_f.display_text.push('\u{2011}');
+                                    }
+                                }
                                 if let Some(active_sf) = simple_field_stack.last_mut() {
                                     active_sf.display_text.push('\u{2011}');
                                 }
@@ -1610,12 +1619,12 @@ impl DocumentIndex {
                                         p.original_text.push(ch);
                                     }
                                 }
-                                if let Some(active_f) = field_stack.last_mut() {
-                                    if active_f.separate_run_span.is_some() {
-                                        active_f.display_text.push(ch);
-                                    }
-                                }
                                 if del_depth == 0 {
+                                    if let Some(active_f) = field_stack.last_mut() {
+                                        if active_f.separate_run_span.is_some() {
+                                            active_f.display_text.push(ch);
+                                        }
+                                    }
                                     if let Some(active_sf) = simple_field_stack.last_mut() {
                                         active_sf.display_text.push(ch);
                                     }
@@ -1968,12 +1977,12 @@ impl DocumentIndex {
                                     p.original_text.push('\u{2011}');
                                 }
                             }
-                            if let Some(active_f) = field_stack.last_mut() {
-                                if active_f.separate_run_span.is_some() {
-                                    active_f.display_text.push('\u{2011}');
-                                }
-                            }
                             if del_depth == 0 {
+                                if let Some(active_f) = field_stack.last_mut() {
+                                    if active_f.separate_run_span.is_some() {
+                                        active_f.display_text.push('\u{2011}');
+                                    }
+                                }
                                 if let Some(active_sf) = simple_field_stack.last_mut() {
                                     active_sf.display_text.push('\u{2011}');
                                 }
@@ -1991,12 +2000,12 @@ impl DocumentIndex {
                                         p.original_text.push(ch);
                                     }
                                 }
-                                if let Some(active_f) = field_stack.last_mut() {
-                                    if active_f.separate_run_span.is_some() {
-                                        active_f.display_text.push(ch);
-                                    }
-                                }
                                 if del_depth == 0 {
+                                    if let Some(active_f) = field_stack.last_mut() {
+                                        if active_f.separate_run_span.is_some() {
+                                            active_f.display_text.push(ch);
+                                        }
+                                    }
                                     if let Some(active_sf) = simple_field_stack.last_mut() {
                                         active_sf.display_text.push(ch);
                                     }
@@ -2064,6 +2073,7 @@ impl DocumentIndex {
                                 end_para_idx: p_stack.last().map(|p| p.index),
                                 instr_text: extract_fld_simple_instr(e),
                                 display_text: String::new(),
+                                fld_data: None,
                                 balanced: true,
                                 in_revision: ins_depth > 0 || del_depth > 0,
                             });
@@ -2086,6 +2096,10 @@ impl DocumentIndex {
                         if let Some(active_f) = field_stack.last_mut() {
                             active_f.instr_text.push_str(txt);
                         }
+                    } else if in_fld_data {
+                        if let Some(r) = current_run.as_mut() {
+                            r.fld_data.get_or_insert_with(String::new).push_str(txt);
+                        }
                     } else if in_del_text {
                         if let Some(p) = p_stack.last_mut() {
                             p.original_text.push_str(txt);
@@ -2100,12 +2114,12 @@ impl DocumentIndex {
                                 p.original_text.push_str(txt);
                             }
                         }
-                        if let Some(active_f) = field_stack.last_mut() {
-                            if active_f.separate_run_span.is_some() {
-                                active_f.display_text.push_str(txt);
-                            }
-                        }
                         if del_depth == 0 {
+                            if let Some(active_f) = field_stack.last_mut() {
+                                if active_f.separate_run_span.is_some() {
+                                    active_f.display_text.push_str(txt);
+                                }
+                            }
                             if let Some(active_sf) = simple_field_stack.last_mut() {
                                 active_sf.display_text.push_str(txt);
                             }
@@ -2222,6 +2236,7 @@ impl DocumentIndex {
                         b"w:t" => in_text = false,
                         b"w:delText" => in_del_text = false,
                         b"w:instrText" => in_instr_text = false,
+                        b"w:fldData" => in_fld_data = false,
                         b"m:t" => in_math_text = false,
                         b"w:rPr" => {
                             rpr_depth = rpr_depth.saturating_sub(1);
@@ -2256,6 +2271,10 @@ impl DocumentIndex {
                                         para_idx: p_stack.last().map(|p| p.index),
                                         instr_text: String::new(),
                                         display_text: String::new(),
+                                        fld_data: r.fld_data.and_then(|s| {
+                                            let trimmed = s.trim();
+                                            (!trimmed.is_empty()).then(|| trimmed.to_string())
+                                        }),
                                         in_revision: ins_depth > 0 || del_depth > 0,
                                     });
                                 } else if r.is_fld_char_separate {
@@ -2295,6 +2314,7 @@ impl DocumentIndex {
                                             end_para_idx: p_stack.last().map(|p| p.index),
                                             instr_text: active_f.instr_text,
                                             display_text: active_f.display_text,
+                                            fld_data: active_f.fld_data,
                                             balanced: true,
                                             in_revision: active_f.in_revision,
                                         });
@@ -2328,6 +2348,7 @@ impl DocumentIndex {
                                     end_para_idx: p_stack.last().map(|p| p.index),
                                     instr_text: sf.instr_text,
                                     display_text: sf.display_text,
+                                    fld_data: None,
                                     balanced: true,
                                     in_revision: sf.in_revision,
                                 });
@@ -2476,6 +2497,7 @@ impl DocumentIndex {
                 end_para_idx: None,
                 instr_text: active_f.instr_text,
                 display_text: active_f.display_text,
+                fld_data: active_f.fld_data,
                 balanced: false,
                 in_revision: active_f.in_revision,
             });
@@ -2722,5 +2744,25 @@ mod tests {
         assert_eq!(idx.paragraphs.len(), 1);
         assert_eq!(idx.paragraphs[0].final_text, "非\u{2011}断行α ± 1Δ\u{2011}T");
         assert_eq!(idx.paragraphs[0].original_text, "非\u{2011}断行α ± 1β");
+    }
+
+    #[test]
+    fn indexes_fld_data_on_begin_and_guards_field_display_text_against_w_del() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"><w:fldData xml:space="preserve">  SGVsbG8=  </w:fldData></w:fldChar></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN EN.CITE </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:del w:id="1" w:author="Ed"><w:r><w:t>old</w:t><w:noBreakHyphen/><w:sym w:font="Symbol" w:char="F061"/></w:r></w:del>"#,
+            r#"<w:ins w:id="2" w:author="Ed"><w:r><w:t>(Smith, 2024)</w:t></w:r></w:ins>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert_eq!(idx.fields.len(), 1);
+        assert_eq!(idx.fields[0].fld_data.as_deref(), Some("SGVsbG8="));
+        assert_eq!(idx.fields[0].display_text, "(Smith, 2024)");
     }
 }

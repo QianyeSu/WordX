@@ -19,6 +19,7 @@ use crate::custom_props::{
     render_property_elements,
 };
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
+use crate::endnote::{EndNoteFieldData, parse_endnote_en_cite_field};
 
 /// Record of corrupted RTF JSON escape sequences sanitized in a Zotero citation field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,16 @@ pub struct NormalizedDisplayRun {
     pub source: String,
 }
 
+/// Record of a repaired unbalanced or unseparated EndNote `ADDIN EN.CITE` field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairedEndNoteField {
+    pub part: String,
+    pub field_index: usize,
+    pub para_idx: Option<usize>,
+    pub kind: String,
+    pub display_text: String,
+}
+
 /// Summary of `ZOTERO_PREF_*` chunk and `hasBibliography` repairs in `docProps/custom.xml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairedZoteroPrefs {
@@ -70,6 +81,8 @@ pub struct CiteRepairReport {
     pub rtf_escapes_repaired: Vec<RepairedRtfEscape>,
     pub citation_ids_reassigned: Vec<ReassignedCitationId>,
     pub display_runs_normalized: Vec<NormalizedDisplayRun>,
+    #[serde(default)]
+    pub endnote_fields_repaired: Vec<RepairedEndNoteField>,
     pub prefs_repaired: Option<RepairedZoteroPrefs>,
     pub warnings: Vec<String>,
     pub repairs_applied: usize,
@@ -126,6 +139,18 @@ pub fn repair_citations_in_parts(
             if kind == CitationKind::ZoteroBibl {
                 has_zotero_fields = true;
                 has_bib_field = true;
+                continue;
+            }
+            if kind == CitationKind::EndNoteCite {
+                repair_endnote_field_if_needed(
+                    part_name,
+                    xml,
+                    &index,
+                    field,
+                    &mut part_patches[part_idx],
+                    &mut report.endnote_fields_repaired,
+                    &mut report.warnings,
+                );
                 continue;
             }
             if kind != CitationKind::ZoteroItem {
@@ -366,6 +391,7 @@ pub fn repair_citations_in_parts(
     report.repairs_applied = report.rtf_escapes_repaired.len()
         + report.citation_ids_reassigned.len()
         + report.display_runs_normalized.len()
+        + report.endnote_fields_repaired.len()
         + usize::from(report.prefs_repaired.is_some());
 
     Ok(CiteRepairResult {
@@ -826,6 +852,354 @@ fn repair_zotero_prefs(
     ))
 }
 
+fn repair_endnote_field_if_needed(
+    part_name: &str,
+    xml: &str,
+    index: &DocumentIndex,
+    field: &wordx_span::FieldSpan,
+    patches: &mut PatchSet,
+    repaired: &mut Vec<RepairedEndNoteField>,
+    warnings: &mut Vec<String>,
+) {
+    if field.balanced && field.separate_run_span.is_some() && !field.display_text.trim().is_empty()
+    {
+        return;
+    }
+
+    let parsed = match parse_endnote_en_cite_field(&field.instr_text, field.fld_data.as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            warnings.push(format!(
+                "{part_name}: EndNote field {} metadata unreadable ({err}); skipped repair",
+                field.index
+            ));
+            return;
+        }
+    };
+    let Some(display_text) = synthesize_endnote_display_text(&parsed) else {
+        warnings.push(format!(
+            "{part_name}: EndNote field {} has no <DisplayText> or Author/Year metadata; skipped repair",
+            field.index
+        ));
+        return;
+    };
+
+    let para_end = field
+        .para_idx
+        .and_then(|pi| index.paragraphs.get(pi))
+        .map_or(xml.len(), |p| p.span.end);
+
+    if !field.balanced && field.separate_run_span.is_none() {
+        let instr_end = find_unbalanced_endnote_instr_end(xml, field.begin_run_span.end, para_end);
+        if contains_revision_tag(&xml[field.begin_run_span.start..instr_end]) {
+            warnings.push(format!(
+                "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
+                field.index
+            ));
+            return;
+        }
+        let run_style = extract_field_run_style(field.begin_run_span.slice(xml));
+        let fld_rpr = RunBuilder::from_style("", &run_style).build_rpr_xml();
+        let disp_run = RunBuilder::from_style(&display_text, &run_style).build_xml();
+        patches.replace(
+            ByteSpan {
+                start: instr_end,
+                end: instr_end,
+            },
+            format!(
+                "<w:r>{fld_rpr}<w:fldChar w:fldCharType=\"separate\"/></w:r>{disp_run}<w:r>{fld_rpr}<w:fldChar w:fldCharType=\"end\"/></w:r>"
+            ),
+        );
+        repaired.push(RepairedEndNoteField {
+            part: part_name.to_string(),
+            field_index: field.index,
+            para_idx: field.para_idx,
+            kind: "missing_separate_and_end".to_string(),
+            display_text,
+        });
+    } else if !field.balanced {
+        let Some(sep_span) = field.separate_run_span else {
+            return;
+        };
+        if contains_revision_tag(&xml[field.begin_run_span.start..sep_span.end]) {
+            warnings.push(format!(
+                "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
+                field.index
+            ));
+            return;
+        }
+        let run_style = extract_field_run_style(field.begin_run_span.slice(xml));
+        let fld_rpr = RunBuilder::from_style("", &run_style).build_rpr_xml();
+        let (insert_pos, payload_xml, effective_disp) = if field.display_text.trim().is_empty() {
+            let disp_run = RunBuilder::from_style(&display_text, &run_style).build_xml();
+            (
+                sep_span.end,
+                format!("{disp_run}<w:r>{fld_rpr}<w:fldChar w:fldCharType=\"end\"/></w:r>"),
+                display_text,
+            )
+        } else {
+            let disp_end = find_unbalanced_endnote_display_end(xml, sep_span.end, para_end);
+            (
+                disp_end,
+                format!("<w:r>{fld_rpr}<w:fldChar w:fldCharType=\"end\"/></w:r>"),
+                field.display_text.clone(),
+            )
+        };
+        patches.replace(
+            ByteSpan {
+                start: insert_pos,
+                end: insert_pos,
+            },
+            payload_xml,
+        );
+        repaired.push(RepairedEndNoteField {
+            part: part_name.to_string(),
+            field_index: field.index,
+            para_idx: field.para_idx,
+            kind: "missing_end".to_string(),
+            display_text: effective_disp,
+        });
+    } else if field.separate_run_span.is_none() {
+        let Some(end_span) = field.end_run_span else {
+            return;
+        };
+        if contains_revision_tag(field.full_span.slice(xml)) {
+            warnings.push(format!(
+                "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
+                field.index
+            ));
+            return;
+        }
+        let run_style = extract_field_run_style(field.begin_run_span.slice(xml));
+        let fld_rpr = RunBuilder::from_style("", &run_style).build_rpr_xml();
+        let disp_run = RunBuilder::from_style(&display_text, &run_style).build_xml();
+        patches.replace(
+            ByteSpan {
+                start: end_span.start,
+                end: end_span.start,
+            },
+            format!("<w:r>{fld_rpr}<w:fldChar w:fldCharType=\"separate\"/></w:r>{disp_run}"),
+        );
+        repaired.push(RepairedEndNoteField {
+            part: part_name.to_string(),
+            field_index: field.index,
+            para_idx: field.para_idx,
+            kind: "missing_separate".to_string(),
+            display_text,
+        });
+    } else if let (Some(sep_span), Some(end_span)) = (field.separate_run_span, field.end_run_span) {
+        let disp_span = ByteSpan {
+            start: sep_span.end,
+            end: end_span.start,
+        };
+        if contains_revision_tag(disp_span.slice(xml)) {
+            warnings.push(format!(
+                "{part_name}: EndNote field {} display runs overlap Track Changes; skipped display repair",
+                field.index
+            ));
+            return;
+        }
+        let run_style = extract_field_run_style(field.full_span.slice(xml));
+        let disp_run = RunBuilder::from_style(&display_text, &run_style).build_xml();
+        patches.replace(disp_span, disp_run);
+        repaired.push(RepairedEndNoteField {
+            part: part_name.to_string(),
+            field_index: field.index,
+            para_idx: field.para_idx,
+            kind: "empty_display".to_string(),
+            display_text,
+        });
+    }
+}
+
+fn synthesize_endnote_display_text(parsed: &EndNoteFieldData) -> Option<String> {
+    if parsed.cites.is_empty() {
+        return None;
+    }
+    if parsed.cites.len() == 1 {
+        if let Some(dt) = parsed.cites[0]
+            .display_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(dt.to_string());
+        }
+    } else if let Some(dt0) = parsed.cites[0]
+        .display_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.starts_with('(') && s.ends_with(')'))
+    {
+        return Some(dt0.to_string());
+    }
+
+    let mut segs = Vec::new();
+    for cite in &parsed.cites {
+        if let Some(dt) = cite
+            .display_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let inner = dt
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(dt)
+                .trim();
+            if !inner.is_empty() {
+                segs.push(inner.to_string());
+                continue;
+            }
+        }
+        let author = cite
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cite.record
+                    .as_ref()
+                    .and_then(|r| r.authors.first())
+                    .map(|a| a.split(',').next().unwrap_or(a).trim())
+                    .filter(|s| !s.is_empty())
+            });
+        let year = cite
+            .year
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cite.record
+                    .as_ref()
+                    .and_then(|r| r.year.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        match (author, year) {
+            (Some(a), Some(y)) => segs.push(format!("{a}, {y}")),
+            (Some(a), None) => segs.push(a.to_string()),
+            (None, Some(y)) => segs.push(y.to_string()),
+            (None, None) => {}
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some(format!("({})", segs.join("; ")))
+    }
+}
+
+fn find_unbalanced_endnote_instr_end(xml: &str, from: usize, para_end: usize) -> usize {
+    let slice = &xml[from..para_end.min(xml.len())];
+    let mut reader = Reader::from_str(slice);
+    reader.config_mut().trim_text(false);
+    let mut last_end = from;
+    let mut run_depth = 0usize;
+    let mut run_has_instr = false;
+    let mut run_has_fldchar = false;
+
+    loop {
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) => match e.name().as_ref() {
+                b"w:r" if run_depth == 0 => {
+                    run_depth = 1;
+                    run_has_instr = false;
+                    run_has_fldchar = false;
+                }
+                b"w:r" => run_depth += 1,
+                b"w:instrText" if run_depth == 1 => run_has_instr = true,
+                b"w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                b"w:ins" | b"w:del" | b"w:p" | b"w:fldSimple" | b"w:sdt" | b"m:oMath"
+                    if run_depth == 0 =>
+                {
+                    break;
+                }
+                _ => {}
+            },
+            Event::Empty(ref e) => match e.name().as_ref() {
+                b"w:instrText" if run_depth == 1 => run_has_instr = true,
+                b"w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                _ => {}
+            },
+            Event::End(ref e) if e.name().as_ref() == b"w:r" => {
+                if run_depth == 1 {
+                    run_depth = 0;
+                    if run_has_instr && !run_has_fldchar {
+                        last_end = from + ev_end;
+                    } else {
+                        break;
+                    }
+                } else {
+                    run_depth = run_depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    last_end
+}
+
+fn find_unbalanced_endnote_display_end(xml: &str, from: usize, para_end: usize) -> usize {
+    let slice = &xml[from..para_end.min(xml.len())];
+    let mut reader = Reader::from_str(slice);
+    reader.config_mut().trim_text(false);
+    let mut last_end = from;
+    let mut run_depth = 0usize;
+    let mut run_has_fldchar = false;
+    let mut run_has_wt = false;
+
+    loop {
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(e) => e,
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Start(ref e) => match e.name().as_ref() {
+                b"w:r" if run_depth == 0 => {
+                    run_depth = 1;
+                    run_has_fldchar = false;
+                    run_has_wt = false;
+                }
+                b"w:r" => run_depth += 1,
+                b"w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                b"w:t" if run_depth == 1 => run_has_wt = true,
+                b"w:ins" | b"w:del" | b"w:p" | b"w:fldSimple" | b"w:sdt" | b"m:oMath"
+                    if run_depth == 0 =>
+                {
+                    break;
+                }
+                _ => {}
+            },
+            Event::Empty(ref e) => match e.name().as_ref() {
+                b"w:fldChar" if run_depth == 1 => run_has_fldchar = true,
+                b"w:t" if run_depth == 1 => run_has_wt = true,
+                _ => {}
+            },
+            Event::End(ref e) if e.name().as_ref() == b"w:r" => {
+                if run_depth == 1 {
+                    run_depth = 0;
+                    if run_has_wt && !run_has_fldchar {
+                        last_end = from + ev_end;
+                    } else {
+                        break;
+                    }
+                } else {
+                    run_depth = run_depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    last_end
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,5 +1342,37 @@ mod tests {
         )
         .unwrap();
         assert!(audit.is_clean, "expected clean audit after repair: {audit:?}");
+    }
+
+    #[test]
+    fn repairs_unbalanced_endnote_fields_and_base64_fld_data() {
+        let b64_payload = "PEVuZE5vdGU+PENpdGU+PEF1dGhvcj5UYXlsb3I8L0F1dGhvcj48WWVhcj4yMDIyPC9ZZWFyPjxSZWNOdW0+ODg8L1JlY051bT48L0NpdGU+PC9FbmROb3RlPg==";
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Inline unbalanced: </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Smith&lt;/Author&gt;&lt;Year&gt;2020&lt;/Year&gt;&lt;RecNum&gt;41&lt;/RecNum&gt;&lt;DisplayText&gt;(Smith, 2020)&lt;/DisplayText&gt;&lt;/Cite&gt;&lt;/EndNote&gt; </w:instrText></w:r><w:r><w:t> trailing text.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Missing separate with fldData: </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"><w:fldData>{b64}</w:fldData></w:fldChar></w:r><w:r><w:instrText xml:space="preserve"> ADDIN EN.CITE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"</w:body></w:document>"#
+            ),
+            b64 = b64_payload
+        );
+
+        let res = repair_citations_in_parts(&[("word/document.xml", &doc)], None).unwrap();
+        assert_eq!(res.report.endnote_fields_repaired.len(), 2);
+        assert_eq!(res.report.endnote_fields_repaired[0].kind, "missing_separate_and_end");
+        assert_eq!(res.report.endnote_fields_repaired[0].display_text, "(Smith, 2020)");
+        assert_eq!(res.report.endnote_fields_repaired[1].kind, "missing_separate");
+        assert_eq!(res.report.endnote_fields_repaired[1].display_text, "(Taylor, 2022)");
+        assert!(res.updated_custom_xml.is_none());
+
+        let repaired_doc = &res.updated_parts[0].1;
+        assert!(repaired_doc.contains(" trailing text."));
+        let idx_after = DocumentIndex::parse(repaired_doc).unwrap();
+        assert_eq!(idx_after.fields.len(), 2);
+        assert!(idx_after.fields.iter().all(|f| f.balanced));
+        assert_eq!(idx_after.fields[0].display_text, "(Smith, 2020)");
+        assert_eq!(idx_after.fields[1].display_text, "(Taylor, 2022)");
+        assert!(crate::validate::validate_citations(repaired_doc, &idx_after).is_ok());
     }
 }

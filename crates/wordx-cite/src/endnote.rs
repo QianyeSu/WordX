@@ -297,20 +297,174 @@ impl EndNoteFieldData {
     }
 }
 
-/// Parses an EndNote `ADDIN EN.CITE <EndNote>...</EndNote>` field instruction string.
-pub fn parse_endnote_en_cite_xml(instr_text: &str) -> Result<EndNoteFieldData, CiteError> {
+fn decode_base64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+pub(crate) fn decode_base64_rfc4648(input: &str) -> Result<Vec<u8>, CiteError> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 != 0 {
+        return Err(CiteError::BibParse(
+            "invalid Base64 length in EndNote <w:fldData>".to_string(),
+        ));
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let num_chunks = clean.len() / 4;
+    for (ci, chunk) in clean.chunks_exact(4).enumerate() {
+        let is_last = ci + 1 == num_chunks;
+        let a = decode_base64_val(chunk[0]).ok_or_else(|| {
+            CiteError::BibParse("invalid Base64 character in EndNote <w:fldData>".to_string())
+        })?;
+        let b = decode_base64_val(chunk[1]).ok_or_else(|| {
+            CiteError::BibParse("invalid Base64 character in EndNote <w:fldData>".to_string())
+        })?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        if (c_pad || d_pad) && !is_last {
+            return Err(CiteError::BibParse(
+                "unexpected '=' padding in middle of EndNote <w:fldData>".to_string(),
+            ));
+        }
+        if c_pad && !d_pad {
+            return Err(CiteError::BibParse(
+                "malformed '=' padding in EndNote <w:fldData>".to_string(),
+            ));
+        }
+        out.push((a << 2) | (b >> 4));
+        if !c_pad {
+            let c = decode_base64_val(chunk[2]).ok_or_else(|| {
+                CiteError::BibParse("invalid Base64 character in EndNote <w:fldData>".to_string())
+            })?;
+            out.push((b << 4) | (c >> 2));
+            if !d_pad {
+                let d = decode_base64_val(chunk[3]).ok_or_else(|| {
+                    CiteError::BibParse(
+                        "invalid Base64 character in EndNote <w:fldData>".to_string(),
+                    )
+                })?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_utf16_bytes(bytes: &[u8], le: bool) -> Result<String, CiteError> {
+    if bytes.len() % 2 != 0 {
+        return Err(CiteError::BibParse(
+            "odd byte count in UTF-16 EndNote <w:fldData>".to_string(),
+        ));
+    }
+    let units = bytes.chunks_exact(2).map(|c| {
+        if le {
+            u16::from_le_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], c[1]])
+        }
+    });
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for ch in char::decode_utf16(units) {
+        let c = ch.map_err(|e| {
+            CiteError::BibParse(format!("invalid UTF-16 in EndNote <w:fldData>: {e}"))
+        })?;
+        out.push(c);
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_endnote_fld_data(fld_data: &str) -> Result<String, CiteError> {
+    let bytes = decode_base64_rfc4648(fld_data)?;
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    let decoded = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        std::str::from_utf8(rest)
+            .map_err(|e| CiteError::BibParse(format!("invalid UTF-8 in EndNote <w:fldData>: {e}")))?
+            .to_string()
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        decode_utf16_bytes(rest, true)?
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        decode_utf16_bytes(rest, false)?
+    } else if bytes.len() >= 2
+        && bytes.len() % 2 == 0
+        && bytes[1] == 0
+        && (bytes.len() < 4 || bytes[3] == 0)
+    {
+        decode_utf16_bytes(&bytes, true)?
+    } else if bytes.len() >= 4
+        && bytes.len() % 2 == 0
+        && bytes[0] == 0
+        && bytes[1] != 0
+        && bytes[2] == 0
+    {
+        decode_utf16_bytes(&bytes, false)?
+    } else {
+        std::str::from_utf8(&bytes)
+            .map_err(|e| CiteError::BibParse(format!("invalid UTF-8 in EndNote <w:fldData>: {e}")))?
+            .to_string()
+    };
+
+    let trimmed = decoded.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if !trimmed.starts_with('<') {
+        if let Some(pos) = trimmed.find("<EndNote") {
+            return Ok(trimmed[pos..].to_string());
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn resolve_endnote_xml_source(
+    instr_text: &str,
+    fld_data: Option<&str>,
+) -> Result<Option<String>, CiteError> {
     let trimmed = instr_text.trim();
     let after_prefix = trimmed
         .strip_prefix("ADDIN EN.CITE")
         .map(str::trim)
         .unwrap_or(trimmed);
-    if after_prefix.is_empty() {
-        return Ok(EndNoteFieldData::default());
+    if !after_prefix.is_empty() {
+        let body = if !after_prefix.contains('<') && after_prefix.contains("&lt;") {
+            decode_basic_xml_entities(after_prefix)
+        } else {
+            after_prefix.to_string()
+        };
+        return Ok(Some(body));
     }
-    let xml_body = if !after_prefix.contains('<') && after_prefix.contains("&lt;") {
-        decode_basic_xml_entities(after_prefix)
-    } else {
-        after_prefix.to_string()
+    if let Some(raw_fd) = fld_data.map(str::trim).filter(|s| !s.is_empty()) {
+        let decoded = decode_endnote_fld_data(raw_fd)?;
+        if !decoded.is_empty() {
+            return Ok(Some(decoded));
+        }
+    }
+    Ok(None)
+}
+
+/// Parses an EndNote `ADDIN EN.CITE <EndNote>...</EndNote>` field instruction string.
+pub fn parse_endnote_en_cite_xml(instr_text: &str) -> Result<EndNoteFieldData, CiteError> {
+    parse_endnote_en_cite_field(instr_text, None)
+}
+
+/// Parses an EndNote `ADDIN EN.CITE` field using inline `<w:instrText>` XML or
+/// Base64-encoded `<w:fldData>` payload fallback (UTF-8 or UTF-16LE/BE).
+pub fn parse_endnote_en_cite_field(
+    instr_text: &str,
+    fld_data: Option<&str>,
+) -> Result<EndNoteFieldData, CiteError> {
+    let Some(xml_body) = resolve_endnote_xml_source(instr_text, fld_data)? else {
+        return Ok(EndNoteFieldData::default());
     };
 
     #[derive(Default)]
@@ -582,7 +736,7 @@ fn unformat_endnote_part_inner(
                 if !field.balanced {
                     return Err(CiteError::UnbalancedField(field.index));
                 }
-                match parse_endnote_en_cite_xml(&field.instr_text) {
+                match parse_endnote_en_cite_field(&field.instr_text, field.fld_data.as_deref()) {
                     Ok(parsed) => {
                         if let Some(marker) = parsed.to_temp_marker() {
                             let run_style: RunStyle =
@@ -789,5 +943,59 @@ mod tests {
 
         let idx2 = DocumentIndex::parse(&unformatted).unwrap();
         assert!(validate_citations(&unformatted, &idx2).is_ok());
+    }
+
+    #[test]
+    fn decodes_base64_utf8_and_utf16_fld_data_across_parse_validate_export_and_unformat() {
+        let utf8_b64_ok = "PEVuZE5vdGU+PENpdGU+PEF1dGhvcj5TbWl0aDwvQXV0aG9yPjxZZWFyPjIwMjQ8L1llYXI+PFJlY051bT40MTwvUmVjTnVtPjxyZWNvcmQ+PHJlYy1udW1iZXI+NDE8L3JlYy1udW1iZXI+PHJlZi10eXBlIG5hbWU9IkpvdXJuYWwgQXJ0aWNsZSI+MTc8L3JlZi10eXBlPjxjb250cmlidXRvcnM+PGF1dGhvcnM+PGF1dGhvcj5TbWl0aCwgQWxpY2U8L2F1dGhvcj48L2F1dGhvcnM+PC9jb250cmlidXRvcnM+PHRpdGxlcz48dGl0bGU+QWRhcHRpdmUgU29sdmVyIFN0dWR5PC90aXRsZT48c2Vjb25kYXJ5LXRpdGxlPkpvdXJuYWwgb2YgQ29tcHV0aW5nPC9zZWNvbmRhcnktdGl0bGU+PC90aXRsZXM+PGVsZWN0cm9uaWMtcmVzb3VyY2UtbnVtPjEwLjEwMDAvYWRhcHRpdmUuMjAyNDwvZWxlY3Ryb25pYy1yZXNvdXJjZS1udW0+PGRhdGVzPjx5ZWFyPjIwMjQ8L3llYXI+PC9kYXRlcz48L3JlY29yZD48L0NpdGU+PC9FbmROb3RlPg==";
+        let utf16le_b64 = "//48AEUAbgBkAE4AbwB0AGUAPgA8AEMAaQB0AGUAPgA8AEEAdQB0AGgAbwByAD4AUwBtAGkAdABoADwALwBBAHUAdABoAG8AcgA+ADwAWQBlAGEAcgA+ADIAMAAyADQAPAAvAFkAZQBhAHIAPgA8AFIAZQBjAE4AdQBtAD4ANAAxADwALwBSAGUAYwBOAHUAbQA+ADwAcgBlAGMAbwByAGQAPgA8AHIAZQBjAC0AbgB1AG0AYgBlAHIAPgA0ADEAPAAvAHIAZQBjAC0AbgB1AG0AYgBlAHIAPgA8AHIAZQBmAC0AdAB5AHAAZQAgAG4AYQBtAGUAPQAiAEoAbwB1AHIAbgBhAGwAIABBAHIAdABpAGMAbABlACIAPgAxADcAPAAvAHIAZQBmAC0AdAB5AHAAZQA+ADwAYwBvAG4AdAByAGkAYgB1AHQAbwByAHMAPgA8AGEAdQB0AGgAbwByAHMAPgA8AGEAdQB0AGgAbwByAD4AUwBtAGkAdABoACwAIABBAGwAaQBjAGUAPAAvAGEAdQB0AGgAbwByAD4APAAvAGEAdQB0AGgAbwByAHMAPgA8AC8AYwBvAG4AdAByAGkAYgB1AHQAbwByAHMAPgA8AHQAaQB0AGwAZQBzAD4APAB0AGkAdABsAGUAPgBBAGQAYQBwAHQAaQB2AGUAIABTAG8AbAB2AGUAcgAgAFMAdAB1AGQAeQA8AC8AdABpAHQAbABlAD4APABzAGUAYwBvAG4AZABhAHIAeQAtAHQAaQB0AGwAZQA+AEoAbwB1AHIAbgBhAGwAIABvAGYAIABDAG8AbQBwAHUAdABpAG4AZwA8AC8AcwBlAGMAbwBuAGQAYQByAHkALQB0AGkAdABsAGUAPgA8AC8AdABpAHQAbABlAHMAPgA8AGUAbABlAGMAdAByAG8AbgBpAGMALQByAGUAcwBvAHUAcgBjAGUALQBuAHUAbQA+ADEAMAAuADEAMAAwADAALwBhAGQAYQBwAHQAaQB2AGUALgAyADAAMgA0ADwALwBlAGwAZQBjAHQAcgBvAG4AaQBjAC0AcgBlAHMAbwB1AHIAYwBlAC0AbgB1AG0APgA8AGQAYQB0AGUAcwA+ADwAeQBlAGEAcgA+ADIAMAAyADQAPAAvAHkAZQBhAHIAPgA8AC8AZABhAHQAZQBzAD4APAAvAHIAZQBjAG8AcgBkAD4APAAvAEMAaQB0AGUAPgA8AC8ARQBuAGQATgBvAHQAZQA+AA==";
+        let utf16be_b64 = "ADwARQBuAGQATgBvAHQAZQA+ADwAQwBpAHQAZQA+ADwAQQB1AHQAaABvAHIAPgBTAG0AaQB0AGgAPAAvAEEAdQB0AGgAbwByAD4APABZAGUAYQByAD4AMgAwADIANAA8AC8AWQBlAGEAcgA+ADwAUgBlAGMATgB1AG0APgA0ADEAPAAvAFIAZQBjAE4AdQBtAD4APAByAGUAYwBvAHIAZAA+ADwAcgBlAGMALQBuAHUAbQBiAGUAcgA+ADQAMQA8AC8AcgBlAGMALQBuAHUAbQBiAGUAcgA+ADwAcgBlAGYALQB0AHkAcABlACAAbgBhAG0AZQA9ACIASgBvAHUAcgBuAGEAbAAgAEEAcgB0AGkAYwBsAGUAIgA+ADEANwA8AC8AcgBlAGYALQB0AHkAcABlAD4APABjAG8AbgB0AHIAaQBiAHUAdABvAHIAcwA+ADwAYQB1AHQAaABvAHIAcwA+ADwAYQB1AHQAaABvAHIAPgBTAG0AaQB0AGgALAAgAEEAbABpAGMAZQA8AC8AYQB1AHQAaABvAHIAPgA8AC8AYQB1AHQAaABvAHIAcwA+ADwALwBjAG8AbgB0AHIAaQBiAHUAdABvAHIAcwA+ADwAdABpAHQAbABlAHMAPgA8AHQAaQB0AGwAZQA+AEEAZABhAHAAdABpAHYAZQAgAFMAbwBsAHYAZQByACAAUwB0AHUAZAB5ADwALwB0AGkAdABsAGUAPgA8AHMAZQBjAG8AbgBkAGEAcgB5AC0AdABpAHQAbABlAD4ASgBvAHUAcgBuAGEAbAAgAG8AZgAgAEMAbwBtAHAAdQB0AGkAbgBnADwALwBzAGUAYwBvAG4AZABhAHIAeQAtAHQAaQB0AGwAZQA+ADwALwB0AGkAdABsAGUAcwA+ADwAZQBsAGUAYwB0AHIAbwBuAGkAYwAtAHIAZQBzAG8AdQByAGMAZQAtAG4AdQBtAD4AMQAwAC4AMQAwADAAMAAvAGEAZABhAHAAdABpAHYAZQAuADIAMAAyADQAPAAvAGUAbABlAGMAdAByAG8AbgBpAGMALQByAGUAcwBvAHUAcgBjAGUALQBuAHUAbQA+ADwAZABhAHQAZQBzAD4APAB5AGUAYQByAD4AMgAwADIANAA8AC8AeQBlAGEAcgA+ADwALwBkAGEAdABlAHMAPgA8AC8AcgBlAGMAbwByAGQAPgA8AC8AQwBpAHQAZQA+ADwALwBFAG4AZABOAG8AdABlAD4=";
+
+        for payload in [utf8_b64_ok, utf16le_b64, utf16be_b64] {
+            let parsed = parse_endnote_en_cite_field(" ADDIN EN.CITE ", Some(payload)).unwrap();
+            assert_eq!(parsed.cites.len(), 1);
+            assert_eq!(parsed.cites[0].author.as_deref(), Some("Smith"));
+            assert_eq!(parsed.cites[0].year.as_deref(), Some("2024"));
+            assert_eq!(parsed.cites[0].rec_num.as_deref(), Some("41"));
+            let rec = parsed.cites[0].record.as_ref().unwrap();
+            assert_eq!(rec.title.as_deref(), Some("Adaptive Solver Study"));
+            assert_eq!(rec.doi.as_deref(), Some("10.1000/adaptive.2024"));
+        }
+
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r><w:t>Finding </w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"><w:fldData>{fd}</w:fldData></w:fldChar></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve"> ADDIN EN.CITE </w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>(Smith, 2024)</w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            fd = utf16le_b64
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        assert!(crate::validate::validate_citations(&doc, &idx).is_ok());
+
+        let exported = crate::export::export_embedded_citations(
+            &doc,
+            crate::export::BibExportFormat::Bibtex,
+        )
+        .unwrap();
+        assert_eq!(exported.endnote_entries, 1);
+        assert!(exported.content.contains("Adaptive Solver Study"));
+        assert!(exported.content.contains("10.1000/adaptive.2024"));
+
+        let (unformatted, rep) = unformat_endnote_citations(&doc, &idx).unwrap();
+        assert_eq!(rep.fields_unformatted, 1);
+        assert!(unformatted.contains("{Smith, 2024 #41}"));
+
+        // Invalid Base64 in <w:fldData> is caught cleanly by validate_citations
+        let bad_doc = doc.replace(utf16le_b64, "not!valid!base64");
+        let bad_idx = DocumentIndex::parse(&bad_doc).unwrap();
+        let bad_rep = crate::validate::validate_citations(&bad_doc, &bad_idx);
+        assert!(!bad_rep.is_ok());
     }
 }
