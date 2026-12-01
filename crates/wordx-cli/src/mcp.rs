@@ -6357,20 +6357,33 @@ mod tests {
     #[test]
     fn mcp_stdio_session_handles_initialize_list_and_calls() {
         let dir = std::env::temp_dir().join("wordx_mcp_session_test");
+        let outside_file = std::env::temp_dir().join(format!(
+            "wordx_mcp_session_outside_{}.docx",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).unwrap();
+        fs::write(&outside_file, b"outside").unwrap();
+        let outside_s = outside_file.display().to_string();
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
         let cfg = WordxConfig::default();
 
-        let input_lines = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#, "\n",
-            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "\n",
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#, "\n",
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_math_render","arguments":{"latex":"\\alpha_{k}","display":null}}}"#, "\n",
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wordx_inspect","arguments":{"file":"/etc/hosts"}}}"#, "\n"
+        let input_lines = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_math_render","arguments":{"latex":"\\alpha_{k}","display":null}}}"#,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "wordx_inspect", "arguments": { "file": &outside_s } }
+            }),
         );
 
         let mut output = Vec::new();
         run_mcp_server(Cursor::new(input_lines.as_bytes()), &mut output, &sandbox, &cfg).unwrap();
+        let _ = fs::remove_file(&outside_file);
         let out_str = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         // Notification produced no response, so 4 responses expected
@@ -6443,18 +6456,23 @@ mod tests {
             toolsets: vec!["core".to_string()],
             untrusted_fence: true,
         };
+        let doc_s = docx_path.display().to_string();
         let reqs = format!(
             "{}\n{}\n{}\n{}\n",
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
-            format!(
-                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"wordx_read","arguments":{{"file":"{}"}}}}}}"#,
-                docx_path.display()
-            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s } }
+            }),
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"wordx_cite_list","arguments":{"file":"stub.docx"}}}"#,
-            format!(
-                r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"wordx_stats","arguments":{{"file":"{}"}}}}}}"#,
-                docx_path.display()
-            ),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "wordx_stats", "arguments": { "file": &doc_s } }
+            }),
         );
         let mut out = Vec::new();
         run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
@@ -7992,6 +8010,12 @@ mod tests {
         .unwrap();
 
         let p = docx_path.display().to_string();
+        let outside_file = std::env::temp_dir().join(format!(
+            "wordx_mcp_err_outside_{}.docx",
+            std::process::id()
+        ));
+        fs::write(&outside_file, b"outside").unwrap();
+        let outside_s = outside_file.display().to_string();
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
@@ -8003,7 +8027,7 @@ mod tests {
             "{}\n{}\n{}\n{}\n{}\n",
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "wordx_read", "arguments": { "file": "/etc/hosts" } }
+                "params": { "name": "wordx_read", "arguments": { "file": &outside_s } }
             }),
             json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -8057,6 +8081,7 @@ mod tests {
             assert!(!parsed_text["message"].as_str().unwrap().is_empty());
         }
 
+        let _ = fs::remove_file(&outside_file);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -11916,6 +11941,12 @@ mod tests {
 
         let doc_s = doc_path.display().to_string();
         let src_s = src_dir.display().to_string();
+        let outside_dir = std::env::temp_dir().join(format!(
+            "wordx_fig_outside_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_s = outside_dir.display().to_string();
         let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
         let opts = McpOptions {
             untrusted_fence: true,
@@ -11927,7 +11958,7 @@ mod tests {
             "{}\n{}\n{}\n",
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_figure_list", "arguments": { "file": &doc_s, "audit": true, "source_dir": &src_s, "min_dpi": 300.0, "require_opaque": true } } }),
-            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "wordx_figure_list", "arguments": { "file": &doc_s, "audit": true, "source_dir": "/etc" } } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "wordx_figure_list", "arguments": { "file": &doc_s, "audit": true, "source_dir": &outside_s } } }),
         );
         let mut out = Vec::new();
         run_mcp_server_with_opts(
@@ -11938,6 +11969,7 @@ mod tests {
             &cfg,
         )
         .unwrap();
+        let _ = fs::remove_dir_all(&outside_dir);
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
