@@ -4263,4 +4263,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn xref_sync_pageref_and_lint_xref_diagnostics_work() {
+        let dir = std::env::temp_dir().join(format!("wordx_cmd_xref_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("xref_lint.docx");
+
+        apply_new(&path, "blank", "a4", Some("Xref"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">See page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _BmFig1 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>9</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> and </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _DeadBm \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>5</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#,
+                r#"<w:p><w:bookmarkStart w:id="1" w:name="_BmFig1"/><w:r><w:t>Figure 1. Linked by page.</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+                r#"<w:p><w:r><w:t>Table 1. Unreferenced orphan.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let mut pkg2 = DocxPackage::open(&path).unwrap();
+        let rep = crate::figure_cmds::apply_xref_sync(&mut pkg2).unwrap();
+        assert_eq!(rep.pageref_updated, 1);
+        assert_eq!(rep.broken_refs.len(), 1);
+        commit_package(&mut pkg2, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let opened = DocxPackage::open(&path).unwrap();
+        let synced_doc = opened.read_part_string("word/document.xml").unwrap();
+        assert!(DocumentIndex::parse(&synced_doc).unwrap().paragraphs[0].final_text.contains("See page 2"));
+        let issues = build_lint_issues(&opened, LintProfile::Academic).unwrap();
+        assert!(issues.iter().any(|i| i.code == "XREF001" && i.message.contains("_DeadBm")));
+        assert!(issues.iter().any(|i| i.code == "XREF002" && i.message.contains("Table 1")));
+        assert!(!issues.iter().any(|i| i.code == "XREF002" && i.message.contains("Figure 1")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

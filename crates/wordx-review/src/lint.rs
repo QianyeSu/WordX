@@ -686,6 +686,40 @@ pub fn lint_document_with_styles(
     // PAG001 / PAG002: Heading keepNext and widow/orphan control checks resolving styles.xml basedOn chains.
     check_pagination_rules(xml, styles_xml, index, &mut issues);
 
+    // XREF001: Broken REF / PAGEREF bookmark targets.
+    for entry in crate::xref::list_xrefs(index) {
+        if entry.broken {
+            issues.push(LintIssue {
+                code: "XREF001".to_string(),
+                severity: LintSeverity::Error,
+                para_idx: entry.para_index,
+                message: format!(
+                    "broken {} field: bookmark target '{}' does not exist",
+                    entry.kind, entry.target
+                ),
+                snippet: if entry.display_text.is_empty() {
+                    format!("{} {}", entry.kind, entry.target)
+                } else {
+                    entry.display_text
+                },
+            });
+        }
+    }
+
+    // XREF002: Unreferenced / orphan figure, table, or equation captions.
+    for orphan in crate::xref::find_orphan_captions(xml, index) {
+        issues.push(LintIssue {
+            code: "XREF002".to_string(),
+            severity: LintSeverity::Warning,
+            para_idx: Some(orphan.para_idx),
+            message: format!(
+                "orphan {} caption '{}' has no cross-reference in body prose",
+                orphan.kind, orphan.label
+            ),
+            snippet: orphan.snippet,
+        });
+    }
+
     issues
 }
 
@@ -1255,5 +1289,43 @@ mod tests {
         let idx = DocumentIndex::parse(clean_doc).unwrap();
         let academic_issues = lint_document(clean_doc, &idx, LintProfile::Academic);
         assert!(academic_issues.is_empty(), "unexpected issues: {academic_issues:?}");
+    }
+
+    #[test]
+    fn lint_emits_xref001_broken_refs_and_xref002_orphan_captions_and_passes_when_fixed() {
+        let bad_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Broken page ref: </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _GoneTarget \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>4</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> and broken ref: </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _MissingFig \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Fig. 9</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Figure 1. Referenced figure.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>See Figure 1 for context.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Figure 2. Unreferenced orphan figure.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Table 1. Unreferenced orphan table.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx_bad = DocumentIndex::parse(bad_doc).unwrap();
+        let issues_bad = lint_document(bad_doc, &idx_bad, LintProfile::Academic);
+        let xref001: Vec<&LintIssue> = issues_bad.iter().filter(|i| i.code == "XREF001").collect();
+        let xref002: Vec<&LintIssue> = issues_bad.iter().filter(|i| i.code == "XREF002").collect();
+        assert_eq!(xref001.len(), 2, "issues: {issues_bad:?}");
+        assert!(xref001.iter().all(|i| i.severity == LintSeverity::Error));
+        assert!(xref001.iter().any(|i| i.message.contains("PAGEREF") && i.message.contains("_GoneTarget")));
+        assert!(xref001.iter().any(|i| i.message.contains("REF") && i.message.contains("_MissingFig")));
+        assert_eq!(xref002.len(), 2, "issues: {issues_bad:?}");
+        assert!(xref002.iter().all(|i| i.severity == LintSeverity::Warning));
+        assert!(xref002.iter().any(|i| i.message.contains("Figure 2")));
+        assert!(xref002.iter().any(|i| i.message.contains("Table 1")));
+
+        let good_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> REF _Fig2 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Fig. 2</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> on page </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> PAGEREF _Fig2 \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> and Table 1.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="_Fig2"/><w:r><w:t>Figure 2. Referenced figure.</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+            r#"<w:p><w:r><w:t>Table 1. Referenced table.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx_good = DocumentIndex::parse(good_doc).unwrap();
+        let issues_good = lint_document(good_doc, &idx_good, LintProfile::Academic);
+        assert!(!issues_good.iter().any(|i| i.code == "XREF001" || i.code == "XREF002"), "{issues_good:?}");
     }
 }
