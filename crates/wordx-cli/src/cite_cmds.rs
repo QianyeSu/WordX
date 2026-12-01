@@ -2787,9 +2787,10 @@ pub fn apply_cite_switch_style(
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
     let idx_initial = DocumentIndex::parse(&doc_xml_initial).map_err(|e| e.to_string())?;
-    let has_existing_bib = detect_citations_in_part(&doc_xml_initial, &idx_initial)
-        .iter()
-        .any(|c| c.kind == CitationKind::ZoteroBibl);
+    let has_existing_bib =
+        detect_citations_in_part("word/document.xml", &doc_xml_initial, &idx_initial)
+            .iter()
+            .any(|c| c.kind == CitationKind::ZoteroBibl);
 
     let had_custom_props_before = pkg.has_part("docProps/custom.xml");
     let mut warnings = Vec::new();
@@ -2831,12 +2832,12 @@ pub fn apply_cite_switch_style(
             let preview_rep =
                 apply_cite_sync_preview_with_opts(pkg, resolved.preview_style, opts.with_bib)?;
             if preview_rep.bib_entries_updated > 0 && prefs.has_bibliography != Some(true) {
-                mark_zotero_has_bibliography(pkg).map_err(|e| e.to_string())?;
-                if let Ok(custom_xml) = pkg.read_part_string("docProps/custom.xml") {
-                    if let Ok(Some(updated)) = read_zotero_prefs(Some(&custom_xml)) {
-                        prefs = updated;
-                    }
-                }
+                let bib_patch = ZoteroPrefsPatch {
+                    has_bibliography: Some(true),
+                    ..Default::default()
+                };
+                let (updated, _, _) = apply_cite_prefs_set(pkg, &bib_patch)?;
+                prefs = updated;
             }
             (
                 preview_rep.fields_scanned,
@@ -3053,6 +3054,8 @@ mod tests {
                     r#"{bib_para}"#,
                     r#"<w:sectPr/></w:body></w:document>"#,
                 ),
+                f1 = f1,
+                bib_para = bib_para,
             ),
         );
         pkg.set_part_string(
@@ -3067,6 +3070,7 @@ mod tests {
                     r#"<w:footnote w:id="1"><w:p w14:paraId="22222221"><w:r><w:t>Note </w:t></w:r>{f_fn}</w:p></w:footnote>"#,
                     r#"</w:footnotes>"#,
                 ),
+                f_fn = f_fn,
             ),
         );
         let nat_patch = ZoteroPrefsPatch {
@@ -3086,6 +3090,10 @@ mod tests {
                 r#"<info><title>{title}</title><id>{id}</id><category citation-format="{fmt}"/></info>"#,
                 r#"<citation><layout/></citation></style>"#,
             ),
+            locale = locale,
+            title = title,
+            id = id,
+            fmt = fmt,
         );
         fs::write(dir.join(filename), xml).unwrap();
     }
@@ -3136,10 +3144,11 @@ mod tests {
 
         let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
         let doc_idx = DocumentIndex::parse(&doc_xml).unwrap();
+        let doc_cites = detect_citations_in_part("word/document.xml", &doc_xml, &doc_idx);
         assert!(doc_idx.ignorable_ok);
         assert!(doc_xml.contains(r#"mc:Ignorable="w14 wp14""#));
         assert_eq!(doc_idx.fields[0].display_text, "[1]");
-        assert_eq!(doc_idx.fields[1].kind, CitationKind::ZoteroBibl);
+        assert_eq!(doc_cites[1].kind, CitationKind::ZoteroBibl);
         assert!(doc_xml.contains("Journal of Climate"));
 
         let fn_xml = pkg.read_part_string("word/footnotes.xml").unwrap();
@@ -3174,12 +3183,12 @@ mod tests {
 
         let doc_xml2 = pkg.read_part_string("word/document.xml").unwrap();
         let doc_idx2 = DocumentIndex::parse(&doc_xml2).unwrap();
+        let doc_cites2 = detect_citations_in_part("word/document.xml", &doc_xml2, &doc_idx2);
         assert!(doc_idx2.ignorable_ok);
         assert_eq!(
-            doc_idx2
-                .fields
+            doc_cites2
                 .iter()
-                .filter(|f| f.kind == CitationKind::ZoteroBibl)
+                .filter(|c| c.kind == CitationKind::ZoteroBibl)
                 .count(),
             1
         );

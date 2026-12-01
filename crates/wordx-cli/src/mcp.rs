@@ -10483,6 +10483,7 @@ mod tests {
                     r#"<w:p w14:paraId="00000002"><w:r><w:t>References</w:t></w:r></w:p>"#,
                     r#"<w:sectPr/></w:body></w:document>"#,
                 ),
+                cite_field = cite_field,
             ),
         );
         commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
