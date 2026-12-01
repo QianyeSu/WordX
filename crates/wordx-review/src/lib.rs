@@ -11,6 +11,7 @@ pub mod lint;
 pub mod bookmarks;
 pub mod markdown;
 pub mod merge;
+pub mod meta;
 pub mod numbering;
 pub mod rich;
 pub mod sanitize;
@@ -96,9 +97,15 @@ pub use stats::{
     extract_inline_outline_lvl, infer_heading_level_from_name, is_cjk_ideograph,
     parse_styles_heading_levels, sync_app_xml_stats,
 };
+pub use meta::{
+    MetaGetReport, MetaSetResult, MetaSetSpec, apply_meta_set, inspect_full_metadata,
+    parse_custom_properties,
+};
 pub use styles::{
-    StyleDef, StyleSpec, TocKind, apply_paragraph_style, clear_direct_formatting,
-    create_or_update_style, insert_toc_field, list_styles, resolve_style_id,
+    StyleDef, StyleImportOptions, StyleImportReport, StyleSpec, TocKind, apply_paragraph_style,
+    clear_direct_formatting, create_or_update_style, ensure_styles_in_content_types,
+    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels, import_styles_xml,
+    insert_toc_field, list_styles, resolve_style_id,
 };
 pub use xref::{
     DanglingRef, EquationBlock, EquationKind, EquationSyncReport, FigureBlock, FigureReorderReport,

@@ -9,14 +9,17 @@ use wordx_pkg::DocxPackage;
 use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
     ConvertNotesResult, DeleteBookmarkResult, ExportMarkdownOptions, ListItemInput, ListKind,
-    MarkdownView, MediaAuditReport, MetadataReport, NoteKind, NoteNumberFormat, NotePropsSpec,
-    NoteRestart, ParaSelector, RestartListResult, SanitizeReport, SdtSelector, SdtSetReport,
-    SecurityAuditReport, SetNotePropsResult, add_bookmark, add_hyperlink,
-    add_list_items_with_opts, add_note, anonymize_authors_in_xml, audit_media_references,
+    MarkdownView, MediaAuditReport, MetaGetReport, MetaSetResult, MetaSetSpec, MetadataReport,
+    NoteKind, NoteNumberFormat, NotePropsSpec, NoteRestart, ParaSelector, RestartListResult,
+    SanitizeReport, SdtSelector, SdtSetReport, SecurityAuditReport, SetNotePropsResult,
+    StyleImportOptions, StyleImportReport, add_bookmark, add_hyperlink, add_list_items_with_opts,
+    add_note, anonymize_authors_in_xml, apply_meta_set, audit_media_references,
     audit_package_security, convert_note, delete_bookmark, delete_note_with_opts,
-    ensure_notes_in_content_types, ensure_notes_in_rels, export_markdown,
-    fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part, list_bookmarks,
-    list_hyperlinks, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
+    ensure_notes_in_content_types, ensure_notes_in_rels, ensure_styles_in_content_types,
+    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels, export_markdown,
+    fix_duplicate_docpr_ids_in_parts, import_styles_xml, inspect_full_metadata, inspect_metadata,
+    is_macro_or_activex_part, list_bookmarks, list_hyperlinks, list_notes,
+    list_numbered_paragraphs, normalize_macro_enabled_content_types,
     prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
     sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, set_note_props,
     source_part_for_rels, strip_external_template_in_settings, strip_hidden_text_in_xml,
@@ -2232,6 +2235,302 @@ pub fn cmd_bookmark_delete(
     Ok(())
 }
 
+pub fn apply_meta_get(pkg: &DocxPackage) -> Result<MetaGetReport, String> {
+    let parts = pkg
+        .read_parts_batch_strings(&["docProps/core.xml", "docProps/app.xml", "docProps/custom.xml"])
+        .map_err(|e| e.to_string())?;
+    inspect_full_metadata(
+        parts.get("docProps/core.xml").map(String::as_str),
+        parts.get("docProps/app.xml").map(String::as_str),
+        parts.get("docProps/custom.xml").map(String::as_str),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn apply_meta_set_pkg(pkg: &mut DocxPackage, spec: &MetaSetSpec) -> Result<MetaSetResult, String> {
+    let parts = pkg
+        .read_parts_batch_strings(&[
+            "docProps/core.xml",
+            "docProps/app.xml",
+            "docProps/custom.xml",
+            "_rels/.rels",
+            "[Content_Types].xml",
+        ])
+        .map_err(|e| e.to_string())?;
+    let res = apply_meta_set(
+        parts.get("docProps/core.xml").map(String::as_str),
+        parts.get("docProps/app.xml").map(String::as_str),
+        parts.get("docProps/custom.xml").map(String::as_str),
+        parts.get("_rels/.rels").map(String::as_str),
+        parts.get("[Content_Types].xml").map(String::as_str),
+        spec,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(ref xml) = res.updated_core_xml {
+        pkg.set_part_string("docProps/core.xml", xml);
+    }
+    if let Some(ref xml) = res.updated_app_xml {
+        pkg.set_part_string("docProps/app.xml", xml);
+    }
+    if let Some(ref xml) = res.updated_custom_xml {
+        pkg.set_part_string("docProps/custom.xml", xml);
+    }
+    if let Some(ref xml) = res.updated_root_rels_xml {
+        pkg.set_part_string("_rels/.rels", xml);
+    }
+    if let Some(ref xml) = res.updated_content_types_xml {
+        pkg.set_part_string("[Content_Types].xml", xml);
+    }
+    Ok(res)
+}
+
+pub fn apply_style_import_pkg(
+    pkg: &mut DocxPackage,
+    ref_pkg: &DocxPackage,
+    style_ids: &[String],
+    include_theme: bool,
+    overwrite: bool,
+) -> Result<StyleImportReport, String> {
+    if !ref_pkg.has_part("word/styles.xml") {
+        return Err("reference .docx is missing word/styles.xml".to_string());
+    }
+    let ref_styles = ref_pkg
+        .read_part_string("word/styles.xml")
+        .map_err(|e| e.to_string())?;
+    let target_parts = pkg
+        .read_parts_batch_strings(&[
+            "word/styles.xml",
+            "[Content_Types].xml",
+            "word/_rels/document.xml.rels",
+        ])
+        .map_err(|e| e.to_string())?;
+    let had_styles = target_parts.contains_key("word/styles.xml");
+
+    let (updated_styles, mut rep) = import_styles_xml(
+        target_parts.get("word/styles.xml").map(String::as_str),
+        &ref_styles,
+        &StyleImportOptions {
+            style_ids: style_ids.to_vec(),
+            overwrite,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    pkg.set_part_string("word/styles.xml", &updated_styles);
+
+    let mut cur_ct = target_parts.get("[Content_Types].xml").cloned();
+    let mut cur_rels = target_parts.get("word/_rels/document.xml.rels").cloned();
+    let mut ct_changed = false;
+    let mut rels_changed = false;
+
+    if !had_styles {
+        if let Some(ref ct) = cur_ct {
+            let (next_ct, changed) =
+                ensure_styles_in_content_types(ct).map_err(|e| e.to_string())?;
+            if changed {
+                cur_ct = Some(next_ct);
+                ct_changed = true;
+            }
+        }
+        if let Some(ref rels) = cur_rels {
+            let (next_rels, changed) = ensure_styles_in_rels(rels).map_err(|e| e.to_string())?;
+            if changed {
+                cur_rels = Some(next_rels);
+                rels_changed = true;
+            }
+        }
+    }
+
+    if include_theme && ref_pkg.has_part("word/theme/theme1.xml") {
+        let target_has_theme = pkg.has_part("word/theme/theme1.xml");
+        if !target_has_theme || overwrite {
+            let theme_bytes = ref_pkg
+                .read_part_bytes("word/theme/theme1.xml")
+                .map_err(|e| e.to_string())?;
+            pkg.set_part_bytes("word/theme/theme1.xml", theme_bytes);
+            rep.theme_imported = true;
+            if let Some(ref ct) = cur_ct {
+                let (next_ct, changed) =
+                    ensure_theme_in_content_types(ct).map_err(|e| e.to_string())?;
+                if changed {
+                    cur_ct = Some(next_ct);
+                    ct_changed = true;
+                }
+            }
+            if let Some(ref rels) = cur_rels {
+                let (next_rels, changed) =
+                    ensure_theme_in_rels(rels).map_err(|e| e.to_string())?;
+                if changed {
+                    cur_rels = Some(next_rels);
+                    rels_changed = true;
+                }
+            }
+        }
+    }
+
+    if ct_changed {
+        if let Some(ct) = cur_ct {
+            pkg.set_part_string("[Content_Types].xml", &ct);
+        }
+    }
+    if rels_changed {
+        if let Some(rels) = cur_rels {
+            pkg.set_part_string("word/_rels/document.xml.rels", &rels);
+        }
+    }
+
+    Ok(rep)
+}
+
+pub fn parse_custom_kv_args(raw_pairs: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::with_capacity(raw_pairs.len());
+    for raw in raw_pairs {
+        let Some((k, v)) = raw.split_once('=') else {
+            return Err(format!(
+                "invalid --custom '{raw}': expected key=value"
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("invalid --custom '{raw}': key cannot be empty"));
+        }
+        out.push((key.to_string(), v.to_string()));
+    }
+    Ok(out)
+}
+
+pub fn cmd_meta_get(path: &Path, json_out: bool) -> Result<(), String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_meta_get(&pkg)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "title={:?}, creator={:?}, subject={:?}, keywords={:?}, category={:?}, last_modified_by={:?}, company={:?}, manager={:?}",
+            rep.core_app.title,
+            rep.core_app.creator,
+            rep.core_app.subject,
+            rep.core_app.keywords,
+            rep.core_app.category,
+            rep.core_app.last_modified_by,
+            rep.core_app.company,
+            rep.core_app.manager,
+        );
+        if !rep.custom.is_empty() {
+            println!("custom={:?}", rep.custom);
+        }
+        if rep.zotero_pref_count > 0 {
+            println!("zotero_pref_chunks={}", rep.zotero_pref_count);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct MetaSetCliReport {
+    pub core_fields_set: Vec<String>,
+    pub app_fields_set: Vec<String>,
+    pub custom_fields_set: Vec<String>,
+    pub zotero_prefs_preserved: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+pub fn cmd_meta_set(
+    input: &Path,
+    output: Option<&Path>,
+    spec: MetaSetSpec,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let res = apply_meta_set_pkg(&mut pkg, &spec)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let out = MetaSetCliReport {
+        core_fields_set: res.core_fields_set,
+        app_fields_set: res.app_fields_set,
+        custom_fields_set: res.custom_fields_set,
+        zotero_prefs_preserved: res.zotero_prefs_preserved,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated metadata (core={:?}, app={:?}, custom={:?}, zotero_prefs_preserved={}){}",
+            out.core_fields_set,
+            out.app_fields_set,
+            out.custom_fields_set,
+            out.zotero_prefs_preserved,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct StyleImportCliReport {
+    #[serde(flatten)]
+    pub report: StyleImportReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_style_import(
+    input: &Path,
+    output: Option<&Path>,
+    from_path: &Path,
+    style_ids: &[String],
+    include_theme: bool,
+    overwrite: bool,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let ref_pkg = DocxPackage::open(from_path).map_err(|e| e.to_string())?;
+    let rep = apply_style_import_pkg(&mut pkg, &ref_pkg, style_ids, include_theme, overwrite)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let out = StyleImportCliReport {
+        report: rep,
+        dry_run: save_rep.is_none(),
+        destination: save_rep.as_ref().map(|s| s.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Imported styles (imported={}, overwritten={}, skipped={}, deps={}, theme_imported={}){}",
+            out.report.imported_styles.len(),
+            out.report.overwritten_styles.len(),
+            out.report.skipped_styles.len(),
+            out.report.transitive_dependencies.len(),
+            out.report.theme_imported,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2439,6 +2738,105 @@ mod tests {
 
         commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
         let val = crate::commands::build_validate_report(&path).unwrap();
+        assert!(val.ok, "validation errors: {:?}", val.part_errors);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_get_set_preserves_zotero_prefs_and_style_import_passes_validate() {
+        let dir = std::env::temp_dir().join(format!("wordx_doc_meta_style_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("target.docx");
+        let ref_path = dir.join("ref.docx");
+
+        crate::commands::apply_new(
+            &target_path,
+            "blank",
+            "a4",
+            Some("Old Title"),
+            Some("Old Author"),
+            false,
+        )
+        .unwrap();
+        crate::commands::apply_new(
+            &ref_path,
+            "nature",
+            "a4",
+            Some("Ref"),
+            Some("Ref Author"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&target_path).unwrap();
+        let zot_pref = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>ZOTERO_PAYLOAD</vt:lpwstr></property>"#;
+        pkg.set_part_string(
+            "docProps/custom.xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">{zot_pref}</Properties>"#
+            ),
+        );
+        commit_package(&mut pkg, &target_path, &target_path, false, CommitOptions::default()).unwrap();
+
+        let mut ref_pkg = DocxPackage::open(&ref_path).unwrap();
+        ref_pkg.set_part_string(
+            "word/styles.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:style w:type="paragraph" w:styleId="BaseNote"><w:name w:val="BaseNote"/></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="RefHeading"><w:name w:val="Ref Heading"/><w:basedOn w:val="BaseNote"/></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+        );
+        ref_pkg.set_part_string(
+            "word/theme/theme1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="NatureTheme"><a:themeElements/></a:theme>"#,
+        );
+        commit_package(&mut ref_pkg, &ref_path, &ref_path, false, CommitOptions::default()).unwrap();
+
+        cmd_meta_set(
+            &target_path,
+            None,
+            MetaSetSpec {
+                title: Some("New Manuscript".to_string()),
+                company: Some("Research Lab".to_string()),
+                custom: vec![("Journal".to_string(), "Nature".to_string())],
+                ..Default::default()
+            },
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let opened = DocxPackage::open(&target_path).unwrap();
+        let meta = apply_meta_get(&opened).unwrap();
+        assert_eq!(meta.core_app.title.as_deref(), Some("New Manuscript"));
+        assert_eq!(meta.core_app.company.as_deref(), Some("Research Lab"));
+        assert_eq!(meta.custom.get("Journal").map(String::as_str), Some("Nature"));
+        assert_eq!(meta.zotero_pref_count, 1);
+        assert!(opened.read_part_string("docProps/custom.xml").unwrap().contains(zot_pref));
+
+        cmd_style_import(
+            &target_path,
+            None,
+            &ref_path,
+            &["RefHeading".to_string()],
+            true,
+            false,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let after = DocxPackage::open(&target_path).unwrap();
+        let styles = after.read_part_string("word/styles.xml").unwrap();
+        assert!(styles.contains(r#"w:styleId="RefHeading""#));
+        assert!(styles.contains(r#"w:styleId="BaseNote""#));
+        assert!(after.has_part("word/theme/theme1.xml"));
+        let val = crate::commands::build_validate_report(&target_path).unwrap();
         assert!(val.ok, "validation errors: {:?}", val.part_errors);
 
         let _ = fs::remove_dir_all(&dir);

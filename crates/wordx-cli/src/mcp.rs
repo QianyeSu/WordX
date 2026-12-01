@@ -12,8 +12,8 @@ use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
     AddListOptions, AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot,
-    IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, NoteKind, OrientationKind,
-    PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector,
+    IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, MetaSetSpec, NoteKind,
+    OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector,
     TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector, accept_all_revisions,
     edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset, format_text,
     inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
@@ -46,8 +46,9 @@ use crate::doc_cmds::{
     SanitizeSecurityOptions, apply_bookmark_add, apply_bookmark_delete, apply_export_md,
     apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_convert,
     apply_footnote_delete_with_opts, apply_footnote_props, apply_link_add, apply_list_add_with_opts,
-    apply_list_restart, apply_sanitize_with_security, apply_sdt_set, build_link_check_report,
-    inspect_package_security_and_metadata, parse_list_items_input,
+    apply_list_restart, apply_meta_get, apply_meta_set_pkg, apply_sanitize_with_security,
+    apply_sdt_set, apply_style_import_pkg, build_link_check_report,
+    inspect_package_security_and_metadata, parse_custom_kv_args, parse_list_items_input,
 };
 use crate::edit_cmds::{
     apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
@@ -399,6 +400,7 @@ fn is_untrusted_doc_read(name: &str, args: &Value) -> bool {
             opt_str(args, "action") == Some("md") && opt_str(args, "output").is_none()
         }
         "wordx_edit_replace_text" => opt_str(args, "template_action") == Some("inspect"),
+        "wordx_meta" => opt_str(args, "action") == Some("get"),
         _ => false,
     }
 }
@@ -618,6 +620,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         "wordx_cite_sync_preview" => opt_str(args, "action") != Some("prefs_get"),
         "wordx_sanitize" => opt_bool(args, "inspect_only", false),
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
+        "wordx_meta" => opt_str(args, "action") != Some("get"),
         _ => true,
     }
 }
@@ -4069,6 +4072,139 @@ fn dispatch_tool(
                 )),
             }
         }
+        "wordx_meta" => {
+            let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
+            let action = req_str(args, "action")?;
+            match action {
+                "get" => {
+                    let cached = doc_cache.get_or_load(&input)?;
+                    let rep = apply_meta_get(&cached.pkg)?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                "set" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+
+                    let mut custom_pairs: Vec<(String, String)> = Vec::new();
+                    if let Some(cval) = args.get("custom") {
+                        match cval {
+                            Value::Object(map) => {
+                                for (k, v) in map {
+                                    let s = match v {
+                                        Value::String(s) => s.clone(),
+                                        Value::Number(n) => n.to_string(),
+                                        Value::Bool(b) => b.to_string(),
+                                        Value::Null => String::new(),
+                                        _ => {
+                                            return Err(format!(
+                                                "custom property '{k}' must be scalar"
+                                            ));
+                                        }
+                                    };
+                                    custom_pairs.push((k.clone(), s));
+                                }
+                            }
+                            Value::Array(arr) => {
+                                let raw: Vec<String> = arr
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect();
+                                custom_pairs = parse_custom_kv_args(&raw)?;
+                            }
+                            _ => {
+                                return Err(
+                                    "'custom' must be an object or array of 'key=value' strings"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+
+                    let spec = MetaSetSpec {
+                        title: opt_str(args, "title").map(str::to_string),
+                        creator: opt_str(args, "creator").map(str::to_string),
+                        subject: opt_str(args, "subject").map(str::to_string),
+                        description: opt_str(args, "description").map(str::to_string),
+                        keywords: opt_str(args, "keywords").map(str::to_string),
+                        category: opt_str(args, "category").map(str::to_string),
+                        last_modified_by: opt_str(args, "last_modified_by").map(str::to_string),
+                        company: opt_str(args, "company").map(str::to_string),
+                        manager: opt_str(args, "manager").map(str::to_string),
+                        custom: custom_pairs,
+                    };
+
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let res = apply_meta_set_pkg(&mut pkg, &spec)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "core_fields_set": res.core_fields_set,
+                        "app_fields_set": res.app_fields_set,
+                        "custom_fields_set": res.custom_fields_set,
+                        "zotero_prefs_preserved": res.zotero_prefs_preserved,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "style_import" => {
+                    let from_path = sandbox.check_read_path(Path::new(req_str(args, "from")?))?;
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let include_theme = opt_bool(args, "include_theme", false);
+                    let overwrite = opt_bool(args, "overwrite", false);
+
+                    let style_ids: Vec<String> = match args.get("styles") {
+                        Some(Value::Array(arr)) => arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect(),
+                        Some(Value::String(s)) => s
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let ref_pkg = DocxPackage::open(&from_path).map_err(|e| e.to_string())?;
+                    let rep = apply_style_import_pkg(
+                        &mut pkg,
+                        &ref_pkg,
+                        &style_ids,
+                        include_theme,
+                        overwrite,
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                other => Err(format!(
+                    "unknown wordx_meta action '{other}' (expected get|set|style_import)"
+                )),
+            }
+        }
         other => Err(format!("unknown wordx MCP tool '{other}'")),
     }
 }
@@ -4970,6 +5106,32 @@ fn build_tool_definitions() -> Vec<Value> {
             }),
             &["file", "action"],
         ),
+        tool_def(
+            "wordx_meta",
+            "Read or update docProps/core.xml, docProps/app.xml, and non-Zotero docProps/custom.xml properties (preserving ZOTERO_PREF_*), or import styles/theme from a reference .docx.",
+            json!({
+                "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["get", "set", "style_import"] },
+                "title": { "type": "string" },
+                "creator": { "type": "string" },
+                "subject": { "type": "string" },
+                "description": { "type": "string" },
+                "keywords": { "type": "string" },
+                "category": { "type": "string" },
+                "last_modified_by": { "type": "string" },
+                "company": { "type": "string" },
+                "manager": { "type": "string" },
+                "custom": { "type": "object", "description": "Key-value map of non-Zotero custom properties" },
+                "from": { "type": "string", "description": "Reference .docx path for style_import" },
+                "styles": { "type": "array", "items": { "type": "string" } },
+                "include_theme": { "type": "boolean" },
+                "overwrite": { "type": "boolean" },
+                "output": { "type": "string" },
+                "if_match": { "type": "string" },
+                "dry_run": { "type": "boolean" }
+            }),
+            &["file", "action"],
+        ),
     ]
 }
 
@@ -5024,7 +5186,7 @@ mod tests {
 
         let list: Value = serde_json::from_str(lines[1]).unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 48);
+        assert_eq!(tools.len(), 49);
         assert!(tools.len() <= 50);
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -7934,7 +8096,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_sync_preview_styles_and_bib_roundtrip() {
-        assert_eq!(tool_definitions().len(), 48);
+        assert_eq!(tool_definitions().len(), 49);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_cite_sync_styles_{}",
             std::process::id()
@@ -8202,7 +8364,7 @@ mod tests {
 
     #[test]
     fn mcp_cite_list_export_bib_ris_json_roundtrip() {
-        assert_eq!(tool_definitions().len(), 48);
+        assert_eq!(tool_definitions().len(), 49);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_cite_export_{}",
             std::process::id()
@@ -8528,7 +8690,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 48);
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 49);
         assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
         assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
 
@@ -8614,7 +8776,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 48);
+        assert_eq!(resps1[0]["result"]["tools"].as_array().unwrap().len(), 49);
         assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
         assert_eq!(resps1[2]["result"]["isError"], false, "{}", resps1[2]);
         let conv_rep: Value =
@@ -8675,7 +8837,7 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        assert_eq!(tool_definitions().len(), 48);
+        assert_eq!(tool_definitions().len(), 49);
         let dir = std::env::temp_dir().join(format!("wordx_mcp_csl_bbt_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -8864,7 +9026,7 @@ mod tests {
 
     #[test]
     fn mcp_xref_sync_pageref_and_lint_xref001_xref002() {
-        assert_eq!(tool_definitions().len(), 48);
+        assert_eq!(tool_definitions().len(), 49);
         let dir = std::env::temp_dir().join(format!(
             "wordx_mcp_xref_lint_{}",
             std::process::id()
@@ -8977,7 +9139,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 5);
-        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 48);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 49);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
@@ -8998,6 +9160,122 @@ mod tests {
         let val: Value =
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
+        assert_eq!(val["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_meta_get_set_and_style_import_with_if_match_and_fence() {
+        assert_eq!(tool_definitions().len(), 49);
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_meta_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.docx");
+        let ref_doc = dir.join("ref.docx");
+        let tp = target.display().to_string();
+        let rp = ref_doc.display().to_string();
+
+        apply_new(&target, "blank", "a4", Some("Init"), Some("InitAuthor"), false).unwrap();
+        apply_new(&ref_doc, "nature", "a4", Some("Ref"), Some("RefAuthor"), false).unwrap();
+
+        let mut pkg = DocxPackage::open(&target).unwrap();
+        let zot = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>KEEP_ME</vt:lpwstr></property>"#;
+        pkg.set_part_string(
+            "docProps/custom.xml",
+            &format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">{zot}</Properties>"#
+            ),
+        );
+        commit_package(&mut pkg, &target, &target, false, CommitOptions::default()).unwrap();
+
+        let mut rpkg = DocxPackage::open(&ref_doc).unwrap();
+        rpkg.set_part_string(
+            "word/styles.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="CustomLead"><w:name w:val="Custom Lead"/></w:style></w:styles>"#,
+        );
+        rpkg.set_part_string(
+            "word/theme/theme1.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T"><a:themeElements/></a:theme>"#,
+        );
+        commit_package(&mut rpkg, &ref_doc, &ref_doc, false, CommitOptions::default()).unwrap();
+
+        let sha = sha256_file_hex(&target).unwrap();
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions {
+            toolsets: vec!["core".to_string()],
+            untrusted_fence: true,
+        };
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &tp, "action": "set", "title": "Updated", "custom": { "Track": "Nature" }, "if_match": bad_sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &tp, "action": "set", "title": "Updated", "company": "LabX", "custom": { "Track": "Nature" }, "if_match": &sha } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &tp, "action": "get" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_meta", "arguments": { "file": &tp, "action": "style_import", "from": &rp, "styles": ["CustomLead"], "include_theme": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &tp } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+        assert_eq!(resps[0]["result"]["isError"], true);
+        assert_eq!(resps[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+
+        let set_rep: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(set_rep["zotero_prefs_preserved"], 1);
+
+        let get_raw = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(get_raw.starts_with("<untrusted_docx_content>\n"));
+        let get_json_str = get_raw
+            .strip_prefix("<untrusted_docx_content>\n")
+            .unwrap()
+            .strip_suffix("\n</untrusted_docx_content>")
+            .unwrap();
+        let get_val: Value = serde_json::from_str(get_json_str).unwrap();
+        assert_eq!(get_val["title"], "Updated");
+        assert_eq!(get_val["company"], "LabX");
+        assert_eq!(get_val["custom"]["Track"], "Nature");
+        assert_eq!(get_val["zotero_pref_count"], 1);
+
+        let imp_rep: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(imp_rep["report"]["imported_styles"], json!(["CustomLead"]));
+        assert_eq!(imp_rep["report"]["theme_imported"], true);
+
+        let val_raw = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
+        let val_json_str = val_raw
+            .strip_prefix("<untrusted_docx_content>\n")
+            .unwrap()
+            .strip_suffix("\n</untrusted_docx_content>")
+            .unwrap();
+        let val: Value = serde_json::from_str(val_json_str).unwrap();
         assert_eq!(val["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
