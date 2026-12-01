@@ -3136,7 +3136,24 @@ pub(crate) fn render_completions(shell: Shell) -> Vec<u8> {
     buf
 }
 
+#[cfg(target_os = "windows")]
 fn main() -> ExitCode {
+    match std::thread::Builder::new()
+        .name("wordx-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_main)
+    {
+        Ok(handle) => handle.join().unwrap_or(ExitCode::from(EXIT_RUNTIME_ERROR)),
+        Err(_) => run_main(),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main() -> ExitCode {
+    run_main()
+}
+
+fn run_main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
