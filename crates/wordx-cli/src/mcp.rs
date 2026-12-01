@@ -30,12 +30,12 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     CiteSwitchStyleOptions, apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs,
-    apply_cite_export_bib, apply_cite_import, apply_cite_inject_with_bbt, apply_cite_prefs_get,
-    apply_cite_prefs_set, apply_cite_repair, apply_cite_styles_info, apply_cite_styles_install,
-    apply_cite_styles_list, apply_cite_styles_search, apply_cite_switch_style,
-    apply_cite_sync_preview_with_opts, apply_cite_unformat_endnote, apply_cite_upgrade_temp,
-    build_inject_item_specs, parse_citation_mode, parse_preview_cite_style,
-    resolve_bib_export_format, resolve_inject_display_and_locator_label,
+    apply_cite_export_bib, apply_cite_import, apply_cite_inject_with_bbt, apply_cite_merge,
+    apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair, apply_cite_styles_info,
+    apply_cite_styles_install, apply_cite_styles_list, apply_cite_styles_search,
+    apply_cite_switch_style, apply_cite_sync_preview_with_opts, apply_cite_unformat_endnote,
+    apply_cite_upgrade_temp, build_inject_item_specs, parse_citation_mode,
+    parse_preview_cite_style, resolve_bib_export_format, resolve_inject_display_and_locator_label,
     search_citations_data_filtered, search_citations_data_with_bbt,
 };
 use crate::commands::{
@@ -3867,6 +3867,31 @@ fn dispatch_tool(
                 .unwrap_or_else(|| input.clone());
             let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
+            let merge_adjacent = opt_bool(args, "merge_adjacent", false);
+            let merge_fields: Vec<String> = args
+                .get("merge_fields")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if merge_adjacent || !merge_fields.is_empty() {
+                let style_mode = opt_str(args, "style_mode");
+                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let rep = apply_cite_merge(&mut pkg, &merge_fields, merge_adjacent, style_mode)?;
+                let mut commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                commit_opts.word_sync = opt_bool(args, "word_sync", false);
+                let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
+                return Ok(json!({
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": sr.map(|r| wordx_cite::redact_home_path(&r.destination.display().to_string()))
+                }));
+            }
+
             let field = req_str(args, "field")?;
             let append_keys: Vec<String> = args
                 .get("append_keys")
@@ -5660,11 +5685,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_edit",
-            "Append, remove, or update per-item CSL attributes (locator/label/prefix/suffix/suppress_author/update_attrs) inside an existing Zotero CSL citation field.",
+            "Append, remove, or update per-item CSL attributes (locator/label/prefix/suffix/suppress_author/update_attrs) inside an existing Zotero CSL citation field, or merge multiple/adjacent Zotero fields via merge_fields/merge_adjacent.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "field": { "type": "string" },
+                "merge_fields": { "type": "array", "items": { "type": "string" } },
+                "merge_adjacent": { "type": "boolean" },
+                "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
                 "append_keys": { "type": "array", "items": { "type": "string" } },
                 "remove_keys": { "type": "array", "items": { "type": "string" } },
                 "locator": { "type": "string" },
@@ -5676,10 +5704,11 @@ fn build_tool_definitions() -> Vec<Value> {
                 "update_attrs": { "type": "array", "items": { "type": "object" } },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
+                "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
             }),
-            &["file", "field"],
+            &["file"],
         ),
         tool_def(
             "wordx_cite_sync_preview",
@@ -11358,7 +11387,7 @@ mod tests {
         let val = build_validate_report(&out_doc).unwrap();
         assert!(val.ok, "dotx validate failed: {:?}", val.part_errors);
         let lint_sub = build_lint_issues(&out_pkg, wordx_review::LintProfile::Submission).unwrap();
-        assert_eq!(lint_sub.iter().any(|i| i.code == "FONT001"), true);
+        assert!(lint_sub.iter().any(|i| i.code == "FONT001"));
         assert!(lint_sub.iter().any(|i| i.code == "FONT002" && i.message.contains("UnembeddedFancy")));
 
         let _ = fs::remove_dir_all(&dir);
@@ -11644,6 +11673,144 @@ mod tests {
         let items = lint["items"].as_array().unwrap();
         assert!(items.iter().any(|i| i["code"] == "CITE_NAKED_SUPERSCRIPT"));
         assert!(items.iter().any(|i| i["code"] == "FMT_SUPERSCRIPT_LEAK"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_cite_edit_merge_adjacent_fields_if_match_and_audit_duplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_cite_merge_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let doc_path = dir.join("merge.docx");
+        apply_new(&doc_path, "nature", "a4", Some("Paper"), Some("Author"), false).unwrap();
+
+        let mk = |key: &str, family: &str, doi: &str| wordx_cite::BibEntry {
+            key: key.to_string(),
+            uri: format!("http://zotero.org/users/1/items/{key}"),
+            title: format!("Study {key}"),
+            first_author: family.to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "id": key,
+                "type": "article-journal",
+                "title": format!("Study {key}"),
+                "DOI": doi,
+                "author": [{ "family": family, "given": "A" }],
+                "issued": { "date-parts": [[2024]] }
+            }),
+        };
+        let e1 = mk("K1", "Chemke", "10.1038/s41558-024-0010-1");
+        let e1_dup = mk("K1_DUP", "Chemke", "https://doi.org/10.1038/S41558-024-0010-1");
+        let e2 = mk("K2", "Hu", "10.1038/s41558-024-0020-2");
+        let e3 = mk("K3", "Lee", "10.1038/s41558-024-0030-3");
+
+        let f1 = wordx_cite::ZoteroLiveBuilder::build_field_xml("cm1", &[e1], "1", true).unwrap();
+        let f2 = wordx_cite::ZoteroLiveBuilder::build_field_xml("cm2", &[e2, e3], "2\u{2013}3", true)
+            .unwrap();
+        let f3 =
+            wordx_cite::ZoteroLiveBuilder::build_field_xml("cm3", &[e1_dup], "4", true).unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                    r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                    r#"mc:Ignorable="w14" "#,
+                    r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                    r#"<w:body>"#,
+                    r#"<w:p w14:paraId="00000001"><w:r><w:t>Test</w:t></w:r>{f1}<w:r><w:t xml:space="preserve">, </w:t></w:r>{f2}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                    r#"<w:p w14:paraId="00000002"><w:r><w:t>Dup</w:t></w:r>{f3}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+                f1 = f1,
+                f2 = f2,
+                f3 = f3,
+            ),
+        );
+        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+        let sha0 = sha256_file_hex(&doc_path).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+        let doc_s = doc_path.display().to_string();
+        let bad_sha = "0".repeat(64);
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_audit",
+                    "arguments": { "file": &doc_s }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_edit",
+                    "arguments": { "file": &doc_s }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_edit",
+                    "arguments": { "file": &doc_s, "merge_adjacent": true, "if_match": bad_sha }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_cite_edit",
+                    "arguments": { "file": &doc_s, "merge_adjacent": true, "style_mode": "nature", "if_match": &sha0 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &doc_s } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 6);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+
+        let audit_val: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(audit_val["duplicate_bibliography_works"].as_array().unwrap().len(), 1);
+
+        assert_eq!(resps[2]["result"]["isError"], true);
+        assert_eq!(resps[3]["result"]["isError"], true);
+        assert_eq!(resps[3]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(resps[4]["result"]["isError"], false, "{}", resps[4]);
+        let mg: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(mg["report"]["groups_merged"], 1);
+        assert_eq!(mg["report"]["groups"][0]["display_text"], "1\u{2013}3");
+
+        let val: Value =
+            serde_json::from_str(resps[5]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true, "{}", val);
 
         let _ = fs::remove_dir_all(&dir);
     }

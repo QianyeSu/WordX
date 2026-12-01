@@ -4,11 +4,16 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wordx_span::{ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_text};
+use wordx_span::{
+    ByteSpan, DocumentIndex, PatchSet, RunBuilder, RunStyle, escape_xml_text,
+    verify_well_formed_xml,
+};
 
 use crate::CiteError;
 use crate::backend::{BibEntry, CitationItemSpec, ResolvedCitationItem, resolved_item_to_citation_item};
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
+use crate::validate::validate_citations;
+use crate::zotero_db::normalize_doi_value;
 
 /// Offline citation preview formatting mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +58,43 @@ pub struct MutateCitationResult {
     pub item_keys: Vec<String>,
     pub display_text: String,
     pub updated_doc_xml: String,
+}
+
+/// Options controlling `merge_zotero_citation_fields` and `merge_zotero_citation_fields_in_parts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CiteMergeOptions {
+    #[serde(default)]
+    pub field_ids: Vec<String>,
+    #[serde(default)]
+    pub adjacent: bool,
+    #[serde(default)]
+    pub style_mode: Option<PreviewCiteStyle>,
+}
+
+/// Summary of one merged citation group (target field + absorbed sibling fields).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CiteMergedGroup {
+    pub part: String,
+    pub para_idx: Option<usize>,
+    pub target_field_index: usize,
+    pub target_citation_id: Option<String>,
+    pub absorbed_field_indices: Vec<usize>,
+    pub absorbed_citation_ids: Vec<String>,
+    pub item_count_before: usize,
+    pub item_count_after: usize,
+    pub duplicates_removed: usize,
+    pub display_text: String,
+}
+
+/// Report returned by `merge_zotero_citation_fields` and `merge_zotero_citation_fields_in_parts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CiteMergeReport {
+    pub style: Option<PreviewCiteStyle>,
+    pub groups_merged: usize,
+    pub fields_absorbed: usize,
+    pub duplicates_removed: usize,
+    pub groups: Vec<CiteMergedGroup>,
+    pub warnings: Vec<String>,
 }
 
 /// Warning emitted when Track Changes (`<w:ins>`/`<w:del>`) wraps or overlaps
@@ -341,6 +383,677 @@ pub fn mutate_zotero_citation_items_with_specs(
         display_text,
         updated_doc_xml,
     })
+}
+
+fn copy_missing_item_attrs(target: &mut Value, source: &Value) {
+    let (Some(t_obj), Some(s_obj)) = (target.as_object_mut(), source.as_object()) else {
+        return;
+    };
+    for key in ["locator", "label", "prefix", "suffix", "suppress-author"] {
+        if !t_obj.contains_key(key) {
+            if let Some(val) = s_obj.get(key) {
+                t_obj.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+}
+
+fn citation_item_dedup_keys(item: &Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(uris) = item.get("uris").and_then(|v| v.as_array()) {
+        for u in uris.iter().filter_map(|v| v.as_str()).map(str::trim) {
+            if !u.is_empty() {
+                keys.push(format!("uri:{u}"));
+            }
+        }
+    }
+    if let Some(id_val) = item.get("id") {
+        let s = match id_val {
+            Value::String(st) => st.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        };
+        if !s.is_empty() {
+            keys.push(format!("item_id:{s}"));
+        }
+    }
+    if let Some(item_data) = item.get("itemData") {
+        if let Some(id_val) = item_data.get("id") {
+            let s = match id_val {
+                Value::String(st) => st.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            if !s.is_empty() {
+                keys.push(format!("item_id:{s}"));
+            }
+        }
+        if let Some(ck) = item_data
+            .get("citation-key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            keys.push(format!("ck:{ck}"));
+        }
+        if let Some(raw_doi) = item_data.get("DOI").and_then(|v| v.as_str()) {
+            let norm = normalize_doi_value(raw_doi);
+            if !norm.is_empty() {
+                keys.push(format!("doi:{norm}"));
+            }
+        }
+    }
+    if keys.is_empty() {
+        keys.push(format!("fallback:{}", canonical_item_key(item)));
+    }
+    keys
+}
+
+fn deduplicate_merged_citation_items(all_items: Vec<Value>) -> (Vec<Value>, usize) {
+    let mut merged: Vec<Value> = Vec::new();
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut duplicates_removed = 0usize;
+
+    for item in all_items {
+        let keys = citation_item_dedup_keys(&item);
+        if let Some(&existing_idx) = keys.iter().find_map(|k| key_to_idx.get(k)) {
+            duplicates_removed += 1;
+            copy_missing_item_attrs(&mut merged[existing_idx], &item);
+            for k in keys {
+                key_to_idx.entry(k).or_insert(existing_idx);
+            }
+        } else {
+            let idx = merged.len();
+            merged.push(item);
+            for k in keys {
+                key_to_idx.entry(k).or_insert(idx);
+            }
+        }
+    }
+
+    (merged, duplicates_removed)
+}
+
+fn is_mergeable_separator_gap(gap_xml: &str) -> bool {
+    if gap_xml.is_empty() {
+        return true;
+    }
+    let mut reader = Reader::from_str(gap_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0isize;
+    let mut in_r = false;
+    let mut rpr_depth = 0usize;
+    let mut in_wt = false;
+    let mut gap_text = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) => {
+                depth += 1;
+                let name = e.name();
+                if rpr_depth > 0 {
+                    rpr_depth += 1;
+                } else {
+                    match name.as_ref() {
+                        b"w:r" if depth == 1 && !in_r => in_r = true,
+                        b"w:rPr" if in_r && depth == 2 => rpr_depth = 1,
+                        b"w:t" if in_r && depth == 2 => in_wt = true,
+                        _ => return false,
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let name = e.name();
+                if rpr_depth > 0 {
+                    // Any formatting tag inside <w:rPr> is benign.
+                } else {
+                    match name.as_ref() {
+                        b"w:r" | b"w:proofErr" if depth == 0 => {}
+                        b"w:rPr" | b"w:t" if in_r && depth == 1 => {}
+                        _ => return false,
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+                if rpr_depth > 0 {
+                    rpr_depth -= 1;
+                } else if e.name().as_ref() == b"w:t" {
+                    in_wt = false;
+                } else if e.name().as_ref() == b"w:r" && depth == 0 {
+                    in_r = false;
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                let Ok(unescaped) = e.unescape() else {
+                    return false;
+                };
+                if in_wt {
+                    gap_text.push_str(&unescaped);
+                } else if !unescaped.trim().is_empty() {
+                    return false;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+
+    if depth != 0 {
+        return false;
+    }
+    let trimmed = gap_text.trim();
+    gap_text
+        .chars()
+        .all(|c| c == ' ' || matches!(c, ',' | ';' | '\u{2013}' | '-'))
+        && (trimmed.is_empty() || matches!(trimmed, "," | ";" | "\u{2013}" | "-"))
+}
+
+struct MergeTargetField {
+    field: wordx_span::FieldSpan,
+    payload: Value,
+    items: Vec<Value>,
+    citation_id: Option<String>,
+}
+
+fn parse_zotero_merge_field(
+    xml: &str,
+    field: &wordx_span::FieldSpan,
+) -> Result<MergeTargetField, CiteError> {
+    if !field.balanced {
+        return Err(CiteError::UnbalancedField(field.index));
+    }
+    let json_str = extract_zotero_json_slice(&field.instr_text).ok_or_else(|| {
+        CiteError::BibParse(format!(
+            "Zotero field {} missing CSL_CITATION JSON payload",
+            field.index
+        ))
+    })?;
+    let payload: Value = serde_json::from_str(json_str)?;
+    let items = payload
+        .get("citationItems")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or_else(|| {
+            CiteError::BibParse(format!(
+                "Zotero field {} missing 'citationItems' array",
+                field.index
+            ))
+        })?;
+    let citation_id = payload
+        .get("citationID")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let _ = xml;
+    Ok(MergeTargetField {
+        field: field.clone(),
+        payload,
+        items,
+        citation_id,
+    })
+}
+
+fn field_matches_selector(field: &MergeTargetField, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if let Ok(idx) = trimmed.parse::<usize>() {
+        if idx == field.field.index {
+            return true;
+        }
+    }
+    field.citation_id.as_deref() == Some(trimmed)
+}
+
+/// Merges adjacent or explicitly specified Zotero `ADDIN ZOTERO_ITEM CSL_CITATION` fields
+/// within a single `word/document.xml` string.
+pub fn merge_zotero_citation_fields(
+    doc_xml: &str,
+    opts: &CiteMergeOptions,
+) -> Result<(String, CiteMergeReport), CiteError> {
+    let (mut updated_parts, report) =
+        merge_zotero_citation_fields_in_parts(&[("word/document.xml", doc_xml)], opts)?;
+    let updated_doc = updated_parts
+        .pop()
+        .map(|(_, xml)| xml)
+        .unwrap_or_else(|| doc_xml.to_string());
+    Ok((updated_doc, report))
+}
+
+/// Merges adjacent or explicitly specified Zotero `ADDIN ZOTERO_ITEM CSL_CITATION` fields
+/// across multiple OOXML parts (`word/document.xml`, `word/footnotes.xml`, `word/endnotes.xml`),
+/// deduplicating identical works, preserving per-item CSL attributes, removing trivial
+/// separator runs, and refreshing previews/properties via `sync_zotero_citation_previews_in_parts_with_opts`.
+pub fn merge_zotero_citation_fields_in_parts(
+    parts: &[(&str, &str)],
+    opts: &CiteMergeOptions,
+) -> Result<(Vec<(String, String)>, CiteMergeReport), CiteError> {
+    let cleaned_ids: Vec<String> = opts
+        .field_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if cleaned_ids.is_empty() && !opts.adjacent {
+        return Err(CiteError::BibParse(
+            "specify either field_ids or adjacent=true for citation merge".to_string(),
+        ));
+    }
+    if !cleaned_ids.is_empty() && opts.adjacent {
+        return Err(CiteError::BibParse(
+            "specify either field_ids or adjacent=true, not both".to_string(),
+        ));
+    }
+
+    let style_mode = opts.style_mode.unwrap_or(PreviewCiteStyle::NatureNumeric);
+
+    struct ParsedPart {
+        name: String,
+        xml: String,
+        index: DocumentIndex,
+        zotero_fields: Vec<MergeTargetField>,
+    }
+
+    let mut parsed_parts: Vec<ParsedPart> = Vec::with_capacity(parts.len());
+    for &(name, xml) in parts {
+        let index = DocumentIndex::parse(xml)?;
+        let mut zotero_fields = Vec::new();
+        for f in &index.fields {
+            if classify_instr(&f.instr_text) == CitationKind::ZoteroItem {
+                zotero_fields.push(parse_zotero_merge_field(xml, f)?);
+            }
+        }
+        parsed_parts.push(ParsedPart {
+            name: name.to_string(),
+            xml: xml.to_string(),
+            index,
+            zotero_fields,
+        });
+    }
+
+    // Collect merge groups per part: Vec<Vec<usize>> where usize is index into parsed_parts[part_idx].zotero_fields
+    let mut part_groups: Vec<Vec<Vec<usize>>> = vec![Vec::new(); parsed_parts.len()];
+    let mut warnings: Vec<String> = Vec::new();
+
+    if !cleaned_ids.is_empty() {
+        if cleaned_ids.len() < 2 {
+            return Err(CiteError::BibParse(
+                "at least 2 citation field IDs or indices are required to merge".to_string(),
+            ));
+        }
+
+        // Prefer a single part where all selectors resolve.
+        let mut chosen_part: Option<(usize, Vec<usize>)> = None;
+        for (p_idx, part) in parsed_parts.iter().enumerate() {
+            let mut matched = Vec::with_capacity(cleaned_ids.len());
+            let mut all_ok = true;
+            for sel in &cleaned_ids {
+                if let Some(pos) = part
+                    .zotero_fields
+                    .iter()
+                    .position(|zf| field_matches_selector(zf, sel))
+                {
+                    matched.push(pos);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                chosen_part = Some((p_idx, matched));
+                break;
+            }
+        }
+
+        let (part_idx, raw_positions) = match chosen_part {
+            Some(found) => found,
+            None => {
+                // Produce a clear diagnostic explaining why resolution failed.
+                let mut found_parts: BTreeSet<usize> = BTreeSet::new();
+                for sel in &cleaned_ids {
+                    let mut hit_zotero_part = None;
+                    let mut hit_non_zotero = false;
+                    for (p_idx, part) in parsed_parts.iter().enumerate() {
+                        if let Some(_) = part
+                            .zotero_fields
+                            .iter()
+                            .position(|zf| field_matches_selector(zf, sel))
+                        {
+                            hit_zotero_part = Some(p_idx);
+                            break;
+                        }
+                        if let Ok(num) = sel.parse::<usize>() {
+                            if part
+                                .index
+                                .fields
+                                .iter()
+                                .any(|f| f.index == num && classify_instr(&f.instr_text) != CitationKind::ZoteroItem)
+                            {
+                                hit_non_zotero = true;
+                            }
+                        }
+                    }
+                    if let Some(p_idx) = hit_zotero_part {
+                        found_parts.insert(p_idx);
+                    } else if hit_non_zotero {
+                        return Err(CiteError::BibParse(format!(
+                            "field '{sel}' is not a live Zotero CSL citation field"
+                        )));
+                    } else {
+                        return Err(CiteError::BibParse(format!(
+                            "Zotero citation field '{sel}' not found"
+                        )));
+                    }
+                }
+                if found_parts.len() > 1 {
+                    return Err(CiteError::BibParse(
+                        "citation fields to merge span multiple document parts and must share a single paragraph".to_string(),
+                    ));
+                }
+                return Err(CiteError::BibParse(
+                    "unable to resolve all specified citation fields in the same part".to_string(),
+                ));
+            }
+        };
+
+        let part = &parsed_parts[part_idx];
+        let mut unique_positions: Vec<usize> = raw_positions
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if unique_positions.len() < 2 {
+            return Err(CiteError::BibParse(
+                "specify at least 2 distinct Zotero citation fields to merge".to_string(),
+            ));
+        }
+
+        // Validate same single paragraph & sort in document byte order.
+        unique_positions.sort_by_key(|&pos| part.zotero_fields[pos].field.full_span.start);
+        let first_para = part.zotero_fields[unique_positions[0]].field.para_idx;
+        if first_para.is_none() {
+            return Err(CiteError::BibParse(
+                "citation fields to merge must reside inside a paragraph".to_string(),
+            ));
+        }
+        for &pos in &unique_positions {
+            let f = &part.zotero_fields[pos].field;
+            if f.para_idx != first_para || f.end_para_idx != first_para {
+                return Err(CiteError::BibParse(
+                    "citation fields to merge must belong to the same paragraph".to_string(),
+                ));
+            }
+        }
+
+        // Reject if any field in the selection has Track Changes conflict with an unselected sibling or encloses different revision depth.
+        for pair in unique_positions.windows(2) {
+            let prev = &part.zotero_fields[pair[0]].field;
+            let next = &part.zotero_fields[pair[1]].field;
+            let gap_xml = &part.xml[prev.full_span.end..next.full_span.start];
+            if !is_mergeable_separator_gap(gap_xml) {
+                warnings.push(format!(
+                    "non-separator text between fields {} and {} in {} was preserved",
+                    prev.index, next.index, part.name
+                ));
+            }
+        }
+        part_groups[part_idx].push(unique_positions);
+    } else {
+        // Adjacent scan across all parts, grouped by paragraph in document order.
+        for (p_idx, part) in parsed_parts.iter().enumerate() {
+            let mut by_para: std::collections::BTreeMap<usize, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for (zf_idx, zf) in part.zotero_fields.iter().enumerate() {
+                if let (Some(p), Some(ep)) = (zf.field.para_idx, zf.field.end_para_idx) {
+                    if p == ep && !zf.field.in_revision {
+                        by_para.entry(p).or_default().push(zf_idx);
+                    }
+                }
+            }
+            for (_para, mut indices) in by_para {
+                indices.sort_by_key(|&i| part.zotero_fields[i].field.full_span.start);
+                let mut i = 0usize;
+                while i < indices.len() {
+                    let mut run = vec![indices[i]];
+                    let mut j = i + 1;
+                    while j < indices.len() {
+                        let prev_f = &part.zotero_fields[*run.last().unwrap()].field;
+                        let next_f = &part.zotero_fields[indices[j]].field;
+                        // Ensure no non-Zotero field sits between prev_f and next_f.
+                        let interleaved_other_field = part.index.fields.iter().any(|f| {
+                            f.full_span.start >= prev_f.full_span.end
+                                && f.full_span.end <= next_f.full_span.start
+                        });
+                        if interleaved_other_field {
+                            break;
+                        }
+                        let gap_xml = &part.xml[prev_f.full_span.end..next_f.full_span.start];
+                        if is_mergeable_separator_gap(gap_xml) {
+                            run.push(indices[j]);
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if run.len() >= 2 {
+                        part_groups[p_idx].push(run);
+                    }
+                    i = j;
+                }
+            }
+        }
+    }
+
+    let total_groups: usize = part_groups.iter().map(Vec::len).sum();
+    if total_groups == 0 {
+        return Ok((
+            Vec::new(),
+            CiteMergeReport {
+                style: Some(style_mode),
+                groups_merged: 0,
+                fields_absorbed: 0,
+                duplicates_removed: 0,
+                groups: Vec::new(),
+                warnings,
+            },
+        ));
+    }
+
+    struct PendingGroupMeta {
+        part_name: String,
+        para_idx: Option<usize>,
+        target_field_index: usize,
+        target_citation_id: Option<String>,
+        absorbed_field_indices: Vec<usize>,
+        absorbed_citation_ids: Vec<String>,
+        item_count_before: usize,
+        item_count_after: usize,
+        duplicates_removed: usize,
+    }
+
+    let mut pending_meta: Vec<PendingGroupMeta> = Vec::new();
+    let mut patched_parts: HashMap<String, String> = HashMap::new();
+    let mut total_absorbed = 0usize;
+    let mut total_dups = 0usize;
+
+    for (p_idx, groups) in part_groups.iter().enumerate() {
+        if groups.is_empty() {
+            continue;
+        }
+        let part = &parsed_parts[p_idx];
+        let mut patches = PatchSet::new();
+
+        for group in groups {
+            let first = &part.zotero_fields[group[0]];
+            let mut combined_items = Vec::new();
+            for &pos in group {
+                combined_items.extend(part.zotero_fields[pos].items.iter().cloned());
+            }
+            let item_count_before = combined_items.len();
+            let (deduped_items, dups_removed) = deduplicate_merged_citation_items(combined_items);
+            let item_count_after = deduped_items.len();
+
+            let mut new_payload = first.payload.clone();
+            if let Some(obj) = new_payload.as_object_mut() {
+                obj.entry("schema".to_string()).or_insert_with(|| {
+                    json!("https://github.com/citation-style-language/schema/raw/master/csl-citation.json")
+                });
+                obj.insert("citationItems".to_string(), Value::Array(deduped_items));
+            }
+
+            let is_superscript = matches!(
+                style_mode,
+                PreviewCiteStyle::NatureNumeric | PreviewCiteStyle::Gbt7714Numeric
+            ) || new_payload
+                .get("properties")
+                .and_then(|p| p.get("formattedCitation"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains(r"\super"))
+                || first.field.full_span.slice(&part.xml).contains(r#"w:val="superscript""#);
+
+            update_payload_properties(&mut new_payload, &first.field.display_text, is_superscript);
+            let run_style = extract_field_run_style(first.field.full_span.slice(&part.xml));
+            let rebuilt = build_field_xml_from_payload(
+                &new_payload,
+                &first.field.display_text,
+                is_superscript,
+                &run_style,
+            )?;
+            patches.replace(first.field.full_span, rebuilt);
+
+            let mut absorbed_field_indices = Vec::new();
+            let mut absorbed_citation_ids = Vec::new();
+            for pair in group.windows(2) {
+                let prev = &part.zotero_fields[pair[0]];
+                let next = &part.zotero_fields[pair[1]];
+                absorbed_field_indices.push(next.field.index);
+                if let Some(ref cid) = next.citation_id {
+                    absorbed_citation_ids.push(cid.clone());
+                }
+                let gap_xml = &part.xml[prev.field.full_span.end..next.field.full_span.start];
+                let del_start = if is_mergeable_separator_gap(gap_xml) {
+                    prev.field.full_span.end
+                } else {
+                    next.field.full_span.start
+                };
+                patches.delete(ByteSpan {
+                    start: del_start,
+                    end: next.field.full_span.end,
+                });
+            }
+
+            total_absorbed += absorbed_field_indices.len();
+            total_dups += dups_removed;
+            pending_meta.push(PendingGroupMeta {
+                part_name: part.name.clone(),
+                para_idx: first.field.para_idx,
+                target_field_index: first.field.index,
+                target_citation_id: first.citation_id.clone(),
+                absorbed_field_indices,
+                absorbed_citation_ids,
+                item_count_before,
+                item_count_after,
+                duplicates_removed: dups_removed,
+            });
+        }
+
+        let patched_xml = patches.apply(&part.xml)?;
+        verify_well_formed_xml(&patched_xml)?;
+        patched_parts.insert(part.name.clone(), patched_xml);
+    }
+
+    // Recompute display text and properties across all parts using the chosen style_mode.
+    let combined_refs: Vec<(&str, &str)> = parsed_parts
+        .iter()
+        .map(|p| {
+            let xml_ref = patched_parts
+                .get(&p.name)
+                .map(String::as_str)
+                .unwrap_or(p.xml.as_str());
+            (p.name.as_str(), xml_ref)
+        })
+        .collect();
+    let (synced_updates, _sync_rep) =
+        sync_zotero_citation_previews_in_parts_with_opts(&combined_refs, style_mode, false)?;
+    for (part_name, updated_xml) in synced_updates {
+        patched_parts.insert(part_name, updated_xml);
+    }
+
+    // Validate all modified parts and resolve post-sync field_index / display_text.
+    let mut final_indices: HashMap<String, DocumentIndex> = HashMap::new();
+    let mut updated_parts = Vec::new();
+    for p in &parsed_parts {
+        if let Some(final_xml) = patched_parts.get(&p.name) {
+            verify_well_formed_xml(final_xml)?;
+            let idx = DocumentIndex::parse(final_xml)?;
+            let val = validate_citations(final_xml, &idx);
+            if !val.is_ok() {
+                return Err(CiteError::BibParse(format!(
+                    "post-merge citation validation failed in {}: {}",
+                    p.name, val.errors[0].message
+                )));
+            }
+            final_indices.insert(p.name.clone(), idx);
+            updated_parts.push((p.name.clone(), final_xml.clone()));
+        }
+    }
+
+    let groups_out: Vec<CiteMergedGroup> = pending_meta
+        .into_iter()
+        .map(|m| {
+            let display_text = final_indices
+                .get(&m.part_name)
+                .and_then(|idx| {
+                    idx.fields.iter().find(|f| {
+                        if let Some(ref target_cid) = m.target_citation_id {
+                            extract_zotero_json_slice(&f.instr_text)
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                .and_then(|v| {
+                                    v.get("citationID")
+                                        .and_then(|c| c.as_str())
+                                        .map(|s| s == target_cid)
+                                })
+                                .unwrap_or(false)
+                        } else {
+                            f.index == m.target_field_index
+                        }
+                    })
+                })
+                .map(|f| f.display_text.clone())
+                .unwrap_or_default();
+
+            CiteMergedGroup {
+                part: m.part_name,
+                para_idx: m.para_idx,
+                target_field_index: m.target_field_index,
+                target_citation_id: m.target_citation_id,
+                absorbed_field_indices: m.absorbed_field_indices,
+                absorbed_citation_ids: m.absorbed_citation_ids,
+                item_count_before: m.item_count_before,
+                item_count_after: m.item_count_after,
+                duplicates_removed: m.duplicates_removed,
+                display_text,
+            }
+        })
+        .collect();
+
+    let groups_merged = groups_out.len();
+    Ok((
+        updated_parts,
+        CiteMergeReport {
+            style: Some(style_mode),
+            groups_merged,
+            fields_absorbed: total_absorbed,
+            duplicates_removed: total_dups,
+            groups: groups_out,
+            warnings,
+        },
+    ))
 }
 
 /// Scans every `ADDIN ZOTERO_ITEM` field in document order and updates its visible
@@ -2002,5 +2715,138 @@ mod tests {
         );
         assert!(apa_doc.contains("Smith, J. (2024a). Arctic Amplification Dataset."));
         assert!(apa_doc.contains("Smith, J. (2024b). Zonal Winds."));
+    }
+
+    #[test]
+    fn merges_explicit_fields_preserving_attrs_deduplicating_and_rejecting_cross_para() {
+        let mut e1 = sample_entry("K1", &["Chemke"], "2024");
+        e1.csl_json["DOI"] = json!("10.1038/s41558-024-0001-x");
+        let mut e1_dup_doi = sample_entry("K1_DUP", &["Chemke"], "2024");
+        e1_dup_doi.csl_json["DOI"] = json!("https://doi.org/10.1038/S41558-024-0001-X");
+        let e2 = sample_entry("K2", &["Hu"], "2018");
+
+        let f1 = ZoteroLiveBuilder::build_field_xml("cid1", &[e1], "1", true).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("cid2", &[e1_dup_doi, e2], "1,2", true).unwrap();
+        let f_other = ZoteroLiveBuilder::build_field_xml(
+            "cid3",
+            &[sample_entry("K3", &["Lee"], "2020")],
+            "3",
+            true,
+        )
+        .unwrap();
+
+        let doc_raw = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Finding</w:t></w:r>{f1}<w:r><w:t xml:space="preserve">, </w:t></w:r>{f2}<w:r><w:t>.</w:t></w:r></w:p><w:p><w:r><w:t>Next</w:t></w:r>{f_other}</w:p></w:body></w:document>"#
+        );
+
+        // Attach locator/prefix/suppress-author onto K2 inside cid2 before merging
+        let mutated = mutate_zotero_citation_items_with_specs(
+            &doc_raw,
+            "cid2",
+            &[],
+            &[],
+            &[CitationItemSpec {
+                key: "K2".to_string(),
+                locator: Some("45-48".to_string()),
+                label: Some("page".to_string()),
+                prefix: Some("see ".to_string()),
+                suffix: None,
+                suppress_author: true,
+            }],
+            &RunStyle::default(),
+        )
+        .unwrap()
+        .updated_doc_xml;
+
+        // Cross-paragraph merge MUST fail cleanly
+        let cross_err = merge_zotero_citation_fields(
+            &mutated,
+            &CiteMergeOptions {
+                field_ids: vec!["cid1".to_string(), "cid3".to_string()],
+                adjacent: false,
+                style_mode: Some(PreviewCiteStyle::NatureNumeric),
+            },
+        );
+        assert!(cross_err.is_err());
+
+        // Same-paragraph merge by citationID preserves locator/prefix/suppress-author & dedups DOI
+        let (merged_doc, rep) = merge_zotero_citation_fields(
+            &mutated,
+            &CiteMergeOptions {
+                field_ids: vec!["cid1".to_string(), "cid2".to_string()],
+                adjacent: false,
+                style_mode: Some(PreviewCiteStyle::NatureNumeric),
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.groups_merged, 1);
+        assert_eq!(rep.fields_absorbed, 1);
+        assert_eq!(rep.duplicates_removed, 1);
+        assert_eq!(rep.groups[0].item_count_before, 3);
+        assert_eq!(rep.groups[0].item_count_after, 2);
+        assert_eq!(rep.groups[0].display_text, "1,2");
+
+        let idx = DocumentIndex::parse(&merged_doc).unwrap();
+        assert!(validate_citations(&merged_doc, &idx).is_ok());
+        assert_eq!(idx.fields.len(), 2); // merged field + cid3
+        assert!(!merged_doc.contains("cid2"));
+        assert!(!merged_doc.contains(r#">,</w:t>"#));
+        assert!(!merged_doc.contains(r#">, </w:t>"#));
+        let json_slice = extract_zotero_json_slice(&idx.fields[0].instr_text).unwrap();
+        let val: Value = serde_json::from_str(json_slice).unwrap();
+        let items = val["citationItems"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1]["locator"], "45-48");
+        assert_eq!(items[1]["label"], "page");
+        assert_eq!(items[1]["prefix"], "see ");
+        assert_eq!(items[1]["suppress-author"], true);
+    }
+
+    #[test]
+    fn merges_adjacent_citation_runs_and_preserves_prose_separated_fields() {
+        let e1 = sample_entry("K1", &["Chemke"], "2024");
+        let e2 = sample_entry("K2", &["Hu"], "2018");
+        let e3 = sample_entry("K3", &["Lee"], "2020");
+        let e4 = sample_entry("K4", &["Wang"], "2021");
+
+        let f1 = ZoteroLiveBuilder::build_field_xml("c1", &[e1.clone()], "1", true).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("c2", &[e2, e3], "2–3", true).unwrap();
+        let f3 = ZoteroLiveBuilder::build_field_xml("c3", &[e1], "1", true).unwrap();
+        let f4 = ZoteroLiveBuilder::build_field_xml("c4", &[e4], "4", true).unwrap();
+
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>See </w:t></w:r>{f1}<w:r><w:t xml:space="preserve">, </w:t></w:r>{f2}<w:r><w:t xml:space="preserve"> and </w:t></w:r>{f3}<w:r><w:t>;</w:t></w:r>{f4}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            f1 = f1,
+            f2 = f2,
+            f3 = f3,
+            f4 = f4,
+        );
+
+        let (merged_doc, rep) = merge_zotero_citation_fields(
+            &doc,
+            &CiteMergeOptions {
+                field_ids: Vec::new(),
+                adjacent: true,
+                style_mode: Some(PreviewCiteStyle::NatureNumeric),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.groups_merged, 2);
+        assert_eq!(rep.fields_absorbed, 2);
+        assert_eq!(rep.groups[0].display_text, "1\u{2013}3");
+        assert_eq!(rep.groups[1].display_text, "1,4");
+
+        let idx = DocumentIndex::parse(&merged_doc).unwrap();
+        assert!(validate_citations(&merged_doc, &idx).is_ok());
+        assert_eq!(idx.fields.len(), 2);
+        assert_eq!(idx.fields[0].display_text, "1\u{2013}3");
+        assert_eq!(idx.fields[1].display_text, "1,4");
+        assert!(merged_doc.contains(" and "));
     }
 }

@@ -6,18 +6,19 @@ use quick_xml::events::Event;
 use serde::Serialize;
 use wordx_cite::{
     BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationInsertMode, CitationItemSpec,
-    CitationKind, CiteAuditReport, CiteRepairReport, CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT,
-    DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport, MutateCitationResult,
-    PreviewCiteStyle, ResolvedCitationItem, StyleInstallReport, StyleListReport, StyleSearchReport,
-    SyncPreviewItem, SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport,
-    ZoteroImportOptions, ZoteroImportReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend,
-    ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend,
-    audit_citations_in_parts, build_zotero_bib_field_xml, collect_cited_keys_and_dois,
-    detect_citations_in_part, discover_zotero_styles_dir, ensure_custom_props_in_content_types,
-    ensure_custom_props_in_root_rels, ensure_zotero_prefs, export_embedded_citations_in_parts,
-    format_author_year_items, generate_citation_id, get_csl_style_info,
-    import_bib_files_to_zotero, inspect_custom_xml_zotero_metadata, install_csl_style,
-    list_csl_styles, mark_zotero_has_bibliography, mutate_zotero_citation_items_with_specs,
+    CitationKind, CiteAuditReport, CiteMergeOptions, CiteMergeReport, CiteRepairReport,
+    CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder,
+    ExportedBibReport, MutateCitationResult, PreviewCiteStyle, ResolvedCitationItem,
+    StyleInstallReport, StyleListReport, StyleSearchReport, SyncPreviewItem, SyncPreviewReport,
+    UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions, ZoteroImportReport,
+    ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter,
+    ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
+    collect_cited_keys_and_dois, detect_citations_in_part, discover_zotero_styles_dir,
+    ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
+    export_embedded_citations_in_parts, format_author_year_items, generate_citation_id,
+    get_csl_style_info, import_bib_files_to_zotero, inspect_custom_xml_zotero_metadata,
+    install_csl_style, list_csl_styles, mark_zotero_has_bibliography,
+    merge_zotero_citation_fields_in_parts, mutate_zotero_citation_items_with_specs,
     parse_bib_export_format, read_zotero_prefs, redact_home_path, repair_citations_in_parts,
     resolve_journal_style, resolved_item_to_citation_item, scan_word_sources_in_parts,
     search_csl_styles, sync_zotero_citation_previews_in_parts_with_opts,
@@ -1988,6 +1989,22 @@ pub fn cmd_cite_audit(
             );
         }
     }
+    if !rep.duplicate_bibliography_works.is_empty() {
+        println!(
+            "  Duplicate Bibliography Works ({}):",
+            rep.duplicate_bibliography_works.len()
+        );
+        for d in &rep.duplicate_bibliography_works {
+            println!(
+                "    - [{}] {} -> keys=[{}] fields=[{}] titles=[{}]",
+                d.canonical_reason,
+                d.normalized_match,
+                d.item_keys.join(", "),
+                d.field_ids.join(", "),
+                d.titles.join(" | "),
+            );
+        }
+    }
     if !rep.track_changes_hazards.is_empty() {
         println!(
             "  Track Changes Hazards ({}):",
@@ -2967,6 +2984,104 @@ pub fn cmd_cite_switch_style(
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct CiteMergeCliReport {
+    pub report: CiteMergeReport,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+}
+
+pub fn apply_cite_merge(
+    pkg: &mut DocxPackage,
+    fields: &[String],
+    adjacent: bool,
+    style_mode: Option<&str>,
+) -> Result<CiteMergeReport, String> {
+    let parsed_style = match style_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_preview_cite_style(raw)?),
+        None => None,
+    };
+    let mut part_pairs = Vec::new();
+    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+        if pkg.has_part(fixed) {
+            let xml = pkg.read_part_string(fixed).map_err(|e| e.to_string())?;
+            part_pairs.push((fixed.to_string(), xml));
+        }
+    }
+    let parts_ref: Vec<(&str, &str)> = part_pairs
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    let opts = CiteMergeOptions {
+        field_ids: fields.to_vec(),
+        adjacent,
+        style_mode: parsed_style,
+    };
+    let (updated_parts, rep) =
+        merge_zotero_citation_fields_in_parts(&parts_ref, &opts).map_err(|e| e.to_string())?;
+    for (part_name, updated_xml) in updated_parts {
+        pkg.set_part_string(&part_name, &updated_xml);
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_merge(
+    input: &Path,
+    output: Option<&Path>,
+    fields: &[String],
+    adjacent: bool,
+    style_mode: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_cite_merge(&mut pkg, fields, adjacent, style_mode)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let cli_rep = CiteMergeCliReport {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|r| redact_home_path(&r.destination.display().to_string())),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if cli_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Merged {} citation group(s) (absorbed {} field(s), deduplicated {} item(s)){}",
+            cli_rep.report.groups_merged,
+            cli_rep.report.fields_absorbed,
+            cli_rep.report.duplicates_removed,
+            cli_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+        for g in &cli_rep.report.groups {
+            println!(
+                "  {}: target #{} ({}) absorbed {:?} -> '{}'",
+                g.part,
+                g.target_field_index,
+                g.target_citation_id.as_deref().unwrap_or("-"),
+                g.absorbed_field_indices,
+                g.display_text
+            );
+        }
+        for w in &cli_rep.report.warnings {
+            println!("  [WARNING] {w}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3308,5 +3423,75 @@ mod tests {
         assert_eq!(prefs.locale.as_deref(), Some("en-GB"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cite_merge_adjacent_and_audit_duplicate_works_end_to_end() {
+        let mut e1 = sample_bib_entry("CHEM2022", "Chemke", "Rei", "2022");
+        e1.csl_json["DOI"] = serde_json::json!("10.1038/s41558-022-0001-x");
+        let mut e1_dup = sample_bib_entry("CHEM2022_B", "Chemke", "Rei", "2022");
+        e1_dup.csl_json["DOI"] = serde_json::json!("https://doi.org/10.1038/S41558-022-0001-X");
+        let e2 = sample_bib_entry("HU2018", "Hu", "Yongyun", "2018");
+        let e3 = sample_bib_entry("LEE2020", "Lee", "Sukyoung", "2020");
+
+        let f1 = ZoteroLiveBuilder::build_field_xml("cid1", &[e1], "1", true).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("cid2", &[e2, e3], "2\u{2013}3", true).unwrap();
+        let f3 = ZoteroLiveBuilder::build_field_xml("cid3", &[e1_dup], "4", true).unwrap();
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Circulation</w:t></w:r>{f1}<w:r><w:t xml:space="preserve">, </w:t></w:r>{f2}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Repeat</w:t></w:r>{f3}<w:r><w:t>.</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+                f1 = f1,
+                f2 = f2,
+                f3 = f3,
+            ),
+        );
+
+        let audit_rep = apply_cite_audit(&pkg, None, None, None, None).unwrap();
+        assert_eq!(audit_rep.duplicate_bibliography_works.len(), 1);
+        assert_eq!(
+            audit_rep.duplicate_bibliography_works[0].canonical_reason,
+            "same_normalized_doi"
+        );
+        assert_eq!(
+            audit_rep.duplicate_bibliography_works[0].item_keys,
+            vec!["CHEM2022", "CHEM2022_B"]
+        );
+
+        let merge_rep = apply_cite_merge(&mut pkg, &[], true, Some("nature")).unwrap();
+        assert_eq!(merge_rep.groups_merged, 1);
+        assert_eq!(merge_rep.fields_absorbed, 1);
+        assert_eq!(merge_rep.groups[0].display_text, "1\u{2013}3");
     }
 }

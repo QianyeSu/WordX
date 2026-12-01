@@ -16,11 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cite_cmds::{
     CiteSwitchStyleOptions, cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit,
-    cmd_cite_export_bib, cmd_cite_import, cmd_cite_inject_with_bbt, cmd_cite_prefs_get,
-    cmd_cite_prefs_set, cmd_cite_repair, cmd_cite_search, cmd_cite_search_with_bbt,
-    cmd_cite_styles_info, cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_search,
-    cmd_cite_switch_style, cmd_cite_sync_preview, cmd_cite_unformat_endnote,
-    cmd_cite_upgrade_temp, parse_citation_mode,
+    cmd_cite_export_bib, cmd_cite_import, cmd_cite_inject_with_bbt, cmd_cite_merge,
+    cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair, cmd_cite_search,
+    cmd_cite_search_with_bbt, cmd_cite_styles_info, cmd_cite_styles_install,
+    cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_switch_style, cmd_cite_sync_preview,
+    cmd_cite_unformat_endnote, cmd_cite_upgrade_temp, parse_citation_mode,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -1592,6 +1592,26 @@ enum CiteCmd {
         init_bib_after: Option<String>,
         #[arg(long)]
         styles_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Merge adjacent or explicitly selected Zotero CSL citation fields within the same paragraph
+    Merge {
+        file: PathBuf,
+        #[arg(long = "fields", value_delimiter = ',')]
+        fields: Vec<String>,
+        #[arg(long)]
+        adjacent: bool,
+        #[arg(long)]
+        style_mode: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -4616,6 +4636,25 @@ fn main() -> ExitCode {
                     init_bib_after,
                     styles_dir,
                 },
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            CiteCmd::Merge {
+                file,
+                fields,
+                adjacent,
+                style_mode,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_merge(
+                &file,
+                output.as_deref(),
+                &fields,
+                adjacent,
+                style_mode.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
