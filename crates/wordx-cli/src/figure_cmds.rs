@@ -445,6 +445,7 @@ pub fn apply_figure_renumber(
         date_iso: None,
         mode: RichMode::Markup,
         allow_citation_delete: false,
+        word_diff: true,
     };
     let (updated, rep) = renumber_figures(&doc_xml, rule, &opts).map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
@@ -642,6 +643,7 @@ pub fn apply_figure_sync(
         date_iso: None,
         mode: RichMode::Markup,
         allow_citation_delete: false,
+        word_diff: true,
     };
     let (updated, rep) = sync_figures_auto_with_opts(&doc_xml, parsed_scope, &opts, &xref_opts)
         .map_err(|e| e.to_string())?;
@@ -739,6 +741,7 @@ pub fn apply_figure_reorder(
         date_iso: None,
         mode: RichMode::Markup,
         allow_citation_delete: false,
+        word_diff: true,
     };
     let (updated, rep) = reorder_figures_by_label(
         &doc_xml,

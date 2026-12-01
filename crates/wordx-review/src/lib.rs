@@ -291,6 +291,7 @@ mod tests {
             date_iso: Some("2026-11-30T00:00:00Z".to_string()),
             mode: RichMode::Markup,
             allow_citation_delete: false,
+            word_diff: true,
         };
         let (updated, rep) = edit_replace_text(
             doc,
@@ -324,6 +325,7 @@ mod tests {
             date_iso: Some("2026-11-30T00:00:00Z".to_string()),
             mode: RichMode::Plain,
             allow_citation_delete: false,
+            word_diff: true,
         };
         let (updated, _) = edit_replace_text(
             doc,
@@ -356,6 +358,7 @@ mod tests {
             date_iso: None,
             mode: RichMode::Plain,
             allow_citation_delete: false,
+            word_diff: true,
         };
         let (d1, _) = edit_insert_paragraph(
             doc,

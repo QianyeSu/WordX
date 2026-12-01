@@ -1729,6 +1729,7 @@ fn dispatch_tool(
                     RichMode::Markup
                 },
                 allow_citation_delete: false,
+                word_diff: opt_bool(args, "word_diff", true),
             };
 
             if has_textbox_selector {
@@ -1872,6 +1873,7 @@ fn dispatch_tool(
                     RichMode::Markup
                 },
                 allow_citation_delete: false,
+                word_diff: opt_bool(args, "word_diff", true),
             };
             let (updated, rep) = edit_insert_paragraph(
                 &doc_xml,
@@ -1919,6 +1921,7 @@ fn dispatch_tool(
                 date_iso: None,
                 mode: RichMode::Plain,
                 allow_citation_delete: opt_bool(args, "allow_citation_delete", false),
+                word_diff: true,
             };
             let (updated, rep) =
                 edit_delete_paragraph(&doc_xml, &idx, &selector, &opts).map_err(|e| e.to_string())?;
@@ -1966,6 +1969,7 @@ fn dispatch_tool(
                             RichMode::Plain
                         },
                         allow_citation_delete: false,
+                        word_diff: true,
                     };
 
                     let (updated, rep) = match action {
@@ -5092,6 +5096,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "all": { "type": "boolean" },
                 "plain": { "type": "boolean" },
                 "track": { "type": "boolean" },
+                "word_diff": { "type": "boolean" },
                 "include_sdt": { "type": "boolean" },
                 "author": { "type": "string" },
                 "template_action": { "type": "string", "enum": ["inspect", "fill"] },
@@ -11470,6 +11475,100 @@ mod tests {
             let sample = format!("{}/figures/fig4.png", home.to_string_lossy().trim_end_matches('/'));
             assert_eq!(wordx_cite::redact_home_path(&sample), "~/figures/fig4.png");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_edit_replace_text_word_diff_true_and_false_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_wd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("wd.docx");
+        apply_new(&src_path, "blank", "a4", Some("Draft"), Some("Author"), false).unwrap();
+
+        let mut pkg = DocxPackage::open(&src_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Here we analyze weak trends</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Here we analyze weak trends</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+        let p = src_path.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &p,
+                        "para": "p0",
+                        "old": "Here we analyze weak trends",
+                        "new": "Here we quantify weak trends",
+                        "track": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &p,
+                        "para": "p1",
+                        "old": "Here we analyze weak trends",
+                        "new": "Here we quantify weak trends",
+                        "track": true,
+                        "word_diff": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &p } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+        assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
+        assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
+        let val: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(val["ok"], true, "{val:?}");
+
+        let after = DocxPackage::open(&src_path).unwrap();
+        let doc_xml = after.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+        let p0_xml = idx.paragraphs[0].span.slice(&doc_xml);
+        let p1_xml = idx.paragraphs[1].span.slice(&doc_xml);
+        assert!(p0_xml.contains("<w:delText>analyze</w:delText>"));
+        assert!(p0_xml.contains("<w:t>quantify</w:t>"));
+        assert!(p0_xml.contains(r#"<w:t xml:space="preserve">Here we </w:t>"#));
+        assert!(p1_xml.contains("<w:delText>Here we analyze weak trends</w:delText>"));
+        assert!(p1_xml.contains("<w:t>Here we quantify weak trends</w:t>"));
 
         let _ = fs::remove_dir_all(&dir);
     }

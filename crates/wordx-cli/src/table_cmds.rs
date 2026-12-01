@@ -38,6 +38,7 @@ pub fn apply_table_sync(
         date_iso: None,
         mode: RichMode::Markup,
         allow_citation_delete: false,
+        word_diff: true,
     };
     let (updated, rep) = sync_tables_auto_with_opts(&doc_xml, parsed_scope, &opts, &xref_opts)
         .map_err(|e| e.to_string())?;
@@ -137,6 +138,7 @@ pub fn apply_table_reorder(
         date_iso: None,
         mode: RichMode::Markup,
         allow_citation_delete: false,
+        word_diff: true,
     };
     let (updated, rep) = reorder_tables_by_label(
         &doc_xml,
@@ -340,6 +342,7 @@ pub fn apply_table_insert_row(
             RichMode::Plain
         },
         allow_citation_delete: false,
+        word_diff: true,
     };
     let (updated, rep) = table_insert_row(&doc_xml, table_idx, before_row, cells, &opts)
         .map_err(|e| e.to_string())?;
@@ -457,6 +460,7 @@ pub fn apply_eq_sync(
         date_iso: None,
         mode: RichMode::Markup,
         allow_citation_delete: false,
+        word_diff: true,
     };
     let (updated, rep) =
         sync_equations_auto_with_opts(&doc_xml, &opts, &xref_opts).map_err(|e| e.to_string())?;

@@ -3190,6 +3190,7 @@ pub fn cmd_textbox_replace_text(
             RichMode::Markup
         },
         allow_citation_delete: false,
+        word_diff: true,
     };
 
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;

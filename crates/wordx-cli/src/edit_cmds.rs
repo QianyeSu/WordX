@@ -133,6 +133,7 @@ pub fn cmd_edit_replace(
     all: bool,
     plain: bool,
     track: bool,
+    word_diff: bool,
     include_sdt: bool,
     author: &str,
     commit: CommitOptions,
@@ -153,6 +154,7 @@ pub fn cmd_edit_replace(
         date_iso: None,
         mode: if plain { RichMode::Plain } else { RichMode::Markup },
         allow_citation_delete: false,
+        word_diff,
     };
 
     let (updated, rep) =
@@ -220,6 +222,7 @@ pub fn cmd_edit_insert(
         date_iso: None,
         mode: if plain { RichMode::Plain } else { RichMode::Markup },
         allow_citation_delete: false,
+        word_diff: true,
     };
 
     let (updated, rep) =
@@ -359,6 +362,7 @@ pub fn cmd_edit_delete(
         date_iso: None,
         mode: RichMode::Plain,
         allow_citation_delete,
+        word_diff: true,
     };
 
     let (updated, rep) =
@@ -484,6 +488,7 @@ pub fn cmd_table_set_cell(
         date_iso: None,
         mode: if markup { RichMode::Markup } else { RichMode::Plain },
         allow_citation_delete: false,
+        word_diff: true,
     };
 
     let (updated, _) =
@@ -527,6 +532,7 @@ pub fn cmd_table_append_row(
         date_iso: None,
         mode: if markup { RichMode::Markup } else { RichMode::Plain },
         allow_citation_delete: false,
+        word_diff: true,
     };
 
     let (updated, _) =
@@ -569,6 +575,7 @@ pub fn cmd_table_checkbox(
         date_iso: None,
         mode: RichMode::Plain,
         allow_citation_delete: false,
+        word_diff: true,
     };
 
     let (updated, rep) =

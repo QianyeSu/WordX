@@ -543,6 +543,8 @@ enum EditCmd {
         plain: bool,
         #[arg(long)]
         track: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        word_diff: bool,
         #[arg(long)]
         include_sdt: bool,
         #[arg(long)]
@@ -3150,6 +3152,7 @@ fn main() -> ExitCode {
                 all,
                 plain,
                 track,
+                word_diff,
                 include_sdt,
                 author,
                 dry_run,
@@ -3167,6 +3170,7 @@ fn main() -> ExitCode {
                 all,
                 plain,
                 track,
+                word_diff,
                 include_sdt,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),

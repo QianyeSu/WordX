@@ -68,6 +68,8 @@ pub enum BatchOp {
         plain: bool,
         #[serde(default)]
         track: Option<bool>,
+        #[serde(default = "default_true")]
+        word_diff: bool,
     },
     InsertAfter {
         #[serde(default)]
@@ -693,6 +695,7 @@ pub fn execute_batch_script(
                 all,
                 plain,
                 track,
+                word_diff,
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
@@ -705,6 +708,7 @@ pub fn execute_batch_script(
                     date_iso: None,
                     mode: if plain { RichMode::Plain } else { RichMode::Markup },
                     allow_citation_delete: false,
+                    word_diff,
                 };
                 let (updated, rep) = if part_path == "word/document.xml" {
                     let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
@@ -753,6 +757,7 @@ pub fn execute_batch_script(
                     date_iso: None,
                     mode: if plain { RichMode::Plain } else { RichMode::Markup },
                     allow_citation_delete: false,
+                    word_diff: true,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) =
@@ -779,6 +784,7 @@ pub fn execute_batch_script(
                     date_iso: None,
                     mode: if plain { RichMode::Plain } else { RichMode::Markup },
                     allow_citation_delete: false,
+                    word_diff: true,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) =
@@ -804,6 +810,7 @@ pub fn execute_batch_script(
                     date_iso: None,
                     mode: RichMode::Plain,
                     allow_citation_delete,
+                    word_diff: true,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) = edit_delete_paragraph(doc_xml, idx, &selector, &opts)
@@ -828,6 +835,7 @@ pub fn execute_batch_script(
                     date_iso: None,
                     mode: if markup { RichMode::Markup } else { RichMode::Plain },
                     allow_citation_delete: false,
+                    word_diff: true,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, _) =
@@ -851,6 +859,7 @@ pub fn execute_batch_script(
                     date_iso: None,
                     mode: if markup { RichMode::Markup } else { RichMode::Plain },
                     allow_citation_delete: false,
+                    word_diff: true,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, _) = table_append_row(doc_xml, idx, table, &cells, &opts)
@@ -872,6 +881,7 @@ pub fn execute_batch_script(
                     date_iso: None,
                     mode: RichMode::Plain,
                     allow_citation_delete: false,
+                    word_diff: true,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) = toggle_checkbox(doc_xml, idx, &label, checked, &opts)
