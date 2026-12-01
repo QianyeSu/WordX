@@ -25,7 +25,7 @@ use crate::figure_cmds::{
 struct TableWithCrossDocsReport<'a, T: Serialize> {
     #[serde(flatten)]
     primary: &'a T,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "crate::figure_cmds::slice_is_empty")]
     cross_docs: &'a [CrossDocUpdateOutcome],
 }
 

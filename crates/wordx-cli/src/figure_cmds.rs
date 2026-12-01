@@ -557,11 +557,15 @@ pub struct CrossDocUpdateOutcome {
     pub destination: Option<String>,
 }
 
+pub(crate) fn slice_is_empty<T>(s: &&[T]) -> bool {
+    s.is_empty()
+}
+
 #[derive(Debug, Serialize)]
 struct WithCrossDocsReport<'a, T: Serialize> {
     #[serde(flatten)]
     primary: &'a T,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "slice_is_empty")]
     cross_docs: &'a [CrossDocUpdateOutcome],
 }
 
@@ -599,7 +603,7 @@ pub(crate) fn rule_to_old_new_pairs(rule: &RenumberRule, doc_xml: &str) -> Vec<(
             }
             let mut pairs = Vec::new();
             for n in *from..=max_n {
-                if let Some(new_n) = rule.apply(n) {
+                if let Some(new_n) = rule.apply_num(n) {
                     pairs.push((n, new_n));
                 }
             }
