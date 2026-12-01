@@ -20,8 +20,9 @@ use thiserror::Error;
 
 pub use audit::{
     AuditFieldError, AuditOrphanFldChar, AuditPrefIssue, AuditTrackHazard, CitationLocation,
-    CiteAuditReport, DuplicateCitationId, MissingCitedItem, StaleCitedItem, UncitedLibraryItem,
-    audit_citations_in_parts, collect_cited_keys_and_dois,
+    CiteAuditReport, DuplicateCitationId, MissingCitedItem, NakedSuperscriptItem,
+    StaleCitedItem, SuperscriptFinding, SuperscriptIssueKind, UncitedLibraryItem,
+    audit_citations_in_parts, collect_cited_keys_and_dois, scan_superscript_findings_in_part,
 };
 pub use backend::{
     BibEntry, CitationBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,

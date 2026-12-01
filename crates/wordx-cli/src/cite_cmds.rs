@@ -2033,6 +2033,22 @@ pub fn cmd_cite_audit(
             );
         }
     }
+    if !rep.naked_superscripts.is_empty() {
+        println!(
+            "  Naked Superscript Citations / Placeholders ({}):",
+            rep.naked_superscripts.len()
+        );
+        for n in &rep.naked_superscripts {
+            let loc = n
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            println!(
+                "    - {} ({loc}) '{}': {} | {}",
+                n.part, n.text, n.reason, n.snippet
+            );
+        }
+    }
 
     Ok(())
 }
