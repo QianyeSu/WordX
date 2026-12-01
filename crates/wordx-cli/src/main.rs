@@ -1573,6 +1573,8 @@ enum CiteCmd {
         style_mode: String,
         #[arg(long)]
         with_bib: bool,
+        #[arg(long)]
+        bilingual: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -4636,6 +4638,7 @@ fn main() -> ExitCode {
                 file,
                 style_mode,
                 with_bib,
+                bilingual,
                 output,
                 dry_run,
                 word_sync,
@@ -4646,6 +4649,7 @@ fn main() -> ExitCode {
                 output.as_deref(),
                 &style_mode,
                 with_bib,
+                bilingual,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),

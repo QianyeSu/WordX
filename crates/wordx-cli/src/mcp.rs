@@ -33,7 +33,7 @@ use crate::cite_cmds::{
     apply_cite_export_bib, apply_cite_import, apply_cite_inject_with_bbt, apply_cite_merge,
     apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair, apply_cite_styles_info,
     apply_cite_styles_install, apply_cite_styles_list, apply_cite_styles_search,
-    apply_cite_switch_style, apply_cite_sync_preview_with_opts, apply_cite_unformat_endnote,
+    apply_cite_switch_style, apply_cite_sync_preview_with_options, apply_cite_unformat_endnote,
     apply_cite_upgrade_temp, build_inject_item_specs, parse_citation_mode,
     parse_preview_cite_style, resolve_bib_export_format, resolve_inject_display_and_locator_label,
     search_citations_data_filtered, search_citations_data_with_bbt,
@@ -4462,10 +4462,18 @@ fn dispatch_tool(
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
                     let with_bib = opt_bool(args, "with_bib", false);
+                    let bilingual = opt_bool(args, "bilingual", false);
                     let mode =
                         parse_preview_cite_style(opt_str(args, "style_mode").unwrap_or("nature"))?;
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_cite_sync_preview_with_opts(&mut pkg, mode, with_bib)?;
+                    let rep = apply_cite_sync_preview_with_options(
+                        &mut pkg,
+                        mode,
+                        wordx_cite::SyncPreviewOptions {
+                            with_bib,
+                            bilingual,
+                        },
+                    )?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -6092,6 +6100,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
                 "sync_preview": { "type": "boolean" },
                 "with_bib": { "type": "boolean" },
+                "bilingual": { "type": "boolean" },
                 "init_bib_after": { "type": "string" },
                 "word_sync": { "type": "boolean" },
                 "db": { "type": "string" },
