@@ -568,6 +568,7 @@ pub fn cmd_table_delete_row_tracked(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn cmd_table_delete_row(
     input: &Path,
     output: Option<&Path>,

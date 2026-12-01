@@ -68,9 +68,10 @@ use review_cmds::{
     cmd_review_summary,
 };
 use table_cmds::{
-    cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_export, cmd_table_from_csv,
-    cmd_table_insert_row, cmd_table_link, cmd_table_merge, cmd_table_props, cmd_table_reorder,
-    cmd_table_set_formula, cmd_table_split, cmd_table_style, cmd_table_sync, cmd_table_widths,
+    cmd_eq_link, cmd_eq_sync, cmd_table_convert_to_text, cmd_table_delete_row_tracked,
+    cmd_table_export, cmd_table_from_csv, cmd_table_insert_row, cmd_table_link, cmd_table_merge,
+    cmd_table_props, cmd_table_reorder, cmd_table_set_formula, cmd_table_split, cmd_table_style,
+    cmd_table_sync, cmd_table_widths,
 };
 
 use crate::batch::cmd_batch;
@@ -903,6 +904,10 @@ enum TableCmd {
         row: usize,
         #[arg(long)]
         allow_citation_delete: bool,
+        #[arg(long)]
+        track: bool,
+        #[arg(long)]
+        author: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1067,6 +1072,22 @@ enum TableCmd {
         has_header: bool,
         #[arg(long)]
         delimiter: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Convert a table to body paragraphs in reading order
+    ConvertToText {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3950,17 +3971,21 @@ fn main() -> ExitCode {
                 table,
                 row,
                 allow_citation_delete,
+                track,
+                author,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_table_delete_row(
+            } => cmd_table_delete_row_tracked(
                 &file,
                 output.as_deref(),
                 table,
                 row,
                 allow_citation_delete,
+                track,
+                author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -4114,6 +4139,21 @@ fn main() -> ExitCode {
                 preset.as_deref(),
                 has_header,
                 delimiter.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            TableCmd::ConvertToText {
+                file,
+                table,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_table_convert_to_text(
+                &file,
+                output.as_deref(),
+                table,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
