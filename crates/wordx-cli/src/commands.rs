@@ -4167,6 +4167,61 @@ mod tests {
     }
 
     #[test]
+    fn presets_have_zero_naked_superscripts_and_cli_lint_audit_catch_them() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cli_naked_sup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for preset in ["nature", "academic-zh", "academic-en"] {
+            let p = dir.join(format!("{preset}.docx"));
+            apply_new(&p, preset, "a4", Some("Preset Title"), Some("Author"), false).unwrap();
+            let pkg = DocxPackage::open(&p).unwrap();
+            for profile in [LintProfile::Nature, LintProfile::Submission] {
+                let issues = build_lint_issues(&pkg, profile).unwrap();
+                assert!(
+                    !issues.iter().any(|i| {
+                        i.code == "CITE_NAKED_SUPERSCRIPT" || i.code == "FMT_SUPERSCRIPT_LEAK"
+                    }),
+                    "unexpected superscript false positive on preset {preset} ({profile:?}): {issues:?}"
+                );
+            }
+            let audit = crate::cite_cmds::apply_cite_audit(&pkg, None, None, None, None).unwrap();
+            assert!(
+                audit.naked_superscripts.is_empty(),
+                "unexpected naked superscript on preset {preset}: {:?}",
+                audit.naked_superscripts
+            );
+        }
+
+        let target = dir.join("nature.docx");
+        let mut pkg = DocxPackage::open(&target).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Observed weakening</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>12</w:t></w:r><w:r><w:t xml:space="preserve"> with</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t xml:space="preserve"> this phrase leaked </w:t></w:r><w:r><w:t>text.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &target, &target, false, CommitOptions::default()).unwrap();
+
+        let reopened = DocxPackage::open(&target).unwrap();
+        let issues = build_lint_issues(&reopened, LintProfile::Nature).unwrap();
+        assert!(issues.iter().any(|i| i.code == "CITE_NAKED_SUPERSCRIPT"));
+        assert!(issues.iter().any(|i| i.code == "FMT_SUPERSCRIPT_LEAK"));
+        let audit = crate::cite_cmds::apply_cite_audit(&reopened, None, None, None, None).unwrap();
+        assert_eq!(audit.naked_superscripts.len(), 1);
+        assert_eq!(audit.naked_superscripts[0].text, "12");
+        assert!(!audit.is_clean);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn semantic_exit_code_classification_and_check_dir_work() {
         assert_eq!(classify_error_exit_code("I/O error: not found"), EXIT_RUNTIME_ERROR);
         assert_eq!(classify_error_exit_code("document validation failed"), EXIT_VALIDATION_OR_LINT_FAIL);

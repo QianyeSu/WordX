@@ -5,7 +5,7 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use wordx_cite::validate_citations;
+use wordx_cite::{SuperscriptIssueKind, scan_superscript_findings_in_part, validate_citations};
 use wordx_span::DocumentIndex;
 
 /// Linting strictness profile.
@@ -675,6 +675,27 @@ pub fn lint_document_with_styles(
                     index.comment_refs.len()
                 ),
                 snippet: format!("comment_refs={}", index.comment_refs.len()),
+            });
+        }
+
+        // CITE_NAKED_SUPERSCRIPT & FMT_SUPERSCRIPT_LEAK: hardcoded citation / formatting leak checks.
+        for finding in scan_superscript_findings_in_part("word/document.xml", xml, index) {
+            let (code, message) = match finding.kind {
+                SuperscriptIssueKind::NakedCitation => (
+                    "CITE_NAKED_SUPERSCRIPT",
+                    format!("{} ('{}')", finding.reason, finding.text),
+                ),
+                SuperscriptIssueKind::SuperscriptLeak => (
+                    "FMT_SUPERSCRIPT_LEAK",
+                    format!("{}: '{}'", finding.reason, finding.text.trim()),
+                ),
+            };
+            issues.push(LintIssue {
+                code: code.to_string(),
+                severity: LintSeverity::Warning,
+                para_idx: finding.para_idx,
+                message,
+                snippet: finding.snippet,
             });
         }
     }
@@ -1427,5 +1448,37 @@ mod tests {
         assert!(sub.iter().any(|i| i.code == "FONT001"));
         assert!(sub.iter().any(|i| i.code == "FONT002" && i.message.contains("CustomDisplay")));
         assert!(!sub.iter().any(|i| i.code == "FONT002" && i.message.contains("Times New Roman")));
+    }
+
+    #[test]
+    fn lint_detects_naked_superscript_citations_and_superscript_leaks_cleanly() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            r#"<w:p><w:r><w:t>Jane Doe</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Example University</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Flux 10</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2</w:t></w:r><w:r><w:t xml:space="preserve"> m s</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−1</w:t></w:r><w:r><w:t xml:space="preserve"> on 2</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>nd</w:t></w:r><w:r><w:t xml:space="preserve"> run at 25</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>°</w:t></w:r><w:r><w:t>C.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Circulation weakened</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>40–42</w:t></w:r><w:r><w:t xml:space="preserve"> and</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t xml:space="preserve"> this phrase leaked </w:t></w:r><w:r><w:t>into prose.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let nature_issues = lint_document(doc, &idx, LintProfile::Nature);
+        let naked: Vec<&LintIssue> = nature_issues
+            .iter()
+            .filter(|i| i.code == "CITE_NAKED_SUPERSCRIPT")
+            .collect();
+        let leaks: Vec<&LintIssue> = nature_issues
+            .iter()
+            .filter(|i| i.code == "FMT_SUPERSCRIPT_LEAK")
+            .collect();
+        assert_eq!(naked.len(), 1, "issues: {nature_issues:?}");
+        assert_eq!(naked[0].para_idx, Some(3));
+        assert!(naked[0].message.contains("40–42"));
+        assert_eq!(leaks.len(), 1, "issues: {nature_issues:?}");
+        assert_eq!(leaks[0].para_idx, Some(3));
+        assert!(leaks[0].message.contains("this phrase leaked"));
+
+        let sub_issues = lint_document(doc, &idx, LintProfile::Submission);
+        assert!(sub_issues.iter().any(|i| i.code == "CITE_NAKED_SUPERSCRIPT"));
+        assert!(sub_issues.iter().any(|i| i.code == "FMT_SUPERSCRIPT_LEAK"));
     }
 }

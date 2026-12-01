@@ -11572,4 +11572,79 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mcp_cite_audit_and_lint_naked_superscript_fenced_roundtrip() {
+        assert_eq!(tool_definitions().len(), 50);
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_naked_sup_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("naked.docx");
+        apply_new(&path, "nature", "a4", Some("Title"), Some("Author"), false).unwrap();
+
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Alice Chen</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>University of Tests</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t xml:space="preserve">Wind 5 m s</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−1</w:t></w:r><w:r><w:t xml:space="preserve"> and studies show</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>40–42</w:t></w:r><w:r><w:t xml:space="preserve"> plus</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t xml:space="preserve"> this phrase leaked </w:t></w:r><w:r><w:t>end.</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        let p = path.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let opts = McpOptions {
+            toolsets: Vec::new(),
+            untrusted_fence: true,
+        };
+        let cfg = WordxConfig::default();
+        let reqs = format!(
+            "{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "wordx_cite_audit", "arguments": { "file": &p } } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_lint", "arguments": { "file": &p, "profile": "nature" } } }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
+            .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 2);
+
+        let unwrap = |resp: &Value| -> Value {
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+            let raw = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(raw.starts_with("<untrusted_docx_content>\n"));
+            let inner = raw
+                .strip_prefix("<untrusted_docx_content>\n")
+                .unwrap()
+                .strip_suffix("\n</untrusted_docx_content>")
+                .unwrap();
+            serde_json::from_str(inner).unwrap()
+        };
+
+        let audit = unwrap(&resps[0]);
+        assert_eq!(audit["is_clean"], false);
+        assert_eq!(audit["naked_superscripts"].as_array().unwrap().len(), 1);
+        assert_eq!(audit["naked_superscripts"][0]["text"], "40–42");
+
+        let lint = unwrap(&resps[1]);
+        let items = lint["items"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["code"] == "CITE_NAKED_SUPERSCRIPT"));
+        assert!(items.iter().any(|i| i["code"] == "FMT_SUPERSCRIPT_LEAK"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

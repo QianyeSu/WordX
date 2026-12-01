@@ -104,6 +104,38 @@ pub struct UncitedLibraryItem {
     pub year: String,
 }
 
+/// Hardcoded/naked superscript citation or missing-citation placeholder found outside dynamic fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NakedSuperscriptItem {
+    pub part: String,
+    pub para_idx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub para_id: Option<String>,
+    pub text: String,
+    pub snippet: String,
+    pub reason: String,
+}
+
+/// Kind of non-field superscript anomaly flagged by `scan_superscript_findings_in_part`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SuperscriptIssueKind {
+    NakedCitation,
+    SuperscriptLeak,
+}
+
+/// Combined superscript finding returned by `scan_superscript_findings_in_part` for `cite audit` and `lint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuperscriptFinding {
+    pub kind: SuperscriptIssueKind,
+    pub part: String,
+    pub para_idx: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub para_id: Option<String>,
+    pub text: String,
+    pub snippet: String,
+    pub reason: String,
+}
+
 /// Complete cross-part citation integrity audit report.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CiteAuditReport {
@@ -125,6 +157,8 @@ pub struct CiteAuditReport {
     pub missing_items: Vec<MissingCitedItem>,
     pub stale_items: Vec<StaleCitedItem>,
     pub uncited_items: Vec<UncitedLibraryItem>,
+    #[serde(default)]
+    pub naked_superscripts: Vec<NakedSuperscriptItem>,
     pub issue_count: usize,
     pub is_clean: bool,
 }
@@ -139,6 +173,7 @@ impl CiteAuditReport {
             + self.preference_issues.len()
             + self.missing_items.len()
             + self.stale_items.len()
+            + self.naked_superscripts.len()
     }
 }
 
@@ -252,10 +287,24 @@ pub fn audit_citations_in_parts(
     let mut cited_uris: HashSet<String> = HashSet::new();
     let mut missing_map: BTreeMap<String, MissingCitedItem> = BTreeMap::new();
     let mut stale_map: BTreeMap<String, StaleCitedItem> = BTreeMap::new();
+    let mut naked_superscripts: Vec<NakedSuperscriptItem> = Vec::new();
 
     for &(part_name, xml) in parts {
         parts_scanned.push(part_name.to_string());
         let index = DocumentIndex::parse(xml)?;
+
+        for finding in scan_superscript_findings_in_part(part_name, xml, &index) {
+            if finding.kind == SuperscriptIssueKind::NakedCitation {
+                naked_superscripts.push(NakedSuperscriptItem {
+                    part: finding.part,
+                    para_idx: finding.para_idx,
+                    para_id: finding.para_id,
+                    text: finding.text,
+                    snippet: finding.snippet,
+                    reason: finding.reason,
+                });
+            }
+        }
 
         for orphan in &index.orphan_fld_chars {
             orphan_fld_chars.push(AuditOrphanFldChar {
@@ -440,7 +489,8 @@ pub fn audit_citations_in_parts(
         + preference_issues.len()
         + missing_items.len()
         + stale_items.len()
-        + uncited_items.len();
+        + uncited_items.len()
+        + naked_superscripts.len();
 
     Ok(CiteAuditReport {
         parts_scanned,
@@ -461,9 +511,529 @@ pub fn audit_citations_in_parts(
         missing_items,
         stale_items,
         uncited_items,
+        naked_superscripts,
         issue_count,
         is_clean: issue_count == 0,
     })
+}
+
+const SUPERSCRIPT_UNIT_TOKENS: &[&str] = &[
+    "m", "cm", "mm", "km", "dm", "um", "nm", "s", "ms", "min", "h", "hr", "d", "day", "yr", "K",
+    "Pa", "hPa", "kPa", "MPa", "bar", "kg", "g", "mg", "W", "kW", "MW", "J", "kJ", "N", "mol",
+    "Hz", "kHz", "MHz", "GHz", "V", "A", "L", "mL", "%", "°",
+];
+
+const BODY_SECTION_PREFIXES: &[&str] = &[
+    "abstract",
+    "summary",
+    "introduction",
+    "background",
+    "methods",
+    "materials and methods",
+    "results",
+    "discussion",
+    "conclusions",
+    "references",
+    "acknowledg",
+    "摘要",
+    "引言",
+    "前言",
+    "正文",
+    "方法",
+    "结果",
+    "讨论",
+    "参考文献",
+];
+
+const AFFILIATION_KEYWORDS: &[&str] = &[
+    "university",
+    "department",
+    "institute",
+    "laboratory",
+    "college",
+    "school of",
+    "academy of",
+    "center for",
+    "centre for",
+    "faculty of",
+    "correspondence",
+    "corresponding author",
+    "affiliation",
+    "大学",
+    "学院",
+    "研究所",
+    "实验室",
+    "通讯作者",
+    "邮箱",
+];
+
+#[derive(Debug, Clone)]
+struct RunPiece {
+    text: String,
+    is_superscript: bool,
+}
+
+fn is_affiliation_paragraph(para_idx: usize, para_text: &str, seen_body_section: bool) -> bool {
+    let lower = para_text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains('@') {
+        return true;
+    }
+    if para_idx < 30 && !seen_body_section {
+        return AFFILIATION_KEYWORDS.iter().any(|kw| lower.contains(kw));
+    }
+    false
+}
+
+fn ends_with_prose_sentence(para_text: &str) -> bool {
+    let t = para_text.trim_end();
+    let Some(last) = t.chars().last() else {
+        return false;
+    };
+    if matches!(last, '。' | '？' | '！' | '?' | '!') {
+        return true;
+    }
+    if last != '.' {
+        return false;
+    }
+    let without_dot = t.strip_suffix('.').unwrap_or(t).trim_end();
+    let prev_word = without_dot
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .next_back()
+        .unwrap_or("");
+    let char_len = prev_word.chars().count();
+    !(char_len == 1 && prev_word.chars().all(|c| c.is_ascii_uppercase()))
+}
+
+fn is_author_list_paragraph(
+    para_idx: usize,
+    para_text: &str,
+    runs: &[RunPiece],
+    seen_body_section: bool,
+) -> bool {
+    if seen_body_section || para_idx >= 15 || ends_with_prose_sentence(para_text) {
+        return false;
+    }
+    let has_short_sup = runs.iter().any(|r| {
+        let trimmed = r.text.trim();
+        r.is_superscript && !trimmed.is_empty() && trimmed.chars().count() <= 8
+    });
+    if !has_short_sup {
+        return false;
+    }
+    if runs.iter().any(|r| {
+        r.is_superscript && r.text.chars().any(|c| matches!(c, '*' | '†' | '‡' | '§'))
+    }) {
+        return true;
+    }
+    let mut name_like_sup = false;
+    let mut prefix = String::new();
+    for r in runs {
+        if r.is_superscript {
+            let trimmed_pre = prefix.trim_end();
+            let last_tok = trimmed_pre
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')'))
+                .next_back()
+                .unwrap_or("");
+            if last_tok
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+            {
+                name_like_sup = true;
+            }
+        }
+        prefix.push_str(&r.text);
+    }
+    name_like_sup && (para_text.contains(',') || para_text.contains(" and "))
+}
+
+fn is_ordinal_superscript(sup: &str, preceding_raw: &str) -> bool {
+    let lower = sup.to_ascii_lowercase();
+    if matches!(lower.as_str(), "st" | "nd" | "rd" | "th") {
+        return preceding_raw
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_digit());
+    }
+    for suf in ["st", "nd", "rd", "th"] {
+        if let Some(stem) = lower.strip_suffix(suf) {
+            return !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit());
+        }
+    }
+    false
+}
+
+fn is_unit_or_exponent_context(sup: &str, preceding_raw: &str) -> bool {
+    if sup.starts_with(['−', '-', '+', '°']) {
+        return true;
+    }
+    if sup.chars().any(|c| matches!(c, '*' | '†' | '‡' | '§' | '#')) {
+        return true;
+    }
+    if is_ordinal_superscript(sup, preceding_raw) {
+        return true;
+    }
+    if let Some(last_ch) = preceding_raw.chars().last() {
+        if matches!(last_ch, '^' | '−' | '-' | '×' | '°') {
+            return true;
+        }
+        if !last_ch.is_whitespace() {
+            let token_start = preceding_raw
+                .rfind(|c: char| {
+                    c.is_whitespace() || c.is_ascii_digit() || matches!(c, '(' | '[' | '/' | '·')
+                })
+                .map_or(0, |idx| {
+                    let ch_len = preceding_raw[idx..].chars().next().map_or(1, char::len_utf8);
+                    idx + ch_len
+                });
+            let trailing_unit = &preceding_raw[token_start..];
+            if SUPERSCRIPT_UNIT_TOKENS.contains(&trailing_unit) {
+                return true;
+            }
+            if preceding_raw.ends_with("10")
+                && !preceding_raw
+                    .strip_suffix("10")
+                    .and_then(|s| s.chars().last())
+                    .is_some_and(|c| c.is_ascii_digit())
+                && sup.chars().all(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_missing_citation_placeholder(sup: &str) -> bool {
+    let lower = sup.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "xx" | "xxx" | "??" | "?" | "[?]" | "[xx]" | "[xxx]" | "[cite]" | "[ref]" | "cite?" | "ref?"
+    ) || lower.starts_with("cite:")
+        || lower.starts_with("ref:")
+}
+
+fn is_naked_numeric_citation(sup: &str) -> bool {
+    let mut inner = sup.trim();
+    if let Some(stripped) = inner.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner = stripped.trim();
+    }
+    if inner.is_empty() {
+        return false;
+    }
+    let has_digit = inner.chars().any(|c| c.is_ascii_digit());
+    let valid_chars = inner.chars().all(|c| {
+        c.is_ascii_digit()
+            || matches!(c, ',' | ';' | ' ' | '-' | '\u{2013}' | '\u{2014}' | '\u{2212}')
+    });
+    has_digit && valid_chars && !inner.chars().all(|c| c == '0')
+}
+
+fn count_alpha_words(text: &str) -> usize {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.chars().filter(|c| c.is_alphabetic()).count() >= 2)
+        .count()
+}
+
+fn make_para_snippet(para_text: &str, needle: &str) -> String {
+    let trimmed = para_text.trim();
+    if trimmed.chars().count() <= 110 {
+        return trimmed.to_string();
+    }
+    if let Some(pos) = trimmed.find(needle) {
+        let start_byte = trimmed[..pos]
+            .char_indices()
+            .rev()
+            .nth(30)
+            .map_or(0, |(idx, _)| idx);
+        trimmed[start_byte..].chars().take(110).collect()
+    } else {
+        trimmed.chars().take(110).collect()
+    }
+}
+
+/// Scans an OOXML text part (`word/document.xml`, `footnotes.xml`, `endnotes.xml`) in a single pass
+/// for non-field `<w:vertAlign w:val="superscript"/>` runs indicating hardcoded citations (`NakedCitation`)
+/// or accidental superscript formatting leakage (`SuperscriptLeak`).
+pub fn scan_superscript_findings_in_part(
+    part_name: &str,
+    xml: &str,
+    _index: &DocumentIndex,
+) -> Vec<SuperscriptFinding> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut findings = Vec::new();
+    let mut next_para_idx = 0usize;
+    let mut para_stack: Vec<(usize, Option<String>, Vec<RunPiece>)> = Vec::new();
+    let mut seen_body_section = false;
+
+    let mut fallback_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut fld_simple_depth = 0usize;
+    let mut fld_char_depth = 0usize;
+
+    let mut in_run = false;
+    let mut run_is_sup = false;
+    let mut run_has_note_ref = false;
+    let mut run_text = String::new();
+    let mut in_wt = false;
+
+    let mut flush_paragraph = |p_idx: usize, para_id: Option<String>, raw_runs: Vec<RunPiece>| {
+        let mut coalesced: Vec<RunPiece> = Vec::with_capacity(raw_runs.len());
+        for piece in raw_runs {
+            if piece.text.is_empty() {
+                continue;
+            }
+            if let Some(last) = coalesced.last_mut() {
+                if last.is_superscript == piece.is_superscript {
+                    last.text.push_str(&piece.text);
+                    continue;
+                }
+            }
+            coalesced.push(piece);
+        }
+
+        let para_text: String = coalesced.iter().map(|r| r.text.as_str()).collect();
+        let trimmed_para = para_text.trim();
+        let para_lower = trimmed_para.to_ascii_lowercase();
+        if part_name == "word/document.xml"
+            && BODY_SECTION_PREFIXES
+                .iter()
+                .any(|pfx| para_lower.starts_with(pfx))
+        {
+            seen_body_section = true;
+        }
+
+        if coalesced.iter().all(|r| !r.is_superscript) {
+            return;
+        }
+        if is_affiliation_paragraph(p_idx, trimmed_para, seen_body_section)
+            || is_author_list_paragraph(p_idx, trimmed_para, &coalesced, seen_body_section)
+        {
+            return;
+        }
+
+        let mut preceding = String::new();
+        for piece in &coalesced {
+            if piece.is_superscript {
+                let sup_trim = piece.text.trim();
+                if !sup_trim.is_empty() && !is_unit_or_exponent_context(sup_trim, &preceding) {
+                    if is_missing_citation_placeholder(sup_trim) {
+                        findings.push(SuperscriptFinding {
+                            kind: SuperscriptIssueKind::NakedCitation,
+                            part: part_name.to_string(),
+                            para_idx: Some(p_idx),
+                            para_id: para_id.clone(),
+                            text: sup_trim.to_string(),
+                            snippet: make_para_snippet(trimmed_para, sup_trim),
+                            reason: "missing-citation superscript placeholder outside dynamic field"
+                                .to_string(),
+                        });
+                    } else if is_naked_numeric_citation(sup_trim) {
+                        findings.push(SuperscriptFinding {
+                            kind: SuperscriptIssueKind::NakedCitation,
+                            part: part_name.to_string(),
+                            para_idx: Some(p_idx),
+                            para_id: para_id.clone(),
+                            text: sup_trim.to_string(),
+                            snippet: make_para_snippet(trimmed_para, sup_trim),
+                            reason: "naked hardcoded superscript citation outside dynamic field"
+                                .to_string(),
+                        });
+                    } else {
+                        let non_space_chars =
+                            sup_trim.chars().filter(|c| !c.is_whitespace()).count();
+                        let alpha_words = count_alpha_words(sup_trim);
+                        let boundary_space_leak = alpha_words >= 1
+                            && (piece.text.starts_with(char::is_whitespace)
+                                || piece.text.ends_with(char::is_whitespace));
+                        if non_space_chars >= 12 || alpha_words >= 2 || boundary_space_leak {
+                            findings.push(SuperscriptFinding {
+                                kind: SuperscriptIssueKind::SuperscriptLeak,
+                                part: part_name.to_string(),
+                                para_idx: Some(p_idx),
+                                para_id: para_id.clone(),
+                                text: piece.text.clone(),
+                                snippet: make_para_snippet(trimmed_para, sup_trim),
+                                reason: format!(
+                                    "superscript formatting (<w:vertAlign w:val=\"superscript\"/>) leaked onto prose text ({non_space_chars} chars, {alpha_words} words)"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            preceding.push_str(&piece.text);
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:p" => {
+                        let p_idx = next_para_idx;
+                        next_para_idx += 1;
+                        let mut p_id = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == b"paraId" {
+                                if let Ok(v) = std::str::from_utf8(&attr.value) {
+                                    let t = v.trim();
+                                    if !t.is_empty() {
+                                        p_id = Some(t.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        para_stack.push((p_idx, p_id, Vec::new()));
+                    }
+                    b"w:pPr" if !para_stack.is_empty() => ppr_depth += 1,
+                    b"m:oMath" | b"m:oMathPara" => math_depth += 1,
+                    b"w:del" if ppr_depth == 0 => del_depth += 1,
+                    b"w:fldSimple" => fld_simple_depth += 1,
+                    b"w:r" if ppr_depth == 0 && del_depth == 0 => {
+                        in_run = true;
+                        run_is_sup = false;
+                        run_has_note_ref = false;
+                        run_text.clear();
+                    }
+                    b"w:vertAlign" if in_run && math_depth == 0 => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"w:val" {
+                                if let Ok(v) = std::str::from_utf8(&attr.value) {
+                                    if v.trim().eq_ignore_ascii_case("superscript") {
+                                        run_is_sup = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b"w:footnoteReference" | b"w:endnoteReference" if in_run => {
+                        run_has_note_ref = true;
+                    }
+                    b"w:fldChar" if in_run => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"w:fldCharType" {
+                                if let Ok(v) = std::str::from_utf8(&attr.value) {
+                                    match v.trim() {
+                                        "begin" => fld_char_depth += 1,
+                                        "end" => fld_char_depth = fld_char_depth.saturating_sub(1),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b"w:t" if in_run && ppr_depth == 0 && del_depth == 0 => {
+                        in_wt = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    b"w:p" => {
+                        next_para_idx += 1;
+                    }
+                    b"w:vertAlign" if in_run && math_depth == 0 => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"w:val" {
+                                if let Ok(v) = std::str::from_utf8(&attr.value) {
+                                    if v.trim().eq_ignore_ascii_case("superscript") {
+                                        run_is_sup = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b"w:footnoteReference" | b"w:endnoteReference" if in_run => {
+                        run_has_note_ref = true;
+                    }
+                    b"w:fldChar" if in_run => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"w:fldCharType" {
+                                if let Ok(v) = std::str::from_utf8(&attr.value) {
+                                    match v.trim() {
+                                        "begin" => fld_char_depth += 1,
+                                        "end" => fld_char_depth = fld_char_depth.saturating_sub(1),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+                if let Ok(t) = e.unescape() {
+                    run_text.push_str(&t);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == b"mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    b"w:t" => in_wt = false,
+                    b"w:r" if in_run => {
+                        if !run_text.is_empty() {
+                            let is_sup = run_is_sup
+                                && fld_char_depth == 0
+                                && fld_simple_depth == 0
+                                && math_depth == 0
+                                && !run_has_note_ref;
+                            if let Some((_, _, runs)) = para_stack.last_mut() {
+                                runs.push(RunPiece {
+                                    text: std::mem::take(&mut run_text),
+                                    is_superscript: is_sup,
+                                });
+                            }
+                        }
+                        in_run = false;
+                        run_is_sup = false;
+                        run_has_note_ref = false;
+                    }
+                    b"w:fldSimple" => fld_simple_depth = fld_simple_depth.saturating_sub(1),
+                    b"w:pPr" if !para_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
+                    b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    b"w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                    b"w:p" => {
+                        if let Some((p_idx, p_id, runs)) = para_stack.pop() {
+                            flush_paragraph(p_idx, p_id, runs);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    findings
 }
 
 fn is_bibliography_kind(kind: CitationKind) -> bool {
@@ -1001,5 +1571,84 @@ mod tests {
         assert!(c_keys.contains(&"MISS0002".to_string()));
         assert!(!c_keys.contains(&"UNCIT003".to_string()));
         assert!(c_dois.is_empty());
+    }
+
+    #[test]
+    fn detects_naked_superscripts_and_ignores_exponents_units_affiliations_and_fields() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+            // p0: author affiliations (ignored)
+            r#"<w:p><w:r><w:t>Alice Chen</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r><w:r><w:t>, Bob Lee</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:p>"#,
+            // p1: institution affiliation (ignored)
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Department of Climate Dynamics, University of Example</w:t></w:r></w:p>"#,
+            // p2: valid physics units, exponents, ordinals, math, dynamic Zotero field (all ignored)
+            r#"<w:p><w:r><w:t xml:space="preserve">Wind 5 m s</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−1</w:t></w:r><w:r><w:t xml:space="preserve"> at 10</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>−2</w:t></w:r><w:r><w:t xml:space="preserve"> on 2</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>nd</w:t></w:r><w:r><w:t xml:space="preserve"> day at 25</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>°</w:t></w:r><w:r><w:t>C</w:t></w:r>"#,
+            r#"<m:oMath><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"Z1","citationItems":[{"id":1}]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>.</w:t></w:r></w:p>"#,
+            // p3: naked citation "12", split range "40–42", placeholder "xx"
+            r#"<w:p w14:paraId="AA00BB11"><w:r><w:t>Recent studies report weakening</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>12</w:t></w:r><w:r><w:t xml:space="preserve"> and expansion</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>40</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>–42</w:t></w:r><w:r><w:t xml:space="preserve"> pending cite</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>xx</w:t></w:r><w:r><w:t>.</w:t></w:r></w:p>"#,
+            // p4: leaked multi-word superscript
+            r#"<w:p><w:r><w:t>Note </w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t xml:space="preserve">this phrase leaked </w:t></w:r><w:r><w:t>into prose.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let findings = scan_superscript_findings_in_part("word/document.xml", doc, &idx);
+        let naked: Vec<&SuperscriptFinding> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::NakedCitation)
+            .collect();
+        let leaks: Vec<&SuperscriptFinding> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::SuperscriptLeak)
+            .collect();
+
+        assert_eq!(naked.len(), 3, "naked findings: {naked:?}");
+        assert_eq!(naked[0].text, "12");
+        assert_eq!(naked[0].para_idx, Some(3));
+        assert_eq!(naked[0].para_id.as_deref(), Some("AA00BB11"));
+        assert_eq!(naked[1].text, "40–42");
+        assert_eq!(naked[2].text, "xx");
+
+        assert_eq!(leaks.len(), 1, "leak findings: {leaks:?}");
+        assert_eq!(leaks[0].para_idx, Some(4));
+        assert_eq!(leaks[0].text, "this phrase leaked ");
+
+        let audit_rep = audit_citations_in_parts(&[("word/document.xml", doc)], None, None, None).unwrap();
+        assert_eq!(audit_rep.naked_superscripts.len(), 3);
+        assert!(!audit_rep.is_clean);
+    }
+
+    #[test]
+    fn handles_single_digit_en_dash_ranges_and_cjk_superscripts_without_panics() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Single-digit ranges</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1–2</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> and </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,2,4–6</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> and CJK </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>这是意外泄露到正文中的上标长句子</w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> on the </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2nd</w:t></w:r>"#,
+            r#"<w:r><w:t> attempt.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let findings = scan_superscript_findings_in_part("word/document.xml", doc, &idx);
+        let naked: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::NakedCitation)
+            .map(|f| f.text.as_str())
+            .collect();
+        let leaks: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::SuperscriptLeak)
+            .map(|f| f.text.as_str())
+            .collect();
+
+        assert_eq!(naked, vec!["1–2", "1,2,4–6"]);
+        assert_eq!(leaks, vec!["这是意外泄露到正文中的上标长句子"]);
     }
 }
