@@ -3,8 +3,11 @@ use std::path::Path;
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AcceptReport, DiffReport, RejectReport, RevisionFilter, accept_revisions, diff_documents,
-    list_revisions, reject_all_revisions, reject_revisions, resolve_comment,
+    AcceptReport, CommentExportFormat, CommentExportOptions, CommentExportReport, DiffReport,
+    RejectReport, RevisionFilter, RevisionSummaryReport, accept_revisions, diff_documents,
+    export_comments_threads, format_revision_summary_markdown, list_revisions,
+    parse_comment_export_format, reject_all_revisions, reject_revisions, resolve_comment,
+    summarize_revisions,
 };
 use wordx_span::DocumentIndex;
 
@@ -320,6 +323,116 @@ pub fn cmd_comments_resolve(
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()
         );
+    }
+    Ok(())
+}
+
+pub fn apply_comments_export(
+    pkg: &DocxPackage,
+    opts: &CommentExportOptions,
+) -> Result<CommentExportReport, String> {
+    let mut wanted = vec!["word/document.xml"];
+    if pkg.has_part("word/comments.xml") {
+        wanted.push("word/comments.xml");
+    }
+    if pkg.has_part("word/commentsExtended.xml") {
+        wanted.push("word/commentsExtended.xml");
+    }
+    let batch = pkg
+        .read_parts_batch_strings(&wanted)
+        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .get("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let comments_xml = batch.get("word/comments.xml").map(String::as_str);
+    let comments_ext = batch.get("word/commentsExtended.xml").map(String::as_str);
+    export_comments_threads(doc_xml, comments_xml, comments_ext, opts).map_err(|e| e.to_string())
+}
+
+pub fn cmd_comments_export(
+    path: &Path,
+    format_raw: Option<&str>,
+    include_resolved: bool,
+    author: Option<&str>,
+    output: Option<&Path>,
+    json_out: bool,
+) -> Result<(), String> {
+    let format = match format_raw {
+        Some(raw) => parse_comment_export_format(raw).map_err(|e| e.to_string())?,
+        None if json_out => CommentExportFormat::Json,
+        None => CommentExportFormat::Md,
+    };
+    let opts = CommentExportOptions {
+        format,
+        include_resolved,
+        author: author.map(ToString::to_string),
+    };
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_comments_export(&pkg, &opts)?;
+
+    if let Some(out_path) = output {
+        std::fs::write(out_path, &rep.rendered).map_err(|e| e.to_string())?;
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "[OK] Exported {} comment thread(s) ({} comment(s)) -> {}",
+                rep.total_threads,
+                rep.total_comments,
+                out_path.display()
+            );
+        }
+    } else if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", rep.rendered);
+        if !rep.rendered.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_review_summary(
+    pkg: &DocxPackage,
+    author: Option<&str>,
+) -> Result<RevisionSummaryReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    Ok(summarize_revisions(&doc_xml, &idx, author))
+}
+
+pub fn cmd_review_summary(
+    path: &Path,
+    author: Option<&str>,
+    format_raw: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let fmt = format_raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| if json_out { "json".to_string() } else { "md".to_string() });
+    if !matches!(fmt.as_str(), "md" | "markdown" | "json") {
+        return Err(format!(
+            "unknown review summary format '{fmt}' (expected md|json)"
+        ));
+    }
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let rep = apply_review_summary(&pkg, author)?;
+    if json_out || fmt == "json" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", format_revision_summary_markdown(&rep));
     }
     Ok(())
 }

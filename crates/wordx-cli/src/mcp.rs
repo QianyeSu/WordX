@@ -11,16 +11,18 @@ use wordx_cite::{ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
-    AddListOptions, AlignKind, DocGridKind, EditOptions, FormatPreset, HeaderFooterSlot,
-    IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile, MetaSetSpec, NoteKind,
-    OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector,
-    TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector, accept_all_revisions,
-    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset, format_text,
-    inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
+    AddListOptions, AlignKind, CommentExportFormat, CommentExportOptions, DocGridKind, EditOptions,
+    FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode, LineSpacingSpec, LintProfile,
+    MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
+    ParaSelector, RichMode, SdtSelector, TemplateFillOptions, TemplateValue, TextFormatSpec,
+    TextboxSelector, accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text_with_opts, format_para, format_preset, format_revision_summary_markdown,
+    format_text, inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_revisions, list_sections, list_styles, list_textboxes,
-    list_xrefs, normalize_color, parse_comments_full, parse_font_size_pt, parse_length_twips,
-    read_textbox, reject_all_revisions, sdt_get, sdt_list, table_append_row, table_export,
-    table_set_cell, toggle_checkbox, update_section_layout,
+    list_xrefs, normalize_color, parse_comment_export_format, parse_comments_full,
+    parse_font_size_pt, parse_length_twips, read_textbox, reject_all_revisions, sdt_get, sdt_list,
+    summarize_revisions, table_append_row, table_export, table_set_cell, toggle_checkbox,
+    update_section_layout,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -66,7 +68,8 @@ use crate::format_cmds::{
     apply_header_footer_set, apply_header_footer_unlink, build_para_scope, parse_twips_or_length,
 };
 use crate::review_cmds::{
-    apply_comments_resolve, apply_diff, apply_review_accept, apply_review_reject,
+    apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept,
+    apply_review_reject,
 };
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_from_csv,
@@ -1274,34 +1277,59 @@ fn dispatch_tool(
         }
         "wordx_comments_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let (offset, limit, max_bytes) = parse_pagination_args(args);
-            let unresolved_only = opt_bool(args, "unresolved_only", false);
+            let action = opt_str(args, "action").unwrap_or("list");
             let cached = doc_cache.get_or_load(&file)?;
-            let mut comments = if cached.pkg.has_part("word/comments.xml") {
-                let cxml = cached
-                    .pkg
-                    .read_part_string("word/comments.xml")
-                    .map_err(|e| e.to_string())?;
-                let ext_xml = if cached.pkg.has_part("word/commentsExtended.xml") {
-                    Some(
-                        cached
+            match action {
+                "list" => {
+                    let (offset, limit, max_bytes) = parse_pagination_args(args);
+                    let unresolved_only = opt_bool(args, "unresolved_only", false);
+                    let mut comments = if cached.pkg.has_part("word/comments.xml") {
+                        let cxml = cached
                             .pkg
-                            .read_part_string("word/commentsExtended.xml")
-                            .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                parse_comments_full(&cxml, &cached.doc_xml, ext_xml.as_deref())
-                    .map_err(|e| e.to_string())?
-            } else {
-                Vec::new()
-            };
-            if unresolved_only {
-                comments.retain(|c| !c.resolved);
+                            .read_part_string("word/comments.xml")
+                            .map_err(|e| e.to_string())?;
+                        let ext_xml = if cached.pkg.has_part("word/commentsExtended.xml") {
+                            Some(
+                                cached
+                                    .pkg
+                                    .read_part_string("word/commentsExtended.xml")
+                                    .map_err(|e| e.to_string())?,
+                            )
+                        } else {
+                            None
+                        };
+                        parse_comments_full(&cxml, &cached.doc_xml, ext_xml.as_deref())
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        Vec::new()
+                    };
+                    if unresolved_only {
+                        comments.retain(|c| !c.resolved);
+                    }
+                    let paged = paginate_items(comments, offset, limit, max_bytes);
+                    serde_json::to_value(paged).map_err(|e| e.to_string())
+                }
+                "export" => {
+                    let format = match opt_str(args, "format") {
+                        Some(raw) => {
+                            parse_comment_export_format(raw).map_err(|e| e.to_string())?
+                        }
+                        None => CommentExportFormat::Md,
+                    };
+                    let include_resolved = opt_bool(args, "include_resolved", true);
+                    let author = opt_str(args, "author").map(ToString::to_string);
+                    let export_opts = CommentExportOptions {
+                        format,
+                        include_resolved,
+                        author,
+                    };
+                    let rep = apply_comments_export(&cached.pkg, &export_opts)?;
+                    serde_json::to_value(rep).map_err(|e| e.to_string())
+                }
+                other => Err(format!(
+                    "unknown wordx_comments_list action '{other}' (expected list|export)"
+                )),
             }
-            let paged = paginate_items(comments, offset, limit, max_bytes);
-            serde_json::to_value(paged).map_err(|e| e.to_string())
         }
         "wordx_table_read" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -3184,11 +3212,38 @@ fn dispatch_tool(
         }
         "wordx_review_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
-            let (offset, limit, max_bytes) = parse_pagination_args(args);
             let cached = doc_cache.get_or_load(&file)?;
-            let items = list_revisions(&cached.doc_xml, &cached.doc_index);
-            let paged = paginate_items(items, offset, limit, max_bytes);
-            serde_json::to_value(paged).map_err(|e| e.to_string())
+            let author = opt_str(args, "author");
+            if opt_bool(args, "summary", false) {
+                let fmt = opt_str(args, "format")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "json".to_string());
+                if !matches!(fmt.as_str(), "md" | "markdown" | "json") {
+                    return Err(format!(
+                        "unknown review summary format '{fmt}' (expected md|json)"
+                    ));
+                }
+                let rep = summarize_revisions(&cached.doc_xml, &cached.doc_index, author);
+                let mut val = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
+                if fmt == "md" || fmt == "markdown" {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("format".to_string(), json!("md"));
+                        obj.insert(
+                            "markdown".to_string(),
+                            json!(format_revision_summary_markdown(&rep)),
+                        );
+                    }
+                }
+                Ok(val)
+            } else {
+                let (offset, limit, max_bytes) = parse_pagination_args(args);
+                let mut items = list_revisions(&cached.doc_xml, &cached.doc_index);
+                if let Some(a) = author.map(str::trim).filter(|s| !s.is_empty()) {
+                    items.retain(|i| i.author.trim().eq_ignore_ascii_case(a));
+                }
+                let paged = paginate_items(items, offset, limit, max_bytes);
+                serde_json::to_value(paged).map_err(|e| e.to_string())
+            }
         }
         "wordx_review_accept" => {
             let input = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -4628,9 +4683,13 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_comments_list",
-            "List review comments from word/comments.xml (with resolved status, parent_id, and cursor/byte-budget pagination).",
+            "List review comments from word/comments.xml (action=list, default) or export threaded Response-to-Reviewers reports in Markdown/CSV/JSON (action=export).",
             json!({
                 "file": { "type": "string" },
+                "action": { "type": "string", "enum": ["list", "export"] },
+                "format": { "type": "string", "enum": ["md", "csv", "json"] },
+                "include_resolved": { "type": "boolean" },
+                "author": { "type": "string" },
                 "unresolved_only": { "type": "boolean" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
@@ -5105,9 +5164,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_review_list",
-            "List every Track Changes <w:ins>/<w:del> revision with id, kind, author, date, paragraph index, and text with cursor/byte-budget pagination.",
+            "List Track Changes revisions with pagination, or aggregate per-author word deltas and paragraph hotspots (summary=true, format=md|json).",
             json!({
                 "file": { "type": "string" },
+                "summary": { "type": "boolean" },
+                "format": { "type": "string", "enum": ["md", "json"] },
+                "author": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "cursor": { "type": "string" },
@@ -10169,6 +10231,156 @@ mod tests {
             let val = build_validate_report(Path::new(f.as_str().unwrap())).unwrap();
             assert!(val.ok, "split slice validation failed: {:?}", val.part_errors);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_comments_export_and_review_summary_fenced_roundtrip() {
+        assert_eq!(tool_definitions().len(), 49);
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_comments_summary_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("review.docx");
+
+        apply_new(&path, "blank", "a4", Some("Review Test"), Some("Author"), false).unwrap();
+        let p = path.display().to_string();
+        let cfg = WordxConfig::default();
+
+        // Phase 1: populate tracked edits + threaded comments (one open + reply, one resolved)
+        let sandbox_rw = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let opts_rw = McpOptions::default();
+        let setup_reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_edit_insert_paragraph", "arguments": { "file": &p, "para": "p0", "text": "Base paragraph content here", "track": false } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_edit_replace_text", "arguments": { "file": &p, "para": "p1", "old": "content", "new": "revised words", "track": true, "author": "Alice" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_comments_add", "arguments": { "file": &p, "para": "p1", "target_text": "Base", "text": "Needs detail", "author": "Reviewer 1" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_comments_add", "arguments": { "file": &p, "para": "p1", "reply_to": "1", "text": "Added detail.", "author": "Author" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_comments_add", "arguments": { "file": &p, "para": "p1", "target_text": "here", "text": "Minor typo", "author": "Reviewer 2" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_comments_resolve", "arguments": { "file": &p, "id": "3" } }
+            }),
+        );
+        let mut setup_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(setup_reqs.as_bytes()),
+            &mut setup_out,
+            &sandbox_rw,
+            &opts_rw,
+            &cfg,
+        )
+        .unwrap();
+        for line in String::from_utf8(setup_out).unwrap().lines() {
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["result"]["isError"], false, "setup failed: {v}");
+        }
+
+        // Phase 2: query read-only + --untrusted-fence on wordx_comments_list(action=export) and wordx_review_list(summary=true)
+        let sandbox_ro = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let opts_fenced = McpOptions {
+            toolsets: Vec::new(),
+            untrusted_fence: true,
+        };
+        let query_reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_comments_list", "arguments": { "file": &p, "action": "export", "format": "md", "include_resolved": false } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_comments_list", "arguments": { "file": &p, "action": "export", "format": "csv" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_comments_list", "arguments": { "file": &p, "action": "export", "format": "json" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": { "name": "wordx_review_list", "arguments": { "file": &p, "summary": true, "format": "md" } }
+            }),
+        );
+        let mut query_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(query_reqs.as_bytes()),
+            &mut query_out,
+            &sandbox_ro,
+            &opts_fenced,
+            &cfg,
+        )
+        .unwrap();
+
+        let resps: Vec<Value> = String::from_utf8(query_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+
+        let unwrap_fenced = |resp: &Value| -> Value {
+            assert_eq!(resp["result"]["isError"], false, "{resp}");
+            let raw = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(raw.starts_with("<untrusted_docx_content>\n"), "missing fence: {raw}");
+            assert!(raw.ends_with("\n</untrusted_docx_content>"), "missing close fence: {raw}");
+            let inner = raw
+                .strip_prefix("<untrusted_docx_content>\n")
+                .unwrap()
+                .strip_suffix("\n</untrusted_docx_content>")
+                .unwrap();
+            serde_json::from_str(inner).unwrap()
+        };
+
+        let md_exp = unwrap_fenced(&resps[0]);
+        assert_eq!(md_exp["total_threads"], 1);
+        assert_eq!(md_exp["total_comments"], 2);
+        assert_eq!(md_exp["threads"][0]["anchored_text"], "Base");
+        assert_eq!(md_exp["threads"][0]["replies"].as_array().unwrap().len(), 1);
+        assert!(md_exp["rendered"].as_str().unwrap().contains("Needs detail"));
+        assert!(md_exp["rendered"].as_str().unwrap().contains("Added detail."));
+
+        let csv_exp = unwrap_fenced(&resps[1]);
+        assert_eq!(csv_exp["total_threads"], 2);
+        assert_eq!(csv_exp["resolved_threads"], 1);
+        assert!(
+            csv_exp["rendered"]
+                .as_str()
+                .unwrap()
+                .starts_with("thread_id,location,para_idx,reviewer,")
+        );
+
+        let json_exp = unwrap_fenced(&resps[2]);
+        let parsed_threads: Vec<wordx_review::CommentThread> =
+            serde_json::from_str(json_exp["rendered"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_threads.len(), 2);
+        assert_eq!(parsed_threads[0].replies.len(), 1);
+
+        let rev_sum = unwrap_fenced(&resps[3]);
+        assert_eq!(rev_sum["insertions"], 1);
+        assert_eq!(rev_sum["deletions"], 1);
+        assert_eq!(rev_sum["added_words"], 2);
+        assert_eq!(rev_sum["deleted_words"], 1);
+        assert_eq!(rev_sum["net_words"], 1);
+        assert_eq!(rev_sum["by_author"][0]["author"], "Alice");
+        assert!(rev_sum["markdown"].as_str().unwrap().contains("# Revision Summary"));
 
         let _ = fs::remove_dir_all(&dir);
     }

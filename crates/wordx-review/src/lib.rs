@@ -28,15 +28,18 @@ pub mod xref;
 use thiserror::Error;
 
 pub use accept::{
-    AcceptHazard, AcceptReport, RejectReport, RevisionEntry, RevisionFilter, accept_all_revisions,
-    accept_revisions, list_revisions, reject_all_revisions, reject_revisions,
-    strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
-    strip_comments_from_document_xml,
+    AcceptHazard, AcceptReport, AuthorRevisionSummary, RejectReport, RevisionEntry,
+    RevisionFilter, RevisionHotspot, RevisionSummaryReport, accept_all_revisions,
+    accept_revisions, format_revision_summary_markdown, list_revisions, reject_all_revisions,
+    reject_revisions, strip_comment_entries_from_content_types, strip_comment_entries_from_rels,
+    strip_comments_from_document_xml, summarize_revisions,
 };
 pub use comments::{
-    AddCommentResult, CommentItem, DeleteCommentResult, add_comment, add_comment_with_range,
-    delete_comment, ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments,
-    parse_comments_full, parse_comments_with_anchors, resolve_comment,
+    AddCommentResult, CommentExportFormat, CommentExportOptions, CommentExportReport, CommentItem,
+    CommentReplyItem, CommentThread, DeleteCommentResult, add_comment, add_comment_with_range,
+    delete_comment, ensure_comments_in_content_types, ensure_comments_in_rels,
+    export_comments_threads, parse_comment_export_format, parse_comments, parse_comments_full,
+    parse_comments_with_anchors, resolve_comment,
 };
 pub use bookmarks::{
     AddBookmarkResult, BookmarkInfo, BookmarkIssue, DeleteBookmarkResult, add_bookmark,

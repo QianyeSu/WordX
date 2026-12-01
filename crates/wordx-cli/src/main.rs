@@ -58,8 +58,8 @@ use format_cmds::{
 use wordx_cite::ZoteroSearchFilter;
 use wordx_review::HeaderFooterSlot;
 use review_cmds::{
-    cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_list, cmd_review_reject,
-    cmd_review_reject_all,
+    cmd_comments_export, cmd_comments_resolve, cmd_diff, cmd_review_accept, cmd_review_list,
+    cmd_review_reject, cmd_review_reject_all, cmd_review_summary,
 };
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_export, cmd_table_from_csv,
@@ -1103,6 +1103,16 @@ enum ReviewCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Summarize Track Changes revisions per author (counts, word deltas, paragraph hotspots)
+    Summary {
+        file: PathBuf,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1192,6 +1202,20 @@ enum CommentsCmd {
         word_sync: bool,
         #[arg(long)]
         if_match: Option<String>,
+    },
+    /// Export threaded reviewer comments as Markdown, CSV, or JSON for Response-to-Reviewers workflows
+    Export {
+        file: PathBuf,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        include_resolved: bool,
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -3918,6 +3942,12 @@ fn main() -> ExitCode {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
+            ReviewCmd::Summary {
+                file,
+                author,
+                format,
+                json,
+            } => cmd_review_summary(&file, author.as_deref(), format.as_deref(), json),
         },
         Commands::Comments { action } => match action {
             CommentsCmd::List {
@@ -3998,6 +4028,21 @@ fn main() -> ExitCode {
                 &file,
                 output.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
+            ),
+            CommentsCmd::Export {
+                file,
+                format,
+                include_resolved,
+                author,
+                output,
+                json,
+            } => cmd_comments_export(
+                &file,
+                format.as_deref(),
+                include_resolved,
+                author.as_deref(),
+                output.as_deref(),
+                json,
             ),
         },
         Commands::Cite { action } => match action {

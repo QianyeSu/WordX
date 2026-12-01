@@ -72,6 +72,96 @@ pub struct DeleteCommentResult {
     pub updated_comments_ids_xml: Option<String>,
 }
 
+/// Output format for Response-to-Reviewers comment exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommentExportFormat {
+    Md,
+    Csv,
+    Json,
+}
+
+impl Default for CommentExportFormat {
+    fn default() -> Self {
+        Self::Md
+    }
+}
+
+/// Parses `"md"`, `"csv"`, or `"json"` (case-insensitive) into `CommentExportFormat`.
+pub fn parse_comment_export_format(raw: &str) -> Result<CommentExportFormat, ReviewError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "md" | "markdown" => Ok(CommentExportFormat::Md),
+        "csv" => Ok(CommentExportFormat::Csv),
+        "json" => Ok(CommentExportFormat::Json),
+        other => Err(ReviewError::Edit(format!(
+            "unknown comment export format '{other}' (expected md|csv|json)"
+        ))),
+    }
+}
+
+/// Options controlling threaded comment filtering and export formatting.
+#[derive(Debug, Clone)]
+pub struct CommentExportOptions {
+    pub format: CommentExportFormat,
+    pub include_resolved: bool,
+    pub author: Option<String>,
+}
+
+impl Default for CommentExportOptions {
+    fn default() -> Self {
+        Self {
+            format: CommentExportFormat::Md,
+            include_resolved: true,
+            author: None,
+        }
+    }
+}
+
+/// A single reply grouped under a root `CommentThread`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentReplyItem {
+    pub id: String,
+    pub author: String,
+    pub date: String,
+    pub initials: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub para_id: Option<String>,
+    pub resolved: bool,
+    pub parent_id: String,
+}
+
+/// A root reviewer comment thread grouped with its nested replies and anchored body text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentThread {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub para_idx: Option<usize>,
+    pub location: String,
+    pub author: String,
+    pub date: String,
+    pub initials: String,
+    pub anchored_text: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub para_id: Option<String>,
+    pub resolved: bool,
+    #[serde(default)]
+    pub replies: Vec<CommentReplyItem>,
+}
+
+/// Result returned by `export_comments_threads`, containing grouped threads and formatted text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentExportReport {
+    pub format: CommentExportFormat,
+    pub total_threads: usize,
+    pub total_comments: usize,
+    pub resolved_threads: usize,
+    pub unresolved_threads: usize,
+    pub threads: Vec<CommentThread>,
+    pub rendered: String,
+}
+
 /// Parses `word/comments.xml` into structured comments.
 pub fn parse_comments(comments_xml: &str) -> Result<Vec<CommentItem>, ReviewError> {
     let mut reader = Reader::from_str(comments_xml);
@@ -215,6 +305,349 @@ pub fn parse_comments_full(
     }
 
     Ok(items)
+}
+
+fn escape_md_table_cell(raw: &str) -> String {
+    raw.replace('\r', "")
+        .replace('\n', "<br>")
+        .replace('|', "\\|")
+}
+
+fn escape_csv_formula_neutral(raw: &str) -> String {
+    let clean = raw.replace('\r', "");
+    let needs_neutralize = clean.starts_with(['=', '+', '-', '@', '\t']);
+    let value = if needs_neutralize {
+        format!("'{clean}")
+    } else {
+        clean
+    };
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value
+    }
+}
+
+fn render_comment_threads_markdown(threads: &[CommentThread]) -> String {
+    if threads.is_empty() {
+        return "# Reviewer Comments\n\nNo matching comments found.\n".to_string();
+    }
+
+    let resolved = threads.iter().filter(|t| t.resolved).count();
+    let unresolved = threads.len() - resolved;
+
+    let mut out = String::from("# Reviewer Comments\n\n");
+    out.push_str(&format!(
+        "- Threads: **{}** (Open: **{}**, Resolved: **{}**)\n\n",
+        threads.len(),
+        unresolved,
+        resolved
+    ));
+    out.push_str("| ID | Location | Reviewer | Status | Anchored Quote | Comment | Replies |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+
+    for t in threads {
+        let status = if t.resolved { "Resolved" } else { "Open" };
+        let replies_cell = if t.replies.is_empty() {
+            "0".to_string()
+        } else {
+            let joined: Vec<String> = t
+                .replies
+                .iter()
+                .map(|r| format!("[#{} {}] {}", r.id, r.author, r.text))
+                .collect();
+            format!("{} ({})", t.replies.len(), joined.join("; "))
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} |\n",
+            escape_md_table_cell(&t.id),
+            escape_md_table_cell(&t.location),
+            escape_md_table_cell(&t.author),
+            status,
+            escape_md_table_cell(&t.anchored_text),
+            escape_md_table_cell(&t.text),
+            escape_md_table_cell(&replies_cell),
+        ));
+    }
+
+    for t in threads {
+        let status = if t.resolved { "Resolved" } else { "Open" };
+        out.push_str(&format!(
+            "\n### Comment #{} ({} — {}, {})\n\n",
+            t.id, t.location, t.author, status
+        ));
+        if !t.date.is_empty() {
+            out.push_str(&format!("- **Date:** {}\n", t.date));
+        }
+        if !t.anchored_text.is_empty() {
+            out.push_str(&format!(
+                "- **Anchored Text:** > {}\n",
+                t.anchored_text.replace('\n', "\n  > ")
+            ));
+        }
+        out.push_str(&format!("- **Comment:** {}\n", t.text));
+        if !t.replies.is_empty() {
+            out.push_str("- **Replies:**\n");
+            for r in &t.replies {
+                let date_part = if r.date.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", r.date)
+                };
+                out.push_str(&format!(
+                    "  - **{}** [#{}]{}: {}\n",
+                    r.author, r.id, date_part, r.text
+                ));
+            }
+        }
+    }
+
+    out
+}
+
+fn render_comment_threads_csv(threads: &[CommentThread]) -> String {
+    let mut lines = Vec::with_capacity(threads.len() + 1);
+    lines.push(
+        "thread_id,location,para_idx,reviewer,date,status,anchored_text,comment,reply_count,replies"
+            .to_string(),
+    );
+    for t in threads {
+        let para_idx_str = t.para_idx.map(|p| p.to_string()).unwrap_or_default();
+        let status = if t.resolved { "resolved" } else { "open" };
+        let replies_joined = t
+            .replies
+            .iter()
+            .map(|r| format!("[#{} {} {}] {}", r.id, r.author, r.date, r.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let row = [
+            escape_csv_formula_neutral(&t.id),
+            escape_csv_formula_neutral(&t.location),
+            escape_csv_formula_neutral(&para_idx_str),
+            escape_csv_formula_neutral(&t.author),
+            escape_csv_formula_neutral(&t.date),
+            escape_csv_formula_neutral(status),
+            escape_csv_formula_neutral(&t.anchored_text),
+            escape_csv_formula_neutral(&t.text),
+            t.replies.len().to_string(),
+            escape_csv_formula_neutral(&replies_joined),
+        ]
+        .join(",");
+        lines.push(row);
+    }
+    lines.join("\n")
+}
+
+fn push_json_escaped(out: &mut String, raw: &str) {
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            '\x08' => out.push_str(r#"\b"#),
+            '\x0c' => out.push_str(r#"\f"#),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!(r#"\u{:04x}"#, c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_json_kv_str(out: &mut String, indent: &str, key: &str, val: &str, comma: bool) {
+    out.push_str(indent);
+    push_json_escaped(out, key);
+    out.push_str(": ");
+    push_json_escaped(out, val);
+    if comma {
+        out.push(',');
+    }
+    out.push('\n');
+}
+
+fn render_comment_threads_json(threads: &[CommentThread]) -> String {
+    if threads.is_empty() {
+        return "[]".to_string();
+    }
+    let mut out = String::from("[\n");
+    for (ti, t) in threads.iter().enumerate() {
+        out.push_str("  {\n");
+        push_json_kv_str(&mut out, "    ", "id", &t.id, true);
+        if let Some(p) = t.para_idx {
+            out.push_str(&format!("    \"para_idx\": {p},\n"));
+        }
+        push_json_kv_str(&mut out, "    ", "location", &t.location, true);
+        push_json_kv_str(&mut out, "    ", "author", &t.author, true);
+        push_json_kv_str(&mut out, "    ", "date", &t.date, true);
+        push_json_kv_str(&mut out, "    ", "initials", &t.initials, true);
+        push_json_kv_str(&mut out, "    ", "anchored_text", &t.anchored_text, true);
+        push_json_kv_str(&mut out, "    ", "text", &t.text, true);
+        if let Some(ref pid) = t.para_id {
+            push_json_kv_str(&mut out, "    ", "para_id", pid, true);
+        }
+        out.push_str(&format!("    \"resolved\": {},\n", t.resolved));
+        if t.replies.is_empty() {
+            out.push_str("    \"replies\": []\n");
+        } else {
+            out.push_str("    \"replies\": [\n");
+            for (ri, r) in t.replies.iter().enumerate() {
+                out.push_str("      {\n");
+                push_json_kv_str(&mut out, "        ", "id", &r.id, true);
+                push_json_kv_str(&mut out, "        ", "author", &r.author, true);
+                push_json_kv_str(&mut out, "        ", "date", &r.date, true);
+                push_json_kv_str(&mut out, "        ", "initials", &r.initials, true);
+                push_json_kv_str(&mut out, "        ", "text", &r.text, true);
+                if let Some(ref rpid) = r.para_id {
+                    push_json_kv_str(&mut out, "        ", "para_id", rpid, true);
+                }
+                out.push_str(&format!("        \"resolved\": {},\n", r.resolved));
+                push_json_kv_str(&mut out, "        ", "parent_id", &r.parent_id, false);
+                out.push_str("      }");
+                if ri + 1 < t.replies.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("    ]\n");
+        }
+        out.push_str("  }");
+        if ti + 1 < threads.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push(']');
+    out
+}
+
+/// Groups reviewer comments and nested replies into root threads with anchored body text,
+/// applies optional `include_resolved` and `author` filters, and renders Markdown/CSV/JSON
+/// for Response-to-Reviewers workflows.
+pub fn export_comments_threads(
+    doc_xml: &str,
+    comments_xml: Option<&str>,
+    comments_ext_xml: Option<&str>,
+    opts: &CommentExportOptions,
+) -> Result<CommentExportReport, ReviewError> {
+    let items = match comments_xml {
+        Some(cxml) if !cxml.trim().is_empty() => {
+            parse_comments_full(cxml, doc_xml, comments_ext_xml)?
+        }
+        _ => Vec::new(),
+    };
+
+    let by_id: HashMap<&str, &CommentItem> =
+        items.iter().map(|c| (c.id.as_str(), c)).collect();
+
+    // Resolve each item's root thread ID (handling multi-hop reply chains and cycles safely).
+    let resolve_root_id = |start_id: &str| -> String {
+        let mut cur = start_id;
+        let mut visited = HashSet::new();
+        visited.insert(cur);
+        while let Some(item) = by_id.get(cur) {
+            if let Some(ref pid) = item.parent_id {
+                if by_id.contains_key(pid.as_str()) && visited.insert(pid.as_str()) {
+                    cur = pid.as_str();
+                    continue;
+                }
+            }
+            break;
+        }
+        cur.to_string()
+    };
+
+    let mut thread_order: Vec<String> = Vec::new();
+    let mut threads_map: HashMap<String, CommentThread> = HashMap::new();
+
+    for item in &items {
+        let root_id = resolve_root_id(&item.id);
+        if root_id == item.id {
+            let location = item
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            thread_order.push(item.id.clone());
+            threads_map.insert(
+                item.id.clone(),
+                CommentThread {
+                    id: item.id.clone(),
+                    para_idx: item.para_idx,
+                    location,
+                    author: item.author.clone(),
+                    date: item.date.clone(),
+                    initials: item.initials.clone(),
+                    anchored_text: item.anchored_text.clone().unwrap_or_default(),
+                    text: item.text.clone(),
+                    para_id: item.para_id.clone(),
+                    resolved: item.resolved,
+                    replies: Vec::new(),
+                },
+            );
+        }
+    }
+
+    for item in &items {
+        let root_id = resolve_root_id(&item.id);
+        if root_id != item.id {
+            if let Some(thread) = threads_map.get_mut(&root_id) {
+                thread.replies.push(CommentReplyItem {
+                    id: item.id.clone(),
+                    author: item.author.clone(),
+                    date: item.date.clone(),
+                    initials: item.initials.clone(),
+                    text: item.text.clone(),
+                    para_id: item.para_id.clone(),
+                    resolved: item.resolved,
+                    parent_id: item.parent_id.clone().unwrap_or_else(|| root_id.clone()),
+                });
+            }
+        }
+    }
+
+    let mut threads: Vec<CommentThread> = thread_order
+        .into_iter()
+        .filter_map(|id| threads_map.remove(&id))
+        .collect();
+
+    if !opts.include_resolved {
+        threads.retain(|t| !t.resolved);
+    }
+    if let Some(ref raw_author) = opts.author {
+        let needle = raw_author.trim();
+        if !needle.is_empty() {
+            threads.retain(|t| {
+                t.author.trim().eq_ignore_ascii_case(needle)
+                    || t.replies
+                        .iter()
+                        .any(|r| r.author.trim().eq_ignore_ascii_case(needle))
+            });
+        }
+    }
+
+    let total_threads = threads.len();
+    let total_comments: usize = threads.iter().map(|t| 1 + t.replies.len()).sum();
+    let resolved_threads = threads.iter().filter(|t| t.resolved).count();
+    let unresolved_threads = total_threads - resolved_threads;
+
+    let rendered = match opts.format {
+        CommentExportFormat::Md => render_comment_threads_markdown(&threads),
+        CommentExportFormat::Csv => render_comment_threads_csv(&threads),
+        CommentExportFormat::Json => render_comment_threads_json(&threads),
+    };
+
+    Ok(CommentExportReport {
+        format: opts.format,
+        total_threads,
+        total_comments,
+        resolved_threads,
+        unresolved_threads,
+        threads,
+        rendered,
+    })
 }
 
 /// Maps uppercased `w15:paraId` -> `(done, Option<uppercased w15:paraIdParent>)`.
@@ -1897,5 +2330,87 @@ mod tests {
         assert!(res.updated_doc_xml[..p0_end].contains(r#"<w:commentRangeStart w:id="1"/>"#));
         assert!(res.updated_doc_xml[p0_end..].contains(r#"<w:commentRangeEnd w:id="1"/>"#));
         assert!(res.updated_doc_xml[p0_end..].contains(r#"<w:commentReference w:id="1"/>"#));
+    }
+
+    #[test]
+    fn exports_threaded_comments_in_md_csv_json_with_filters_and_multi_run_anchors() {
+        // Build multi-run anchored paragraph + second paragraph directly, then add threads/replies.
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:commentRangeStart w:id="1"/><w:r><w:t xml:space="preserve">Cross-run </w:t></w:r><w:r><w:t>target | phrase</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:p><w:commentRangeStart w:id="2"/><w:r><w:t>Resolved span</w:t></w:r><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let comments_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+            r#"<w:comment w:id="1" w:author="Reviewer 1" w:date="2026-12-01T10:00:00Z" w:initials="R1"><w:p w14:paraId="11111111"><w:r><w:t>Clarify units, please</w:t></w:r></w:p></w:comment>"#,
+            r#"<w:comment w:id="2" w:author="Reviewer 2" w:date="2026-12-01T11:00:00Z" w:initials="R2"><w:p w14:paraId="22222222"><w:r><w:t>=SUM(A1:A2) fixed?</w:t></w:r></w:p></w:comment>"#,
+            r#"<w:comment w:id="3" w:author="Author" w:date="2026-12-01T12:00:00Z" w:initials="AU"><w:p w14:paraId="33333333"><w:r><w:t>Updated in Revision 1.</w:t></w:r></w:p></w:comment>"#,
+            r#"</w:comments>"#,
+        );
+        let comments_ext = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">"#,
+            r#"<w15:commentEx w15:paraId="11111111" w15:done="0"/>"#,
+            r#"<w15:commentEx w15:paraId="22222222" w15:done="1"/>"#,
+            r#"<w15:commentEx w15:paraId="33333333" w15:paraIdParent="11111111" w15:done="0"/>"#,
+            r#"</w15:commentsEx>"#,
+        );
+
+        let md_rep = export_comments_threads(
+            doc,
+            Some(comments_xml),
+            Some(comments_ext),
+            &CommentExportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(md_rep.total_threads, 2);
+        assert_eq!(md_rep.total_comments, 3);
+        assert_eq!(md_rep.unresolved_threads, 1);
+        assert_eq!(md_rep.resolved_threads, 1);
+        assert_eq!(md_rep.threads[0].location, "p0");
+        assert_eq!(md_rep.threads[0].anchored_text, "Cross-run target | phrase");
+        assert_eq!(md_rep.threads[0].replies.len(), 1);
+        assert_eq!(md_rep.threads[0].replies[0].parent_id, "1");
+        assert_eq!(md_rep.threads[0].replies[0].text, "Updated in Revision 1.");
+        assert!(md_rep.rendered.contains(r"target \| phrase"));
+        assert!(md_rep.rendered.contains("### Comment #1 (p0 — Reviewer 1, Open)"));
+        assert!(md_rep.rendered.contains("**Author** [#3]"));
+
+        let csv_rep = export_comments_threads(
+            doc,
+            Some(comments_xml),
+            Some(comments_ext),
+            &CommentExportOptions {
+                format: CommentExportFormat::Csv,
+                include_resolved: true,
+                author: None,
+            },
+        )
+        .unwrap();
+        assert!(csv_rep.rendered.starts_with("thread_id,location,para_idx,reviewer,"));
+        assert!(csv_rep.rendered.contains(r#""Clarify units, please""#));
+        assert!(csv_rep.rendered.contains("'=SUM(A1:A2) fixed?"));
+
+        let open_only = export_comments_threads(
+            doc,
+            Some(comments_xml),
+            Some(comments_ext),
+            &CommentExportOptions {
+                format: CommentExportFormat::Json,
+                include_resolved: false,
+                author: Some("reviewer 1".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(open_only.total_threads, 1);
+        assert_eq!(open_only.threads[0].id, "1");
+        assert!(open_only.rendered.starts_with('['));
+        assert!(open_only.rendered.ends_with(']'));
+        assert!(open_only.rendered.contains(r#""location": "p0""#));
+        assert!(open_only.rendered.contains(r#""parent_id": "1""#));
+        assert!(open_only.rendered.contains(r#""text": "Updated in Revision 1.""#));
     }
 }
