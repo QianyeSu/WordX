@@ -141,11 +141,19 @@ fn check_root_ignorable(root_open_tag: &str) -> Result<(), SpanError> {
                 for attr in e.attributes().flatten() {
                     let key = attr.key.as_ref();
                     if let Some(prefix) = key.strip_prefix(b"xmlns:") {
-                        namespaces.push(String::from_utf8_lossy(prefix).into_owned());
+                        namespaces.push(
+                            std::str::from_utf8(prefix)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|_| String::from_utf8_lossy(prefix).into_owned()),
+                        );
                     } else if key == b"xmlns" {
                         namespaces.push(String::new());
                     } else if key == b"mc:Ignorable" {
-                        ignorable_raw = Some(String::from_utf8_lossy(&attr.value).into_owned());
+                        ignorable_raw = Some(
+                            std::str::from_utf8(&attr.value)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned()),
+                        );
                     }
                 }
                 if let Some(raw) = ignorable_raw {

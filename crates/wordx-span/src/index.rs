@@ -728,8 +728,25 @@ fn attach_fallback_textbox_content(
     tb_idx
 }
 
+#[inline]
+fn bytes_to_string(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+#[inline]
+fn bytes_to_cow_str(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(bytes),
+    }
+}
+
+#[inline]
 fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    String::from_utf8_lossy(&attr.value).into_owned()
+    bytes_to_string(&attr.value)
 }
 
 fn extract_fld_simple_instr(e: &quick_xml::events::BytesStart<'_>) -> String {
@@ -766,11 +783,8 @@ fn extract_w_id(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
 fn is_on_off_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == b"w:val" {
-            let v = attr_str(&attr);
-            return !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off"
-            );
+            let v = attr.value.trim_ascii();
+            return !(v == b"0" || v.eq_ignore_ascii_case(b"false") || v.eq_ignore_ascii_case(b"off"));
         }
     }
     true
@@ -913,7 +927,7 @@ impl DocumentIndex {
                             let v = attr_str(&attr);
                             if let Some(prefix) = k.strip_prefix(b"xmlns:") {
                                 namespaces.push((
-                                    String::from_utf8_lossy(prefix).into_owned(),
+                                    bytes_to_string(prefix),
                                     v,
                                 ));
                             } else if k == b"xmlns" {
@@ -1214,12 +1228,11 @@ impl DocumentIndex {
                         b"w:fldChar" => {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:fldCharType" {
-                                    let val = attr_str(&attr);
                                     if let Some(r) = current_run.as_mut() {
-                                        match val.as_str() {
-                                            "begin" => r.is_fld_char_begin = true,
-                                            "separate" => r.is_fld_char_separate = true,
-                                            "end" => r.is_fld_char_end = true,
+                                        match attr.value.as_ref() {
+                                            b"begin" => r.is_fld_char_begin = true,
+                                            b"separate" => r.is_fld_char_separate = true,
+                                            b"end" => r.is_fld_char_end = true,
                                             _ => {}
                                         }
                                     }
@@ -1517,12 +1530,11 @@ impl DocumentIndex {
                         b"w:fldChar" => {
                             for attr in e.attributes().flatten() {
                                 if attr.key.as_ref() == b"w:fldCharType" {
-                                    let val = attr_str(&attr);
                                     if let Some(r) = current_run.as_mut() {
-                                        match val.as_str() {
-                                            "begin" => r.is_fld_char_begin = true,
-                                            "separate" => r.is_fld_char_separate = true,
-                                            "end" => r.is_fld_char_end = true,
+                                        match attr.value.as_ref() {
+                                            b"begin" => r.is_fld_char_begin = true,
+                                            b"separate" => r.is_fld_char_separate = true,
+                                            b"end" => r.is_fld_char_end = true,
                                             _ => {}
                                         }
                                     }
@@ -1533,7 +1545,7 @@ impl DocumentIndex {
                             if let Some(sdt) = sdt_stack.last_mut() {
                                 for attr in e.attributes().flatten() {
                                     if attr.key.as_ref() == b"w:val" {
-                                        let v = attr_str(&attr);
+                                        let v = bytes_to_cow_str(&attr.value);
                                         if v.contains("MENDELEY")
                                             || v.contains("ZOTERO")
                                             || v.contains("CITATION")
@@ -2350,5 +2362,22 @@ mod tests {
         assert_eq!(idx.fields[1].display_text, "");
         assert!(idx.fields[1].balanced);
         assert!(idx.fields[1].separate_run_span.is_none());
+    }
+
+    #[test]
+    fn parse_preserves_utf8_cjk_attributes_and_namespaces() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>"#,
+            r#"<w:p w14:paraId="1A2B"><w:pPr><w:pStyle w:val="标题一"/></w:pPr><w:ins w:id="1" w:author="千叶苏"><w:r><w:t>哈德莱环流</w:t></w:r></w:ins></w:p>"#,
+            r#"<w:sdt><w:sdtPr><w:tag w:val="ZOTERO_TEST"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Ref</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        assert!(idx.ignorable_ok);
+        assert_eq!(idx.paragraphs[0].style.as_deref(), Some("标题一"));
+        assert_eq!(idx.paragraphs[0].para_id.as_deref(), Some("1A2B"));
+        assert_eq!(idx.revision_stats.authors, vec!["千叶苏"]);
+        assert_eq!(idx.sdt_citation_spans.len(), 1);
     }
 }
