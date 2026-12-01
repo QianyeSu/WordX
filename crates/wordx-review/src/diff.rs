@@ -37,7 +37,7 @@ enum AlignOp {
 }
 
 #[derive(Debug, Clone)]
-enum DiffSpan {
+pub(crate) enum DiffSpan {
     Equal {
         old_start: usize,
         old_end: usize,
@@ -1393,7 +1393,7 @@ fn token_offsets<'a>(base: &'a str, tokens: &[&'a str]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-fn compute_word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan> {
+pub(crate) fn compute_word_diff(old_text: &str, new_text: &str) -> Vec<DiffSpan> {
     if old_text == new_text {
         return if old_text.is_empty() {
             Vec::new()

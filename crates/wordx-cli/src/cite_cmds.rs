@@ -936,6 +936,7 @@ pub fn apply_cite_inject_with_bbt(
         date_iso: None,
         mode: RichMode::Markup,
         allow_citation_delete: false,
+        word_diff: true,
     };
     let mut tb = if track {
         Some(TrackChangeBuilder::new(

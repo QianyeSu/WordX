@@ -255,6 +255,7 @@ pub fn replace_textbox_text(
                 new_text,
                 replace_all,
                 opts.mode,
+                opts.word_diff,
                 rev_builder.as_mut(),
             )?
         }
@@ -290,6 +291,7 @@ pub fn replace_textbox_text(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replace_textbox_substring(
     doc_xml: &str,
     tb: &TextboxSpan,
@@ -297,6 +299,7 @@ fn replace_textbox_substring(
     new_text: &str,
     replace_all: bool,
     mode: RichMode,
+    word_diff: bool,
     mut rev_builder: Option<&mut TrackChangeBuilder>,
 ) -> Result<(String, usize, bool, bool), ReviewError> {
     let mut patches = PatchSet::new();
@@ -313,6 +316,7 @@ fn replace_textbox_substring(
                 replace_all,
                 true,
                 mode,
+                word_diff,
                 rev_builder.as_deref_mut(),
                 &mut patches,
             )?;
@@ -338,6 +342,7 @@ fn replace_textbox_substring(
                     replace_all,
                     true,
                     mode,
+                    word_diff,
                     rev_builder.as_deref_mut(),
                     &mut patches,
                 )?;
@@ -390,6 +395,7 @@ fn replace_textbox_substring(
             replace_all,
             true,
             mode,
+            word_diff,
             rev_builder.as_deref_mut(),
             &mut patches,
         )?;
@@ -606,6 +612,7 @@ mod tests {
             date_iso: Some("2026-12-01T00:00:00Z".to_string()),
             mode: RichMode::Plain,
             allow_citation_delete: false,
+            word_diff: true,
         };
         let (updated, rep) = replace_textbox_text(
             PAIRED_DOC,
@@ -658,6 +665,7 @@ mod tests {
             date_iso: None,
             mode: RichMode::Plain,
             allow_citation_delete: false,
+            word_diff: true,
         };
         let (updated, rep) = replace_textbox_text(
             &drifted,

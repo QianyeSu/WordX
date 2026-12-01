@@ -26,6 +26,25 @@ enum InlinePiece {
 /// Compiles inline text into WordprocessingML `<w:r>` + `<m:oMath>` nodes.
 /// When `track` is `Some`, non-math runs are wrapped in `<w:ins ...>` while
 /// `<m:oMath>` nodes are emitted outside `<w:ins>` as direct `<w:p>` siblings.
+pub(crate) fn is_plain_text_for_mode(text: &str, mode: RichMode) -> bool {
+    if mode == RichMode::Plain {
+        return true;
+    }
+    match parse_inline_markup(text) {
+        Ok(pieces) if pieces.is_empty() => true,
+        Ok(pieces) if pieces.len() == 1 => matches!(
+            &pieces[0],
+            InlinePiece::Run {
+                text: parsed,
+                bold: false,
+                italic: false,
+                sup: false,
+            } if parsed == text
+        ),
+        _ => false,
+    }
+}
+
 pub fn compile_inline_xml(
     text: &str,
     style: &RunStyle,

@@ -5718,6 +5718,7 @@ mod tests {
             date_iso: Some("2026-11-30T00:00:00Z".into()),
             mode: RichMode::Markup,
             allow_citation_delete: false,
+            word_diff: true,
         }
     }
 

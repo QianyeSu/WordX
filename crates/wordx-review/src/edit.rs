@@ -7,7 +7,8 @@ use wordx_span::{
     extract_para_style_template, inject_ppr_revision_marker, space_preserve_attr,
 };
 
-use crate::rich::{RichMode, compile_inline_xml};
+use crate::diff::{DiffSpan, compute_word_diff};
+use crate::rich::{RichMode, compile_inline_xml, is_plain_text_for_mode};
 use crate::{ReviewError, TrackChangeBuilder};
 
 /// Selects a target paragraph by index (`p12` or `12`), stable `w14:paraId` (`id:HEX`),
@@ -83,6 +84,20 @@ pub struct EditOptions {
     pub date_iso: Option<String>,
     pub mode: RichMode,
     pub allow_citation_delete: bool,
+    pub word_diff: bool,
+}
+
+impl Default for EditOptions {
+    fn default() -> Self {
+        Self {
+            track_changes: false,
+            author: "wordx".to_string(),
+            date_iso: None,
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+        }
+    }
 }
 
 impl EditOptions {
@@ -193,6 +208,64 @@ fn emit_cluster_slice(
         }
     }
     out
+}
+
+fn rpr_at_cluster_offset<'a>(
+    cluster: &'a EditableCluster,
+    run_offsets: &[(usize, usize)],
+    abs_offset: usize,
+) -> Option<&'a str> {
+    for (idx, r) in cluster.runs.iter().enumerate() {
+        let (rs, re) = run_offsets[idx];
+        if abs_offset >= rs && abs_offset < re {
+            return r.rpr_xml.as_deref();
+        }
+    }
+    None
+}
+
+fn emit_word_diff_tracked<'a, F, G>(
+    old_slice: &str,
+    new_text: &str,
+    default_rpr_fallback: Option<&'a str>,
+    emit_old_range: F,
+    rpr_at_old_offset: G,
+    tb: &mut TrackChangeBuilder,
+) -> Result<String, ReviewError>
+where
+    F: Fn(usize, usize, bool) -> String,
+    G: Fn(usize) -> Option<&'a str>,
+{
+    let spans = compute_word_diff(old_slice, new_text);
+    let mut out = String::new();
+    let mut last_old_pos = 0usize;
+    for span in spans {
+        match span {
+            DiffSpan::Equal {
+                old_start, old_end, ..
+            } => {
+                out.push_str(&emit_old_range(old_start, old_end, false));
+                last_old_pos = old_end;
+            }
+            DiffSpan::Delete { old_start, old_end } => {
+                let del_inner = emit_old_range(old_start, old_end, true);
+                if !del_inner.is_empty() {
+                    out.push_str(&tb.wrap_deletion(&del_inner)?);
+                }
+                last_old_pos = old_end;
+            }
+            DiffSpan::Insert { new_start, new_end } => {
+                let ins_text = &new_text[new_start..new_end];
+                if !ins_text.is_empty() {
+                    let probe = last_old_pos.saturating_sub(1);
+                    let rpr = rpr_at_old_offset(probe).or(default_rpr_fallback);
+                    let run_xml = build_run_with_rpr(rpr, ins_text, false);
+                    out.push_str(&tb.wrap_insertion(&run_xml)?);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn gap_is_cross_format_safe(gap_xml: &str) -> bool {
@@ -318,6 +391,7 @@ pub fn edit_replace_text_with_opts(
         replace_all,
         include_sdt,
         opts.mode,
+        opts.word_diff,
         tb.as_mut(),
         &mut patches,
     )?;
@@ -350,6 +424,7 @@ pub(crate) fn replace_in_para_span(
     replace_all: bool,
     include_sdt: bool,
     mode: RichMode,
+    word_diff: bool,
     mut tb: Option<&mut TrackChangeBuilder>,
     patches: &mut PatchSet,
 ) -> Result<usize, ReviewError> {
@@ -399,6 +474,7 @@ pub(crate) fn replace_in_para_span(
                 new_text,
                 &tpl.run_style,
                 mode,
+                word_diff,
                 tb.as_deref_mut(),
             )?;
             patches.replace(span, replacement);
@@ -465,14 +541,42 @@ pub(crate) fn replace_in_para_span(
                     rebuilt.push_str(&seg_before);
                 }
                 if let Some(tb_ref) = tb.as_deref_mut() {
-                    let del_inner = emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
-                    rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
-                    rebuilt.push_str(&compile_inline_xml(
-                        new_text,
-                        &tpl.run_style,
-                        mode,
-                        Some(tb_ref),
-                    )?);
+                    if word_diff && is_plain_text_for_mode(new_text, mode) {
+                        let old_slice = &hay[*m_start..*m_end];
+                        let fallback_rpr = run_offsets
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (s, e))| *e > *m_start && *s < *m_end)
+                            .and_then(|(idx, _)| cluster.runs[idx].rpr_xml.as_deref());
+                        let tracked_diff = emit_word_diff_tracked(
+                            old_slice,
+                            new_text,
+                            fallback_rpr,
+                            |os, oe, is_del| {
+                                emit_cluster_slice(
+                                    cluster,
+                                    &run_offsets,
+                                    *m_start + os,
+                                    *m_start + oe,
+                                    is_del,
+                                )
+                            },
+                            |local_off| {
+                                rpr_at_cluster_offset(cluster, &run_offsets, *m_start + local_off)
+                            },
+                            tb_ref,
+                        )?;
+                        rebuilt.push_str(&tracked_diff);
+                    } else {
+                        let del_inner = emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
+                        rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
+                        rebuilt.push_str(&compile_inline_xml(
+                            new_text,
+                            &tpl.run_style,
+                            mode,
+                            Some(tb_ref),
+                        )?);
+                    }
                 } else {
                     rebuilt.push_str(&compile_inline_xml(
                         new_text,
@@ -513,6 +617,7 @@ pub(crate) fn replace_in_para_span(
             replace_all,
             &tpl.run_style,
             mode,
+            word_diff,
             tb.as_deref_mut(),
             patches,
         )?;
@@ -530,6 +635,7 @@ fn build_single_cluster_replacement(
     new_text: &str,
     default_style: &RunStyle,
     mode: RichMode,
+    word_diff: bool,
     mut track: Option<&mut TrackChangeBuilder>,
 ) -> Result<(ByteSpan, String), ReviewError> {
     let first_idx = run_offsets
@@ -558,6 +664,31 @@ fn build_single_cluster_replacement(
     };
 
     if let Some(tb) = track.as_deref_mut() {
+        if cluster.ins_wrapper.is_none() && word_diff && is_plain_text_for_mode(new_text, mode) {
+            let old_slice = &cluster.combined_text[m_start..m_end];
+            let mid = emit_word_diff_tracked(
+                old_slice,
+                new_text,
+                first_run.rpr_xml.as_deref(),
+                |os, oe, is_del| {
+                    emit_cluster_slice(cluster, run_offsets, m_start + os, m_start + oe, is_del)
+                },
+                |local_off| rpr_at_cluster_offset(cluster, run_offsets, m_start + local_off),
+                tb,
+            )?;
+            let mut out = String::new();
+            out.push_str(&prefix_xml);
+            out.push_str(&mid);
+            out.push_str(&suffix_xml);
+            return Ok((
+                ByteSpan {
+                    start: first_run.run_span.start,
+                    end: last_run.run_span.end,
+                },
+                out,
+            ));
+        }
+
         let mut del_runs = String::new();
         for idx in first_idx..=last_idx {
             let r = &cluster.runs[idx];
@@ -680,6 +811,7 @@ fn apply_cross_cluster_replace(
     replace_all: bool,
     default_style: &RunStyle,
     mode: RichMode,
+    word_diff: bool,
     mut track: Option<&mut TrackChangeBuilder>,
     patches: &mut PatchSet,
 ) -> Result<usize, ReviewError> {
@@ -782,23 +914,77 @@ fn apply_cross_cluster_replace(
                 open_ins = None;
             }
             if let Some(tb_ref) = track.as_deref_mut() {
-                let mut del_runs = String::new();
-                for &(r, _, rs, re) in &flat_runs[first_idx..=last_idx] {
-                    if re <= *ms || rs >= *me {
-                        continue;
+                let slice_runs = &flat_runs[first_idx..=last_idx];
+                let can_word_diff = word_diff
+                    && is_plain_text_for_mode(new_text, mode)
+                    && slice_runs
+                        .iter()
+                        .filter(|(_, _, rs, re)| *re > *ms && *rs < *me)
+                        .all(|(_, r_ins, _, _)| r_ins.is_none());
+                if can_word_diff {
+                    let old_slice = &combined[*ms..*me];
+                    let fallback_rpr = slice_runs
+                        .iter()
+                        .find(|(_, _, rs, re)| *re > *ms && *rs < *me)
+                        .and_then(|(r, _, _, _)| r.rpr_xml.as_deref());
+                    let tracked_diff = emit_word_diff_tracked(
+                        old_slice,
+                        new_text,
+                        fallback_rpr,
+                        |os, oe, is_del| {
+                            let s = *ms + os;
+                            let e = *ms + oe;
+                            let mut buf = String::new();
+                            for &(r, _, rs, re) in slice_runs {
+                                if re <= s || rs >= e {
+                                    continue;
+                                }
+                                let ss = s.saturating_sub(rs);
+                                let se = e.min(re) - rs;
+                                if ss < se {
+                                    buf.push_str(&build_run_with_rpr(
+                                        r.rpr_xml.as_deref(),
+                                        &r.text[ss..se],
+                                        is_del,
+                                    ));
+                                }
+                            }
+                            buf
+                        },
+                        |local_off| {
+                            let target = *ms + local_off;
+                            slice_runs
+                                .iter()
+                                .find(|(_, _, rs, re)| target >= *rs && target < *re)
+                                .and_then(|(r, _, _, _)| r.rpr_xml.as_deref())
+                        },
+                        tb_ref,
+                    )?;
+                    out.push_str(&tracked_diff);
+                } else {
+                    let mut del_runs = String::new();
+                    for &(r, _, rs, re) in slice_runs {
+                        if re <= *ms || rs >= *me {
+                            continue;
+                        }
+                        let ss = ms.saturating_sub(rs);
+                        let se = (*me).min(re) - rs;
+                        if ss < se {
+                            del_runs.push_str(&build_run_with_rpr(
+                                r.rpr_xml.as_deref(),
+                                &r.text[ss..se],
+                                true,
+                            ));
+                        }
                     }
-                    let ss = ms.saturating_sub(rs);
-                    let se = (*me).min(re) - rs;
-                    if ss < se {
-                        del_runs.push_str(&build_run_with_rpr(
-                            r.rpr_xml.as_deref(),
-                            &r.text[ss..se],
-                            true,
-                        ));
-                    }
+                    out.push_str(&tb_ref.wrap_deletion(&del_runs)?);
+                    out.push_str(&compile_inline_xml(
+                        new_text,
+                        default_style,
+                        mode,
+                        Some(tb_ref),
+                    )?);
                 }
-                out.push_str(&tb_ref.wrap_deletion(&del_runs)?);
-                out.push_str(&compile_inline_xml(new_text, default_style, mode, Some(tb_ref))?);
             } else {
                 out.push_str(&compile_inline_xml(new_text, default_style, mode, None)?);
             }
@@ -1096,6 +1282,7 @@ mod tests {
             date_iso: Some("2026-11-30T00:00:00Z".to_string()),
             mode: RichMode::Markup,
             allow_citation_delete: false,
+            word_diff: true,
         };
         let (updated, rep) = edit_replace_text(
             doc,
@@ -1130,6 +1317,7 @@ mod tests {
             date_iso: Some("2026-11-30T00:00:00Z".to_string()),
             mode: RichMode::Plain,
             allow_citation_delete: false,
+            word_diff: true,
         };
         let (updated, rep) = edit_replace_text(
             doc,
@@ -1195,6 +1383,7 @@ mod tests {
             date_iso: Some("2026-11-30T00:00:00Z".to_string()),
             mode: RichMode::Plain,
             allow_citation_delete: false,
+            word_diff: true,
         };
         let (u1, _) = edit_replace_text(
             doc,
@@ -1241,6 +1430,7 @@ mod tests {
             date_iso: None,
             mode: RichMode::Plain,
             allow_citation_delete: false,
+            word_diff: true,
         };
         assert!(edit_replace_text(doc, &idx, &ParaSelector::Index(0), "Old Name", "New Name", false, &opts).is_err());
 
@@ -1260,5 +1450,91 @@ mod tests {
         assert!(updated.contains("New Name"));
         let idx2 = DocumentIndex::parse(&updated).unwrap();
         assert_eq!(idx2.paragraphs[0].final_text, "Name: New Name");
+    }
+
+    #[test]
+    fn word_diff_replace_emits_minimal_tracked_ops_preserving_whitespace_and_rpr() {
+        let rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/></w:rPr>"#;
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>"#,
+                r#"<w:p><w:r>{rpr}<w:t>Here we analyze weak trends</w:t></w:r><m:oMath><m:r><m:t>x</m:t></m:r></m:oMath></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            rpr = rpr,
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+
+        // Word-level minimal diff (default word_diff: true, works in both Plain and plain Markup).
+        let opts_wd = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-01T00:00:00Z".to_string()),
+            mode: RichMode::Markup,
+            allow_citation_delete: false,
+            word_diff: true,
+        };
+        let (updated, rep) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Here we analyze weak trends",
+            "Here we quantify weak trends",
+            false,
+            &opts_wd,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements, 1);
+
+        assert!(updated.contains(&format!(
+            r#"<w:r>{rpr}<w:t xml:space="preserve">Here we </w:t></w:r>"#
+        )));
+        assert!(updated.contains(&format!(
+            r#"<w:r>{rpr}<w:delText>analyze</w:delText></w:r></w:del>"#
+        )));
+        assert!(updated.contains(&format!(
+            r#"<w:r>{rpr}<w:t>quantify</w:t></w:r></w:ins>"#
+        )));
+        assert!(updated.contains(&format!(
+            r#"<w:r>{rpr}<w:t xml:space="preserve"> weak trends</w:t></w:r>"#
+        )));
+        assert!(!updated.contains("<w:delText>Here we analyze weak trends</w:delText>"));
+        assert!(updated.contains("<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"));
+
+        let idx_wd = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(idx_wd.paragraphs[0].original_text, "Here we analyze weak trendsx");
+        assert_eq!(idx_wd.paragraphs[0].final_text, "Here we quantify weak trendsx");
+        assert_eq!(idx_wd.math_spans.len(), 1);
+        assert!(!idx_wd.math_spans[0].wrapped_in_revision);
+
+        let (accepted, _) = crate::accept::accept_all_revisions(&updated, &idx_wd).unwrap();
+        assert_eq!(
+            DocumentIndex::parse(&accepted).unwrap().paragraphs[0].final_text,
+            "Here we quantify weak trendsx"
+        );
+        let (rejected, _) = crate::accept::reject_all_revisions(&updated, &idx_wd).unwrap();
+        assert_eq!(
+            DocumentIndex::parse(&rejected).unwrap().paragraphs[0].final_text,
+            "Here we analyze weak trendsx"
+        );
+
+        // Fallback when word_diff == false emits whole-span <w:del> + <w:ins>.
+        let opts_whole = EditOptions {
+            word_diff: false,
+            ..opts_wd
+        };
+        let (whole_doc, _) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Here we analyze weak trends",
+            "Here we quantify weak trends",
+            false,
+            &opts_whole,
+        )
+        .unwrap();
+        assert!(whole_doc.contains("<w:delText>Here we analyze weak trends</w:delText>"));
+        assert!(whole_doc.contains("<w:t>Here we quantify weak trends</w:t>"));
     }
 }
