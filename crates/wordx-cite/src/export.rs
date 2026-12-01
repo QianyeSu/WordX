@@ -6,7 +6,7 @@ use wordx_span::DocumentIndex;
 
 use crate::CiteError;
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
-use crate::endnote::{extract_4digit_year, parse_endnote_en_cite_xml, strip_doi_prefix};
+use crate::endnote::{extract_4digit_year, parse_endnote_en_cite_field, strip_doi_prefix};
 
 /// Output bibliography serialization format for `export_embedded_citations`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +105,7 @@ pub fn export_embedded_citations_in_parts(
                         part_name,
                         field.index,
                         &field.instr_text,
+                        field.fld_data.as_deref(),
                         &mut extracted,
                         &mut warnings,
                     );
@@ -318,12 +319,13 @@ fn extract_endnote_field(
     part_name: &str,
     field_index: usize,
     instr_text: &str,
+    fld_data: Option<&str>,
     out: &mut Vec<ExtractedEntry>,
     warnings: &mut Vec<String>,
 ) {
-    match parse_endnote_en_cite_xml(instr_text) {
+    match parse_endnote_en_cite_field(instr_text, fld_data) {
         Ok(parsed) => {
-            if parsed.cites.is_empty() && instr_text.contains("<EndNote") {
+            if parsed.cites.is_empty() && (instr_text.contains("<EndNote") || fld_data.is_some()) {
                 warnings.push(format!(
                     "{part_name} field #{field_index}: EndNote field contained no extractable <Cite> metadata"
                 ));

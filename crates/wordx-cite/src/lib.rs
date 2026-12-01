@@ -34,11 +34,12 @@ pub use bbt::{BbtClient, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS};
 pub use bib_file::{BibFileBackend, parse_bibtex, parse_csl_json, parse_ris};
 pub use bib_sync::{
     CiteMergeOptions, CiteMergeReport, CiteMergedGroup, MutateCitationResult, PreviewCiteStyle,
-    SyncPreviewItem, SyncPreviewReport, ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards,
-    format_author_year_items, merge_zotero_citation_fields,
+    SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport, ZoteroTrackChangeHazard,
+    detect_zotero_track_changes_hazards, format_author_year_items, merge_zotero_citation_fields,
     merge_zotero_citation_fields_in_parts, mutate_zotero_citation_items,
     mutate_zotero_citation_items_with_specs, sync_zotero_citation_previews,
-    sync_zotero_citation_previews_in_parts, sync_zotero_citation_previews_in_parts_with_opts,
+    sync_zotero_citation_previews_in_parts, sync_zotero_citation_previews_in_parts_with_options,
+    sync_zotero_citation_previews_in_parts_with_opts, sync_zotero_citation_previews_with_options,
     sync_zotero_citation_previews_with_opts,
 };
 pub use custom_props::{
@@ -60,7 +61,8 @@ pub use detect::{
 };
 pub use endnote::{
     EndNoteCiteEntry, EndNoteFieldData, EndNoteRecord, UnformatEndNoteItem, UnformatEndNoteReport,
-    parse_endnote_en_cite_xml, unformat_endnote_citations, unformat_endnote_citations_in_parts,
+    parse_endnote_en_cite_field, parse_endnote_en_cite_xml, unformat_endnote_citations,
+    unformat_endnote_citations_in_parts,
 };
 pub use export::{
     BibExportFormat, ExportedBibReport, export_embedded_citations,
@@ -68,7 +70,7 @@ pub use export::{
 };
 pub use repair::{
     CiteRepairReport, CiteRepairResult, NormalizedDisplayRun, ReassignedCitationId,
-    RepairedRtfEscape, RepairedZoteroPrefs, repair_citations_in_parts,
+    RepairedEndNoteField, RepairedRtfEscape, RepairedZoteroPrefs, repair_citations_in_parts,
     sanitize_zotero_json_rtf_escapes,
 };
 pub use unlink::{UnlinkReport, UnlinkScope, unlink_citations};

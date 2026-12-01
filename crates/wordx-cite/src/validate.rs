@@ -130,10 +130,12 @@ pub fn validate_citations(_xml: &str, index: &DocumentIndex) -> CitationValidati
             }
             CitationKind::EndNoteCite => {
                 report.endnote_cites += 1;
-                let trimmed = field.instr_text.trim();
-                if let Some(xml_part) = trimmed.strip_prefix("ADDIN EN.CITE").map(str::trim) {
-                    if xml_part.starts_with('<') {
-                        let mut reader = Reader::from_str(xml_part);
+                match crate::endnote::resolve_endnote_xml_source(
+                    &field.instr_text,
+                    field.fld_data.as_deref(),
+                ) {
+                    Ok(Some(xml_part)) if xml_part.trim_start().starts_with('<') => {
+                        let mut reader = Reader::from_str(&xml_part);
                         loop {
                             match reader.read_event() {
                                 Ok(Event::Eof) => break,
@@ -144,12 +146,27 @@ pub fn validate_citations(_xml: &str, index: &DocumentIndex) -> CitationValidati
                                         kind,
                                         para_idx: field.para_idx,
                                         message: format!("corrupted EndNote EN.CITE XML: {err}"),
-                                        snippet: snippet(xml_part),
+                                        snippet: snippet(&xml_part),
                                     });
                                     break;
                                 }
                             }
                         }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        report.errors.push(CitationErrorItem {
+                            field_index: field.index,
+                            kind,
+                            para_idx: field.para_idx,
+                            message: format!("corrupted EndNote EN.CITE XML: {err}"),
+                            snippet: snippet(
+                                field
+                                    .fld_data
+                                    .as_deref()
+                                    .unwrap_or(field.instr_text.trim()),
+                            ),
+                        });
                     }
                 }
             }
