@@ -6292,6 +6292,19 @@ fn looks_like_corresponding_author(text: &str) -> bool {
 
 fn looks_like_affiliation(text: &str, para_xml: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    let first_ch = text.chars().next();
+    let leading_num = first_ch.is_some_and(|c| c.is_ascii_digit());
+    let has_sup = has_superscript_run(para_xml);
+    // Reject obvious multi-sentence / figure-citation prose before heuristic checks.
+    if !has_sup
+        && !leading_num
+        && ((text.ends_with('.') && text.contains(". "))
+            || lower.contains("extended data fig")
+            || lower.contains("supplementary fig")
+            || lower.contains("supplementary table"))
+    {
+        return false;
+    }
     let org_hit = [
         "university",
         "institute",
@@ -6317,9 +6330,6 @@ fn looks_like_affiliation(text: &str, para_xml: &str) -> bool {
     if org_hit {
         return true;
     }
-    let first_ch = text.chars().next();
-    let leading_num = first_ch.is_some_and(|c| c.is_ascii_digit());
-    let has_sup = has_superscript_run(para_xml);
     // An affiliation line often starts with a superscript marker (e.g. `1...`, `a...`)
     // followed by a comma-separated location/address, without being an author list.
     (leading_num && (text.contains(',') || text.len() > 20))
@@ -6355,27 +6365,30 @@ pub fn extract_front_matter(doc_xml: &str, max_paras: usize) -> FrontMatterSnaps
         if snap.title.is_none() && is_companion_doc_banner(text) {
             continue;
         }
+        if snap.corresponding_author.is_some() && !looks_like_corresponding_author(text) {
+            break;
+        }
 
         let para_xml = para.span.slice(doc_xml).to_string();
         let has_sup = has_superscript_run(&para_xml);
 
         let role = if looks_like_corresponding_author(text) {
             FrontMatterRole::CorrespondingAuthor
-        } else if snap.author_block.is_some()
-            && (looks_like_affiliation(text, &para_xml) || !snap.affiliations.is_empty())
-        {
+        } else if snap.author_block.is_some() && looks_like_affiliation(text, &para_xml) {
             FrontMatterRole::Affiliation
         } else if snap.author_block.is_none()
             && !style_low.contains("title")
             && (has_sup
-                || (snap.title.is_some() && !looks_like_affiliation(text, &para_xml)))
+                || (snap.title.is_some()
+                    && !looks_like_affiliation(text, &para_xml)
+                    && (!text.ends_with('.') || text.contains(','))))
         {
             FrontMatterRole::AuthorBlock
         } else if snap.title.is_none() && !looks_like_affiliation(text, &para_xml) {
             FrontMatterRole::Title
         } else if looks_like_affiliation(text, &para_xml) {
             FrontMatterRole::Affiliation
-        } else if snap.author_block.is_some() {
+        } else if snap.author_block.is_some() || snap.title.is_some() {
             break;
         } else {
             continue;
@@ -7764,5 +7777,61 @@ mod tests {
         .unwrap();
         assert_eq!(resynced, synced);
         assert!(rep2.in_sync);
+    }
+
+    #[test]
+    fn front_matter_sync_never_swallows_source_or_deletes_target_body_prose_without_abstract() {
+        // Repro (a): source body prose immediately after *Correspondence: (no Abstract heading)
+        let src_no_abstract = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>Shared Study Title</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Jane Doe</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,*</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>Ocean University, Qingdao</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t>Climate Lab, Beijing</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>*Correspondence: jane.doe@example.edu</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>See Extended Data Fig. 1 and Extended Data Fig. 3a alongside Extended Data Figs. 1–2 and 4; main Fig. 3 and Supplementary Fig. 3 stay unchanged (fig3.png).</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        let src_snap = extract_front_matter(src_no_abstract, 12);
+        assert_eq!(src_snap.entries.len(), 5);
+        assert_eq!(src_snap.affiliations.len(), 2);
+        assert!(src_snap.corresponding_author.is_some());
+        assert!(!src_snap.entries.iter().any(|e| e.text.contains("fig3.png")));
+
+        // Repro (b): target has Title + AuthorBlock + 1 Affiliation + non-boundary body prose (NO Abstract heading, NO Correspondence)
+        let tgt_no_abstract = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Stale Companion Title</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Jane Doe1*</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>1Old University</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Companion body narrative starts right after affiliations and must never be treated as an extra affiliation or deleted.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Further sensitivity checks confirm robustness.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        let tgt_snap = extract_front_matter(tgt_no_abstract, 12);
+        assert_eq!(tgt_snap.affiliations.len(), 1);
+        assert!(!tgt_snap.entries.iter().any(|e| e.text.contains("Companion body narrative")));
+
+        let (synced, rep) = sync_front_matter_paragraphs(
+            src_no_abstract,
+            tgt_no_abstract,
+            &FrontMatterSyncOptions {
+                max_paras: 12,
+                check_only: false,
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&synced).unwrap();
+        assert_eq!(rep.removed_count, 0);
+        assert!(!synced.contains("fig3.png"));
+        assert!(synced.contains("Companion body narrative starts right after affiliations and must never be treated as an extra affiliation or deleted."));
+        assert!(synced.contains("Further sensitivity checks confirm robustness."));
+        assert!(synced.contains("Ocean University, Qingdao"));
+        assert!(synced.contains("Climate Lab, Beijing"));
+        assert!(synced.contains("jane.doe@example.edu"));
     }
 }
