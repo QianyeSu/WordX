@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 use wordx_span::{
     ByteSpan, DocumentIndex, PatchSet, RunBuilder, TableCellSpan, TableRowSpan, escape_xml_attr,
     escape_xml_text, extract_para_style_template, inject_ppr_revision_marker,
-    parse_table_structure,
+    parse_table_structure, verify_well_formed_xml,
 };
 
-use crate::edit::{EditOptions, EditReport, ParaSelector, edit_replace_text};
+use crate::edit::{EditOptions, EditReport, ParaSelector, edit_replace_text, resolve_paragraph};
 use crate::format::normalize_color;
+use crate::layout::find_body_section_slots;
 use crate::rich::compile_inline_xml;
 use crate::{ReviewError, TrackChangeBuilder};
 
@@ -2542,6 +2543,409 @@ pub fn table_set_formula(
     ))
 }
 
+/// Supported formats for `table_export`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TableExportFormat {
+    Csv,
+    Tsv,
+    Md,
+    Json,
+}
+
+impl TableExportFormat {
+    pub fn parse(raw: &str) -> Result<Self, ReviewError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "csv" => Ok(Self::Csv),
+            "tsv" => Ok(Self::Tsv),
+            "md" | "markdown" => Ok(Self::Md),
+            "json" => Ok(Self::Json),
+            other => Err(ReviewError::Edit(format!(
+                "unsupported table export format '{other}' (expected csv, tsv, md, or json)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Md => "md",
+            Self::Json => "json",
+        }
+    }
+}
+
+/// Export payload returned by `table_export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableExportReport {
+    pub table_idx: usize,
+    pub format: TableExportFormat,
+    pub rows: usize,
+    pub cols: usize,
+    pub has_nested_tables: bool,
+    pub content: String,
+    pub matrix: Vec<Vec<String>>,
+}
+
+/// Options for creating and inserting a styled `<w:tbl>` from delimited CSV/TSV data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableFromCsvOptions {
+    pub after: Option<String>,
+    pub preset: Option<TablePreset>,
+    pub has_header: bool,
+    pub delimiter: char,
+}
+
+impl Default for TableFromCsvOptions {
+    fn default() -> Self {
+        Self {
+            after: None,
+            preset: None,
+            has_header: false,
+            delimiter: ',',
+        }
+    }
+}
+
+/// Outcome returned by `table_from_csv`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableFromCsvReport {
+    pub action: String,
+    pub table_idx: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub has_header: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<TablePreset>,
+}
+
+fn escape_rfc4180_field(field: &str, delimiter: char) -> String {
+    let needs_quote = field.contains(delimiter)
+        || field.contains('"')
+        || field.contains('\n')
+        || field.contains('\r');
+    if !needs_quote {
+        return field.to_string();
+    }
+    let mut out = String::with_capacity(field.len() + 4);
+    out.push('"');
+    for ch in field.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn extract_normalized_table_matrix(
+    rows: &[TableRowSpan],
+) -> (Vec<Vec<String>>, usize, bool) {
+    let num_cols = rows
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.grid_span.max(1)).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    let mut has_nested = false;
+    let mut matrix = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        let mut out_row = vec![String::new(); num_cols];
+        let mut logical_col = 0usize;
+        for cell in &row.cells {
+            if cell.has_nested_table {
+                has_nested = true;
+            }
+            let span = cell.grid_span.max(1);
+            if logical_col < num_cols && cell.v_merge.as_deref() != Some("continue") {
+                out_row[logical_col] = cell.text.clone();
+            }
+            logical_col += span;
+        }
+        matrix.push(out_row);
+    }
+
+    (matrix, num_cols, has_nested)
+}
+
+/// Exports `table_idx` from `word/document.xml` into RFC-4180 `csv`, `tsv`, `md`, or `json`,
+/// normalizing `<w:gridSpan>` and `<w:vMerge>` into a rectangular matrix and excluding
+/// nested `<w:tbl>` body content from outer cell values.
+pub fn table_export(
+    doc_xml: &str,
+    table_idx: usize,
+    format: TableExportFormat,
+) -> Result<TableExportReport, ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let tbl = index.tables.get(table_idx).ok_or_else(|| {
+        ReviewError::Edit(format!(
+            "table index {table_idx} out of range (0..{})",
+            index.tables.len()
+        ))
+    })?;
+    let parsed_rows = parse_table_structure(doc_xml, tbl.span)?;
+    let (matrix, cols, has_nested_tables) = extract_normalized_table_matrix(&parsed_rows);
+
+    let content = match format {
+        TableExportFormat::Csv | TableExportFormat::Tsv => {
+            let delim = if format == TableExportFormat::Csv {
+                ','
+            } else {
+                '\t'
+            };
+            let sep = if format == TableExportFormat::Csv {
+                ","
+            } else {
+                "\t"
+            };
+            matrix
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|cell| escape_rfc4180_field(cell, delim))
+                        .collect::<Vec<_>>()
+                        .join(sep)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        TableExportFormat::Md => {
+            if matrix.is_empty() || cols == 0 {
+                String::new()
+            } else {
+                let fmt_md_row = |row: &[String]| -> String {
+                    let cells: Vec<String> = row
+                        .iter()
+                        .map(|c| {
+                            c.replace('\r', "")
+                                .replace('\n', "<br>")
+                                .replace('|', "\\|")
+                        })
+                        .collect();
+                    format!("| {} |", cells.join(" | "))
+                };
+                let mut lines = Vec::with_capacity(matrix.len() + 1);
+                lines.push(fmt_md_row(&matrix[0]));
+                let sep_cells = vec!["---"; cols].join(" | ");
+                lines.push(format!("| {sep_cells} |"));
+                for r in matrix.iter().skip(1) {
+                    lines.push(fmt_md_row(r));
+                }
+                lines.join("\n")
+            }
+        }
+        TableExportFormat::Json => {
+            serde_json::to_string_pretty(&matrix).map_err(|e| ReviewError::Edit(e.to_string()))?
+        }
+    };
+
+    Ok(TableExportReport {
+        table_idx,
+        format,
+        rows: matrix.len(),
+        cols,
+        has_nested_tables,
+        content,
+        matrix,
+    })
+}
+
+/// Parses RFC-4180 delimited text (`csv` or `tsv`) into normalized rectangular rows.
+pub fn parse_delimited_csv(input: &str, delimiter: char) -> Result<Vec<Vec<String>>, ReviewError> {
+    let trimmed_bom = input.strip_prefix('\u{FEFF}').unwrap_or(input);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut cur_field = String::new();
+    let mut in_quotes = false;
+    let mut field_started = false;
+
+    let mut chars = trimmed_bom.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur_field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                cur_field.push('\n');
+            } else {
+                cur_field.push(ch);
+            }
+            continue;
+        }
+
+        if ch == '"' && !field_started {
+            in_quotes = true;
+            field_started = true;
+        } else if ch == delimiter {
+            cur_row.push(std::mem::take(&mut cur_field));
+            field_started = false;
+        } else if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            cur_row.push(std::mem::take(&mut cur_field));
+            rows.push(std::mem::take(&mut cur_row));
+            field_started = false;
+        } else {
+            cur_field.push(ch);
+            field_started = true;
+        }
+    }
+
+    if in_quotes {
+        return Err(ReviewError::Edit("unclosed quote in CSV input".to_string()));
+    }
+
+    if field_started || !cur_row.is_empty() {
+        cur_row.push(cur_field);
+        rows.push(cur_row);
+    }
+
+    if rows.is_empty() || rows.iter().all(|r| r.iter().all(|c| c.is_empty())) {
+        return Err(ReviewError::Edit("CSV input contains no rows".to_string()));
+    }
+
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    for r in &mut rows {
+        if r.len() < max_cols {
+            r.resize(max_cols, String::new());
+        }
+    }
+    Ok(rows)
+}
+
+fn parse_flexible_selector(raw: &str) -> Result<ParaSelector, ReviewError> {
+    let t = raw.trim();
+    let is_para = t.starts_with("id:")
+        || t.starts_with("bm:")
+        || (t.starts_with('p') && t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit()))
+        || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+    if is_para {
+        ParaSelector::from_args(Some(t), None)
+    } else {
+        ParaSelector::from_args(None, Some(t))
+    }
+}
+
+/// Parses RFC-4180 CSV/TSV data, builds an ECMA-376-compliant `<w:tbl>` (with optional
+/// `TablePreset` border styling and header row), and inserts it into `word/document.xml`
+/// after `opts.after` (or before trailing `<w:sectPr>` / `</w:body>`) via `PatchSet`.
+pub fn table_from_csv(
+    doc_xml: &str,
+    csv_text: &str,
+    opts: &TableFromCsvOptions,
+) -> Result<(String, TableFromCsvReport), ReviewError> {
+    let rows = parse_delimited_csv(csv_text, opts.delimiter)?;
+    let num_rows = rows.len();
+    let num_cols = rows[0].len().max(1);
+
+    let index = DocumentIndex::parse(doc_xml)?;
+    let (insert_offset, base_run_style) = if let Some(ref sel_raw) = opts.after {
+        let sel = parse_flexible_selector(sel_raw)?;
+        let p = resolve_paragraph(&index, &sel)?;
+        if p.in_textbox {
+            return Err(ReviewError::Edit(format!(
+                "cannot insert table after textbox paragraph p{}",
+                p.index
+            )));
+        }
+        let tpl = extract_para_style_template(p.span.slice(doc_xml));
+        (p.span.end, tpl.run_style)
+    } else {
+        let slots = find_body_section_slots(doc_xml)?;
+        let pos = if let Some(trailing) = slots.last().filter(|s| s.is_body_trailing) {
+            trailing.span.start
+        } else {
+            doc_xml.rfind("</w:body>").ok_or_else(|| {
+                ReviewError::Xml("missing </w:body> in word/document.xml".to_string())
+            })?
+        };
+        let tpl = index
+            .paragraphs
+            .last()
+            .map(|p| extract_para_style_template(p.span.slice(doc_xml)))
+            .unwrap_or_default();
+        (pos, tpl.run_style)
+    };
+
+    let effective_preset = opts.preset.unwrap_or(TablePreset::Grid);
+    let col_w = (9000usize / num_cols).max(1200);
+    let total_w = col_w * num_cols;
+    let tbl_borders = preset_tbl_borders(effective_preset);
+    let grid_cols: String = (0..num_cols)
+        .map(|_| format!(r#"<w:gridCol w:w="{col_w}"/>"#))
+        .collect();
+
+    let mut rows_xml = String::new();
+    for (r_idx, row) in rows.iter().enumerate() {
+        let tr_pr = if opts.has_header && r_idx == 0 {
+            "<w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>"
+        } else {
+            "<w:trPr><w:cantSplit/></w:trPr>"
+        };
+        let tc_borders = preset_cell_borders_xml(effective_preset, r_idx, num_rows, false)
+            .unwrap_or_default();
+        let is_header_row = opts.has_header && r_idx == 0;
+
+        let mut cells_xml = String::new();
+        for cell_val in row {
+            let mut paras_xml = String::new();
+            for line in cell_val.split('\n') {
+                if line.is_empty() {
+                    paras_xml.push_str("<w:p/>");
+                } else {
+                    let run_xml = RunBuilder::from_style(line, &base_run_style)
+                        .bold(is_header_row)
+                        .build_xml();
+                    paras_xml.push_str(&format!("<w:p>{run_xml}</w:p>"));
+                }
+            }
+            cells_xml.push_str(&format!(
+                r#"<w:tc><w:tcPr><w:tcW w:w="{col_w}" w:type="dxa"/>{tc_borders}</w:tcPr>{paras_xml}</w:tc>"#
+            ));
+        }
+        rows_xml.push_str(&format!("<w:tr>{tr_pr}{cells_xml}</w:tr>"));
+    }
+
+    let tbl_xml = format!(
+        r#"<w:tbl><w:tblPr><w:tblW w:w="{total_w}" w:type="dxa"/>{tbl_borders}<w:tblLook w:val="04A0"/></w:tblPr><w:tblGrid>{grid_cols}</w:tblGrid>{rows_xml}</w:tbl>"#
+    );
+
+    let mut patches = PatchSet::new();
+    patches.insert_at(insert_offset, tbl_xml);
+    let updated = patches.apply(doc_xml)?;
+    verify_well_formed_xml(&updated)?;
+
+    let new_idx = DocumentIndex::parse(&updated)?;
+    let table_idx = new_idx
+        .tables
+        .iter()
+        .position(|t| t.span.start >= insert_offset)
+        .unwrap_or_else(|| new_idx.tables.len().saturating_sub(1));
+
+    Ok((
+        updated,
+        TableFromCsvReport {
+            action: "table_from_csv".to_string(),
+            table_idx,
+            rows: num_rows,
+            cols: num_cols,
+            has_header: opts.has_header,
+            preset: opts.preset,
+        },
+    ))
+}
+
 /// Merges the rectangular logical cell region `[r1..=r2] x [c1..=c2]` in `table_idx`,
 /// combining non-empty cell text cleanly into the top-left cell and updating
 /// `<w:gridSpan>` and `<w:vMerge>` via `PatchSet`.
@@ -3933,5 +4337,83 @@ mod tests {
         // Reject unsupported function and empty AVERAGE
         assert!(table_set_formula(&doc, 0, 3, 1, "MEDIAN(ABOVE)").is_err());
         assert!(table_set_formula(&doc, 0, 0, 1, "AVERAGE(ABOVE)").is_err());
+    }
+
+    #[test]
+    fn table_export_and_from_csv_roundtrip_handles_rfc4180_cjk_spans_and_nested_tables() {
+        let base_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:t>Results Section</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#
+        );
+
+        let csv_in = "\u{FEFF}\"Metric, Unit\",\"Quote \"\"Test\"\"\",中文列\r\n\"Line1\nLine2\",42,\"气候模型\"\r\nAlpha,3.14\r\n";
+        let (doc_with_tbl, rep_in) = table_from_csv(
+            base_doc,
+            csv_in,
+            &TableFromCsvOptions {
+                after: Some("Results Section".to_string()),
+                preset: Some(TablePreset::ThreeLine),
+                has_header: true,
+                delimiter: ',',
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_in.table_idx, 0);
+        assert_eq!(rep_in.rows, 3);
+        assert_eq!(rep_in.cols, 3);
+        assert!(doc_with_tbl.contains("<w:tblHeader/>"));
+        assert!(doc_with_tbl.contains(r#"<w:top w:val="single" w:sz="12""#));
+        assert!(doc_with_tbl.contains(r#"<w:bottom w:val="single" w:sz="6""#));
+        assert!(doc_with_tbl.find("Results Section").unwrap() < doc_with_tbl.find("<w:tbl>").unwrap());
+        assert!(doc_with_tbl.find("</w:tbl>").unwrap() < doc_with_tbl.find("<w:sectPr>").unwrap());
+
+        // Export back as CSV, TSV, MD, JSON and verify exact lossless RFC-4180 roundtrip.
+        let exp_csv = table_export(&doc_with_tbl, 0, TableExportFormat::Csv).unwrap();
+        assert_eq!(exp_csv.rows, 3);
+        assert_eq!(exp_csv.cols, 3);
+        assert_eq!(exp_csv.matrix[0], vec!["Metric, Unit", "Quote \"Test\"", "中文列"]);
+        assert_eq!(exp_csv.matrix[1], vec!["Line1\nLine2", "42", "气候模型"]);
+        assert_eq!(exp_csv.matrix[2], vec!["Alpha", "3.14", ""]);
+        assert!(exp_csv.content.contains("\"Metric, Unit\""));
+        assert!(exp_csv.content.contains("\"Quote \"\"Test\"\"\""));
+        assert!(exp_csv.content.contains("\"Line1\nLine2\""));
+
+        let parsed_back = parse_delimited_csv(&exp_csv.content, ',').unwrap();
+        assert_eq!(parsed_back, exp_csv.matrix);
+
+        let exp_tsv = table_export(&doc_with_tbl, 0, TableExportFormat::Tsv).unwrap();
+        assert_eq!(parse_delimited_csv(&exp_tsv.content, '\t').unwrap(), exp_csv.matrix);
+
+        let exp_md = table_export(&doc_with_tbl, 0, TableExportFormat::Md).unwrap();
+        assert!(exp_md.content.contains("| Metric, Unit | Quote \"Test\" | 中文列 |"));
+        assert!(exp_md.content.contains("Line1<br>Line2"));
+
+        let exp_json = table_export(&doc_with_tbl, 0, TableExportFormat::Json).unwrap();
+        let json_back: Vec<Vec<String>> = serde_json::from_str(&exp_json.content).unwrap();
+        assert_eq!(json_back, exp_csv.matrix);
+
+        // Verify gridSpan + vMerge + nested table normalization on export.
+        let merged_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Grouped</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Extra</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Band</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>10</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Outer</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>INNER</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>20</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>30</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#
+        );
+        let merged_exp = table_export(merged_doc, 0, TableExportFormat::Csv).unwrap();
+        assert!(merged_exp.has_nested_tables);
+        assert_eq!(
+            merged_exp.matrix,
+            vec![
+                vec!["Grouped", "", "Extra"],
+                vec!["Band", "10", "Outer"],
+                vec!["", "20", "30"],
+            ]
+        );
+        assert_eq!(merged_exp.content, "Grouped,,Extra\nBand,10,Outer\n,20,30");
     }
 }
