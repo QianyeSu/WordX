@@ -1582,6 +1582,12 @@ pub fn apply_cite_sync_preview_with_options(
             part_pairs.push((fixed.to_string(), xml));
         }
     }
+    if opts.with_bib && pkg.has_part("word/styles.xml") {
+        let styles_xml = pkg
+            .read_part_string("word/styles.xml")
+            .map_err(|e| e.to_string())?;
+        part_pairs.push(("word/styles.xml".to_string(), styles_xml));
+    }
     let parts_ref: Vec<(&str, &str)> = part_pairs
         .iter()
         .map(|(n, x)| (n.as_str(), x.as_str()))
@@ -3544,5 +3550,107 @@ mod tests {
         assert_eq!(merge_rep.groups_merged, 1);
         assert_eq!(merge_rep.fields_absorbed, 1);
         assert_eq!(merge_rep.groups[0].display_text, "1\u{2013}3");
+    }
+
+    #[test]
+    fn cite_sync_preview_patches_styles_xml_snaptogrid_in_ct_style_order_and_clears_cjk_layout_drift() {
+        let e1 = sample_bib_entry("ZH1", "Zhang", "San", "2024");
+        let f1 = ZoteroLiveBuilder::build_field_xml("cid1", &[e1], "[1]", false).unwrap();
+        let bibl = concat!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL {"uncited":[]} CSL_BIBLIOGRAPHY </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>[1] Stale</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        );
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/styles.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/></w:style>"#,
+                r#"<w:style w:type="paragraph" w:styleId="Bibliography"><w:name w:val="Bibliography"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="21"/></w:rPr></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Test </w:t></w:r>{f1}</w:p>"#,
+                    r#"{bibl}"#,
+                    r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr></w:body></w:document>"#,
+                ),
+                f1 = f1,
+                bibl = bibl,
+            ),
+        );
+
+        let before = crate::commands::build_lint_issues(&pkg, wordx_review::LintProfile::Nature).unwrap();
+        assert!(
+            before.iter().any(|i| i.code == "CJK_LAYOUT_DRIFT"),
+            "expected pre-sync CJK_LAYOUT_DRIFT: {before:?}"
+        );
+
+        apply_cite_sync_preview_with_options(
+            &mut pkg,
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: false,
+            },
+        )
+        .unwrap();
+
+        let styles_after = pkg.read_part_string("word/styles.xml").unwrap();
+        let based_pos = styles_after.find(r#"<w:basedOn w:val="Normal"/>"#).unwrap();
+        let ppr_pos = styles_after
+            .find(r#"<w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#)
+            .unwrap();
+        let rpr_pos = styles_after.find(r#"<w:rPr><w:sz w:val="21"/></w:rPr>"#).unwrap();
+        assert!(based_pos < ppr_pos && ppr_pos < rpr_pos, "styles_after={styles_after}");
+
+        let after = crate::commands::build_lint_issues(&pkg, wordx_review::LintProfile::Nature).unwrap();
+        assert!(
+            !after.iter().any(|i| i.code == "CJK_LAYOUT_DRIFT"),
+            "expected CJK_LAYOUT_DRIFT cleared: {after:?}"
+        );
     }
 }
