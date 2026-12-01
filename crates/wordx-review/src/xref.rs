@@ -6568,6 +6568,8 @@ fn split_para_prefix_and_inner(doc_xml: &str, para_span: ByteSpan) -> (String, S
                     inner_start = Some(ev_end);
                 } else if e.name().as_ref() == b"w:pPr" {
                     ppr_depth += 1;
+                } else if ppr_depth == 0 {
+                    break;
                 }
             }
             Event::Empty(ref e) if e.name().as_ref() == b"w:pPr" && ppr_depth == 0 => {
@@ -6581,7 +6583,7 @@ fn split_para_prefix_and_inner(doc_xml: &str, para_span: ByteSpan) -> (String, S
                     break;
                 }
             }
-            Event::Start(_) | Event::Empty(_) if ppr_depth == 0 => break,
+            Event::Empty(_) if ppr_depth == 0 => break,
             _ => {}
         }
     }
@@ -6869,7 +6871,7 @@ pub fn sync_front_matter_paragraphs(
     );
 
     for (offset, xmls) in state.pending_inserts {
-        state.patches.insert(offset, xmls.join(""));
+        state.patches.insert_at(offset, xmls.join(""));
     }
 
     let in_sync = state.diffs.is_empty();
