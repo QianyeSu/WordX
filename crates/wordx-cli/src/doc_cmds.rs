@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use wordx_bridge::{
-    FieldSyncBridgeReport, probe_zotero_connector, render_pdf_pages, select_bridge,
+    FieldSyncBridgeReport, WordBridge, probe_zotero_connector, render_pdf_pages, select_bridge,
 };
 use wordx_cite::{
     PreviewCiteStyle, SyncPreviewReport, read_zotero_prefs, redact_home_path,
@@ -3192,12 +3192,89 @@ fn resolve_sync_preview_style(
     Ok((PreviewCiteStyle::NatureNumeric, "NatureNumeric".to_string()))
 }
 
+fn is_same_target_path(input: &Path, dest: &Path) -> bool {
+    if input == dest {
+        return true;
+    }
+    match (fs::canonicalize(input), fs::canonicalize(dest)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub fn apply_sync_fields_full(
     input: &Path,
     dest: &Path,
     opts: &SyncFieldsOptions,
     commit: CommitOptions,
 ) -> Result<SyncFieldsReport, String> {
+    apply_sync_fields_full_with_bridge(input, dest, opts, commit, None)
+}
+
+fn apply_sync_fields_full_with_bridge(
+    input: &Path,
+    dest: &Path,
+    opts: &SyncFieldsOptions,
+    commit: CommitOptions,
+    test_bridge: Option<&dyn WordBridge>,
+) -> Result<SyncFieldsReport, String> {
+    let dry_run = commit.dry_run;
+    let in_place = is_same_target_path(input, dest);
+    let coordinate_word = !dry_run && in_place && (commit.word_sync || opts.word_refresh);
+    let need_live_bridge = coordinate_word || (!dry_run && opts.word_refresh);
+
+    let owned_bridge = if need_live_bridge && test_bridge.is_none() {
+        Some(select_bridge(true))
+    } else {
+        None
+    };
+    let bridge: Option<&dyn WordBridge> = test_bridge.or(owned_bridge.as_deref());
+
+    // Save & close an already-open in-place doc before committing or running disk-based
+    // live field sync, and defer reopening until after WordBridge::sync_fields finishes.
+    let was_open = if coordinate_word && input.exists() {
+        match bridge {
+            Some(b) => b.save_and_close(dest).map_err(|e| e.to_string())?,
+            None => false,
+        }
+    } else {
+        false
+    };
+
+    let commit_for_save = CommitOptions {
+        word_sync: false,
+        ..commit
+    };
+
+    let inner = run_sync_fields_inner(input, dest, opts, commit_for_save, bridge);
+    match inner {
+        Ok((rep, reopen_target)) => {
+            if was_open {
+                if let Some(b) = bridge {
+                    b.reopen(reopen_target.as_deref().unwrap_or(dest))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(rep)
+        }
+        Err(err) => {
+            if was_open {
+                if let Some(b) = bridge {
+                    let _ = b.reopen(dest);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_sync_fields_inner(
+    input: &Path,
+    dest: &Path,
+    opts: &SyncFieldsOptions,
+    commit: CommitOptions,
+    bridge: Option<&dyn WordBridge>,
+) -> Result<(SyncFieldsReport, Option<PathBuf>), String> {
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
 
@@ -3224,6 +3301,7 @@ pub fn apply_sync_fields_full(
     let destination = save_rep
         .as_ref()
         .map(|sr| redact_home_path(&sr.destination.display().to_string()));
+    let saved_dest_path = save_rep.as_ref().map(|sr| sr.destination.clone());
 
     let mut warnings = Vec::new();
     let (zotero_port, zotero_running) = if opts.zotero_refresh {
@@ -3245,11 +3323,12 @@ pub fn apply_sync_fields_full(
         if dry_run {
             (Some("skipped_dry_run".to_string()), None)
         } else {
-            let target_path = save_rep
-                .as_ref()
-                .map(|sr| sr.destination.as_path())
-                .unwrap_or(dest);
-            match select_bridge(true).sync_fields(target_path) {
+            let target_path = saved_dest_path.as_deref().unwrap_or(dest);
+            let live_res = match bridge {
+                Some(b) => b.sync_fields(target_path),
+                None => select_bridge(true).sync_fields(target_path),
+            };
+            match live_res {
                 Ok(mut rep) => {
                     rep.zotero_running = zotero_running;
                     (Some("updated".to_string()), Some(rep))
@@ -3266,21 +3345,24 @@ pub fn apply_sync_fields_full(
         (None, None)
     };
 
-    Ok(SyncFieldsReport {
-        settings_created,
-        settings_updated,
-        update_fields_enabled: true,
-        xref: xref_rep,
-        cite_style_used,
-        cite_preview,
-        zotero_port,
-        zotero_running,
-        word_refresh_status,
-        word_refresh,
-        dry_run,
-        destination,
-        warnings,
-    })
+    Ok((
+        SyncFieldsReport {
+            settings_created,
+            settings_updated,
+            update_fields_enabled: true,
+            xref: xref_rep,
+            cite_style_used,
+            cite_preview,
+            zotero_port,
+            zotero_running,
+            word_refresh_status,
+            word_refresh,
+            dry_run,
+            destination,
+            warnings,
+        },
+        saved_dest_path,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4403,6 +4485,201 @@ mod tests {
             rep_dry.word_refresh_status.as_deref(),
             Some("skipped_dry_run")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_fields_word_sync_and_word_refresh_ordering_and_dry_run() {
+        use std::cell::RefCell;
+        use wordx_bridge::{BridgeError, PageLine};
+
+        struct MockSyncBridge {
+            was_open: bool,
+            events: RefCell<Vec<String>>,
+            saw_update_fields_on_disk: RefCell<bool>,
+        }
+
+        impl WordBridge for MockSyncBridge {
+            fn is_live(&self) -> bool {
+                true
+            }
+
+            fn save_and_close(&self, _doc_path: &Path) -> Result<bool, BridgeError> {
+                self.events.borrow_mut().push("save_and_close".to_string());
+                Ok(self.was_open)
+            }
+
+            fn reopen(&self, _doc_path: &Path) -> Result<(), BridgeError> {
+                self.events.borrow_mut().push("reopen".to_string());
+                Ok(())
+            }
+
+            fn locate_phrase(
+                &self,
+                _doc_path: &Path,
+                _phrase: &str,
+            ) -> Result<Option<PageLine>, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+
+            fn export_pdf(&self, _doc_path: &Path, _out_pdf: &Path) -> Result<(), BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+
+            fn sync_fields(&self, doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
+                self.events.borrow_mut().push("sync_fields".to_string());
+                let pkg = DocxPackage::open(doc_path).unwrap();
+                let has_update_fields = pkg
+                    .read_part_string("word/settings.xml")
+                    .map(|s| s.contains("updateFields"))
+                    .unwrap_or(false);
+                *self.saw_update_fields_on_disk.borrow_mut() = has_update_fields;
+                Ok(FieldSyncBridgeReport {
+                    updated_via: "mock_word".to_string(),
+                    stories_updated: 1,
+                    fields_updated: 2,
+                    zotero_running: None,
+                    notes: vec![],
+                })
+            }
+        }
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("wordx_sync_word_coord_{}_{ts}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("coord.docx");
+        let canonical_equiv_dest = dir.join(".").join("coord.docx");
+        crate::commands::apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Coord Test"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
+
+        // Strip word/settings.xml initially so we can verify commit_package wrote it before sync_fields.
+        {
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            pkg.remove_part("word/settings.xml");
+            commit_package(
+                &mut pkg,
+                &doc_path,
+                &doc_path,
+                false,
+                CommitOptions::default(),
+            )
+            .unwrap();
+        }
+
+        // 1. Dry-run with word_sync + word_refresh must NOT touch Word or mutate the file.
+        let sha_before = sha256_file_hex(&doc_path).unwrap();
+        let dry_bridge = MockSyncBridge {
+            was_open: true,
+            events: RefCell::new(Vec::new()),
+            saw_update_fields_on_disk: RefCell::new(false),
+        };
+        let dry_rep = apply_sync_fields_full_with_bridge(
+            &doc_path,
+            &canonical_equiv_dest,
+            &SyncFieldsOptions {
+                word_refresh: true,
+                ..Default::default()
+            },
+            CommitOptions {
+                dry_run: true,
+                word_sync: true,
+                ..Default::default()
+            },
+            Some(&dry_bridge),
+        )
+        .unwrap();
+        assert!(dry_rep.dry_run);
+        assert_eq!(
+            dry_rep.word_refresh_status.as_deref(),
+            Some("skipped_dry_run")
+        );
+        assert!(dry_bridge.events.borrow().is_empty());
+        assert_eq!(sha256_file_hex(&doc_path).unwrap(), sha_before);
+
+        // 2. Both word_sync + word_refresh on canonical same path: save_and_close -> commit -> sync_fields -> reopen.
+        let both_bridge = MockSyncBridge {
+            was_open: true,
+            events: RefCell::new(Vec::new()),
+            saw_update_fields_on_disk: RefCell::new(false),
+        };
+        let both_rep = apply_sync_fields_full_with_bridge(
+            &doc_path,
+            &canonical_equiv_dest,
+            &SyncFieldsOptions {
+                word_refresh: true,
+                ..Default::default()
+            },
+            CommitOptions {
+                word_sync: true,
+                ..Default::default()
+            },
+            Some(&both_bridge),
+        )
+        .unwrap();
+        assert_eq!(
+            *both_bridge.events.borrow(),
+            vec!["save_and_close", "sync_fields", "reopen"]
+        );
+        assert!(*both_bridge.saw_update_fields_on_disk.borrow());
+        assert_eq!(both_rep.word_refresh_status.as_deref(), Some("updated"));
+
+        // 3. word_refresh alone (word_sync=false) still coordinates save_and_close -> sync_fields -> reopen.
+        let refresh_only_bridge = MockSyncBridge {
+            was_open: true,
+            events: RefCell::new(Vec::new()),
+            saw_update_fields_on_disk: RefCell::new(false),
+        };
+        apply_sync_fields_full_with_bridge(
+            &doc_path,
+            &doc_path,
+            &SyncFieldsOptions {
+                word_refresh: true,
+                ..Default::default()
+            },
+            CommitOptions::default(),
+            Some(&refresh_only_bridge),
+        )
+        .unwrap();
+        assert_eq!(
+            *refresh_only_bridge.events.borrow(),
+            vec!["save_and_close", "sync_fields", "reopen"]
+        );
+
+        // 4. word_sync alone (word_refresh=false) runs save_and_close -> commit -> reopen without sync_fields.
+        let sync_only_bridge = MockSyncBridge {
+            was_open: true,
+            events: RefCell::new(Vec::new()),
+            saw_update_fields_on_disk: RefCell::new(false),
+        };
+        let sync_only_rep = apply_sync_fields_full_with_bridge(
+            &doc_path,
+            &doc_path,
+            &SyncFieldsOptions::default(),
+            CommitOptions {
+                word_sync: true,
+                ..Default::default()
+            },
+            Some(&sync_only_bridge),
+        )
+        .unwrap();
+        assert_eq!(
+            *sync_only_bridge.events.borrow(),
+            vec!["save_and_close", "reopen"]
+        );
+        assert!(sync_only_rep.word_refresh_status.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

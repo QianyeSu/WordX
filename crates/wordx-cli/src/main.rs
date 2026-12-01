@@ -495,6 +495,8 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
         if_match: Option<String>,
         #[arg(long)]
         json: bool,
@@ -5732,6 +5734,7 @@ fn run_main() -> ExitCode {
             zotero_port,
             output,
             dry_run,
+            word_sync,
             if_match,
             json,
         } => cmd_sync_fields(
@@ -5742,7 +5745,7 @@ fn run_main() -> ExitCode {
             word_refresh,
             zotero_refresh,
             zotero_port,
-            make_commit(dry_run, false, &cfg, if_match),
+            make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),
         Commands::SyncFrontmatter {
@@ -5860,5 +5863,54 @@ mod tests {
                 "missing 'wordx' in {shell:?} completion"
             );
         }
+    }
+
+    #[test]
+    fn parses_sync_fields_word_sync_flag() {
+        // Large clap `Commands` enum in unoptimized builds exceeds Windows' default 2 MiB test stack.
+        let handle = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let default_cli =
+                    Cli::try_parse_from(["wordx", "sync-fields", "paper.docx"]).unwrap();
+                match default_cli.command {
+                    Commands::SyncFields {
+                        word_sync,
+                        word_refresh,
+                        dry_run,
+                        ..
+                    } => {
+                        assert!(!word_sync);
+                        assert!(!word_refresh);
+                        assert!(!dry_run);
+                    }
+                    _ => panic!("expected Commands::SyncFields"),
+                }
+
+                let synced_cli = Cli::try_parse_from([
+                    "wordx",
+                    "sync-fields",
+                    "paper.docx",
+                    "--word-sync",
+                    "--word-refresh",
+                    "--dry-run",
+                ])
+                .unwrap();
+                match synced_cli.command {
+                    Commands::SyncFields {
+                        word_sync,
+                        word_refresh,
+                        dry_run,
+                        ..
+                    } => {
+                        assert!(word_sync);
+                        assert!(word_refresh);
+                        assert!(dry_run);
+                    }
+                    _ => panic!("expected Commands::SyncFields"),
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

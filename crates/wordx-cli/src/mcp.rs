@@ -12300,7 +12300,7 @@ mod tests {
 
         let rw_sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
         let rw_reqs = format!(
-            "{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n",
             json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "wordx_eq_xref", "arguments": { "file": &src_s, "action": "sync_fields", "if_match": bad_sha } }
@@ -12322,6 +12322,19 @@ mod tests {
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": { "name": "wordx_validate", "arguments": { "file": &src_s } }
             }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_eq_xref",
+                    "arguments": {
+                        "file": &src_s,
+                        "action": "sync_fields",
+                        "word_sync": true,
+                        "word_refresh": true,
+                        "dry_run": true
+                    }
+                }
+            }),
         );
         let mut rw_out = Vec::new();
         run_mcp_server_with_opts(
@@ -12339,7 +12352,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(resps.len(), 3);
+        assert_eq!(resps.len(), 4);
         assert_eq!(resps[0]["result"]["isError"], true);
         assert_eq!(
             resps[0]["result"]["structuredContent"]["code"],
@@ -12358,6 +12371,12 @@ mod tests {
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(val["ok"], true, "{val:?}");
+        assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
+        let dry_rep: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(dry_rep["dry_run"], true);
+        assert_eq!(dry_rep["word_refresh_status"], "skipped_dry_run");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -4815,6 +4815,162 @@ mod tests {
     }
 
     #[test]
+    fn doctor_windows_word_com_status_formatting_and_bounded_probe_work() {
+        let ok_check = build_windows_word_doctor_check(true);
+        assert_eq!(ok_check.name, "microsoft_word");
+        assert!(ok_check.ok);
+        assert_eq!(ok_check.status, "ok");
+        assert_eq!(
+            ok_check.detail,
+            "Word.Application COM registered (Windows COM bridge available)"
+        );
+        assert!(!ok_check.detail.contains("macOS"));
+
+        let missing_check = build_windows_word_doctor_check(false);
+        assert_eq!(missing_check.name, "microsoft_word");
+        assert!(!missing_check.ok);
+        assert_eq!(missing_check.status, "unavailable");
+        assert_eq!(missing_check.detail, "Word.Application COM not registered");
+        assert!(!missing_check.detail.contains("macOS"));
+
+        assert!(!run_bounded_status_check(
+            std::process::Command::new("wordx_nonexistent_probe_bin_xyz"),
+            std::time::Duration::from_millis(200),
+        ));
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut ok_cmd = std::process::Command::new("cmd.exe");
+            ok_cmd.args(["/C", "exit", "0"]);
+            assert!(run_bounded_status_check(
+                ok_cmd,
+                std::time::Duration::from_secs(2)
+            ));
+
+            let mut fail_cmd = std::process::Command::new("cmd.exe");
+            fail_cmd.args(["/C", "exit", "1"]);
+            assert!(!run_bounded_status_check(
+                fail_cmd,
+                std::time::Duration::from_secs(2)
+            ));
+
+            assert!(probe_windows_registry_key(r"HKLM\SOFTWARE\Classes"));
+            assert!(!probe_windows_registry_key(
+                r"HKLM\SOFTWARE\Classes\Wordx.Nonexistent.ProbeKey.99999"
+            ));
+
+            let rep = run_doctor_report();
+            let word_check = rep
+                .checks
+                .iter()
+                .find(|c| c.name == "microsoft_word")
+                .expect("microsoft_word check missing");
+            assert!(
+                !word_check.detail.contains("macOS"),
+                "Windows doctor check must not report macOS message: {}",
+                word_check.detail
+            );
+            assert!(
+                word_check.detail.contains("Word.Application COM"),
+                "unexpected Windows microsoft_word detail: {}",
+                word_check.detail
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            assert!(run_bounded_status_check(
+                std::process::Command::new("true"),
+                std::time::Duration::from_secs(2),
+            ));
+            assert!(!run_bounded_status_check(
+                std::process::Command::new("false"),
+                std::time::Duration::from_secs(2),
+            ));
+        }
+    }
+
+    #[test]
+    fn doctor_windows_libreoffice_fallback_paths_resolve_and_dedup() {
+        let default_candidates = windows_libreoffice_candidate_paths_from(None, None);
+        assert_eq!(default_candidates.len(), 2);
+        assert_eq!(
+            default_candidates[0],
+            PathBuf::from(r"C:\Program Files")
+                .join("LibreOffice")
+                .join("program")
+                .join("soffice.exe")
+        );
+        assert_eq!(
+            default_candidates[1],
+            PathBuf::from(r"C:\Program Files (x86)")
+                .join("LibreOffice")
+                .join("program")
+                .join("soffice.exe")
+        );
+
+        let same_as_default = windows_libreoffice_candidate_paths_from(
+            Some(r"C:\Program Files"),
+            Some(r"C:\Program Files (x86)"),
+        );
+        assert_eq!(same_as_default, default_candidates);
+
+        let root =
+            std::env::temp_dir().join(format!("wordx_doctor_lo_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pf_dir = root.join("ProgramFiles");
+        let pf86_dir = root.join("ProgramFilesX86");
+        let pf_str = pf_dir.to_string_lossy().to_string();
+        let pf86_str = pf86_dir.to_string_lossy().to_string();
+
+        let custom_candidates =
+            windows_libreoffice_candidate_paths_from(Some(&pf_str), Some(&pf86_str));
+        assert_eq!(custom_candidates.len(), 4);
+        assert_eq!(
+            custom_candidates[0],
+            pf_dir
+                .join("LibreOffice")
+                .join("program")
+                .join("soffice.exe")
+        );
+        assert_eq!(
+            custom_candidates[1],
+            pf86_dir
+                .join("LibreOffice")
+                .join("program")
+                .join("soffice.exe")
+        );
+
+        // Only inspect the temp-dir candidates here so host C:\Program Files does not interfere.
+        let temp_only = &custom_candidates[..2];
+        assert_eq!(find_first_existing_binary(temp_only), None);
+
+        let x86_soffice = pf86_dir
+            .join("LibreOffice")
+            .join("program")
+            .join("soffice.exe");
+        std::fs::create_dir_all(x86_soffice.parent().unwrap()).unwrap();
+        std::fs::write(&x86_soffice, b"").unwrap();
+        assert_eq!(
+            find_first_existing_binary(temp_only),
+            Some(redact_home_path(&x86_soffice.display().to_string()))
+        );
+
+        let pf_soffice = pf_dir
+            .join("LibreOffice")
+            .join("program")
+            .join("soffice.exe");
+        std::fs::create_dir_all(pf_soffice.parent().unwrap()).unwrap();
+        std::fs::write(&pf_soffice, b"").unwrap();
+        assert_eq!(
+            find_first_existing_binary(temp_only),
+            Some(redact_home_path(&pf_soffice.display().to_string()))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn validate_decodes_utf8_bom_and_utf16_le_be_parts_and_flags_truncated_utf16() {
         fn encode_utf8_bom(s: &str) -> Vec<u8> {
             let mut out = vec![0xEF, 0xBB, 0xBF];
@@ -5232,6 +5388,184 @@ fn find_binary_in_path(names: &[&str]) -> Option<String> {
     None
 }
 
+/// Runs `cmd` with null stdio and a strict wall-clock deadline, reaping or
+/// killing the child so a probe can never hang or leak a process.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn run_bounded_status_check(mut cmd: std::process::Command, timeout: std::time::Duration) -> bool {
+    let mut child = match cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn reg_exe_path() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        let cand = PathBuf::from(root).join("System32").join("reg.exe");
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from("reg.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_registry_key(key: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut cmd = std::process::Command::new(reg_exe_path());
+    cmd.args(["query", key]).creation_flags(CREATE_NO_WINDOW);
+    run_bounded_status_check(cmd, std::time::Duration::from_secs(2))
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_word_com_registered() -> bool {
+    const WORD_COM_KEYS: [&str; 2] = [
+        r"HKLM\SOFTWARE\Classes\Word.Application",
+        r"HKCR\Word.Application",
+    ];
+    WORD_COM_KEYS.iter().any(|k| probe_windows_registry_key(k))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn build_windows_word_doctor_check(registered: bool) -> DoctorCheck {
+    DoctorCheck {
+        name: "microsoft_word".to_string(),
+        ok: registered,
+        status: if registered { "ok" } else { "unavailable" }.to_string(),
+        detail: if registered {
+            "Word.Application COM registered (Windows COM bridge available)".to_string()
+        } else {
+            "Word.Application COM not registered".to_string()
+        },
+    }
+}
+
+fn detect_microsoft_word_check() -> DoctorCheck {
+    #[cfg(target_os = "macos")]
+    {
+        let available = Path::new("/Applications/Microsoft Word.app").exists();
+        DoctorCheck {
+            name: "microsoft_word".to_string(),
+            ok: available,
+            status: if available { "ok" } else { "unavailable" }.to_string(),
+            detail: if available {
+                "/Applications/Microsoft Word.app present".to_string()
+            } else {
+                "/Applications/Microsoft Word.app not installed".to_string()
+            },
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        build_windows_word_doctor_check(probe_windows_word_com_registered())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        DoctorCheck {
+            name: "microsoft_word".to_string(),
+            ok: false,
+            status: "unavailable".to_string(),
+            detail: "macOS AppleScript Word bridge not applicable on this OS".to_string(),
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn windows_libreoffice_candidate_paths_from(
+    program_files: Option<&str>,
+    program_files_x86: Option<&str>,
+) -> Vec<PathBuf> {
+    const DEFAULT_PF: &str = r"C:\Program Files";
+    const DEFAULT_PF86: &str = r"C:\Program Files (x86)";
+
+    let pf = program_files.map(str::trim).filter(|s| !s.is_empty());
+    let pf86 = program_files_x86.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut roots: Vec<&str> = Vec::new();
+    for candidate in [
+        pf.unwrap_or(DEFAULT_PF),
+        pf86.unwrap_or(DEFAULT_PF86),
+        DEFAULT_PF,
+        DEFAULT_PF86,
+    ] {
+        if !roots.iter().any(|r| r.eq_ignore_ascii_case(candidate)) {
+            roots.push(candidate);
+        }
+    }
+
+    roots
+        .into_iter()
+        .map(|root| {
+            PathBuf::from(root)
+                .join("LibreOffice")
+                .join("program")
+                .join("soffice.exe")
+        })
+        .collect()
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn find_first_existing_binary(candidates: &[PathBuf]) -> Option<String> {
+    candidates
+        .iter()
+        .find(|cand| cand.is_file())
+        .map(|cand| redact_home_path(&cand.display().to_string()))
+}
+
+fn find_libreoffice_soffice() -> Option<String> {
+    let path_names: &[&str] = if cfg!(target_os = "windows") {
+        &["soffice.exe", "libreoffice.exe", "soffice", "libreoffice"]
+    } else {
+        &["soffice", "libreoffice"]
+    };
+    find_binary_in_path(path_names).or_else(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let mac_path = Path::new("/Applications/LibreOffice.app/Contents/MacOS/soffice");
+            mac_path.exists().then(|| mac_path.display().to_string())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let pf = std::env::var("ProgramFiles").ok();
+            let pf86 = std::env::var("ProgramFiles(x86)").ok();
+            let candidates =
+                windows_libreoffice_candidate_paths_from(pf.as_deref(), pf86.as_deref());
+            find_first_existing_binary(&candidates)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            None
+        }
+    })
+}
+
 /// Collects local environment diagnostics (`wordx doctor`) without modifying any files
 /// and with bounded 100ms network timeouts.
 pub fn run_doctor_report() -> DoctorReport {
@@ -5289,38 +5623,9 @@ pub fn run_doctor_report() -> DoctorReport {
     }
 
     // 3. Microsoft Word / LibreOffice availability
-    let ms_word_available = if cfg!(target_os = "macos") {
-        Path::new("/Applications/Microsoft Word.app").exists()
-    } else {
-        false
-    };
-    checks.push(DoctorCheck {
-        name: "microsoft_word".to_string(),
-        ok: ms_word_available,
-        status: if ms_word_available {
-            "ok"
-        } else {
-            "unavailable"
-        }
-        .to_string(),
-        detail: if ms_word_available {
-            "/Applications/Microsoft Word.app present".to_string()
-        } else if cfg!(target_os = "macos") {
-            "/Applications/Microsoft Word.app not installed".to_string()
-        } else {
-            "macOS AppleScript Word bridge not applicable on this OS".to_string()
-        },
-    });
+    checks.push(detect_microsoft_word_check());
 
-    let soffice_loc = find_binary_in_path(&["soffice", "libreoffice"]).or_else(|| {
-        if cfg!(target_os = "macos")
-            && Path::new("/Applications/LibreOffice.app/Contents/MacOS/soffice").exists()
-        {
-            Some("/Applications/LibreOffice.app/Contents/MacOS/soffice".to_string())
-        } else {
-            None
-        }
-    });
+    let soffice_loc = find_libreoffice_soffice();
     checks.push(DoctorCheck {
         name: "libreoffice_soffice".to_string(),
         ok: soffice_loc.is_some(),

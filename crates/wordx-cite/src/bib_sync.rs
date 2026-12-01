@@ -2356,21 +2356,21 @@ fn format_bibliography_entries(
                     out
                 }
                 PreviewCiteStyle::Gbt7714Numeric => {
-                    let mut out = format!("[{}] {author_str}. {title}{marker}.", u.first_num);
-                    if !container.is_empty() {
-                        out.push_str(&format!(" {container}, {year}"));
-                    } else {
-                        out.push_str(&format!(" {year}"));
-                    }
-                    if !volume.is_empty() && !issue.is_empty() {
-                        out.push_str(&format!(", {volume}({issue})"));
-                    } else if !volume.is_empty() {
-                        out.push_str(&format!(", {volume}"));
-                    }
-                    if !page.is_empty() {
-                        out.push_str(&format!(": {page}"));
-                    }
-                    out.push('.');
+                    let mut out = format!(
+                        "[{}] {}",
+                        u.first_num,
+                        format_gbt_bib_body(
+                            true,
+                            &author_str,
+                            &title,
+                            marker,
+                            &container,
+                            &year,
+                            &volume,
+                            &issue,
+                            &page,
+                        )
+                    );
                     if bilingual
                         && let Some(parallel) = format_bilingual_gbt_parallel(
                             data,
@@ -2378,7 +2378,7 @@ fn format_bibliography_entries(
                             &author_str,
                             &title,
                             &container,
-                            &marker,
+                            marker,
                             &year,
                             &volume,
                             &issue,
@@ -2390,19 +2390,17 @@ fn format_bibliography_entries(
                     out
                 }
                 PreviewCiteStyle::Gbt7714AuthorYear => {
-                    let mut out = format!("{author_str}, {year}. {title}{marker}.");
-                    if !container.is_empty() {
-                        out.push_str(&format!(" {container}"));
-                    }
-                    if !volume.is_empty() && !issue.is_empty() {
-                        out.push_str(&format!(", {volume}({issue})"));
-                    } else if !volume.is_empty() {
-                        out.push_str(&format!(", {volume}"));
-                    }
-                    if !page.is_empty() {
-                        out.push_str(&format!(": {page}"));
-                    }
-                    out.push('.');
+                    let mut out = format_gbt_bib_body(
+                        false,
+                        &author_str,
+                        &title,
+                        marker,
+                        &container,
+                        &year,
+                        &volume,
+                        &issue,
+                        &page,
+                    );
                     if bilingual
                         && let Some(parallel) = format_bilingual_gbt_parallel(
                             data,
@@ -2410,7 +2408,7 @@ fn format_bibliography_entries(
                             &author_str,
                             &title,
                             &container,
-                            &marker,
+                            marker,
                             &year,
                             &volume,
                             &issue,
@@ -2989,6 +2987,122 @@ fn patch_bibliography_style_snap_to_grid(styles_xml: &str) -> Option<String> {
     Some(updated)
 }
 
+fn format_original_author_token(token: &str) -> Option<String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((raw_family, raw_given)) = trimmed.split_once("||") {
+        let family = raw_family.trim();
+        let given_clean = raw_given.replace("||", " ");
+        let given = given_clean.trim();
+        if family.is_empty() && given.is_empty() {
+            return None;
+        }
+        let (eff_family, eff_given) = if family.is_empty() {
+            (given, "")
+        } else {
+            (family, given)
+        };
+        let parsed = ParsedAuthor {
+            family: eff_family.to_string(),
+            given: eff_given.to_string(),
+            is_cjk: contains_cjk(eff_family) || contains_cjk(eff_given),
+        };
+        return Some(format_gbt_author(&parsed));
+    }
+    if let Some((raw_family, raw_given)) = trimmed.split_once(',') {
+        let family = raw_family.trim();
+        let given = raw_given.trim();
+        if !family.is_empty() && !given.is_empty() && !given.contains(',') {
+            let parsed = ParsedAuthor {
+                family: family.to_string(),
+                given: given.to_string(),
+                is_cjk: contains_cjk(family) || contains_cjk(given),
+            };
+            return Some(format_gbt_author(&parsed));
+        }
+    }
+    Some(trimmed.to_string())
+}
+
+fn format_bilingual_gbt_authors(raw: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if raw.contains(';') {
+        for chunk in raw.split(';') {
+            let chunk = chunk.trim();
+            if chunk.is_empty() {
+                continue;
+            }
+            if chunk.matches("||").count() > 1 {
+                for sub in chunk.split(',') {
+                    if let Some(fmt) = format_original_author_token(sub) {
+                        parts.push(fmt);
+                    }
+                }
+            } else if let Some(fmt) = format_original_author_token(chunk) {
+                parts.push(fmt);
+            }
+        }
+    } else {
+        for chunk in raw.split(',') {
+            if let Some(fmt) = format_original_author_token(chunk) {
+                parts.push(fmt);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let is_cjk = parts.iter().any(|p| contains_cjk(p));
+    let mut out = parts.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    if parts.len() > 3 {
+        out.push_str(if is_cjk { ", 等" } else { ", et al." });
+    }
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_gbt_bib_body(
+    numeric: bool,
+    author: &str,
+    title: &str,
+    marker: &str,
+    container: &str,
+    year: &str,
+    volume: &str,
+    issue: &str,
+    page: &str,
+) -> String {
+    let mut out = if numeric {
+        let author_dot = if author.ends_with('.') { "" } else { "." };
+        let mut s = format!("{author}{author_dot} {title}{marker}.");
+        if !container.is_empty() {
+            s.push_str(&format!(" {container}, {year}"));
+        } else {
+            s.push_str(&format!(" {year}"));
+        }
+        s
+    } else {
+        let mut s = format!("{author}, {year}. {title}{marker}.");
+        if !container.is_empty() {
+            s.push_str(&format!(" {container}"));
+        }
+        s
+    };
+
+    if !volume.is_empty() && !issue.is_empty() {
+        out.push_str(&format!(", {volume}({issue})"));
+    } else if !volume.is_empty() {
+        out.push_str(&format!(", {volume}"));
+    }
+    if !page.is_empty() {
+        out.push_str(&format!(": {page}"));
+    }
+    out.push('.');
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_bilingual_gbt_parallel(
     data: &Value,
@@ -3042,36 +3156,22 @@ fn format_bilingual_gbt_parallel(
 
     let tr_author = orig_author
         .as_deref()
-        .map(|s| s.replace(';', ", "))
+        .and_then(format_bilingual_gbt_authors)
         .unwrap_or_else(|| fallback_author.to_string());
     let tr_title = orig_title.unwrap_or_else(|| fallback_title.to_string());
     let tr_container = orig_container.unwrap_or_else(|| fallback_container.to_string());
 
-    let mut en = if numeric {
-        let mut s = format!("{tr_author}. {tr_title}{marker}.");
-        if !tr_container.is_empty() {
-            s.push_str(&format!(" {tr_container}, {year}"));
-        } else {
-            s.push_str(&format!(" {year}"));
-        }
-        s
-    } else {
-        let mut s = format!("{tr_author}, {year}. {tr_title}{marker}.");
-        if !tr_container.is_empty() {
-            s.push_str(&format!(" {tr_container}"));
-        }
-        s
-    };
-
-    if !volume.is_empty() && !issue.is_empty() {
-        en.push_str(&format!(", {volume}({issue})"));
-    } else if !volume.is_empty() {
-        en.push_str(&format!(", {volume}"));
-    }
-    if !page.is_empty() {
-        en.push_str(&format!(": {page}"));
-    }
-    en.push('.');
+    let en = format_gbt_bib_body(
+        numeric,
+        &tr_author,
+        &tr_title,
+        marker,
+        &tr_container,
+        year,
+        volume,
+        issue,
+        page,
+    );
     Some(format!("({en})"))
 }
 
@@ -4066,5 +4166,204 @@ mod tests {
         assert_eq!(n_idx.fields[1].display_text, "see 2, sec. 3");
         assert_eq!(n_idx.fields[2].display_text, "1, p. 5, Fig. 2");
         assert_eq!(n_idx.fields[3].display_text, "1,2");
+    }
+
+    #[test]
+    fn gbt7714_et_al_avoids_double_period_and_parses_repeated_original_author_family_given() {
+        let en_four = rich_entry(
+            "EN4",
+            "article-journal",
+            "Global Climate Modeling",
+            &[
+                ("Smith", "Alice"),
+                ("Jones", "Bob"),
+                ("Lee", "Carol"),
+                ("Kim", "David"),
+            ],
+            "Nature Climate",
+            "2024",
+            "14",
+            "2",
+            "10-20",
+        );
+
+        let mut zh_two = rich_entry(
+            "ZH2",
+            "article-journal",
+            "双语两作者测试",
+            &[("张", "三"), ("李", "四")],
+            "科学通报",
+            "2024",
+            "69",
+            "1",
+            "1-8",
+        );
+        zh_two.csl_json["note"] = json!(concat!(
+            "original-author: Zhang || San\n",
+            "original-author: Li || Si\n",
+            "original-title: Bilingual two-author test\n",
+            "original-container-title: Chinese Science Bulletin",
+        ));
+
+        let mut zh_four = rich_entry(
+            "ZH4",
+            "article-journal",
+            "双语多作者测试",
+            &[("张", "三"), ("李", "四"), ("王", "五"), ("赵", "六")],
+            "物理学报",
+            "2023",
+            "72",
+            "5",
+            "50-60",
+        );
+        zh_four.csl_json["note"] = json!(concat!(
+            "original-author: Zhang || San\n",
+            "original-author: Li || Si\n",
+            "original-author: Wang || Wu\n",
+            "original-author: Zhao || Liu\n",
+            "original-title: Bilingual four-author test\n",
+            "original-container-title: Acta Physica Sinica",
+        ));
+
+        let mut en_four_bilingual = rich_entry(
+            "EN4B",
+            "article-journal",
+            "Regional Climate Modeling",
+            &[
+                ("Smith", "Alice"),
+                ("Jones", "Bob"),
+                ("Lee", "Carol"),
+                ("Kim", "David"),
+            ],
+            "Nature Climate",
+            "2024",
+            "14",
+            "2",
+            "10-20",
+        );
+        en_four_bilingual.csl_json["original-author"] =
+            json!("Smith || Alice, Jones || Bob, Lee || Carol, Kim || David");
+        en_four_bilingual.csl_json["original-title"] = json!("Parallel comma-separated check");
+
+        let mut en_four_fallback = rich_entry(
+            "EN4F",
+            "article-journal",
+            "Oceanic Climate Modeling",
+            &[
+                ("Smith", "Alice"),
+                ("Jones", "Bob"),
+                ("Lee", "Carol"),
+                ("Kim", "David"),
+            ],
+            "Nature Climate",
+            "2024",
+            "14",
+            "2",
+            "10-20",
+        );
+        en_four_fallback.csl_json["original-title"] =
+            json!("Parallel fallback without orig author");
+
+        let mut zh_single = rich_entry(
+            "ZH1S",
+            "article-journal",
+            "单作者测试",
+            &[("陈", "一")],
+            "科学通报",
+            "2024",
+            "69",
+            "2",
+            "9-12",
+        );
+        zh_single.csl_json["extra"] = json!(
+            "original-author: Chen || Yi\noriginal-title: Single original author test\noriginal-container-title: Chinese Science Bulletin"
+        );
+
+        let f1 = ZoteroLiveBuilder::build_field_xml(
+            "cidB1",
+            &[
+                en_four,
+                zh_two,
+                zh_four,
+                en_four_bilingual,
+                en_four_fallback,
+                zh_single,
+            ],
+            "?",
+            false,
+        )
+        .unwrap();
+        let bib = build_zotero_bib_field_xml(&RunStyle::default());
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f1}</w:p><w:p>{bib}</w:p></w:body></w:document>"#
+        );
+
+        let (num_doc, num_rep) = sync_zotero_citation_previews_with_options(
+            &doc,
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(num_rep.bib_entries_updated, 6);
+        let num_idx = DocumentIndex::parse(&num_doc).unwrap();
+        assert!(validate_citations(&num_doc, &num_idx).is_ok());
+        let num_bib = &num_idx.fields[1].display_text;
+        assert!(!num_bib.contains(".."));
+        assert!(!num_bib.contains("||"));
+        assert!(num_bib.contains(
+            "[1] SMITH A, JONES B, LEE C, et al. Global Climate Modeling[J]. Nature Climate, 2024, 14(2): 10-20."
+        ));
+        assert!(num_bib.contains(
+            "(ZHANG S, LI S. Bilingual two-author test[J]. Chinese Science Bulletin, 2024, 69(1): 1-8.)"
+        ));
+        assert!(num_bib.contains(
+            "(ZHANG S, LI S, WANG W, et al. Bilingual four-author test[J]. Acta Physica Sinica, 2023, 72(5): 50-60.)"
+        ));
+        assert!(num_bib.contains(
+            "(SMITH A, JONES B, LEE C, et al. Parallel comma-separated check[J]. Nature Climate, 2024, 14(2): 10-20.)"
+        ));
+        assert!(num_bib.contains(
+            "(SMITH A, JONES B, LEE C, et al. Parallel fallback without orig author[J]. Nature Climate, 2024, 14(2): 10-20.)"
+        ));
+        assert!(num_bib.contains(
+            "(CHEN Y. Single original author test[J]. Chinese Science Bulletin, 2024, 69(2): 9-12.)"
+        ));
+
+        let (ay_doc, ay_rep) = sync_zotero_citation_previews_with_options(
+            &doc,
+            PreviewCiteStyle::Gbt7714AuthorYear,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(ay_rep.bib_entries_updated, 6);
+        let ay_idx = DocumentIndex::parse(&ay_doc).unwrap();
+        assert!(validate_citations(&ay_doc, &ay_idx).is_ok());
+        let ay_bib = &ay_idx.fields[1].display_text;
+        assert!(!ay_bib.contains(".."));
+        assert!(!ay_bib.contains("||"));
+        assert!(ay_bib.contains(
+            "SMITH A, JONES B, LEE C, et al., 2024a. Global Climate Modeling[J]. Nature Climate, 14(2): 10-20."
+        ));
+        assert!(ay_bib.contains(
+            "(ZHANG S, LI S, 2024. Bilingual two-author test[J]. Chinese Science Bulletin, 69(1): 1-8.)"
+        ));
+        assert!(ay_bib.contains(
+            "(ZHANG S, LI S, WANG W, et al., 2023. Bilingual four-author test[J]. Acta Physica Sinica, 72(5): 50-60.)"
+        ));
+        assert!(ay_bib.contains(
+            "(CHEN Y, 2024. Single original author test[J]. Chinese Science Bulletin, 69(2): 9-12.)"
+        ));
+        assert!(ay_bib.contains(
+            "(SMITH A, JONES B, LEE C, et al., 2024b. Parallel fallback without orig author[J]. Nature Climate, 14(2): 10-20.)"
+        ));
+        assert!(ay_bib.contains(
+            "(SMITH A, JONES B, LEE C, et al., 2024c. Parallel comma-separated check[J]. Nature Climate, 14(2): 10-20.)"
+        ));
     }
 }
