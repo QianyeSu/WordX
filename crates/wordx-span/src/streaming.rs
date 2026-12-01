@@ -63,26 +63,23 @@ fn push_unique_str(vec: &mut Vec<String>, val: String) {
 fn record_rev_attrs_bytes(e: &quick_xml::events::BytesStart<'_>, stats: &mut DocumentStats) {
     for attr in e.attributes().flatten() {
         match attr.key.as_ref() {
-            b"w:id" => {
-                if let Ok(s) = std::str::from_utf8(&attr.value) {
-                    if let Ok(n) = s.parse::<u64>() {
-                        stats.revision_max_id = stats.revision_max_id.max(n);
-                    }
+            "w:id" => {
+                if let Ok(n) = attr.value.parse::<u64>() {
+                    stats.revision_max_id = stats.revision_max_id.max(n);
                 }
             }
-            b"w:author" => {
-                let s = String::from_utf8_lossy(&attr.value).into_owned();
-                push_unique_str(&mut stats.revision_authors, s);
+            "w:author" => {
+                push_unique_str(&mut stats.revision_authors, attr.value.to_string());
             }
             _ => {}
         }
     }
 }
 
-fn is_root_part_tag(qname: &[u8]) -> bool {
+fn is_root_part_tag(qname: &str) -> bool {
     matches!(
         qname,
-        b"w:document" | b"w:hdr" | b"w:ftr" | b"w:footnotes" | b"w:endnotes" | b"w:comments"
+        "w:document" | "w:hdr" | "w:ftr" | "w:footnotes" | "w:endnotes" | "w:comments"
     )
 }
 
@@ -104,17 +101,19 @@ impl DocumentStats {
         loop {
             buf.clear();
             let ev_pos = reader.buffer_position() as usize;
-            let event = reader.read_event_into(&mut buf).map_err(|e| SpanError::XmlParse {
-                offset: ev_pos,
-                detail: e.to_string(),
-            })?;
+            let event = reader
+                .read_event_into(&mut buf)
+                .map_err(|e| SpanError::XmlParse {
+                    offset: ev_pos,
+                    detail: e.to_string(),
+                })?;
 
             match event {
                 Event::Eof => break,
                 Event::Start(ref e) => {
                     let qn = e.name();
                     let qname = qn.as_ref();
-                    if qname == b"mc:Fallback" {
+                    if qname == "mc:Fallback" {
                         fallback_depth += 1;
                         continue;
                     }
@@ -126,64 +125,64 @@ impl DocumentStats {
                         found_root = true;
                         for attr in e.attributes().flatten() {
                             let k = attr.key.as_ref();
-                            let v = String::from_utf8_lossy(&attr.value);
-                            if let Some(prefix) = k.strip_prefix(b"xmlns:") {
-                                namespaces.push(String::from_utf8_lossy(prefix).into_owned());
-                            } else if k == b"xmlns" {
+                            let v = attr.value.as_ref();
+                            if let Some(prefix) = k.strip_prefix("xmlns:") {
+                                namespaces.push(prefix.to_string());
+                            } else if k == "xmlns" {
                                 namespaces.push(String::new());
-                            } else if k == b"mc:Ignorable" {
+                            } else if k == "mc:Ignorable" {
                                 mc_ignorable.extend(v.split_whitespace().map(str::to_string));
                             }
                         }
                     }
 
                     match qname {
-                        b"w:p" => stats.paragraphs += 1,
-                        b"w:tbl" => stats.tables += 1,
-                        b"w:drawing" => stats.drawings += 1,
-                        b"w:comment" => stats.comments_count += 1,
-                        b"w:fldSimple" => stats.simple_fields += 1,
-                        b"w:ins" => {
+                        "w:p" => stats.paragraphs += 1,
+                        "w:tbl" => stats.tables += 1,
+                        "w:drawing" => stats.drawings += 1,
+                        "w:comment" => stats.comments_count += 1,
+                        "w:fldSimple" => stats.simple_fields += 1,
+                        "w:ins" => {
                             stats.ins_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:del" => {
+                        "w:del" => {
                             stats.del_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:moveFrom" => {
+                        "w:moveFrom" => {
                             stats.move_from_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:moveTo" => {
+                        "w:moveTo" => {
                             stats.move_to_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:tblGridChange" => {
+                        "w:tblGridChange" => {
                             stats.tbl_grid_change_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:moveFromRangeStart"
-                        | b"w:moveToRangeStart"
-                        | b"w:rPrChange"
-                        | b"w:pPrChange"
-                        | b"w:sectPrChange"
-                        | b"w:tblPrChange"
-                        | b"w:tcPrChange"
-                        | b"w:trPrChange" => {
+                        "w:moveFromRangeStart"
+                        | "w:moveToRangeStart"
+                        | "w:rPrChange"
+                        | "w:pPrChange"
+                        | "w:sectPrChange"
+                        | "w:tblPrChange"
+                        | "w:tcPrChange"
+                        | "w:trPrChange" => {
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:fldChar" => {
+                        "w:fldChar" => {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w:fldCharType"
-                                    && attr.value.as_ref() == b"begin"
+                                if attr.key.as_ref() == "w:fldCharType"
+                                    && attr.value.as_ref() == "begin"
                                 {
                                     stats.fields += 1;
                                 }
                             }
                         }
-                        b"m:oMathPara" => math_display_stack.push(true),
-                        b"m:oMath" => {
+                        "m:oMathPara" => math_display_stack.push(true),
+                        "m:oMath" => {
                             if !math_display_stack.last().is_some_and(|&d| d) {
                                 math_display_stack.push(false);
                             }
@@ -201,57 +200,57 @@ impl DocumentStats {
                         found_root = true;
                         for attr in e.attributes().flatten() {
                             let k = attr.key.as_ref();
-                            let v = String::from_utf8_lossy(&attr.value);
-                            if let Some(prefix) = k.strip_prefix(b"xmlns:") {
-                                namespaces.push(String::from_utf8_lossy(prefix).into_owned());
-                            } else if k == b"xmlns" {
+                            let v = attr.value.as_ref();
+                            if let Some(prefix) = k.strip_prefix("xmlns:") {
+                                namespaces.push(prefix.to_string());
+                            } else if k == "xmlns" {
                                 namespaces.push(String::new());
-                            } else if k == b"mc:Ignorable" {
+                            } else if k == "mc:Ignorable" {
                                 mc_ignorable.extend(v.split_whitespace().map(str::to_string));
                             }
                         }
                     }
 
                     match qname {
-                        b"w:p" => stats.paragraphs += 1,
-                        b"w:tbl" => stats.tables += 1,
-                        b"w:drawing" => stats.drawings += 1,
-                        b"w:commentReference" => stats.comment_refs += 1,
-                        b"w:fldSimple" => stats.simple_fields += 1,
-                        b"w:ins" => {
+                        "w:p" => stats.paragraphs += 1,
+                        "w:tbl" => stats.tables += 1,
+                        "w:drawing" => stats.drawings += 1,
+                        "w:commentReference" => stats.comment_refs += 1,
+                        "w:fldSimple" => stats.simple_fields += 1,
+                        "w:ins" => {
                             stats.ins_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:del" => {
+                        "w:del" => {
                             stats.del_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:moveFrom" => {
+                        "w:moveFrom" => {
                             stats.move_from_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:moveTo" => {
+                        "w:moveTo" => {
                             stats.move_to_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:tblGridChange" => {
+                        "w:tblGridChange" => {
                             stats.tbl_grid_change_count += 1;
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:moveFromRangeStart"
-                        | b"w:moveToRangeStart"
-                        | b"w:rPrChange"
-                        | b"w:pPrChange"
-                        | b"w:sectPrChange"
-                        | b"w:tblPrChange"
-                        | b"w:tcPrChange"
-                        | b"w:trPrChange" => {
+                        "w:moveFromRangeStart"
+                        | "w:moveToRangeStart"
+                        | "w:rPrChange"
+                        | "w:pPrChange"
+                        | "w:sectPrChange"
+                        | "w:tblPrChange"
+                        | "w:tcPrChange"
+                        | "w:trPrChange" => {
                             record_rev_attrs_bytes(e, &mut stats);
                         }
-                        b"w:fldChar" => {
+                        "w:fldChar" => {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w:fldCharType"
-                                    && attr.value.as_ref() == b"begin"
+                                if attr.key.as_ref() == "w:fldCharType"
+                                    && attr.value.as_ref() == "begin"
                                 {
                                     stats.fields += 1;
                                 }
@@ -263,7 +262,7 @@ impl DocumentStats {
                 Event::End(ref e) => {
                     let qn = e.name();
                     let qname = qn.as_ref();
-                    if qname == b"mc:Fallback" {
+                    if qname == "mc:Fallback" {
                         fallback_depth = fallback_depth.saturating_sub(1);
                         continue;
                     }
@@ -271,12 +270,12 @@ impl DocumentStats {
                         continue;
                     }
                     match qname {
-                        b"m:oMathPara" => {
+                        "m:oMathPara" => {
                             if math_display_stack.pop() == Some(true) {
                                 stats.display_omath_para += 1;
                             }
                         }
-                        b"m:oMath" => {
+                        "m:oMath" => {
                             if math_display_stack.last() == Some(&false) {
                                 math_display_stack.pop();
                                 stats.inline_omath += 1;
@@ -376,7 +375,7 @@ where
             Event::Start(ref e) => {
                 let qn = e.name();
                 let qname = qn.as_ref();
-                if qname == b"mc:Fallback" {
+                if qname == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -385,32 +384,32 @@ where
                 }
 
                 match qname {
-                    b"w:tbl" => tbl_depth += 1,
-                    b"w:p" => {
+                    "w:tbl" => tbl_depth += 1,
+                    "w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
                         let mut p = spare_para.take().unwrap_or_default();
                         p.reset(idx, ev_start, tbl_depth > 0);
                         p_stack.push(p);
                     }
-                    b"w:pPr" => {
+                    "w:pPr" => {
                         if let Some(p) = p_stack.last_mut() {
                             p.ppr_depth += 1;
                         }
                     }
-                    b"w:ins" | b"w:moveTo" => ins_depth += 1,
-                    b"w:del" | b"w:moveFrom" => del_depth += 1,
-                    b"w:t" => in_text = true,
-                    b"w:delText" => in_del_text = true,
-                    b"w:fldSimple" => {
+                    "w:ins" | "w:moveTo" => ins_depth += 1,
+                    "w:del" | "w:moveFrom" => del_depth += 1,
+                    "w:t" => in_text = true,
+                    "w:delText" => in_del_text = true,
+                    "w:fldSimple" => {
                         if let Some(p) = p_stack.last_mut() {
                             p.has_citations = true;
                         }
                     }
-                    b"w:fldChar" => {
+                    "w:fldChar" => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:fldCharType"
-                                && attr.value.as_ref() == b"begin"
+                            if attr.key.as_ref() == "w:fldCharType"
+                                && attr.value.as_ref() == "begin"
                             {
                                 if let Some(p) = p_stack.last_mut() {
                                     p.has_citations = true;
@@ -418,13 +417,13 @@ where
                             }
                         }
                     }
-                    b"w:sdt" => sdt_citation_stack.push(false),
-                    b"m:oMath" | b"m:oMathPara" => {
+                    "w:sdt" => sdt_citation_stack.push(false),
+                    "m:oMath" | "m:oMathPara" => {
                         if let Some(p) = p_stack.last_mut() {
                             p.has_math = true;
                         }
                     }
-                    b"w:drawing" => {
+                    "w:drawing" => {
                         if let Some(p) = p_stack.last_mut() {
                             p.has_drawings = true;
                         }
@@ -439,7 +438,7 @@ where
                 let qn = e.name();
                 let qname = qn.as_ref();
                 match qname {
-                    b"w:p" => {
+                    "w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
                         visitor(StreamedPara {
@@ -454,22 +453,22 @@ where
                             has_drawings: false,
                         })?;
                     }
-                    b"w:pStyle" => {
+                    "w:pStyle" => {
                         if let Some(p) = p_stack.last_mut() {
                             if p.ppr_depth == 1 && !p.has_style {
                                 for attr in e.attributes().flatten() {
-                                    if attr.key.as_ref() == b"w:val" {
-                                        p.style = String::from_utf8_lossy(&attr.value).into_owned();
+                                    if attr.key.as_ref() == "w:val" {
+                                        p.style = attr.value.to_string();
                                         p.has_style = true;
                                     }
                                 }
                             }
                         }
                     }
-                    b"w:fldChar" => {
+                    "w:fldChar" => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:fldCharType"
-                                && attr.value.as_ref() == b"begin"
+                            if attr.key.as_ref() == "w:fldCharType"
+                                && attr.value.as_ref() == "begin"
                             {
                                 if let Some(p) = p_stack.last_mut() {
                                     p.has_citations = true;
@@ -477,11 +476,11 @@ where
                             }
                         }
                     }
-                    b"w:tag" => {
+                    "w:tag" => {
                         if let Some(is_cit) = sdt_citation_stack.last_mut() {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w:val" {
-                                    let v = String::from_utf8_lossy(&attr.value);
+                                if attr.key.as_ref() == "w:val" {
+                                    let v = attr.value.as_ref();
                                     if v.contains("MENDELEY")
                                         || v.contains("ZOTERO")
                                         || v.contains("CITATION")
@@ -492,7 +491,7 @@ where
                             }
                         }
                     }
-                    b"w:br" | b"w:cr" => {
+                    "w:br" | "w:cr" => {
                         if in_del_text || del_depth > 0 {
                             if let Some(p) = p_stack.last_mut() {
                                 p.original_text.push('\n');
@@ -504,7 +503,7 @@ where
                             }
                         }
                     }
-                    b"w:tab" => {
+                    "w:tab" => {
                         if let Some(p) = p_stack.last_mut() {
                             if del_depth == 0 {
                                 p.final_text.push('\t');
@@ -517,14 +516,22 @@ where
                     _ => {}
                 }
             }
-            Event::Text(ref e) if (in_text || in_del_text) && fallback_depth == 0 => {
+            Event::Text(_) | Event::GeneralRef(_)
+                if (in_text || in_del_text) && fallback_depth == 0 =>
+            {
                 let Some(p) = p_stack.last_mut() else {
                     continue;
                 };
-                let decoded = e.unescape().map_err(|err| SpanError::XmlParse {
-                    offset: ev_start,
-                    detail: err.to_string(),
-                })?;
+                let decoded = match &event {
+                    Event::Text(e) => e.xml10_content(),
+                    Event::GeneralRef(e) => {
+                        crate::decode_general_ref(e).map_err(|err| SpanError::XmlParse {
+                            offset: ev_start,
+                            detail: err.to_string(),
+                        })?
+                    }
+                    _ => unreachable!(),
+                };
                 let txt = decoded.as_ref();
                 if in_del_text {
                     p.original_text.push_str(txt);
@@ -540,7 +547,7 @@ where
             Event::End(ref e) => {
                 let qn = e.name();
                 let qname = qn.as_ref();
-                if qname == b"mc:Fallback" {
+                if qname == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -549,23 +556,23 @@ where
                 }
 
                 match qname {
-                    b"w:t" => in_text = false,
-                    b"w:delText" => in_del_text = false,
-                    b"w:pPr" => {
+                    "w:t" => in_text = false,
+                    "w:delText" => in_del_text = false,
+                    "w:pPr" => {
                         if let Some(p) = p_stack.last_mut() {
                             p.ppr_depth = p.ppr_depth.saturating_sub(1);
                         }
                     }
-                    b"w:ins" | b"w:moveTo" => ins_depth = ins_depth.saturating_sub(1),
-                    b"w:del" | b"w:moveFrom" => del_depth = del_depth.saturating_sub(1),
-                    b"w:sdt" => {
+                    "w:ins" | "w:moveTo" => ins_depth = ins_depth.saturating_sub(1),
+                    "w:del" | "w:moveFrom" => del_depth = del_depth.saturating_sub(1),
+                    "w:sdt" => {
                         if sdt_citation_stack.pop() == Some(true) {
                             if let Some(p) = p_stack.last_mut() {
                                 p.has_citations = true;
                             }
                         }
                     }
-                    b"w:p" => {
+                    "w:p" => {
                         if let Some(p) = p_stack.pop() {
                             let res = visitor(StreamedPara {
                                 index: p.index,
@@ -584,7 +591,7 @@ where
                             res?;
                         }
                     }
-                    b"w:tbl" => tbl_depth = tbl_depth.saturating_sub(1),
+                    "w:tbl" => tbl_depth = tbl_depth.saturating_sub(1),
                     _ => {}
                 }
             }
@@ -652,7 +659,10 @@ mod tests {
         assert_eq!(stats.namespaces_count, idx.namespaces.len());
         assert_eq!(stats.mc_ignorable_count, idx.mc_ignorable.len());
         assert_eq!(stats.ignorable_ok, idx.ignorable_ok);
-        assert_eq!(stats.missing_ignorable_prefixes, idx.missing_ignorable_prefixes);
+        assert_eq!(
+            stats.missing_ignorable_prefixes,
+            idx.missing_ignorable_prefixes
+        );
         assert_eq!(stats.paragraphs, idx.paragraphs.len());
         assert_eq!(stats.tables, idx.tables.len());
         assert_eq!(stats.drawings, idx.drawing_count);

@@ -4,8 +4,8 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text,
-    extract_editable_clusters, space_preserve_attr, verify_well_formed_xml,
+    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text, extract_editable_clusters,
+    space_preserve_attr, verify_well_formed_xml,
 };
 
 use crate::ReviewError;
@@ -166,7 +166,7 @@ pub fn list_notes(
     kind: NoteKind,
 ) -> Result<Vec<NoteItem>, ReviewError> {
     let ref_map = extract_note_ref_paragraphs(doc_xml, kind)?;
-    let note_tag = kind.note_tag().as_bytes();
+    let note_tag = kind.note_tag();
 
     let mut reader = Reader::from_str(notes_xml);
     reader.config_mut().trim_text(false);
@@ -187,15 +187,13 @@ pub fn list_notes(
                     let mut is_separator = false;
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            b"w:id" => {
-                                id_val = std::str::from_utf8(&attr.value)
-                                    .ok()
-                                    .and_then(|s| s.parse::<i64>().ok());
+                            "w:id" => {
+                                id_val = attr.value.parse::<i64>().ok();
                             }
-                            b"w:type" => {
+                            "w:type" => {
                                 is_separator = matches!(
                                     attr.value.as_ref(),
-                                    b"separator" | b"continuationSeparator" | b"continuationNotice"
+                                    "separator" | "continuationSeparator" | "continuationNotice"
                                 );
                             }
                             _ => {}
@@ -211,8 +209,8 @@ pub fn list_notes(
                     }
                 } else if !skip_note && current_id.is_some() {
                     match qn.as_ref() {
-                        b"w:t" => in_t = true,
-                        b"w:p" => {
+                        "w:t" => in_t = true,
+                        "w:p" => {
                             if !current_text.is_empty() && !current_text.ends_with('\n') {
                                 current_text.push('\n');
                             }
@@ -224,19 +222,22 @@ pub fn list_notes(
             Ok(Event::Empty(ref e)) => {
                 if !skip_note
                     && current_id.is_some()
-                    && matches!(e.name().as_ref(), b"w:br" | b"w:cr")
+                    && matches!(e.name().as_ref(), "w:br" | "w:cr")
                 {
                     current_text.push('\n');
                 }
             }
             Ok(Event::Text(ref e)) if in_t && !skip_note && current_id.is_some() => {
-                if let Ok(t) = e.unescape() {
+                current_text.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(ref e)) if in_t && !skip_note && current_id.is_some() => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
                     current_text.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:t" {
+                if qn.as_ref() == "w:t" {
                     in_t = false;
                 } else if qn.as_ref() == note_tag {
                     if !skip_note {
@@ -440,7 +441,7 @@ fn extract_source_notes_for_convert(
     notes_xml: &str,
     kind: NoteKind,
 ) -> Result<Vec<ExtractedSourceNote>, ReviewError> {
-    let note_tag = kind.note_tag().as_bytes();
+    let note_tag = kind.note_tag();
     let mut reader = Reader::from_str(notes_xml);
     reader.config_mut().trim_text(false);
 
@@ -463,15 +464,13 @@ fn extract_source_notes_for_convert(
                 let mut is_separator = false;
                 for attr in e.attributes().flatten() {
                     match attr.key.as_ref() {
-                        b"w:id" => {
-                            id_val = std::str::from_utf8(crate::trim_ascii_bytes(&attr.value))
-                                .ok()
-                                .and_then(|s| s.parse::<i64>().ok());
+                        "w:id" => {
+                            id_val = attr.value.trim().parse::<i64>().ok();
                         }
-                        b"w:type" => {
+                        "w:type" => {
                             is_separator = matches!(
                                 attr.value.as_ref(),
-                                b"separator" | b"continuationSeparator" | b"continuationNotice"
+                                "separator" | "continuationSeparator" | "continuationNotice"
                             );
                         }
                         _ => {}
@@ -509,7 +508,7 @@ fn rewrite_note_inner_xml(
     from_kind: NoteKind,
     to_kind: NoteKind,
 ) -> Result<String, ReviewError> {
-    let from_mark = from_kind.mark_tag().as_bytes();
+    let from_mark = from_kind.mark_tag();
     let to_mark = to_kind.mark_tag();
     let from_ref_style = from_kind.ref_style();
     let to_ref_style = to_kind.ref_style();
@@ -543,8 +542,7 @@ fn rewrite_note_inner_xml(
                         },
                         format!("<{to_mark}/>"),
                     );
-                } else if qn.as_ref() == b"w:rStyle" && attr_matches(e, b"w:val", from_ref_style)
-                {
+                } else if qn.as_ref() == "w:rStyle" && attr_matches(e, "w:val", from_ref_style) {
                     patches.replace(
                         ByteSpan {
                             start: ev_start,
@@ -552,8 +550,7 @@ fn rewrite_note_inner_xml(
                         },
                         format!(r#"<w:rStyle w:val="{to_ref_style}"/>"#),
                     );
-                } else if qn.as_ref() == b"w:pStyle" && attr_matches(e, b"w:val", from_para_style)
-                {
+                } else if qn.as_ref() == "w:pStyle" && attr_matches(e, "w:val", from_para_style) {
                     patches.replace(
                         ByteSpan {
                             start: ev_start,
@@ -567,11 +564,9 @@ fn rewrite_note_inner_xml(
                 let qn = e.name();
                 if qn.as_ref() == from_mark {
                     mark_start = Some(ev_start);
-                } else if qn.as_ref() == b"w:rStyle" && attr_matches(e, b"w:val", from_ref_style)
-                {
+                } else if qn.as_ref() == "w:rStyle" && attr_matches(e, "w:val", from_ref_style) {
                     rstyle_start = Some(ev_start);
-                } else if qn.as_ref() == b"w:pStyle" && attr_matches(e, b"w:val", from_para_style)
-                {
+                } else if qn.as_ref() == "w:pStyle" && attr_matches(e, "w:val", from_para_style) {
                     pstyle_start = Some(ev_start);
                 }
             }
@@ -579,19 +574,31 @@ fn rewrite_note_inner_xml(
                 let qn = e.name();
                 if qn.as_ref() == from_mark {
                     if let Some(s) = mark_start.take() {
-                        patches.replace(ByteSpan { start: s, end: ev_end }, format!("<{to_mark}/>"));
+                        patches.replace(
+                            ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            },
+                            format!("<{to_mark}/>"),
+                        );
                     }
-                } else if qn.as_ref() == b"w:rStyle" {
+                } else if qn.as_ref() == "w:rStyle" {
                     if let Some(s) = rstyle_start.take() {
                         patches.replace(
-                            ByteSpan { start: s, end: ev_end },
+                            ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            },
                             format!(r#"<w:rStyle w:val="{to_ref_style}"/>"#),
                         );
                     }
-                } else if qn.as_ref() == b"w:pStyle" {
+                } else if qn.as_ref() == "w:pStyle" {
                     if let Some(s) = pstyle_start.take() {
                         patches.replace(
-                            ByteSpan { start: s, end: ev_end },
+                            ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            },
                             format!(r#"<w:pStyle w:val="{to_para_style}"/>"#),
                         );
                     }
@@ -610,7 +617,7 @@ fn rewrite_doc_note_refs(
     to_kind: NoteKind,
     id_map: &HashMap<u64, u64>,
 ) -> Result<String, ReviewError> {
-    let from_ref_tag = from_kind.ref_tag().as_bytes();
+    let from_ref_tag = from_kind.ref_tag();
     let to_ref_tag = to_kind.ref_tag();
     let from_ref_style = from_kind.ref_style();
     let to_ref_style = to_kind.ref_style();
@@ -628,11 +635,11 @@ fn rewrite_doc_note_refs(
     let format_ref_tag = |e: &quick_xml::events::BytesStart<'_>, new_id: u64| -> String {
         let mut extra_attrs = String::new();
         for attr in e.attributes().flatten() {
-            if attr.key.as_ref() != b"w:id" {
-                let k = crate::bytes_to_cow_str(attr.key.as_ref());
+            if attr.key.as_ref() != "w:id" {
+                let k = attr.key.as_ref();
                 let v = attr
-                    .unescape_value()
-                    .unwrap_or_else(|_| crate::bytes_to_cow_str(&attr.value));
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .unwrap_or_else(|_| attr.value.clone());
                 extra_attrs.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(&v)));
             }
         }
@@ -649,16 +656,16 @@ fn rewrite_doc_note_refs(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => match e.name().as_ref() {
-                b"w:r" => {
+                "w:r" => {
                     in_run = true;
                     run_rstyle_span = None;
                     run_converted = false;
                 }
-                b"w:rStyle" if in_run && attr_matches(e, b"w:val", from_ref_style) => {
+                "w:rStyle" if in_run && attr_matches(e, "w:val", from_ref_style) => {
                     ref_start = Some(ev_start);
                 }
                 t if t == from_ref_tag => {
-                    if let Some(old_id) = attr_u64(e, b"w:id") {
+                    if let Some(old_id) = attr_u64(e, "w:id") {
                         if let Some(&new_id) = id_map.get(&old_id) {
                             ref_start = Some(ev_start);
                             pending_ref_replacement = Some(format_ref_tag(e, new_id));
@@ -671,14 +678,14 @@ fn rewrite_doc_note_refs(
                 _ => {}
             },
             Event::Empty(ref e) => match e.name().as_ref() {
-                b"w:rStyle" if in_run && attr_matches(e, b"w:val", from_ref_style) => {
+                "w:rStyle" if in_run && attr_matches(e, "w:val", from_ref_style) => {
                     run_rstyle_span = Some(ByteSpan {
                         start: ev_start,
                         end: ev_end,
                     });
                 }
                 t if t == from_ref_tag => {
-                    if let Some(old_id) = attr_u64(e, b"w:id") {
+                    if let Some(old_id) = attr_u64(e, "w:id") {
                         if let Some(&new_id) = id_map.get(&old_id) {
                             patches.replace(
                                 ByteSpan {
@@ -696,18 +703,27 @@ fn rewrite_doc_note_refs(
                 _ => {}
             },
             Event::End(ref e) => match e.name().as_ref() {
-                b"w:rStyle" if in_run => {
+                "w:rStyle" if in_run => {
                     if let Some(s) = ref_start.take() {
-                        run_rstyle_span = Some(ByteSpan { start: s, end: ev_end });
+                        run_rstyle_span = Some(ByteSpan {
+                            start: s,
+                            end: ev_end,
+                        });
                     }
                 }
                 t if t == from_ref_tag => {
                     if let (Some(s), Some(rep)) = (ref_start.take(), pending_ref_replacement.take())
                     {
-                        patches.replace(ByteSpan { start: s, end: ev_end }, rep);
+                        patches.replace(
+                            ByteSpan {
+                                start: s,
+                                end: ev_end,
+                            },
+                            rep,
+                        );
                     }
                 }
-                b"w:r" => {
+                "w:r" => {
                     if in_run && run_converted {
                         if let Some(sp) = run_rstyle_span.take() {
                             patches.replace(sp, format!(r#"<w:rStyle w:val="{to_ref_style}"/>"#));
@@ -756,13 +772,16 @@ pub fn convert_note(
     let source_notes = extract_source_notes_for_convert(source_notes_xml, from_kind)?;
 
     let selected: Vec<&ExtractedSourceNote> = if let Some(target_id) = id {
-        let found = source_notes.iter().find(|n| n.id == target_id).ok_or_else(|| {
-            ReviewError::Edit(format!(
-                "{:?} w:id='{target_id}' not found in {}",
-                from_kind,
-                from_kind.part_path()
-            ))
-        })?;
+        let found = source_notes
+            .iter()
+            .find(|n| n.id == target_id)
+            .ok_or_else(|| {
+                ReviewError::Edit(format!(
+                    "{:?} w:id='{target_id}' not found in {}",
+                    from_kind,
+                    from_kind.part_path()
+                ))
+            })?;
         vec![found]
     } else {
         source_notes.iter().collect()
@@ -856,11 +875,9 @@ pub fn ensure_notes_in_content_types(
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"Override" {
+                if e.local_name().as_ref() == "Override" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"PartName"
-                            && attr.value.as_ref() == target_part.as_bytes()
-                        {
+                        if attr.key.as_ref() == "PartName" && attr.value.as_ref() == target_part {
                             return Ok((ct_xml.to_string(), false));
                         }
                     }
@@ -875,21 +892,13 @@ pub fn ensure_notes_in_content_types(
         r#"<Override PartName="{target_part}" ContentType="{}"/>"#,
         kind.content_type()
     );
-    let out = insert_before_closing_or_expand(
-        ct_xml,
-        "</Types>",
-        "<Types",
-        &tag,
-        "[Content_Types].xml",
-    )?;
+    let out =
+        insert_before_closing_or_expand(ct_xml, "</Types>", "<Types", &tag, "[Content_Types].xml")?;
     Ok((out, true))
 }
 
 /// Ensures `word/_rels/document.xml.rels` idempotently links `footnotes.xml` or `endnotes.xml`.
-pub fn ensure_notes_in_rels(
-    rels_xml: &str,
-    kind: NoteKind,
-) -> Result<(String, bool), ReviewError> {
+pub fn ensure_notes_in_rels(rels_xml: &str, kind: NoteKind) -> Result<(String, bool), ReviewError> {
     let target = kind.rel_target();
     let rel_type = kind.rel_type();
 
@@ -902,20 +911,20 @@ pub fn ensure_notes_in_rels(
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.local_name().as_ref() == b"Relationship" {
+                if e.local_name().as_ref() == "Relationship" {
                     for attr in e.attributes().flatten() {
-                        let val = crate::bytes_to_cow_str(&attr.value);
+                        let val = attr.value.as_ref();
                         match attr.key.as_ref() {
-                            b"Id" => {
+                            "Id" => {
                                 if let Some(num) =
                                     val.strip_prefix("rId").and_then(|s| s.parse().ok())
                                 {
                                     max_id = max_id.max(num);
                                 }
                             }
-                            b"Type" if val.as_ref() == rel_type => exists = true,
-                            b"Target"
-                                if val.as_ref() == target
+                            "Type" if val == rel_type => exists = true,
+                            "Target"
+                                if val == target
                                     || val.strip_prefix("/word/") == Some(target)
                                     || val
                                         .rsplit('/')
@@ -983,7 +992,7 @@ fn extract_note_ref_paragraphs(
     doc_xml: &str,
     kind: NoteKind,
 ) -> Result<HashMap<u64, usize>, ReviewError> {
-    let ref_tag = kind.ref_tag().as_bytes();
+    let ref_tag = kind.ref_tag();
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
 
@@ -998,21 +1007,21 @@ fn extract_note_ref_paragraphs(
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == b"w:p" {
+                if qn.as_ref() == "w:p" {
                     let idx = next_para_idx;
                     next_para_idx += 1;
                     para_stack.push(idx);
-                } else if qn.as_ref() == b"w:del" {
+                } else if qn.as_ref() == "w:del" {
                     del_depth += 1;
                 } else if qn.as_ref() == ref_tag && del_depth == 0 {
-                    if let Some(id) = attr_u64(e, b"w:id") {
+                    if let Some(id) = attr_u64(e, "w:id") {
                         if let Some(&p_idx) = para_stack.last() {
                             map.entry(id).or_insert(p_idx);
                         }
@@ -1024,10 +1033,10 @@ fn extract_note_ref_paragraphs(
                     continue;
                 }
                 let qn = e.name();
-                if qn.as_ref() == b"w:p" {
+                if qn.as_ref() == "w:p" {
                     next_para_idx += 1;
                 } else if qn.as_ref() == ref_tag && del_depth == 0 {
-                    if let Some(id) = attr_u64(e, b"w:id") {
+                    if let Some(id) = attr_u64(e, "w:id") {
                         if let Some(&p_idx) = para_stack.last() {
                             map.entry(id).or_insert(p_idx);
                         }
@@ -1036,16 +1045,16 @@ fn extract_note_ref_paragraphs(
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
                 if fallback_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == b"w:p" {
+                if qn.as_ref() == "w:p" {
                     para_stack.pop();
-                } else if qn.as_ref() == b"w:del" {
+                } else if qn.as_ref() == "w:del" {
                     del_depth = del_depth.saturating_sub(1);
                 }
             }
@@ -1057,7 +1066,7 @@ fn extract_note_ref_paragraphs(
 }
 
 fn max_note_id_in_doc(doc_xml: &str, kind: NoteKind) -> Result<u64, ReviewError> {
-    let ref_tag = kind.ref_tag().as_bytes();
+    let ref_tag = kind.ref_tag();
     let mut reader = Reader::from_str(doc_xml);
     let mut max_id = 0u64;
     loop {
@@ -1065,7 +1074,7 @@ fn max_note_id_in_doc(doc_xml: &str, kind: NoteKind) -> Result<u64, ReviewError>
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.name().as_ref() == ref_tag {
-                    if let Some(id) = attr_u64(e, b"w:id") {
+                    if let Some(id) = attr_u64(e, "w:id") {
                         max_id = max_id.max(id);
                     }
                 }
@@ -1078,7 +1087,7 @@ fn max_note_id_in_doc(doc_xml: &str, kind: NoteKind) -> Result<u64, ReviewError>
 }
 
 fn max_note_id_in_notes(notes_xml: &str, kind: NoteKind) -> Result<u64, ReviewError> {
-    let note_tag = kind.note_tag().as_bytes();
+    let note_tag = kind.note_tag();
     let mut reader = Reader::from_str(notes_xml);
     let mut max_id = 0u64;
     loop {
@@ -1086,7 +1095,7 @@ fn max_note_id_in_notes(notes_xml: &str, kind: NoteKind) -> Result<u64, ReviewEr
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if e.name().as_ref() == note_tag {
-                    if let Some(id) = attr_u64(e, b"w:id") {
+                    if let Some(id) = attr_u64(e, "w:id") {
                         max_id = max_id.max(id);
                     }
                 }
@@ -1104,7 +1113,7 @@ fn delete_note_body(
     kind: NoteKind,
     allow_citation_delete: bool,
 ) -> Result<(String, bool), ReviewError> {
-    let note_tag = kind.note_tag().as_bytes();
+    let note_tag = kind.note_tag();
     let mut reader = Reader::from_str(notes_xml);
     reader.config_mut().trim_text(false);
     let mut matched_spans = Vec::new();
@@ -1120,12 +1129,12 @@ fn delete_note_body(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) if e.name().as_ref() == note_tag => {
-                if attr_matches(e, b"w:id", id_str) {
+                if attr_matches(e, "w:id", id_str) {
                     target_start = Some(ev_start);
                 }
             }
             Event::Empty(ref e) if e.name().as_ref() == note_tag => {
-                if attr_matches(e, b"w:id", id_str) {
+                if attr_matches(e, "w:id", id_str) {
                     matched_spans.push(ByteSpan {
                         start: ev_start,
                         end: ev_end,
@@ -1134,10 +1143,7 @@ fn delete_note_body(
             }
             Event::End(ref e) if e.name().as_ref() == note_tag => {
                 if let Some(start) = target_start.take() {
-                    matched_spans.push(ByteSpan {
-                        start,
-                        end: ev_end,
-                    });
+                    matched_spans.push(ByteSpan { start, end: ev_end });
                 }
             }
             _ => {}
@@ -1176,7 +1182,7 @@ fn delete_note_refs_in_doc(
     id_str: &str,
     kind: NoteKind,
 ) -> Result<(String, bool), ReviewError> {
-    let ref_tag = kind.ref_tag().as_bytes();
+    let ref_tag = kind.ref_tag();
     let mut reader = Reader::from_str(doc_xml);
     reader.config_mut().trim_text(false);
     let mut patches = PatchSet::new();
@@ -1197,7 +1203,7 @@ fn delete_note_refs_in_doc(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => match e.name().as_ref() {
-                b"w:r" => {
+                "w:r" => {
                     in_run = true;
                     run_start = ev_start;
                     run_has_target_ref = false;
@@ -1205,7 +1211,7 @@ fn delete_note_refs_in_doc(
                     target_ref_span = None;
                 }
                 t if t == ref_tag => {
-                    if attr_matches(e, b"w:id", id_str) {
+                    if attr_matches(e, "w:id", id_str) {
                         if in_run {
                             run_has_target_ref = true;
                             target_ref_span = Some(ByteSpan {
@@ -1222,9 +1228,18 @@ fn delete_note_refs_in_doc(
                         run_has_other_content = true;
                     }
                 }
-                b"w:t" | b"w:delText" | b"w:fldChar" | b"w:instrText" | b"w:drawing"
-                | b"w:sym" | b"w:tab" | b"w:br" | b"w:cr" | b"w:commentReference"
-                | b"w:footnoteReference" | b"w:endnoteReference"
+                "w:t"
+                | "w:delText"
+                | "w:fldChar"
+                | "w:instrText"
+                | "w:drawing"
+                | "w:sym"
+                | "w:tab"
+                | "w:br"
+                | "w:cr"
+                | "w:commentReference"
+                | "w:footnoteReference"
+                | "w:endnoteReference"
                     if in_run =>
                 {
                     run_has_other_content = true;
@@ -1233,7 +1248,7 @@ fn delete_note_refs_in_doc(
             },
             Event::Empty(ref e) => match e.name().as_ref() {
                 t if t == ref_tag => {
-                    if attr_matches(e, b"w:id", id_str) {
+                    if attr_matches(e, "w:id", id_str) {
                         if in_run {
                             run_has_target_ref = true;
                             target_ref_span = Some(ByteSpan {
@@ -1250,16 +1265,24 @@ fn delete_note_refs_in_doc(
                         run_has_other_content = true;
                     }
                 }
-                b"w:t" | b"w:delText" | b"w:fldChar" | b"w:drawing" | b"w:sym" | b"w:tab"
-                | b"w:br" | b"w:cr" | b"w:commentReference" | b"w:footnoteReference"
-                | b"w:endnoteReference"
+                "w:t"
+                | "w:delText"
+                | "w:fldChar"
+                | "w:drawing"
+                | "w:sym"
+                | "w:tab"
+                | "w:br"
+                | "w:cr"
+                | "w:commentReference"
+                | "w:footnoteReference"
+                | "w:endnoteReference"
                     if in_run =>
                 {
                     run_has_other_content = true;
                 }
                 _ => {}
             },
-            Event::End(ref e) if e.name().as_ref() == b"w:r" => {
+            Event::End(ref e) if e.name().as_ref() == "w:r" => {
                 if in_run && run_has_target_ref {
                     if !run_has_other_content {
                         patches.delete(ByteSpan {
@@ -1282,10 +1305,10 @@ fn delete_note_refs_in_doc(
     Ok((patches.apply(doc_xml)?, true))
 }
 
-fn attr_u64(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<u64> {
+fn attr_u64(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<u64> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
-            if let Ok(v) = std::str::from_utf8(&attr.value).unwrap_or("").parse::<i64>() {
+            if let Ok(v) = attr.value.parse::<i64>() {
                 if v > 0 {
                     return Some(v as u64);
                 }
@@ -1295,10 +1318,10 @@ fn attr_u64(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<u64> {
     None
 }
 
-fn attr_matches(e: &quick_xml::events::BytesStart<'_>, key: &[u8], expected: &str) -> bool {
+fn attr_matches(e: &quick_xml::events::BytesStart<'_>, key: &str, expected: &str) -> bool {
     e.attributes()
         .flatten()
-        .any(|a| a.key.as_ref() == key && a.value.as_ref() == expected.as_bytes())
+        .any(|a| a.key.as_ref() == key && a.value.as_ref() == expected)
 }
 
 fn insert_before_closing_or_expand(
@@ -1354,13 +1377,17 @@ mod tests {
         assert_eq!(res1.para_idx, 0);
         verify_well_formed_xml(&res1.updated_doc_xml).unwrap();
         verify_well_formed_xml(&res1.updated_notes_xml).unwrap();
-        assert!(res1
-            .updated_doc_xml
-            .contains(r#"<w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/>"#));
-        assert!(res1.updated_notes_xml.contains(r#"w:type="separator" w:id="-1""#));
-        assert!(res1
-            .updated_notes_xml
-            .contains(r#"w:type="continuationSeparator" w:id="0""#));
+        assert!(res1.updated_doc_xml.contains(
+            r#"<w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteReference w:id="1"/>"#
+        ));
+        assert!(
+            res1.updated_notes_xml
+                .contains(r#"w:type="separator" w:id="-1""#)
+        );
+        assert!(
+            res1.updated_notes_xml
+                .contains(r#"w:type="continuationSeparator" w:id="0""#)
+        );
 
         let idx1 = DocumentIndex::parse(&res1.updated_doc_xml).unwrap();
         assert_eq!(
@@ -1392,9 +1419,13 @@ mod tests {
         assert_eq!(listed[1].id, 2);
         assert_eq!(listed[1].text, "See Methods for details.");
 
-        let (del_doc, del_notes) =
-            delete_note(&res2.updated_doc_xml, &res2.updated_notes_xml, 1, NoteKind::Footnote)
-                .unwrap();
+        let (del_doc, del_notes) = delete_note(
+            &res2.updated_doc_xml,
+            &res2.updated_notes_xml,
+            1,
+            NoteKind::Footnote,
+        )
+        .unwrap();
         let after_del = list_notes(&del_notes, &del_doc, NoteKind::Footnote).unwrap();
         assert_eq!(after_del.len(), 1);
         assert_eq!(after_del[0].id, 2);
@@ -1411,9 +1442,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(end_res.id, 1);
-        assert!(end_res
-            .updated_doc_xml
-            .contains(r#"<w:rStyle w:val="EndnoteReference"/></w:rPr><w:endnoteReference w:id="1"/>"#));
+        assert!(end_res.updated_doc_xml.contains(
+            r#"<w:rStyle w:val="EndnoteReference"/></w:rPr><w:endnoteReference w:id="1"/>"#
+        ));
         assert!(end_res.updated_notes_xml.contains("<w:endnotes"));
         let end_listed = list_notes(
             &end_res.updated_notes_xml,
@@ -1530,11 +1561,29 @@ mod tests {
         assert_eq!(conv_single.converted[0].old_id, 2);
         assert_eq!(conv_single.converted[0].new_id, 2);
         assert_eq!(conv_single.converted[0].para_idx, Some(1));
-        assert!(!conv_single.updated_doc_xml.contains(r#"<w:footnoteReference w:id="2"/>"#));
-        assert!(conv_single.updated_doc_xml.contains(r#"<w:rStyle w:val="EndnoteReference"/></w:rPr><w:endnoteReference w:id="2"/>"#));
-        assert!(conv_single.updated_dest_notes_xml.contains("<w:endnoteRef/>"));
-        assert!(conv_single.updated_dest_notes_xml.contains(r#"<w:pStyle w:val="EndnoteText"/>"#));
-        assert!(conv_single.updated_dest_notes_xml.contains("ADDIN ZOTERO_ITEM CSL_CITATION"));
+        assert!(
+            !conv_single
+                .updated_doc_xml
+                .contains(r#"<w:footnoteReference w:id="2"/>"#)
+        );
+        assert!(conv_single.updated_doc_xml.contains(
+            r#"<w:rStyle w:val="EndnoteReference"/></w:rPr><w:endnoteReference w:id="2"/>"#
+        ));
+        assert!(
+            conv_single
+                .updated_dest_notes_xml
+                .contains("<w:endnoteRef/>")
+        );
+        assert!(
+            conv_single
+                .updated_dest_notes_xml
+                .contains(r#"<w:pStyle w:val="EndnoteText"/>"#)
+        );
+        assert!(
+            conv_single
+                .updated_dest_notes_xml
+                .contains("ADDIN ZOTERO_ITEM CSL_CITATION")
+        );
         assert!(!conv_single.updated_source_notes_xml.contains(r#"w:id="2""#));
 
         // Now convert all remaining footnotes (#1) -> endnotes (allocates w:id="3").
@@ -1576,7 +1625,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(conv_back.converted[0].new_id, 1);
-        assert!(conv_back.updated_doc_xml.contains(r#"<w:footnoteReference w:id="1"/>"#));
-        assert!(conv_back.updated_dest_notes_xml.contains("ADDIN ZOTERO_ITEM CSL_CITATION"));
+        assert!(
+            conv_back
+                .updated_doc_xml
+                .contains(r#"<w:footnoteReference w:id="1"/>"#)
+        );
+        assert!(
+            conv_back
+                .updated_dest_notes_xml
+                .contains("ADDIN ZOTERO_ITEM CSL_CITATION")
+        );
     }
 }

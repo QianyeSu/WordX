@@ -36,8 +36,12 @@ impl WordxConfig {
         }
         #[cfg(not(windows))]
         {
-            std::env::var_os("HOME")
-                .map(|p| PathBuf::from(p).join(".config").join("wordx").join("config.toml"))
+            std::env::var_os("HOME").map(|p| {
+                PathBuf::from(p)
+                    .join(".config")
+                    .join("wordx")
+                    .join("config.toml")
+            })
         }
     }
 

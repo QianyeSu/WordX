@@ -37,8 +37,8 @@ pub struct TableCellSpan {
 
 fn read_w_val(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
     for attr in e.attributes().flatten() {
-        if attr.key.as_ref() == b"w:val" {
-            if let Ok(v) = attr.unescape_value() {
+        if attr.key.as_ref() == "w:val" {
+            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                 return Some(v.into_owned());
             }
         }
@@ -99,7 +99,7 @@ pub fn parse_table_structure(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:tbl" {
+                if qn.as_ref() == "w:tbl" {
                     tbl_depth += 1;
                     if tbl_depth == 2 && cur_cell_start.is_some() {
                         cur_has_nested_table = true;
@@ -111,11 +111,11 @@ pub fn parse_table_structure(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:tr" => {
+                    "w:tr" => {
                         cur_row_start = Some(base + ev_start);
                         cur_cells.clear();
                     }
-                    b"w:tc" => {
+                    "w:tc" => {
                         cur_cell_start = Some(base + ev_start);
                         cur_tc_pr_end = None;
                         in_tc_pr = false;
@@ -127,17 +127,21 @@ pub fn parse_table_structure(
                         cur_para_spans.clear();
                         cur_cell_text.clear();
                     }
-                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                    "w:tcPr"
+                        if cur_cell_start.is_some()
+                            && cur_tc_pr_end.is_none()
+                            && para_depth == 0 =>
+                    {
                         in_tc_pr = true;
                     }
-                    b"w:gridSpan" if in_tc_pr => {
+                    "w:gridSpan" if in_tc_pr => {
                         if let Some(val) = read_w_val(e) {
                             if let Ok(n) = val.trim().parse::<usize>() {
                                 cur_grid_span = n.max(1);
                             }
                         }
                     }
-                    b"w:vMerge" if in_tc_pr => {
+                    "w:vMerge" if in_tc_pr => {
                         let val = read_w_val(e).unwrap_or_else(|| "continue".to_string());
                         cur_v_merge = Some(if val.eq_ignore_ascii_case("restart") {
                             "restart".to_string()
@@ -145,7 +149,7 @@ pub fn parse_table_structure(
                             "continue".to_string()
                         });
                     }
-                    b"w:p" if cur_cell_start.is_some() => {
+                    "w:p" if cur_cell_start.is_some() => {
                         if para_depth == 0 {
                             cur_para_start = base + ev_start;
                             if !cur_cell_text.is_empty() && !cur_cell_text.ends_with('\n') {
@@ -154,13 +158,13 @@ pub fn parse_table_structure(
                         }
                         para_depth += 1;
                     }
-                    b"w:del" if cur_cell_start.is_some() => del_depth += 1,
-                    b"w:t" if cur_cell_start.is_some() => in_wt = true,
-                    b"w:noBreakHyphen" if cur_cell_start.is_some() && del_depth == 0 => {
+                    "w:del" if cur_cell_start.is_some() => del_depth += 1,
+                    "w:t" if cur_cell_start.is_some() => in_wt = true,
+                    "w:noBreakHyphen" if cur_cell_start.is_some() && del_depth == 0 => {
                         cur_cell_text.push('\u{2011}');
                     }
-                    b"w:softHyphen" => {}
-                    b"w:sym" if cur_cell_start.is_some() && del_depth == 0 => {
+                    "w:softHyphen" => {}
+                    "w:sym" if cur_cell_start.is_some() && del_depth == 0 => {
                         if let Some(ch) = crate::index::decode_w_sym_elem(e) {
                             cur_cell_text.push(ch);
                         }
@@ -169,7 +173,7 @@ pub fn parse_table_structure(
                 }
             }
             Event::Empty(ref e) => {
-                if e.name().as_ref() == b"w:tbl" {
+                if e.name().as_ref() == "w:tbl" {
                     if tbl_depth == 1 && cur_cell_start.is_some() {
                         cur_has_nested_table = true;
                         cur_nested_table_spans.push(ByteSpan {
@@ -183,17 +187,21 @@ pub fn parse_table_structure(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                    "w:tcPr"
+                        if cur_cell_start.is_some()
+                            && cur_tc_pr_end.is_none()
+                            && para_depth == 0 =>
+                    {
                         cur_tc_pr_end = Some(base + ev_end);
                     }
-                    b"w:gridSpan" if in_tc_pr => {
+                    "w:gridSpan" if in_tc_pr => {
                         if let Some(val) = read_w_val(e) {
                             if let Ok(n) = val.trim().parse::<usize>() {
                                 cur_grid_span = n.max(1);
                             }
                         }
                     }
-                    b"w:vMerge" if in_tc_pr => {
+                    "w:vMerge" if in_tc_pr => {
                         let val = read_w_val(e).unwrap_or_else(|| "continue".to_string());
                         cur_v_merge = Some(if val.eq_ignore_ascii_case("restart") {
                             "restart".to_string()
@@ -201,7 +209,7 @@ pub fn parse_table_structure(
                             "continue".to_string()
                         });
                     }
-                    b"w:p" if cur_cell_start.is_some() && para_depth == 0 => {
+                    "w:p" if cur_cell_start.is_some() && para_depth == 0 => {
                         if !cur_cell_text.is_empty() && !cur_cell_text.ends_with('\n') {
                             cur_cell_text.push('\n');
                         }
@@ -210,17 +218,17 @@ pub fn parse_table_structure(
                             end: base + ev_end,
                         });
                     }
-                    b"w:br" | b"w:cr" if cur_cell_start.is_some() && del_depth == 0 => {
+                    "w:br" | "w:cr" if cur_cell_start.is_some() && del_depth == 0 => {
                         cur_cell_text.push('\n');
                     }
-                    b"w:tab" if cur_cell_start.is_some() && del_depth == 0 => {
+                    "w:tab" if cur_cell_start.is_some() && del_depth == 0 => {
                         cur_cell_text.push('\t');
                     }
-                    b"w:noBreakHyphen" if cur_cell_start.is_some() && del_depth == 0 => {
+                    "w:noBreakHyphen" if cur_cell_start.is_some() && del_depth == 0 => {
                         cur_cell_text.push('\u{2011}');
                     }
-                    b"w:softHyphen" => {}
-                    b"w:sym" if cur_cell_start.is_some() && del_depth == 0 => {
+                    "w:softHyphen" => {}
+                    "w:sym" if cur_cell_start.is_some() && del_depth == 0 => {
                         if let Some(ch) = crate::index::decode_w_sym_elem(e) {
                             cur_cell_text.push(ch);
                         }
@@ -230,14 +238,19 @@ pub fn parse_table_structure(
             }
             Event::Text(ref e) => {
                 if tbl_depth == 1 && cur_cell_start.is_some() && in_wt && del_depth == 0 {
-                    if let Ok(t) = e.unescape() {
+                    cur_cell_text.push_str(&e.xml10_content());
+                }
+            }
+            Event::GeneralRef(ref e) => {
+                if tbl_depth == 1 && cur_cell_start.is_some() && in_wt && del_depth == 0 {
+                    if let Ok(t) = crate::decode_general_ref(e) {
                         cur_cell_text.push_str(&t);
                     }
                 }
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:tbl" {
+                if qn.as_ref() == "w:tbl" {
                     if tbl_depth == 2 && cur_cell_start.is_some() {
                         if let Some(ns) = nested_tbl_start.take() {
                             cur_nested_table_spans.push(ByteSpan {
@@ -253,13 +266,17 @@ pub fn parse_table_structure(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:t" => in_wt = false,
-                    b"w:del" => del_depth = del_depth.saturating_sub(1),
-                    b"w:tcPr" if cur_cell_start.is_some() && cur_tc_pr_end.is_none() && para_depth == 0 => {
+                    "w:t" => in_wt = false,
+                    "w:del" => del_depth = del_depth.saturating_sub(1),
+                    "w:tcPr"
+                        if cur_cell_start.is_some()
+                            && cur_tc_pr_end.is_none()
+                            && para_depth == 0 =>
+                    {
                         in_tc_pr = false;
                         cur_tc_pr_end = Some(base + ev_end);
                     }
-                    b"w:p" if cur_cell_start.is_some() && para_depth > 0 => {
+                    "w:p" if cur_cell_start.is_some() && para_depth > 0 => {
                         para_depth -= 1;
                         if para_depth == 0 {
                             cur_para_spans.push(ByteSpan {
@@ -268,7 +285,7 @@ pub fn parse_table_structure(
                             });
                         }
                     }
-                    b"w:tc" => {
+                    "w:tc" => {
                         if let Some(c_start) = cur_cell_start.take() {
                             in_tc_pr = false;
                             let row_idx = rows.len();
@@ -293,7 +310,7 @@ pub fn parse_table_structure(
                             cur_cell_text.clear();
                         }
                     }
-                    b"w:tr" => {
+                    "w:tr" => {
                         if let Some(r_start) = cur_row_start.take() {
                             let row_idx = rows.len();
                             rows.push(TableRowSpan {

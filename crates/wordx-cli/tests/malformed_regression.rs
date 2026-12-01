@@ -144,7 +144,10 @@ fn rejects_zip_bomb_ratios_and_size_limits() {
         .arg(&bomb_path)
         .output()
         .unwrap();
-    assert!(!output.status.success(), "CLI validate must fail cleanly on ZIP bomb");
+    assert!(
+        !output.status.success(),
+        "CLI validate must fail cleanly on ZIP bomb"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -169,8 +172,8 @@ fn rejects_zip_slip_traversal_and_unsafe_paths() {
     }
 
     for rel_escape in ["../../../etc/shadow", "../../escape.xml", r"..\..\evil.xml"] {
-        let err = resolve_rel_target_checked("word/_rels/document.xml.rels", rel_escape)
-            .unwrap_err();
+        let err =
+            resolve_rel_target_checked("word/_rels/document.xml.rels", rel_escape).unwrap_err();
         assert!(matches!(err, PkgError::InvalidPartName(_)));
     }
     assert!(matches!(
@@ -196,7 +199,11 @@ fn rejects_truncated_eocd_and_corrupt_zip_headers() {
         Err(PkgError::Zip(_))
     ));
 
-    for garbage in [vec![], b"PK\x03\x04truncated".to_vec(), b"not-a-zip".to_vec()] {
+    for garbage in [
+        vec![],
+        b"PK\x03\x04truncated".to_vec(),
+        b"not-a-zip".to_vec(),
+    ] {
         assert!(matches!(
             DocxPackage::from_bytes(garbage),
             Err(PkgError::Zip(_))
@@ -245,7 +252,12 @@ fn detects_unbalanced_word_fields_without_panic() {
     assert!(!out.status.success());
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["ok"], false);
-    assert!(!val["citation_report"]["errors"].as_array().unwrap().is_empty());
+    assert!(
+        !val["citation_report"]["errors"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -262,7 +274,11 @@ fn skips_deeply_nested_mc_fallback_without_leakage_or_corruption() {
     let idx = DocumentIndex::parse(doc_xml).unwrap();
     assert_eq!(idx.paragraphs.len(), 1);
     assert!(idx.paragraphs[0].final_text.contains("VISIBLE_CHOICE"));
-    assert!(!idx.paragraphs[0].final_text.contains("INNER_FALLBACK_CHOICE"));
+    assert!(
+        !idx.paragraphs[0]
+            .final_text
+            .contains("INNER_FALLBACK_CHOICE")
+    );
     assert!(!idx.paragraphs[0].final_text.contains("DEEP_FALLBACK_TRAP"));
     assert!(idx.math_spans.is_empty());
 
@@ -374,7 +390,10 @@ fn flags_malformed_zotero_csl_json_gracefully() {
     assert!(!out.status.success());
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(val["ok"], false);
-    assert_eq!(val["citation_report"]["errors"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        val["citation_report"]["errors"].as_array().unwrap().len(),
+        2
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

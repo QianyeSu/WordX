@@ -42,11 +42,8 @@ pub fn upgrade_temp_citations(
     library: &[BibEntry],
     superscript: bool,
 ) -> Result<(String, UpgradeTempReport), CiteError> {
-    let (mut parts, mut rep) = upgrade_temp_citations_in_parts(
-        &[("word/document.xml", doc_xml)],
-        library,
-        superscript,
-    )?;
+    let (mut parts, mut rep) =
+        upgrade_temp_citations_in_parts(&[("word/document.xml", doc_xml)], library, superscript)?;
     for u in &mut rep.upgraded {
         u.part = None;
     }
@@ -113,11 +110,13 @@ pub fn upgrade_temp_citations_in_parts(
                             } else {
                                 let mut nums = Vec::with_capacity(items.len());
                                 for it in &items {
-                                    let n = *num_by_uri.entry(it.entry.uri.clone()).or_insert_with(|| {
-                                        let v = next_num;
-                                        next_num += 1;
-                                        v
-                                    });
+                                    let n = *num_by_uri.entry(it.entry.uri.clone()).or_insert_with(
+                                        || {
+                                            let v = next_num;
+                                            next_num += 1;
+                                            v
+                                        },
+                                    );
                                     nums.push(n.to_string());
                                 }
                                 nums.join(",")
@@ -407,7 +406,9 @@ fn find_cite_at_offset(seg: &str) -> Option<usize> {
     None
 }
 
-fn parse_bracket_locator_and_suffix(rest: &str) -> (Option<String>, Option<String>, Option<String>) {
+fn parse_bracket_locator_and_suffix(
+    rest: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
     let trimmed = rest.trim().trim_start_matches(',').trim();
     if trimmed.is_empty() {
         return (None, None, None);
@@ -543,11 +544,7 @@ fn parse_curly_marker(inner: &str) -> Option<Vec<MarkerQuery>> {
         });
     }
 
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn extract_author_and_year_from_head(head: &str) -> (String, Option<String>, bool) {
@@ -698,12 +695,10 @@ fn collect_note_spans(part_name: &str, xml: &str) -> Vec<(u64, usize, usize)> {
         };
         let open_end = start + gt_rel + 1;
         let open_slice = &xml[start..open_end];
-        let id = open_slice
-            .find("w:id=\"")
-            .and_then(|s| {
-                let after = &open_slice[s + 6..];
-                after.find('"').and_then(|e| after[..e].parse::<u64>().ok())
-            });
+        let id = open_slice.find("w:id=\"").and_then(|s| {
+            let after = &open_slice[s + 6..];
+            after.find('"').and_then(|e| after[..e].parse::<u64>().ok())
+        });
         let Some(close_rel) = xml[open_end..].find(&close_tag) else {
             break;
         };

@@ -101,10 +101,27 @@ fn classify_os_specific_font(name: &str) -> Option<&'static str> {
         "微软雅黑" | "等线" | "新宋体" => {
             Some("Windows-specific CJK font may drift on macOS/Linux")
         }
-        "pingfang sc" | "pingfang tc" | "pingfang hk" | "hiragino sans" | "hiragino sans gb"
-        | "hiragino kaku gothic pro" | "sf pro" | "sf pro text" | "sf pro display" | "sf mono"
-        | "san francisco" | "apple color emoji" | "menlo" | "monaco" | "avenir"
-        | "avenir next" | "lucida grande" | "geneva" | "heiti sc" | "stheiti" | "songti sc"
+        "pingfang sc"
+        | "pingfang tc"
+        | "pingfang hk"
+        | "hiragino sans"
+        | "hiragino sans gb"
+        | "hiragino kaku gothic pro"
+        | "sf pro"
+        | "sf pro text"
+        | "sf pro display"
+        | "sf mono"
+        | "san francisco"
+        | "apple color emoji"
+        | "menlo"
+        | "monaco"
+        | "avenir"
+        | "avenir next"
+        | "lucida grande"
+        | "geneva"
+        | "heiti sc"
+        | "stheiti"
+        | "songti sc"
         | "kaiti sc" => Some("macOS-specific font may drift on Windows/Linux"),
         _ => None,
     }
@@ -136,6 +153,50 @@ fn scan_rfonts(xml: &str, is_doc: bool, acc: &mut BTreeMap<String, FontAccum>) {
     scan_xml_spacing_and_rfonts(xml, is_doc, false, &mut dummy_issues, acc, None);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_wt_text(
+    t: &str,
+    check_spacing: bool,
+    has_preserve: bool,
+    is_doc: bool,
+    ppr_depth: usize,
+    math_depth: usize,
+    del_depth: usize,
+    in_run: bool,
+    run_has_east_asia: bool,
+    p_stack: &[usize],
+    issues: &mut Vec<LintIssue>,
+    cjk: Option<&mut CjkLayoutStats>,
+) {
+    if check_spacing
+        && !has_preserve
+        && (t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace))
+    {
+        issues.push(LintIssue {
+            code: "W001".to_string(),
+            severity: LintSeverity::Warning,
+            para_idx: p_stack.last().copied(),
+            message: "<w:t> has boundary whitespace without xml:space=\"preserve\"".to_string(),
+            snippet: t.chars().take(60).collect(),
+        });
+    }
+    if is_doc && ppr_depth == 0 && math_depth == 0 && del_depth == 0 {
+        if let Some(st) = cjk {
+            let n_cjk = t.chars().filter(|&c| is_cjk_char(c)).count();
+            if n_cjk > 0 {
+                st.total_cjk_chars += n_cjk;
+                if in_run && !run_has_east_asia {
+                    st.cjk_runs_missing_east_asia += 1;
+                    if st.first_missing_snippet.is_empty() {
+                        st.first_missing_para = p_stack.last().copied();
+                        st.first_missing_snippet = t.chars().take(60).collect();
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn scan_xml_spacing_and_rfonts(
     xml: &str,
     is_doc: bool,
@@ -157,13 +218,14 @@ fn scan_xml_spacing_and_rfonts(
     let mut run_has_east_asia = false;
     let mut in_wt = false;
     let mut has_preserve = false;
+    let mut wt_buf = String::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -171,43 +233,48 @@ fn scan_xml_spacing_and_rfonts(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:p" if is_doc => {
+                    "w:p" if is_doc => {
                         p_stack.push(next_para_idx);
                         next_para_idx += 1;
                     }
-                    b"w:pPr" if !p_stack.is_empty() => ppr_depth += 1,
-                    b"m:oMath" | b"m:oMathPara" => math_depth += 1,
-                    b"w:del" if ppr_depth == 0 => del_depth += 1,
-                    b"w:r" if is_doc && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
+                    "w:pPr" if !p_stack.is_empty() => ppr_depth += 1,
+                    "m:oMath" | "m:oMathPara" => math_depth += 1,
+                    "w:del" if ppr_depth == 0 => del_depth += 1,
+                    "w:r" if is_doc && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
                         in_run = true;
                         run_has_east_asia = false;
                     }
-                    b"w:docGrid" => {
+                    "w:docGrid" => {
                         if let Some(st) = cjk.as_deref_mut() {
                             st.has_doc_grid = true;
                         }
                     }
-                    b"w:rFonts" => {
+                    "w:rFonts" => {
                         if is_doc
                             && in_run
                             && e.attributes().flatten().any(|a| {
-                                a.key.as_ref() == b"w:eastAsia"
-                                    && a.value.iter().any(|b| !b.is_ascii_whitespace())
+                                a.key.as_ref() == "w:eastAsia"
+                                    && a.value.bytes().any(|b| !b.is_ascii_whitespace())
                             })
                         {
                             run_has_east_asia = true;
                         }
                         record_rfonts_attrs(
                             e,
-                            if is_doc { p_stack.last().copied() } else { None },
+                            if is_doc {
+                                p_stack.last().copied()
+                            } else {
+                                None
+                            },
                             acc,
                         );
                     }
-                    b"w:t" if check_spacing || (is_doc && cjk.is_some()) => {
+                    "w:t" if check_spacing || (is_doc && cjk.is_some()) => {
                         in_wt = true;
+                        wt_buf.clear();
                         has_preserve = check_spacing
                             && e.attributes().flatten().any(|a| {
-                                a.key.as_ref() == b"xml:space" && a.value.as_ref() == b"preserve"
+                                a.key.as_ref() == "xml:space" && a.value.as_ref() == "preserve"
                             });
                     }
                     _ => {}
@@ -218,79 +285,76 @@ fn scan_xml_spacing_and_rfonts(
                     continue;
                 }
                 let qn = e.name();
-                if is_doc && qn.as_ref() == b"w:p" {
+                if is_doc && qn.as_ref() == "w:p" {
                     next_para_idx += 1;
-                } else if qn.as_ref() == b"w:docGrid" {
+                } else if qn.as_ref() == "w:docGrid" {
                     if let Some(st) = cjk.as_deref_mut() {
                         st.has_doc_grid = true;
                     }
-                } else if qn.as_ref() == b"w:rFonts" {
+                } else if qn.as_ref() == "w:rFonts" {
                     if is_doc
                         && in_run
                         && e.attributes().flatten().any(|a| {
-                            a.key.as_ref() == b"w:eastAsia"
-                                && a.value.iter().any(|b| !b.is_ascii_whitespace())
+                            a.key.as_ref() == "w:eastAsia"
+                                && a.value.bytes().any(|b| !b.is_ascii_whitespace())
                         })
                     {
                         run_has_east_asia = true;
                     }
                     record_rfonts_attrs(
                         e,
-                        if is_doc { p_stack.last().copied() } else { None },
+                        if is_doc {
+                            p_stack.last().copied()
+                        } else {
+                            None
+                        },
                         acc,
                     );
                 }
             }
             Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 => {
-                if let Ok(t) = e.unescape() {
-                    if check_spacing
-                        && !has_preserve
-                        && (t.starts_with(char::is_whitespace) || t.ends_with(char::is_whitespace))
-                    {
-                        issues.push(LintIssue {
-                            code: "W001".to_string(),
-                            severity: LintSeverity::Warning,
-                            para_idx: p_stack.last().copied(),
-                            message: "<w:t> has boundary whitespace without xml:space=\"preserve\""
-                                .to_string(),
-                            snippet: t.chars().take(60).collect(),
-                        });
-                    }
-                    if is_doc && ppr_depth == 0 && math_depth == 0 && del_depth == 0 {
-                        if let Some(st) = cjk.as_deref_mut() {
-                            let n_cjk = t.chars().filter(|&c| is_cjk_char(c)).count();
-                            if n_cjk > 0 {
-                                st.total_cjk_chars += n_cjk;
-                                if in_run && !run_has_east_asia {
-                                    st.cjk_runs_missing_east_asia += 1;
-                                    if st.first_missing_snippet.is_empty() {
-                                        st.first_missing_para = p_stack.last().copied();
-                                        st.first_missing_snippet = t.chars().take(60).collect();
-                                    }
-                                }
-                            }
-                        }
-                    }
+                wt_buf.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
+                    wt_buf.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                 } else if fallback_depth == 0 {
                     match qn.as_ref() {
-                        b"w:t" if check_spacing || (is_doc && cjk.is_some()) => {
+                        "w:t" if check_spacing || (is_doc && cjk.is_some()) => {
+                            if in_wt && !wt_buf.is_empty() {
+                                handle_wt_text(
+                                    &wt_buf,
+                                    check_spacing,
+                                    has_preserve,
+                                    is_doc,
+                                    ppr_depth,
+                                    math_depth,
+                                    del_depth,
+                                    in_run,
+                                    run_has_east_asia,
+                                    &p_stack,
+                                    issues,
+                                    cjk.as_deref_mut(),
+                                );
+                            }
                             in_wt = false;
+                            wt_buf.clear();
                             has_preserve = false;
                         }
-                        b"w:r" if is_doc => {
+                        "w:r" if is_doc => {
                             in_run = false;
                             run_has_east_asia = false;
                         }
-                        b"w:pPr" if !p_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
-                        b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                        b"w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
-                        b"w:p" if is_doc => {
+                        "w:pPr" if !p_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
+                        "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                        "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                        "w:p" if is_doc => {
                             p_stack.pop();
                         }
                         _ => {}
@@ -310,14 +374,14 @@ fn record_rfonts_attrs(
     let mut slot_values: Vec<(&'static str, String)> = Vec::new();
     for attr in e.attributes().flatten() {
         let slot = match attr.key.as_ref() {
-            b"w:ascii" => Some("ascii"),
-            b"w:hAnsi" => Some("hAnsi"),
-            b"w:eastAsia" => Some("eastAsia"),
-            b"w:cs" => Some("cs"),
+            "w:ascii" => Some("ascii"),
+            "w:hAnsi" => Some("hAnsi"),
+            "w:eastAsia" => Some("eastAsia"),
+            "w:cs" => Some("cs"),
             _ => None,
         };
         if let Some(slot_name) = slot {
-            let val = String::from_utf8_lossy(&attr.value).trim().to_string();
+            let val = attr.value.trim().to_string();
             if !val.is_empty() {
                 slot_values.push((slot_name, val));
             }
@@ -405,11 +469,7 @@ pub fn audit_document_fonts(doc_xml: &str, styles_xml: Option<&str>) -> FontAudi
 
 /// Runs deterministic structural, citation, math, spacing, and academic
 /// typography checks across `word/document.xml` in a single XML pass.
-pub fn lint_document(
-    xml: &str,
-    index: &DocumentIndex,
-    profile: LintProfile,
-) -> Vec<LintIssue> {
+pub fn lint_document(xml: &str, index: &DocumentIndex, profile: LintProfile) -> Vec<LintIssue> {
     lint_document_with_styles(xml, None, index, profile)
 }
 
@@ -491,7 +551,12 @@ pub fn lint_document_with_numbering(
                 "mc:Ignorable references undeclared prefixes: {}",
                 index.missing_ignorable_prefixes.join(", ")
             ),
-            snippet: index.root_open_tag_span.slice(xml).chars().take(120).collect(),
+            snippet: index
+                .root_open_tag_span
+                .slice(xml)
+                .chars()
+                .take(120)
+                .collect(),
         });
     }
 
@@ -591,7 +656,9 @@ pub fn lint_document_with_numbering(
                     code: "W007".to_string(),
                     severity: LintSeverity::Warning,
                     para_idx: Some(p.index),
-                    message: "possible orphan <m:oMath> left outside <w:del> after sentence deletion".to_string(),
+                    message:
+                        "possible orphan <m:oMath> left outside <w:del> after sentence deletion"
+                            .to_string(),
                     snippet: p.original_text.chars().take(100).collect(),
                 });
             }
@@ -614,7 +681,8 @@ pub fn lint_document_with_numbering(
                         code: "W005".to_string(),
                         severity: LintSeverity::Warning,
                         para_idx: Some(p.index),
-                        message: "ASCII hyphen '-' in year range; use En-dash '–' (U+2013)".to_string(),
+                        message: "ASCII hyphen '-' in year range; use En-dash '–' (U+2013)"
+                            .to_string(),
                         snippet: m.as_str().to_string(),
                     });
                 }
@@ -638,7 +706,9 @@ pub fn lint_document_with_numbering(
                         code: "W006".to_string(),
                         severity: LintSeverity::Warning,
                         para_idx: Some(p.index),
-                        message: "uppercase 'P' used in probability expression; use lowercase italic 'p'".to_string(),
+                        message:
+                            "uppercase 'P' used in probability expression; use lowercase italic 'p'"
+                                .to_string(),
                         snippet: m.as_str().to_string(),
                     });
                 }
@@ -749,13 +819,7 @@ pub fn lint_document_with_numbering(
 
         // FMT_STRAY_OUTLINE_LVL / FMT_HIDDEN_ALL_CAPS / CJK_LAYOUT_DRIFT (bib snapToGrid) /
         // LAY_LINENUM_SUPPRESSED / NUM_FONT_DESYNC / NUM_DUPLICATE_HEADING.
-        check_format_numbering_and_layout_rules(
-            xml,
-            styles_xml,
-            numbering_xml,
-            index,
-            &mut issues,
-        );
+        check_format_numbering_and_layout_rules(xml, styles_xml, numbering_xml, index, &mut issues);
     }
 
     // Cross-platform font drift check (using accumulated document + styles fonts).
@@ -817,7 +881,8 @@ pub fn lint_submission_package_parts(
     // SUB003: Check word/comments.xml when document.xml didn't already surface comment anchors.
     if let Some(cxml) = comments_xml {
         if index.comment_refs.is_empty() && !index.paragraphs.iter().any(|p| p.has_comments) {
-            if let Ok(items) = crate::comments::parse_comments_full(cxml, doc_xml, comments_ext_xml) {
+            if let Ok(items) = crate::comments::parse_comments_full(cxml, doc_xml, comments_ext_xml)
+            {
                 if !items.is_empty() {
                     let unresolved = items.iter().filter(|c| !c.resolved).count();
                     issues.push(LintIssue {
@@ -951,8 +1016,8 @@ struct InlineParaPagination {
 
 fn parse_w_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
     for a in e.attributes().flatten() {
-        if a.key.as_ref() == b"w:val" {
-            let v = String::from_utf8_lossy(&a.value).trim().to_ascii_lowercase();
+        if a.key.as_ref() == "w:val" {
+            let v = a.value.trim().to_ascii_lowercase();
             return !matches!(v.as_str(), "0" | "false" | "off");
         }
     }
@@ -975,17 +1040,17 @@ fn parse_styles_pagination_info(styles_xml: &str) -> StylesPaginationInfo {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:docDefaults" => in_doc_defaults = true,
-                b"w:pPrDefault" if in_doc_defaults => in_ppr_default = true,
-                b"w:pPr" if in_ppr_default => in_default_ppr = true,
-                b"w:style" => {
+                "w:docDefaults" => in_doc_defaults = true,
+                "w:pPrDefault" if in_doc_defaults => in_ppr_default = true,
+                "w:pPr" if in_ppr_default => in_default_ppr = true,
+                "w:style" => {
                     let mut is_para = true;
                     let mut sid = None;
                     for a in e.attributes().flatten() {
                         match a.key.as_ref() {
-                            b"w:type" => is_para = a.value.as_ref() == b"paragraph",
-                            b"w:styleId" => {
-                                sid = Some(String::from_utf8_lossy(&a.value).into_owned());
+                            "w:type" => is_para = a.value.as_ref() == "paragraph",
+                            "w:styleId" => {
+                                sid = Some(a.value.to_string());
                             }
                             _ => {}
                         }
@@ -994,66 +1059,65 @@ fn parse_styles_pagination_info(styles_xml: &str) -> StylesPaginationInfo {
                     cur_node = StylePaginationNode::default();
                     in_style_ppr = false;
                 }
-                b"w:pPr" if cur_style_id.is_some() => in_style_ppr = true,
-                b"w:keepNext" if in_default_ppr => {
+                "w:pPr" if cur_style_id.is_some() => in_style_ppr = true,
+                "w:keepNext" if in_default_ppr => {
                     info.default_keep_next = Some(parse_w_on_off(e));
                 }
-                b"w:widowControl" if in_default_ppr => {
+                "w:widowControl" if in_default_ppr => {
                     info.default_widow_control = Some(parse_w_on_off(e));
                 }
-                b"w:keepNext" if in_style_ppr => {
+                "w:keepNext" if in_style_ppr => {
                     cur_node.keep_next = Some(parse_w_on_off(e));
                 }
-                b"w:widowControl" if in_style_ppr => {
+                "w:widowControl" if in_style_ppr => {
                     cur_node.widow_control = Some(parse_w_on_off(e));
                 }
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => match e.name().as_ref() {
-                b"w:name" if cur_style_id.is_some() => {
+                "w:name" if cur_style_id.is_some() => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val" {
-                            cur_node.name = Some(String::from_utf8_lossy(&a.value).into_owned());
+                        if a.key.as_ref() == "w:val" {
+                            cur_node.name = Some(a.value.to_string());
                         }
                     }
                 }
-                b"w:basedOn" if cur_style_id.is_some() => {
+                "w:basedOn" if cur_style_id.is_some() => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val" {
-                            cur_node.based_on =
-                                Some(String::from_utf8_lossy(&a.value).into_owned());
+                        if a.key.as_ref() == "w:val" {
+                            cur_node.based_on = Some(a.value.to_string());
                         }
                     }
                 }
-                b"w:outlineLvl" if in_style_ppr => {
+                "w:outlineLvl" if in_style_ppr => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val"
-                            && let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>()
+                        if a.key.as_ref() == "w:val"
+                            && let Ok(v) = a.value.trim().parse::<u8>()
                         {
                             cur_node.outline_lvl = Some(v);
                         }
                     }
                 }
-                b"w:keepNext" if in_default_ppr => {
+                "w:keepNext" if in_default_ppr => {
                     info.default_keep_next = Some(parse_w_on_off(e));
                 }
-                b"w:widowControl" if in_default_ppr => {
+                "w:widowControl" if in_default_ppr => {
                     info.default_widow_control = Some(parse_w_on_off(e));
                 }
-                b"w:keepNext" if in_style_ppr => {
+                "w:keepNext" if in_style_ppr => {
                     cur_node.keep_next = Some(parse_w_on_off(e));
                 }
-                b"w:widowControl" if in_style_ppr => {
+                "w:widowControl" if in_style_ppr => {
                     cur_node.widow_control = Some(parse_w_on_off(e));
                 }
                 _ => {}
             },
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"w:pPr" if in_default_ppr => in_default_ppr = false,
-                b"w:pPrDefault" => in_ppr_default = false,
-                b"w:docDefaults" => in_doc_defaults = false,
-                b"w:pPr" if in_style_ppr => in_style_ppr = false,
-                b"w:style" => {
+                "w:pPr" if in_default_ppr => in_default_ppr = false,
+                "w:pPrDefault" => in_ppr_default = false,
+                "w:docDefaults" => in_doc_defaults = false,
+                "w:pPr" if in_style_ppr => in_style_ppr = false,
+                "w:style" => {
                     if let Some(id) = cur_style_id.take() {
                         info.styles.insert(id, std::mem::take(&mut cur_node));
                     }
@@ -1079,18 +1143,18 @@ fn scan_inline_para_pagination(para_xml: &str) -> InlineParaPagination {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:pPr" => in_ppr = true,
-                b"w:keepNext" if in_ppr => inline.keep_next = Some(parse_w_on_off(e)),
-                b"w:widowControl" if in_ppr => inline.widow_control = Some(parse_w_on_off(e)),
+                "w:pPr" => in_ppr = true,
+                "w:keepNext" if in_ppr => inline.keep_next = Some(parse_w_on_off(e)),
+                "w:widowControl" if in_ppr => inline.widow_control = Some(parse_w_on_off(e)),
                 _ => {}
             },
             Ok(Event::Empty(ref e)) if in_ppr => match e.name().as_ref() {
-                b"w:keepNext" => inline.keep_next = Some(parse_w_on_off(e)),
-                b"w:widowControl" => inline.widow_control = Some(parse_w_on_off(e)),
-                b"w:outlineLvl" => {
+                "w:keepNext" => inline.keep_next = Some(parse_w_on_off(e)),
+                "w:widowControl" => inline.widow_control = Some(parse_w_on_off(e)),
+                "w:outlineLvl" => {
                     for a in e.attributes().flatten() {
-                        if a.key.as_ref() == b"w:val"
-                            && let Ok(v) = String::from_utf8_lossy(&a.value).trim().parse::<u8>()
+                        if a.key.as_ref() == "w:val"
+                            && let Ok(v) = a.value.trim().parse::<u8>()
                         {
                             inline.outline_lvl = Some(v);
                         }
@@ -1098,7 +1162,7 @@ fn scan_inline_para_pagination(para_xml: &str) -> InlineParaPagination {
                 }
                 _ => {}
             },
-            Ok(Event::End(ref e)) if e.name().as_ref() == b"w:pPr" => break,
+            Ok(Event::End(ref e)) if e.name().as_ref() == "w:pPr" => break,
             _ => {}
         }
     }
@@ -1414,12 +1478,12 @@ fn extract_para_text_with_math(para_xml: &str) -> String {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"mc:Fallback" => fallback_depth += 1,
-                b"w:del" => del_depth += 1,
-                b"w:pPr" => ppr_depth += 1,
-                b"w:rPr" | b"m:rPr" => rpr_depth += 1,
-                b"w:instrText" | b"w:delInstrText" => instr_depth += 1,
-                b"w:t" | b"m:t"
+                "mc:Fallback" => fallback_depth += 1,
+                "w:del" => del_depth += 1,
+                "w:pPr" => ppr_depth += 1,
+                "w:rPr" | "m:rPr" => rpr_depth += 1,
+                "w:instrText" | "w:delInstrText" => instr_depth += 1,
+                "w:t" | "m:t"
                     if fallback_depth == 0
                         && del_depth == 0
                         && ppr_depth == 0
@@ -1437,22 +1501,25 @@ fn extract_para_text_with_math(para_xml: &str) -> String {
                     && rpr_depth == 0
                     && instr_depth == 0 =>
             {
-                if matches!(e.name().as_ref(), b"w:tab" | b"w:br" | b"w:cr") {
+                if matches!(e.name().as_ref(), "w:tab" | "w:br" | "w:cr") {
                     out.push(' ');
                 }
             }
             Ok(Event::Text(ref e)) if in_text_elem => {
-                if let Ok(t) = e.unescape() {
-                    out.push_str(t.as_ref());
+                out.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(ref e)) if in_text_elem => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
+                    out.push_str(&t);
                 }
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
-                b"w:del" => del_depth = del_depth.saturating_sub(1),
-                b"w:pPr" => ppr_depth = ppr_depth.saturating_sub(1),
-                b"w:rPr" | b"m:rPr" => rpr_depth = rpr_depth.saturating_sub(1),
-                b"w:instrText" | b"w:delInstrText" => instr_depth = instr_depth.saturating_sub(1),
-                b"w:t" | b"m:t" => in_text_elem = false,
+                "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                "w:del" => del_depth = del_depth.saturating_sub(1),
+                "w:pPr" => ppr_depth = ppr_depth.saturating_sub(1),
+                "w:rPr" | "m:rPr" => rpr_depth = rpr_depth.saturating_sub(1),
+                "w:instrText" | "w:delInstrText" => instr_depth = instr_depth.saturating_sub(1),
+                "w:t" | "m:t" => in_text_elem = false,
                 _ => {}
             },
             _ => {}
@@ -1473,8 +1540,7 @@ fn is_heading_or_caption_para(
     } else {
         InlineParaPagination::default()
     };
-    let (is_heading_pag, _, _) =
-        styles_info.resolve_para_pagination(p.style.as_deref(), &inline);
+    let (is_heading_pag, _, _) = styles_info.resolve_para_pagination(p.style.as_deref(), &inline);
     if is_heading_pag {
         return true;
     }
@@ -1528,7 +1594,9 @@ fn is_standalone_section_header(trimmed: &str) -> bool {
     if trimmed.is_empty()
         || trimmed.contains('(')
         || trimmed.contains('（')
-        || trimmed.ends_with(['.', '!', '?', ';', ',', ':', '。', '！', '？', '；', '，', '：'])
+        || trimmed.ends_with([
+            '.', '!', '?', ';', ',', ':', '。', '！', '？', '；', '，', '：',
+        ])
     {
         return false;
     }
@@ -1673,7 +1741,8 @@ fn is_math_fn_stem(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "cos" | "sin"
+        "cos"
+            | "sin"
             | "tan"
             | "sec"
             | "csc"
@@ -2002,10 +2071,10 @@ fn hidden_caps_unit_panel_regex() -> &'static Regex {
     })
 }
 
-fn read_xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+fn read_xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for a in e.attributes().flatten() {
         if a.key.as_ref() == key {
-            if let Ok(v) = a.unescape_value() {
+            if let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                 return Some(v.into_owned());
             }
         }
@@ -2014,9 +2083,12 @@ fn read_xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<St
 }
 
 fn parse_xml_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
-    match read_xml_attr(e, b"w:val") {
+    match read_xml_attr(e, "w:val") {
         None => true,
-        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"),
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        ),
     }
 }
 
@@ -2069,21 +2141,21 @@ fn parse_bordered_table_styles(styles_xml: &str) -> BTreeSet<String> {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
-                b"w:style" => {
-                    let is_tbl = read_xml_attr(e, b"w:type").as_deref() == Some("table");
+                "w:style" => {
+                    let is_tbl = read_xml_attr(e, "w:type").as_deref() == Some("table");
                     cur_table_id = if is_tbl {
-                        read_xml_attr(e, b"w:styleId")
+                        read_xml_attr(e, "w:styleId")
                     } else {
                         None
                     };
                     in_tbl_borders = false;
                     has_real_border = false;
                 }
-                b"w:tblBorders" if cur_table_id.is_some() => in_tbl_borders = true,
-                b"w:top" | b"w:left" | b"w:bottom" | b"w:right" | b"w:insideH" | b"w:insideV"
+                "w:tblBorders" if cur_table_id.is_some() => in_tbl_borders = true,
+                "w:top" | "w:left" | "w:bottom" | "w:right" | "w:insideH" | "w:insideV"
                     if in_tbl_borders =>
                 {
-                    if let Some(v) = read_xml_attr(e, b"w:val") {
+                    if let Some(v) = read_xml_attr(e, "w:val") {
                         let low = v.trim().to_ascii_lowercase();
                         if !low.is_empty() && low != "none" && low != "nil" {
                             has_real_border = true;
@@ -2096,10 +2168,10 @@ fn parse_bordered_table_styles(styles_xml: &str) -> BTreeSet<String> {
                 if in_tbl_borders
                     && matches!(
                         e.name().as_ref(),
-                        b"w:top" | b"w:left" | b"w:bottom" | b"w:right" | b"w:insideH" | b"w:insideV"
+                        "w:top" | "w:left" | "w:bottom" | "w:right" | "w:insideH" | "w:insideV"
                     )
                 {
-                    if let Some(v) = read_xml_attr(e, b"w:val") {
+                    if let Some(v) = read_xml_attr(e, "w:val") {
                         let low = v.trim().to_ascii_lowercase();
                         if !low.is_empty() && low != "none" && low != "nil" {
                             has_real_border = true;
@@ -2108,8 +2180,8 @@ fn parse_bordered_table_styles(styles_xml: &str) -> BTreeSet<String> {
                 }
             }
             Ok(Event::End(ref e)) => match e.name().as_ref() {
-                b"w:tblBorders" => in_tbl_borders = false,
-                b"w:style" => {
+                "w:tblBorders" => in_tbl_borders = false,
+                "w:style" => {
                     if let Some(id) = cur_table_id.take() {
                         if has_real_border {
                             out.insert(id.to_ascii_lowercase());
@@ -2178,9 +2250,7 @@ fn check_format_numbering_and_layout_rules(
 
     let is_grid_style = |st: &str| {
         let low = st.trim().to_ascii_lowercase();
-        bordered_tbl_styles.contains(&low)
-            || low.contains("grid")
-            || low.contains("网格")
+        bordered_tbl_styles.contains(&low) || low.contains("grid") || low.contains("网格")
     };
 
     let flush_section = |linenum_active: bool,
@@ -2221,7 +2291,7 @@ fn check_format_numbering_and_layout_rules(
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -2229,19 +2299,19 @@ fn check_format_numbering_and_layout_rules(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:tbl" => {
+                    "w:tbl" => {
                         tbl_stack.push(PendingTableScan::default());
                     }
-                    b"w:tblPr" if !tbl_stack.is_empty() && p_stack.is_empty() => {
+                    "w:tblPr" if !tbl_stack.is_empty() && p_stack.is_empty() => {
                         tbl_pr_depth += 1;
                     }
-                    b"w:tblBorders" if tbl_pr_depth > 0 => {
+                    "w:tblBorders" if tbl_pr_depth > 0 => {
                         tbl_borders_depth += 1;
                         if let Some(t) = tbl_stack.last_mut() {
                             t.tbl_borders_present = true;
                         }
                     }
-                    b"w:p" => {
+                    "w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
                         p_stack.push(idx);
@@ -2257,32 +2327,32 @@ fn check_format_numbering_and_layout_rules(
                         }
                         para_scans.insert(idx, info);
                     }
-                    b"w:pPr" if !p_stack.is_empty() => ppr_depth += 1,
-                    b"w:numPr" if ppr_depth > 0 => numpr_depth += 1,
-                    b"w:sectPr" => {
+                    "w:pPr" if !p_stack.is_empty() => ppr_depth += 1,
+                    "w:numPr" if ppr_depth > 0 => numpr_depth += 1,
+                    "w:sectPr" => {
                         sect_depth += 1;
                         cur_sect_has_linenum = false;
                     }
-                    b"w:lnNumType" if sect_depth > 0 => {
-                        let count_zero = read_xml_attr(e, b"w:countBy")
-                            .is_some_and(|v| v.trim() == "0");
+                    "w:lnNumType" if sect_depth > 0 => {
+                        let count_zero =
+                            read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
                         if !count_zero {
                             cur_sect_has_linenum = true;
                         }
                     }
-                    b"w:docGrid" if sect_depth > 0 => {
-                        let is_default = read_xml_attr(e, b"w:type")
+                    "w:docGrid" if sect_depth > 0 => {
+                        let is_default = read_xml_attr(e, "w:type")
                             .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
-                        let has_pitch = read_xml_attr(e, b"w:linePitch")
+                        let has_pitch = read_xml_attr(e, "w:linePitch")
                             .and_then(|v| v.trim().parse::<u64>().ok())
                             .is_some_and(|p| p > 0);
                         if !is_default && has_pitch {
                             any_active_line_pitch = true;
                         }
                     }
-                    b"w:fldSimple" => {
+                    "w:fldSimple" => {
                         if let Some(p_idx) = p_stack.last().copied() {
-                            if read_xml_attr(e, b"w:instr")
+                            if read_xml_attr(e, "w:instr")
                                 .is_some_and(|s| s.contains("ZOTERO_BIBL"))
                             {
                                 if let Some(info) = para_scans.get_mut(&p_idx) {
@@ -2291,80 +2361,85 @@ fn check_format_numbering_and_layout_rules(
                             }
                         }
                     }
-                    b"m:oMath" | b"m:oMathPara" => math_depth += 1,
-                    b"w:del" if ppr_depth == 0 => del_depth += 1,
-                    b"w:r" if !p_stack.is_empty() && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
+                    "m:oMath" | "m:oMathPara" => math_depth += 1,
+                    "w:del" if ppr_depth == 0 => del_depth += 1,
+                    "w:r"
+                        if !p_stack.is_empty()
+                            && ppr_depth == 0
+                            && math_depth == 0
+                            && del_depth == 0 =>
+                    {
                         cur_run = Some(ScannedRunFmt::default());
                         in_run_rpr = false;
                     }
-                    b"w:rPr" if cur_run.is_some() => in_run_rpr = true,
-                    b"w:t" if cur_run.is_some() => in_wt = true,
-                    b"w:instrText" if !p_stack.is_empty() => {
+                    "w:rPr" if cur_run.is_some() => in_run_rpr = true,
+                    "w:t" if cur_run.is_some() => in_wt = true,
+                    "w:instrText" if !p_stack.is_empty() => {
                         in_instr = true;
                         instr_buf.clear();
                     }
-                    b"wp:anchor" => {
+                    "wp:anchor" => {
                         anchor_depth += 1;
                     }
-                    b"wp:positionH" if anchor_depth > 0 => cur_anchor_axis = "H",
-                    b"wp:positionV" if anchor_depth > 0 => cur_anchor_axis = "V",
-                    b"wp:posOffset" if anchor_depth > 0 => {
+                    "wp:positionH" if anchor_depth > 0 => cur_anchor_axis = "H",
+                    "wp:positionV" if anchor_depth > 0 => cur_anchor_axis = "V",
+                    "wp:posOffset" if anchor_depth > 0 => {
                         in_pos_offset = true;
                         pos_offset_buf.clear();
                     }
-                    b"w:snapToGrid" if ppr_depth > 0 => {
+                    "w:snapToGrid" if ppr_depth > 0 => {
                         if let Some(p_idx) = p_stack.last().copied() {
                             if let Some(info) = para_scans.get_mut(&p_idx) {
                                 info.inline_snap_to_grid = Some(parse_xml_on_off(e));
                             }
                         }
                     }
-                    b"w:outlineLvl" if ppr_depth > 0 => {
+                    "w:outlineLvl" if ppr_depth > 0 => {
                         if let (Some(&p_idx), Some(lvl)) = (
                             p_stack.last(),
-                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
                         ) {
                             if let Some(info) = para_scans.get_mut(&p_idx) {
                                 info.inline_outline_lvl = Some(lvl);
                             }
                         }
                     }
-                    b"w:numId" if numpr_depth > 0 => {
+                    "w:numId" if numpr_depth > 0 => {
                         if let (Some(&p_idx), Some(nid)) = (
                             p_stack.last(),
-                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u64>().ok()),
+                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok()),
                         ) {
                             if let Some(info) = para_scans.get_mut(&p_idx) {
                                 info.inline_num_id = Some(nid);
                             }
                         }
                     }
-                    b"w:ilvl" if numpr_depth > 0 => {
+                    "w:ilvl" if numpr_depth > 0 => {
                         if let (Some(&p_idx), Some(ilvl)) = (
                             p_stack.last(),
-                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
                         ) {
                             if let Some(info) = para_scans.get_mut(&p_idx) {
                                 info.inline_ilvl = Some(ilvl);
                             }
                         }
                     }
-                    b"w:caps" if in_run_rpr => {
+                    "w:caps" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
                             r.caps = Some(parse_xml_on_off(e));
                         }
                     }
-                    b"w:rFonts" if in_run_rpr => {
+                    "w:rFonts" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
-                            if let Some(f) = read_xml_attr(e, b"w:ascii")
-                                .or_else(|| read_xml_attr(e, b"w:hAnsi"))
+                            if let Some(f) =
+                                read_xml_attr(e, "w:ascii").or_else(|| read_xml_attr(e, "w:hAnsi"))
                             {
                                 let t = f.trim();
                                 if !t.is_empty() {
                                     r.font_ascii = Some(t.to_string());
                                 }
                             }
-                            if let Some(ea) = read_xml_attr(e, b"w:eastAsia") {
+                            if let Some(ea) = read_xml_attr(e, "w:eastAsia") {
                                 let t = ea.trim();
                                 if !t.is_empty() {
                                     r.font_east_asia = Some(t.to_string());
@@ -2372,15 +2447,15 @@ fn check_format_numbering_and_layout_rules(
                             }
                         }
                     }
-                    b"w:sz" if in_run_rpr => {
+                    "w:sz" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
-                            r.size_half_pt =
-                                read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u32>().ok());
+                            r.size_half_pt = read_xml_attr(e, "w:val")
+                                .and_then(|v| v.trim().parse::<u32>().ok());
                         }
                     }
-                    b"w:color" if in_run_rpr => {
+                    "w:color" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
-                            if let Some(c) = read_xml_attr(e, b"w:val") {
+                            if let Some(c) = read_xml_attr(e, "w:val") {
                                 let t = c.trim();
                                 if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
                                     r.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
@@ -2397,7 +2472,7 @@ fn check_format_numbering_and_layout_rules(
                 }
                 let qn = e.name();
                 match qn.as_ref() {
-                    b"w:p" => {
+                    "w:p" => {
                         let idx = next_para_idx;
                         next_para_idx += 1;
                         for t in &mut tbl_stack {
@@ -2407,21 +2482,20 @@ fn check_format_numbering_and_layout_rules(
                             }
                         }
                     }
-                    b"w:tblStyle" if tbl_pr_depth > 0 => {
+                    "w:tblStyle" if tbl_pr_depth > 0 => {
                         if let Some(t) = tbl_stack.last_mut() {
-                            t.tbl_style = read_xml_attr(e, b"w:val");
+                            t.tbl_style = read_xml_attr(e, "w:val");
                         }
                     }
-                    b"w:tblBorders" if tbl_pr_depth > 0 => {
+                    "w:tblBorders" if tbl_pr_depth > 0 => {
                         if let Some(t) = tbl_stack.last_mut() {
                             t.tbl_borders_present = true;
                         }
                     }
-                    b"w:top" | b"w:left" | b"w:bottom" | b"w:right" | b"w:insideH"
-                    | b"w:insideV"
+                    "w:top" | "w:left" | "w:bottom" | "w:right" | "w:insideH" | "w:insideV"
                         if tbl_borders_depth > 0 =>
                     {
-                        if let Some(v) = read_xml_attr(e, b"w:val") {
+                        if let Some(v) = read_xml_attr(e, "w:val") {
                             let low = v.trim().to_ascii_lowercase();
                             if !low.is_empty() && low != "none" && low != "nil" {
                                 if let Some(t) = tbl_stack.last_mut() {
@@ -2430,25 +2504,25 @@ fn check_format_numbering_and_layout_rules(
                             }
                         }
                     }
-                    b"w:lnNumType" if sect_depth > 0 => {
-                        let count_zero = read_xml_attr(e, b"w:countBy")
-                            .is_some_and(|v| v.trim() == "0");
+                    "w:lnNumType" if sect_depth > 0 => {
+                        let count_zero =
+                            read_xml_attr(e, "w:countBy").is_some_and(|v| v.trim() == "0");
                         if !count_zero {
                             cur_sect_has_linenum = true;
                         }
                     }
-                    b"w:docGrid" if sect_depth > 0 => {
-                        let is_default = read_xml_attr(e, b"w:type")
+                    "w:docGrid" if sect_depth > 0 => {
+                        let is_default = read_xml_attr(e, "w:type")
                             .is_some_and(|v| v.trim().eq_ignore_ascii_case("default"));
-                        let has_pitch = read_xml_attr(e, b"w:linePitch")
+                        let has_pitch = read_xml_attr(e, "w:linePitch")
                             .and_then(|v| v.trim().parse::<u64>().ok())
                             .is_some_and(|p| p > 0);
                         if !is_default && has_pitch {
                             any_active_line_pitch = true;
                         }
                     }
-                    b"w:fldChar" => {
-                        if let Some(kind) = read_xml_attr(e, b"w:fldCharType") {
+                    "w:fldChar" => {
+                        if let Some(kind) = read_xml_attr(e, "w:fldCharType") {
                             match kind.as_str() {
                                 "begin" => {
                                     fld_stack.push(false);
@@ -2474,59 +2548,59 @@ fn check_format_numbering_and_layout_rules(
                             }
                         }
                     }
-                    b"w:snapToGrid" if ppr_depth > 0 => {
+                    "w:snapToGrid" if ppr_depth > 0 => {
                         if let Some(&p_idx) = p_stack.last() {
                             if let Some(info) = para_scans.get_mut(&p_idx) {
                                 info.inline_snap_to_grid = Some(parse_xml_on_off(e));
                             }
                         }
                     }
-                    b"w:outlineLvl" if ppr_depth > 0 => {
+                    "w:outlineLvl" if ppr_depth > 0 => {
                         if let (Some(&p_idx), Some(lvl)) = (
                             p_stack.last(),
-                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
                         ) {
                             if let Some(info) = para_scans.get_mut(&p_idx) {
                                 info.inline_outline_lvl = Some(lvl);
                             }
                         }
                     }
-                    b"w:numId" if numpr_depth > 0 => {
+                    "w:numId" if numpr_depth > 0 => {
                         if let (Some(&p_idx), Some(nid)) = (
                             p_stack.last(),
-                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u64>().ok()),
+                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u64>().ok()),
                         ) {
                             if let Some(info) = para_scans.get_mut(&p_idx) {
                                 info.inline_num_id = Some(nid);
                             }
                         }
                     }
-                    b"w:ilvl" if numpr_depth > 0 => {
+                    "w:ilvl" if numpr_depth > 0 => {
                         if let (Some(&p_idx), Some(ilvl)) = (
                             p_stack.last(),
-                            read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u8>().ok()),
+                            read_xml_attr(e, "w:val").and_then(|v| v.trim().parse::<u8>().ok()),
                         ) {
                             if let Some(info) = para_scans.get_mut(&p_idx) {
                                 info.inline_ilvl = Some(ilvl);
                             }
                         }
                     }
-                    b"w:caps" if in_run_rpr => {
+                    "w:caps" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
                             r.caps = Some(parse_xml_on_off(e));
                         }
                     }
-                    b"w:rFonts" if in_run_rpr => {
+                    "w:rFonts" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
-                            if let Some(f) = read_xml_attr(e, b"w:ascii")
-                                .or_else(|| read_xml_attr(e, b"w:hAnsi"))
+                            if let Some(f) =
+                                read_xml_attr(e, "w:ascii").or_else(|| read_xml_attr(e, "w:hAnsi"))
                             {
                                 let t = f.trim();
                                 if !t.is_empty() {
                                     r.font_ascii = Some(t.to_string());
                                 }
                             }
-                            if let Some(ea) = read_xml_attr(e, b"w:eastAsia") {
+                            if let Some(ea) = read_xml_attr(e, "w:eastAsia") {
                                 let t = ea.trim();
                                 if !t.is_empty() {
                                     r.font_east_asia = Some(t.to_string());
@@ -2534,15 +2608,15 @@ fn check_format_numbering_and_layout_rules(
                             }
                         }
                     }
-                    b"w:sz" if in_run_rpr => {
+                    "w:sz" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
-                            r.size_half_pt =
-                                read_xml_attr(e, b"w:val").and_then(|v| v.trim().parse::<u32>().ok());
+                            r.size_half_pt = read_xml_attr(e, "w:val")
+                                .and_then(|v| v.trim().parse::<u32>().ok());
                         }
                     }
-                    b"w:color" if in_run_rpr => {
+                    "w:color" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
-                            if let Some(c) = read_xml_attr(e, b"w:val") {
+                            if let Some(c) = read_xml_attr(e, "w:val") {
                                 let t = c.trim();
                                 if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
                                     r.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
@@ -2554,23 +2628,33 @@ fn check_format_numbering_and_layout_rules(
                 }
             }
             Ok(Event::Text(ref e)) if fallback_depth == 0 => {
+                let t = e.xml10_content();
                 if in_wt {
-                    if let (Some(r), Ok(t)) = (cur_run.as_mut(), e.unescape()) {
+                    if let Some(r) = cur_run.as_mut() {
                         r.text.push_str(&t);
                     }
                 } else if in_instr {
-                    if let Ok(t) = e.unescape() {
-                        instr_buf.push_str(&t);
-                    }
+                    instr_buf.push_str(&t);
                 } else if in_pos_offset {
-                    if let Ok(t) = e.unescape() {
+                    pos_offset_buf.push_str(&t);
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) if fallback_depth == 0 => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
+                    if in_wt {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.text.push_str(&t);
+                        }
+                    } else if in_instr {
+                        instr_buf.push_str(&t);
+                    } else if in_pos_offset {
                         pos_offset_buf.push_str(&t);
                     }
                 }
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                if qn.as_ref() == b"mc:Fallback" {
+                if qn.as_ref() == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -2578,11 +2662,11 @@ fn check_format_numbering_and_layout_rules(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:tblBorders" => tbl_borders_depth = tbl_borders_depth.saturating_sub(1),
-                    b"w:tblPr" if tbl_pr_depth > 0 && p_stack.is_empty() => {
+                    "w:tblBorders" => tbl_borders_depth = tbl_borders_depth.saturating_sub(1),
+                    "w:tblPr" if tbl_pr_depth > 0 && p_stack.is_empty() => {
                         tbl_pr_depth = tbl_pr_depth.saturating_sub(1);
                     }
-                    b"w:tbl" => {
+                    "w:tbl" => {
                         if let Some(t) = tbl_stack.pop() {
                             let borderless = if t.tbl_borders_present {
                                 !t.any_real_border
@@ -2592,12 +2676,15 @@ fn check_format_numbering_and_layout_rules(
                             if borderless && t.para_count >= 2 {
                                 pending_borderless_tables.push((
                                     t.first_para_idx,
-                                    format!("borderless layout table ({} paragraphs)", t.para_count),
+                                    format!(
+                                        "borderless layout table ({} paragraphs)",
+                                        t.para_count
+                                    ),
                                 ));
                             }
                         }
                     }
-                    b"w:sectPr" => {
+                    "w:sectPr" => {
                         sect_depth = sect_depth.saturating_sub(1);
                         if sect_depth == 0 {
                             flush_section(
@@ -2609,7 +2696,7 @@ fn check_format_numbering_and_layout_rules(
                             cur_sect_has_linenum = false;
                         }
                     }
-                    b"wp:posOffset" if in_pos_offset => {
+                    "wp:posOffset" if in_pos_offset => {
                         in_pos_offset = false;
                         if let Ok(val) = pos_offset_buf.trim().parse::<i64>() {
                             if val < 0 {
@@ -2622,19 +2709,21 @@ fn check_format_numbering_and_layout_rules(
                         }
                         pos_offset_buf.clear();
                     }
-                    b"wp:anchor" => anchor_depth = anchor_depth.saturating_sub(1),
-                    b"w:instrText" if in_instr => {
+                    "wp:anchor" => anchor_depth = anchor_depth.saturating_sub(1),
+                    "w:instrText" if in_instr => {
                         in_instr = false;
-                        if instr_buf.contains("ZOTERO_BIBL") && fld_wait_instr.last().copied() == Some(true) {
+                        if instr_buf.contains("ZOTERO_BIBL")
+                            && fld_wait_instr.last().copied() == Some(true)
+                        {
                             if let Some(flag) = fld_stack.last_mut() {
                                 *flag = true;
                             }
                         }
                         instr_buf.clear();
                     }
-                    b"w:t" => in_wt = false,
-                    b"w:rPr" if cur_run.is_some() => in_run_rpr = false,
-                    b"w:r" => {
+                    "w:t" => in_wt = false,
+                    "w:rPr" if cur_run.is_some() => in_run_rpr = false,
+                    "w:r" => {
                         if let Some(r) = cur_run.take() {
                             if let Some(&p_idx) = p_stack.last() {
                                 if let Some(info) = para_scans.get_mut(&p_idx) {
@@ -2645,11 +2734,11 @@ fn check_format_numbering_and_layout_rules(
                         in_run_rpr = false;
                         in_wt = false;
                     }
-                    b"w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
-                    b"m:oMath" | b"m:oMathPara" => math_depth = math_depth.saturating_sub(1),
-                    b"w:numPr" => numpr_depth = numpr_depth.saturating_sub(1),
-                    b"w:pPr" if !p_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
-                    b"w:p" => {
+                    "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                    "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    "w:numPr" => numpr_depth = numpr_depth.saturating_sub(1),
+                    "w:pPr" if !p_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
+                    "w:p" => {
                         p_stack.pop();
                     }
                     _ => {}
@@ -2776,7 +2865,12 @@ fn check_format_numbering_and_layout_rules(
         let eff_outline_lvl = scan
             .inline_outline_lvl
             .filter(|&l| l <= 8)
-            .or_else(|| style_eff.as_ref().and_then(|s| s.outline_lvl).filter(|&l| l <= 8))
+            .or_else(|| {
+                style_eff
+                    .as_ref()
+                    .and_then(|s| s.outline_lvl)
+                    .filter(|&l| l <= 8)
+            })
             .or_else(|| {
                 eff_sid
                     .and_then(crate::stats::infer_heading_level_from_name)
@@ -2832,8 +2926,8 @@ fn check_format_numbering_and_layout_rules(
                 // NUM_FONT_DESYNC: compare <w:lvl><w:rPr> vs heading runs/style.
                 if let Some(ref nm) = numbering_map {
                     let abs_id_opt = nm.num_to_abstract.get(&nid).copied();
-                    let lvl_info = abs_id_opt
-                        .and_then(|abs_id| nm.abstract_levels.get(&(abs_id, eff_ilvl)));
+                    let lvl_info =
+                        abs_id_opt.and_then(|abs_id| nm.abstract_levels.get(&(abs_id, eff_ilvl)));
                     if let Some(lvl) = lvl_info {
                         let first_text_run = scan.runs.iter().find(|r| !r.text.trim().is_empty());
                         let head_font = first_text_run
@@ -2841,7 +2935,9 @@ fn check_format_numbering_and_layout_rules(
                             .or_else(|| style_eff.as_ref().and_then(|s| s.font_ascii.as_deref()));
                         let head_ea = first_text_run
                             .and_then(|r| r.font_east_asia.as_deref())
-                            .or_else(|| style_eff.as_ref().and_then(|s| s.font_east_asia.as_deref()));
+                            .or_else(|| {
+                                style_eff.as_ref().and_then(|s| s.font_east_asia.as_deref())
+                            });
                         let head_size = first_text_run
                             .and_then(|r| r.size_half_pt)
                             .or_else(|| style_eff.as_ref().and_then(|s| s.size_half_pt));
@@ -2853,10 +2949,9 @@ fn check_format_numbering_and_layout_rules(
                             .font_ascii
                             .as_deref()
                             .or_else(|| style_eff.as_ref().and_then(|s| s.font_ascii.as_deref()));
-                        let lvl_eff_ea = lvl
-                            .font_east_asia
-                            .as_deref()
-                            .or_else(|| style_eff.as_ref().and_then(|s| s.font_east_asia.as_deref()));
+                        let lvl_eff_ea = lvl.font_east_asia.as_deref().or_else(|| {
+                            style_eff.as_ref().and_then(|s| s.font_east_asia.as_deref())
+                        });
                         let lvl_eff_size = lvl
                             .size_half_pt
                             .or_else(|| style_eff.as_ref().and_then(|s| s.size_half_pt));
@@ -2878,7 +2973,11 @@ fn check_format_numbering_and_layout_rules(
                         }
                         if let (Some(hs), Some(ls)) = (head_size, lvl_eff_size) {
                             if hs != ls {
-                                diffs.push(format!("size {}pt != {}pt", ls as f32 / 2.0, hs as f32 / 2.0));
+                                diffs.push(format!(
+                                    "size {}pt != {}pt",
+                                    ls as f32 / 2.0,
+                                    hs as f32 / 2.0
+                                ));
                             }
                         }
                         if let (Some(hc), Some(lc)) = (head_color, lvl_eff_color) {
@@ -2968,10 +3067,12 @@ mod tests {
         assert!(flagged.contains(&"PingFang SC"));
         assert!(flagged.contains(&"Calibri Light"));
         assert!(flagged.contains(&"Segoe UI"));
-        assert!(rep_drift
-            .drift_warnings
-            .iter()
-            .all(|w| w.code == "FONT_PLATFORM_DRIFT" && w.severity == LintSeverity::Warning));
+        assert!(
+            rep_drift
+                .drift_warnings
+                .iter()
+                .all(|w| w.code == "FONT_PLATFORM_DRIFT" && w.severity == LintSeverity::Warning)
+        );
 
         let idx_drift = DocumentIndex::parse(drift_doc).unwrap();
         let lint_issues = lint_document(drift_doc, &idx_drift, LintProfile::General);
@@ -2979,9 +3080,14 @@ mod tests {
 
         let clean_doc = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t> leading</w:t></w:r></w:p></w:body></w:document>"#;
         let idx_clean = DocumentIndex::parse(clean_doc).unwrap();
-        let combined = lint_document_with_styles(clean_doc, Some(styles), &idx_clean, LintProfile::General);
+        let combined =
+            lint_document_with_styles(clean_doc, Some(styles), &idx_clean, LintProfile::General);
         assert!(combined.iter().any(|i| i.code == "W001"));
-        assert!(combined.iter().any(|i| i.code == "FONT_PLATFORM_DRIFT" && i.snippet.contains("Segoe UI")));
+        assert!(
+            combined
+                .iter()
+                .any(|i| i.code == "FONT_PLATFORM_DRIFT" && i.snippet.contains("Segoe UI"))
+        );
     }
 
     #[test]
@@ -3000,7 +3106,11 @@ mod tests {
             .collect();
         assert_eq!(cjk_warnings.len(), 2);
         assert!(cjk_warnings.iter().any(|i| i.message.contains("docGrid")));
-        assert!(cjk_warnings.iter().any(|i| i.message.contains("w:eastAsia")));
+        assert!(
+            cjk_warnings
+                .iter()
+                .any(|i| i.message.contains("w:eastAsia"))
+        );
 
         let good_cjk = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
@@ -3077,8 +3187,16 @@ mod tests {
         );
         let idx = DocumentIndex::parse(doc).unwrap();
         let issues = lint_document(doc, &idx, LintProfile::Academic);
-        assert!(issues.iter().any(|i| i.code == "OMML002" && i.para_idx == Some(0)));
-        assert!(issues.iter().any(|i| i.code == "OMML003" && i.para_idx == Some(0)));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "OMML002" && i.para_idx == Some(0))
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.code == "OMML003" && i.para_idx == Some(0))
+        );
     }
 
     #[test]
@@ -3120,7 +3238,9 @@ mod tests {
 
         for code in ["SUB001", "SUB002", "SUB003", "SUB004"] {
             assert!(
-                issues.iter().any(|i| i.code == code && i.severity == LintSeverity::Error),
+                issues
+                    .iter()
+                    .any(|i| i.code == code && i.severity == LintSeverity::Error),
                 "expected error {code}, got {issues:?}"
             );
         }
@@ -3133,7 +3253,10 @@ mod tests {
         let clean_doc = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Clean manuscript text.</w:t></w:r></w:p></w:body></w:document>"#;
         let idx = DocumentIndex::parse(clean_doc).unwrap();
         let academic_issues = lint_document(clean_doc, &idx, LintProfile::Academic);
-        assert!(academic_issues.is_empty(), "unexpected issues: {academic_issues:?}");
+        assert!(
+            academic_issues.is_empty(),
+            "unexpected issues: {academic_issues:?}"
+        );
     }
 
     #[test]
@@ -3154,8 +3277,16 @@ mod tests {
         let xref002: Vec<&LintIssue> = issues_bad.iter().filter(|i| i.code == "XREF002").collect();
         assert_eq!(xref001.len(), 2, "issues: {issues_bad:?}");
         assert!(xref001.iter().all(|i| i.severity == LintSeverity::Error));
-        assert!(xref001.iter().any(|i| i.message.contains("PAGEREF") && i.message.contains("_GoneTarget")));
-        assert!(xref001.iter().any(|i| i.message.contains("REF") && i.message.contains("_MissingFig")));
+        assert!(
+            xref001
+                .iter()
+                .any(|i| i.message.contains("PAGEREF") && i.message.contains("_GoneTarget"))
+        );
+        assert!(
+            xref001
+                .iter()
+                .any(|i| i.message.contains("REF") && i.message.contains("_MissingFig"))
+        );
         assert_eq!(xref002.len(), 2, "issues: {issues_bad:?}");
         assert!(xref002.iter().all(|i| i.severity == LintSeverity::Warning));
         assert!(xref002.iter().any(|i| i.message.contains("Figure 2")));
@@ -3171,7 +3302,12 @@ mod tests {
         );
         let idx_good = DocumentIndex::parse(good_doc).unwrap();
         let issues_good = lint_document(good_doc, &idx_good, LintProfile::Academic);
-        assert!(!issues_good.iter().any(|i| i.code == "XREF001" || i.code == "XREF002"), "{issues_good:?}");
+        assert!(
+            !issues_good
+                .iter()
+                .any(|i| i.code == "XREF001" || i.code == "XREF002"),
+            "{issues_good:?}"
+        );
     }
 
     #[test]
@@ -3192,7 +3328,10 @@ mod tests {
             r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/gone.odttf"/>"#,
             r#"</Relationships>"#,
         );
-        let parts = vec!["word/document.xml".to_string(), "word/fontTable.xml".to_string()];
+        let parts = vec![
+            "word/document.xml".to_string(),
+            "word/fontTable.xml".to_string(),
+        ];
 
         let gen_issues = lint_font_table_parts(
             Some(ft_xml),
@@ -3202,7 +3341,11 @@ mod tests {
             &parts,
             LintProfile::General,
         );
-        assert!(gen_issues.iter().any(|i| i.code == "FONT001" && i.severity == LintSeverity::Error));
+        assert!(
+            gen_issues
+                .iter()
+                .any(|i| i.code == "FONT001" && i.severity == LintSeverity::Error)
+        );
         assert!(!gen_issues.iter().any(|i| i.code == "FONT002"));
 
         let sub = lint_font_table_parts(
@@ -3214,8 +3357,14 @@ mod tests {
             LintProfile::Submission,
         );
         assert!(sub.iter().any(|i| i.code == "FONT001"));
-        assert!(sub.iter().any(|i| i.code == "FONT002" && i.message.contains("CustomDisplay")));
-        assert!(!sub.iter().any(|i| i.code == "FONT002" && i.message.contains("Times New Roman")));
+        assert!(
+            sub.iter()
+                .any(|i| i.code == "FONT002" && i.message.contains("CustomDisplay"))
+        );
+        assert!(
+            !sub.iter()
+                .any(|i| i.code == "FONT002" && i.message.contains("Times New Roman"))
+        );
     }
 
     #[test]
@@ -3246,7 +3395,11 @@ mod tests {
         assert!(leaks[0].message.contains("this phrase leaked"));
 
         let sub_issues = lint_document(doc, &idx, LintProfile::Submission);
-        assert!(sub_issues.iter().any(|i| i.code == "CITE_NAKED_SUPERSCRIPT"));
+        assert!(
+            sub_issues
+                .iter()
+                .any(|i| i.code == "CITE_NAKED_SUPERSCRIPT")
+        );
         assert!(sub_issues.iter().any(|i| i.code == "FMT_SUPERSCRIPT_LEAK"));
     }
 
@@ -3271,10 +3424,18 @@ mod tests {
         let gen_issues = lint_document(doc, &idx, LintProfile::General);
         assert!(gen_issues.iter().all(|i| i.code != "ACR001"));
 
-        for prof in [LintProfile::Academic, LintProfile::Nature, LintProfile::Submission] {
+        for prof in [
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
             let issues = lint_document(doc, &idx, prof);
             let acr001: Vec<_> = issues.iter().filter(|i| i.code == "ACR001").collect();
-            assert_eq!(acr001.len(), 3, "expected 3 ACR001 bounce-backs in final body para only: {acr001:?}");
+            assert_eq!(
+                acr001.len(),
+                3,
+                "expected 3 ACR001 bounce-backs in final body para only: {acr001:?}"
+            );
             assert!(acr001.iter().all(|i| i.para_idx == Some(9)));
             assert!(acr001.iter().any(|i| i.message.contains("GHG")));
             assert!(acr001.iter().any(|i| i.message.contains("EF")));
@@ -3291,10 +3452,17 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
         let idx = DocumentIndex::parse(doc).unwrap();
-        assert!(lint_document(doc, &idx, LintProfile::General).iter().all(|i| i.code != "ACR002"));
+        assert!(
+            lint_document(doc, &idx, LintProfile::General)
+                .iter()
+                .all(|i| i.code != "ACR002")
+        );
 
         let nature_issues = lint_document(doc, &idx, LintProfile::Nature);
-        let acr002: Vec<_> = nature_issues.iter().filter(|i| i.code == "ACR002").collect();
+        let acr002: Vec<_> = nature_issues
+            .iter()
+            .filter(|i| i.code == "ACR002")
+            .collect();
         assert_eq!(acr002.len(), 3, "{acr002:?}");
         assert!(acr002.iter().all(|i| i.para_idx == Some(0)));
         assert!(acr002.iter().any(|i| i.message.contains("gas(es)")));
@@ -3313,10 +3481,17 @@ mod tests {
             r#"</w:body></w:document>"#,
         );
         let idx = DocumentIndex::parse(doc).unwrap();
-        assert!(lint_document(doc, &idx, LintProfile::General).iter().all(|i| i.code != "SYM001"));
+        assert!(
+            lint_document(doc, &idx, LintProfile::General)
+                .iter()
+                .all(|i| i.code != "SYM001")
+        );
 
         let nature_issues = lint_document(doc, &idx, LintProfile::Nature);
-        let sym001: Vec<_> = nature_issues.iter().filter(|i| i.code == "SYM001").collect();
+        let sym001: Vec<_> = nature_issues
+            .iter()
+            .filter(|i| i.code == "SYM001")
+            .collect();
         assert_eq!(sym001.len(), 2, "{sym001:?}");
         assert!(sym001.iter().all(|i| i.para_idx == Some(3)));
         assert!(sym001.iter().any(|i| i.message.contains("damping (ψ)")));
@@ -3365,13 +3540,18 @@ mod tests {
         );
         let idx = DocumentIndex::parse(doc).unwrap();
 
-        let general_issues = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::General);
+        let general_issues =
+            lint_document_with_styles(doc, Some(styles), &idx, LintProfile::General);
         assert!(general_issues.iter().all(|i| !matches!(
             i.code.as_str(),
             "FMT_STRAY_OUTLINE_LVL" | "FMT_HIDDEN_ALL_CAPS"
         )));
 
-        for prof in [LintProfile::Academic, LintProfile::Nature, LintProfile::Submission] {
+        for prof in [
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
             let issues = lint_document_with_styles(doc, Some(styles), &idx, prof);
             let stray: Vec<_> = issues
                 .iter()
@@ -3509,8 +3689,12 @@ mod tests {
             )
             .replace("<wp:posOffset>-360000</wp:posOffset>", "<wp:posOffset>360000</wp:posOffset>");
         let clean_idx = DocumentIndex::parse(&clean_doc).unwrap();
-        let clean_issues =
-            lint_document_with_styles(&clean_doc, Some(&clean_styles), &clean_idx, LintProfile::Nature);
+        let clean_issues = lint_document_with_styles(
+            &clean_doc,
+            Some(&clean_styles),
+            &clean_idx,
+            LintProfile::Nature,
+        );
         assert!(
             clean_issues.iter().all(|i| !matches!(
                 i.code.as_str(),

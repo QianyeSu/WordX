@@ -31,9 +31,7 @@ pub struct ParaStyleTemplate {
 }
 
 fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
-    std::str::from_utf8(&attr.value)
-        .map(str::to_owned)
-        .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned())
+    attr.value.to_string()
 }
 
 /// Strips any `<w:ins .../>`, `<w:ins>...</w:ins>`, `<w:del .../>`, `<w:del>...</w:del>`
@@ -54,13 +52,13 @@ fn strip_ppr_revisions(ppr_xml: &str) -> Result<String, SpanError> {
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if matches!(e.name().as_ref(), b"w:ins" | b"w:del") => {
+            Event::Start(ref e) if matches!(e.name().as_ref(), "w:ins" | "w:del") => {
                 if rev_depth == 0 {
                     rev_start = ev_start;
                 }
                 rev_depth += 1;
             }
-            Event::End(ref e) if matches!(e.name().as_ref(), b"w:ins" | b"w:del") => {
+            Event::End(ref e) if matches!(e.name().as_ref(), "w:ins" | "w:del") => {
                 if rev_depth > 0 {
                     rev_depth -= 1;
                     if rev_depth == 0 {
@@ -72,7 +70,7 @@ fn strip_ppr_revisions(ppr_xml: &str) -> Result<String, SpanError> {
                 }
             }
             Event::Empty(ref e)
-                if rev_depth == 0 && matches!(e.name().as_ref(), b"w:ins" | b"w:del") =>
+                if rev_depth == 0 && matches!(e.name().as_ref(), "w:ins" | "w:del") =>
             {
                 patches.delete(crate::ByteSpan {
                     start: ev_start,
@@ -119,16 +117,16 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
         match ev {
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:pPr" && p_pr_xml.is_empty() {
+                if qn.as_ref() == "w:pPr" && p_pr_xml.is_empty() {
                     if ppr_depth == 0 {
                         ppr_start = ev_start;
                     }
                     ppr_depth += 1;
-                } else if ppr_depth > 0 && qn.as_ref() == b"w:pPr" {
+                } else if ppr_depth > 0 && qn.as_ref() == "w:pPr" {
                     ppr_depth += 1;
                 } else if ppr_depth == 0 {
                     match qn.as_ref() {
-                        b"w:r" if found_run_style.is_none() => {
+                        "w:r" if found_run_style.is_none() => {
                             in_run = true;
                             in_rpr = false;
                             run_is_special = false;
@@ -136,9 +134,9 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
                             has_wt = false;
                             candidate_style = RunStyle::default();
                         }
-                        b"w:rPr" if in_run => in_rpr = true,
-                        b"w:t" if in_run => has_wt = true,
-                        b"w:fldChar" | b"w:instrText" | b"w:drawing" | b"w:commentReference"
+                        "w:rPr" if in_run => in_rpr = true,
+                        "w:t" if in_run => has_wt = true,
+                        "w:fldChar" | "w:instrText" | "w:drawing" | "w:commentReference"
                             if in_run =>
                         {
                             run_is_special = true;
@@ -151,17 +149,17 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
                 let qn = e.name();
                 if ppr_depth == 0 && in_run && in_rpr {
                     match qn.as_ref() {
-                        b"w:rFonts" => {
+                        "w:rFonts" => {
                             let mut ea = None;
                             for a in e.attributes().flatten() {
                                 match a.key.as_ref() {
-                                    b"w:ascii" | b"w:hAnsi" => {
+                                    "w:ascii" | "w:hAnsi" => {
                                         let v = attr_str(&a);
                                         if !v.is_empty() {
                                             candidate_style.font = v;
                                         }
                                     }
-                                    b"w:eastAsia" => {
+                                    "w:eastAsia" => {
                                         let v = attr_str(&a);
                                         if !v.is_empty() {
                                             ea = Some(v);
@@ -174,18 +172,18 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
                                 candidate_style.east_asia_font = ea;
                             }
                         }
-                        b"w:sz" => {
+                        "w:sz" => {
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:val" {
+                                if a.key.as_ref() == "w:val" {
                                     if let Ok(v) = attr_str(&a).parse::<u16>() {
                                         candidate_style.size_half_pt = v;
                                     }
                                 }
                             }
                         }
-                        b"w:color" => {
+                        "w:color" => {
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:val" {
+                                if a.key.as_ref() == "w:val" {
                                     let v = attr_str(&a);
                                     if !v.eq_ignore_ascii_case("auto") && !v.is_empty() {
                                         candidate_style.color = Some(v);
@@ -193,9 +191,9 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
                                 }
                             }
                         }
-                        b"w:vertAlign" => {
+                        "w:vertAlign" => {
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:val" && attr_str(&a) == "superscript" {
+                                if a.key.as_ref() == "w:val" && attr_str(&a) == "superscript" {
                                     run_is_super = true;
                                 }
                             }
@@ -205,25 +203,25 @@ pub fn extract_para_style_template(para_xml: &str) -> ParaStyleTemplate {
                 } else if ppr_depth == 0 && in_run {
                     if matches!(
                         qn.as_ref(),
-                        b"w:fldChar" | b"w:drawing" | b"w:commentReference"
+                        "w:fldChar" | "w:drawing" | "w:commentReference"
                     ) {
                         run_is_special = true;
-                    } else if qn.as_ref() == b"w:t" {
+                    } else if qn.as_ref() == "w:t" {
                         has_wt = true;
                     }
                 }
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:pPr" && ppr_depth > 0 {
+                if qn.as_ref() == "w:pPr" && ppr_depth > 0 {
                     ppr_depth -= 1;
                     if ppr_depth == 0 && p_pr_xml.is_empty() {
                         let raw = &para_xml[ppr_start..ev_end];
                         p_pr_xml = strip_ppr_revisions(raw).unwrap_or_else(|_| raw.to_string());
                     }
-                } else if qn.as_ref() == b"w:rPr" && in_run {
+                } else if qn.as_ref() == "w:rPr" && in_run {
                     in_rpr = false;
-                } else if qn.as_ref() == b"w:r" && in_run {
+                } else if qn.as_ref() == "w:r" && in_run {
                     in_run = false;
                     if has_wt && !run_is_special && !run_is_super && found_run_style.is_none() {
                         found_run_style = Some(candidate_style.clone());

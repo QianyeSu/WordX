@@ -161,8 +161,11 @@ pub fn resolve_textbox<'a>(
                 ))),
                 1 => Ok(matches[0]),
                 n => {
-                    let ids: Vec<String> =
-                        matches.iter().take(6).map(|tb| tb.index.to_string()).collect();
+                    let ids: Vec<String> = matches
+                        .iter()
+                        .take(6)
+                        .map(|tb| tb.index.to_string())
+                        .collect();
                     Err(ReviewError::Edit(format!(
                         "anchor '{needle}' matched {n} textboxes ({}); narrow the anchor or use --idx",
                         ids.join(", ")
@@ -259,13 +262,7 @@ pub fn replace_textbox_text(
                 rev_builder.as_mut(),
             )?
         }
-        None => replace_textbox_whole(
-            doc_xml,
-            tb,
-            new_text,
-            opts.mode,
-            rev_builder.as_mut(),
-        )?,
+        None => replace_textbox_whole(doc_xml, tb, new_text, opts.mode, rev_builder.as_mut())?,
     };
 
     let updated_idx = DocumentIndex::parse(&updated)?;
@@ -552,10 +549,7 @@ fn patch_txbx_content_full(
             .strip_suffix("/>")
             .map(str::trim_end)
             .unwrap_or("<w:txbxContent");
-        patches.replace(
-            content_span,
-            format!("{prefix}>{rebuilt}</w:txbxContent>"),
-        );
+        patches.replace(content_span, format!("{prefix}>{rebuilt}</w:txbxContent>"));
     } else {
         let open_end_rel = raw
             .find('>')
@@ -633,7 +627,10 @@ mod tests {
         let idx_after = DocumentIndex::parse(&updated).unwrap();
         let detail_after = read_textbox(&idx_after, &TextboxSelector::Index(0)).unwrap();
         assert_eq!(detail_after.text, "Final caption v1");
-        assert_eq!(detail_after.fallback_text.as_deref(), Some("Final caption v1"));
+        assert_eq!(
+            detail_after.fallback_text.as_deref(),
+            Some("Final caption v1")
+        );
         assert!(detail_after.choice_fallback_in_sync);
 
         // Preserve exact root tag & Choice-before-Fallback ECMA-376 order.
@@ -681,7 +678,10 @@ mod tests {
         let idx2 = DocumentIndex::parse(&updated).unwrap();
         assert!(list_textboxes(&idx2)[0].choice_fallback_in_sync);
         assert_eq!(idx2.textboxes[0].text, "Draft caption v2");
-        assert_eq!(idx2.textboxes[0].fallback_text.as_deref(), Some("Draft caption v2"));
+        assert_eq!(
+            idx2.textboxes[0].fallback_text.as_deref(),
+            Some("Draft caption v2")
+        );
 
         // Whole-textbox multiline replacement preserves <w:pPr> & updates both branches.
         let (updated_multi, rep_multi) = replace_textbox_text(
@@ -698,7 +698,10 @@ mod tests {
         let idx3 = DocumentIndex::parse(&updated_multi).unwrap();
         assert_eq!(idx3.textboxes[0].paragraphs.len(), 2);
         assert_eq!(idx3.textboxes[0].text, "Line One\nLine Two");
-        assert_eq!(idx3.textboxes[0].fallback_text.as_deref(), Some("Line One\nLine Two"));
+        assert_eq!(
+            idx3.textboxes[0].fallback_text.as_deref(),
+            Some("Line One\nLine Two")
+        );
         assert!(updated_multi.contains(r#"<w:pPr><w:jc w:val="center"/></w:pPr>"#));
 
         // Guard against overwriting math/citations without --old.

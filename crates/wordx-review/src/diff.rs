@@ -327,10 +327,10 @@ fn insert_before_body_end(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:body" {
+                if qn.as_ref() == "w:body" {
                     body_depth += 1;
                 } else if body_depth == 1 {
-                    if inner_depth == 0 && qn.as_ref() == b"w:sectPr" {
+                    if inner_depth == 0 && qn.as_ref() == "w:sectPr" {
                         patches.insert_at(ev_start, inserted.to_string());
                         return Ok(());
                     }
@@ -339,7 +339,7 @@ fn insert_before_body_end(
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:body" && body_depth == 0 {
+                if qn.as_ref() == "w:body" && body_depth == 0 {
                     let raw = &doc_xml[ev_start..ev_end];
                     let open = raw.strip_suffix("/>").unwrap_or("<w:body");
                     patches.replace(
@@ -350,14 +350,14 @@ fn insert_before_body_end(
                         format!("{open}>{inserted}</w:body>"),
                     );
                     return Ok(());
-                } else if body_depth == 1 && inner_depth == 0 && qn.as_ref() == b"w:sectPr" {
+                } else if body_depth == 1 && inner_depth == 0 && qn.as_ref() == "w:sectPr" {
                     patches.insert_at(ev_start, inserted.to_string());
                     return Ok(());
                 }
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:body" && body_depth == 1 {
+                if qn.as_ref() == "w:body" && body_depth == 1 {
                     patches.insert_at(ev_start, inserted.to_string());
                     return Ok(());
                 } else if body_depth == 1 && inner_depth > 0 {
@@ -395,9 +395,7 @@ fn hash_token_u64(tok: &str) -> u64 {
 fn para_hash(p: &ParagraphSpan) -> u64 {
     let mut h = DefaultHasher::new();
     p.final_text.hash(&mut h);
-    let flags = (p.has_math as u8)
-        | ((p.has_citations as u8) << 1)
-        | ((p.has_drawings as u8) << 2);
+    let flags = (p.has_math as u8) | ((p.has_citations as u8) << 1) | ((p.has_drawings as u8) << 2);
     flags.hash(&mut h);
     h.finish()
 }
@@ -502,10 +500,7 @@ fn align_paragraphs(old_p: &[&ParagraphSpan], new_p: &[&ParagraphSpan]) -> Vec<A
 
         let mut prev_i = 0usize;
         let mut prev_j = 0usize;
-        for (ai, aj) in anchors
-            .into_iter()
-            .chain(std::iter::once((mid_m, mid_n)))
-        {
+        for (ai, aj) in anchors.into_iter().chain(std::iter::once((mid_m, mid_n))) {
             if ai > prev_i || aj > prev_j {
                 align_gap(
                     old_p,
@@ -532,10 +527,7 @@ fn align_paragraphs(old_p: &[&ParagraphSpan], new_p: &[&ParagraphSpan]) -> Vec<A
     ops
 }
 
-fn compute_exact_lcs_anchors(
-    a: &[&ParagraphSpan],
-    b: &[&ParagraphSpan],
-) -> Vec<(usize, usize)> {
+fn compute_exact_lcs_anchors(a: &[&ParagraphSpan], b: &[&ParagraphSpan]) -> Vec<(usize, usize)> {
     let m = a.len();
     let n = b.len();
     if m == 0 || n == 0 {
@@ -698,18 +690,7 @@ fn lcs_anchors_rec(
             let mut prev_b = b_lo;
             for (ai, aj) in lis {
                 if ai > prev_a && aj > prev_b {
-                    lcs_anchors_rec(
-                        a,
-                        b,
-                        hash_a,
-                        hash_b,
-                        prev_a,
-                        ai,
-                        prev_b,
-                        aj,
-                        depth + 1,
-                        out,
-                    );
+                    lcs_anchors_rec(a, b, hash_a, hash_b, prev_a, ai, prev_b, aj, depth + 1, out);
                 }
                 out.push((ai, aj));
                 prev_a = ai + 1;
@@ -949,7 +930,15 @@ fn diff_paragraph_pair(
     if old_clusters.len() == new_clusters.len() {
         for (oc, nc) in old_clusters.iter().zip(new_clusters.iter()) {
             if oc.combined_text != nc.combined_text {
-                patch_cluster_diff(old_doc_xml, oc, Some(nc), &nc.combined_text, patches, tb, report)?;
+                patch_cluster_diff(
+                    old_doc_xml,
+                    oc,
+                    Some(nc),
+                    &nc.combined_text,
+                    patches,
+                    tb,
+                    report,
+                )?;
                 changed = true;
             }
         }
@@ -988,7 +977,15 @@ fn diff_paragraph_pair(
         let oc = &old_clusters[idx];
         let nc = &new_clusters[idx];
         if oc.combined_text != nc.combined_text {
-            patch_cluster_diff(old_doc_xml, oc, Some(nc), &nc.combined_text, patches, tb, report)?;
+            patch_cluster_diff(
+                old_doc_xml,
+                oc,
+                Some(nc),
+                &nc.combined_text,
+                patches,
+                tb,
+                report,
+            )?;
             changed = true;
         }
     }
@@ -1160,10 +1157,7 @@ fn patch_cluster_diff(
 
     let old_offsets = compute_run_offsets(&old_cluster.runs);
     let new_offsets = new_cluster.map(|nc| compute_run_offsets(&nc.runs));
-    let fallback_rpr = old_cluster
-        .runs
-        .first()
-        .and_then(|r| r.rpr_xml.as_deref());
+    let fallback_rpr = old_cluster.runs.first().and_then(|r| r.rpr_xml.as_deref());
 
     let mut rebuilt = String::new();
     let ins_wrapper = &old_cluster.ins_wrapper;
@@ -2040,21 +2034,25 @@ fn build_inserted_paragraph_xml(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:p" {
+                if qn.as_ref() == "w:p" {
                     p_depth += 1;
                     continue;
                 }
                 if p_depth != 1 {
                     continue;
                 }
-                if qn.as_ref() == b"w:pPr" && protected_depth == 0 && del_depth == 0 && hyperlink_depth == 0 {
+                if qn.as_ref() == "w:pPr"
+                    && protected_depth == 0
+                    && del_depth == 0
+                    && hyperlink_depth == 0
+                {
                     ppr_depth += 1;
                     continue;
                 }
                 if ppr_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == b"w:del" && protected_depth == 0 && hyperlink_depth == 0 {
+                if qn.as_ref() == "w:del" && protected_depth == 0 && hyperlink_depth == 0 {
                     del_depth += 1;
                     continue;
                 }
@@ -2065,12 +2063,12 @@ fn build_inserted_paragraph_xml(
                 if protected_depth > 0 {
                     if matches!(
                         qn.as_ref(),
-                        b"m:oMath"
-                            | b"m:oMathPara"
-                            | b"w:drawing"
-                            | b"w:sdt"
-                            | b"w:fldSimple"
-                            | b"mc:AlternateContent"
+                        "m:oMath"
+                            | "m:oMathPara"
+                            | "w:drawing"
+                            | "w:sdt"
+                            | "w:fldSimple"
+                            | "mc:AlternateContent"
                     ) {
                         protected_depth += 1;
                     }
@@ -2078,7 +2076,7 @@ fn build_inserted_paragraph_xml(
                 }
 
                 if hyperlink_depth > 0 {
-                    if qn.as_ref() == b"w:hyperlink" {
+                    if qn.as_ref() == "w:hyperlink" {
                         hyperlink_depth += 1;
                     }
                     continue;
@@ -2087,12 +2085,12 @@ fn build_inserted_paragraph_xml(
                 if run_start.is_none()
                     && matches!(
                         qn.as_ref(),
-                        b"m:oMath"
-                            | b"m:oMathPara"
-                            | b"w:drawing"
-                            | b"w:sdt"
-                            | b"w:fldSimple"
-                            | b"mc:AlternateContent"
+                        "m:oMath"
+                            | "m:oMathPara"
+                            | "w:drawing"
+                            | "w:sdt"
+                            | "w:fldSimple"
+                            | "mc:AlternateContent"
                     )
                 {
                     flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
@@ -2101,7 +2099,7 @@ fn build_inserted_paragraph_xml(
                     continue;
                 }
 
-                if run_start.is_none() && qn.as_ref() == b"w:hyperlink" {
+                if run_start.is_none() && qn.as_ref() == "w:hyperlink" {
                     if complex_field_depth > 0 {
                         protected_depth = 1;
                         protected_start = ev_start;
@@ -2112,7 +2110,7 @@ fn build_inserted_paragraph_xml(
                     continue;
                 }
 
-                if qn.as_ref() == b"w:r" && run_start.is_none() {
+                if qn.as_ref() == "w:r" && run_start.is_none() {
                     run_start = Some(ev_start);
                     run_has_protected = false;
                     run_fld_begin = false;
@@ -2122,16 +2120,16 @@ fn build_inserted_paragraph_xml(
 
                 if run_start.is_some() {
                     match qn.as_ref() {
-                        b"w:drawing" | b"w:pict" | b"w:object" | b"w:instrText" => {
+                        "w:drawing" | "w:pict" | "w:object" | "w:instrText" => {
                             run_has_protected = true;
                         }
-                        b"w:fldChar" => {
+                        "w:fldChar" => {
                             run_has_protected = true;
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:fldCharType" {
+                                if a.key.as_ref() == "w:fldCharType" {
                                     match a.value.as_ref() {
-                                        b"begin" => run_fld_begin = true,
-                                        b"end" => run_fld_end = true,
+                                        "begin" => run_fld_begin = true,
+                                        "end" => run_fld_end = true,
                                         _ => {}
                                     }
                                 }
@@ -2153,16 +2151,16 @@ fn build_inserted_paragraph_xml(
                 }
                 if run_start.is_some() {
                     match qn.as_ref() {
-                        b"w:drawing" | b"w:pict" | b"w:object" => {
+                        "w:drawing" | "w:pict" | "w:object" => {
                             run_has_protected = true;
                         }
-                        b"w:fldChar" => {
+                        "w:fldChar" => {
                             run_has_protected = true;
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"w:fldCharType" {
+                                if a.key.as_ref() == "w:fldCharType" {
                                     match a.value.as_ref() {
-                                        b"begin" => run_fld_begin = true,
-                                        b"end" => run_fld_end = true,
+                                        "begin" => run_fld_begin = true,
+                                        "end" => run_fld_end = true,
                                         _ => {}
                                     }
                                 }
@@ -2172,12 +2170,12 @@ fn build_inserted_paragraph_xml(
                     }
                 } else if matches!(
                     qn.as_ref(),
-                    b"m:oMath"
-                        | b"m:oMathPara"
-                        | b"w:drawing"
-                        | b"w:fldSimple"
-                        | b"w:bookmarkStart"
-                        | b"w:bookmarkEnd"
+                    "m:oMath"
+                        | "m:oMathPara"
+                        | "w:drawing"
+                        | "w:fldSimple"
+                        | "w:bookmarkStart"
+                        | "w:bookmarkEnd"
                 ) {
                     flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
                     body.push_str(&para_xml[ev_start..ev_end]);
@@ -2185,21 +2183,21 @@ fn build_inserted_paragraph_xml(
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:p" {
+                if qn.as_ref() == "w:p" {
                     p_depth = p_depth.saturating_sub(1);
                     continue;
                 }
                 if p_depth != 1 {
                     continue;
                 }
-                if qn.as_ref() == b"w:pPr" && ppr_depth > 0 {
+                if qn.as_ref() == "w:pPr" && ppr_depth > 0 {
                     ppr_depth -= 1;
                     continue;
                 }
                 if ppr_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == b"w:del" && del_depth > 0 {
+                if qn.as_ref() == "w:del" && del_depth > 0 {
                     del_depth -= 1;
                     continue;
                 }
@@ -2209,12 +2207,12 @@ fn build_inserted_paragraph_xml(
                 if protected_depth > 0 {
                     if matches!(
                         qn.as_ref(),
-                        b"m:oMath"
-                            | b"m:oMathPara"
-                            | b"w:drawing"
-                            | b"w:sdt"
-                            | b"w:fldSimple"
-                            | b"mc:AlternateContent"
+                        "m:oMath"
+                            | "m:oMathPara"
+                            | "w:drawing"
+                            | "w:sdt"
+                            | "w:fldSimple"
+                            | "mc:AlternateContent"
                     ) {
                         protected_depth -= 1;
                         if protected_depth == 0 {
@@ -2224,7 +2222,7 @@ fn build_inserted_paragraph_xml(
                     continue;
                 }
                 if hyperlink_depth > 0 {
-                    if qn.as_ref() == b"w:hyperlink" {
+                    if qn.as_ref() == "w:hyperlink" {
                         hyperlink_depth -= 1;
                         if hyperlink_depth == 0 {
                             buffered_runs.push_str(&para_xml[hyperlink_start..ev_end]);
@@ -2232,7 +2230,7 @@ fn build_inserted_paragraph_xml(
                     }
                     continue;
                 }
-                if qn.as_ref() == b"w:r" {
+                if qn.as_ref() == "w:r" {
                     if let Some(rs) = run_start.take() {
                         let run_xml = &para_xml[rs..ev_end];
                         if run_fld_begin {
@@ -2263,7 +2261,7 @@ fn build_inserted_paragraph_xml(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accept::{accept_all_revisions, reject_revisions, RevisionFilter};
+    use crate::accept::{RevisionFilter, accept_all_revisions, reject_revisions};
     use wordx_cite::validate_citations;
 
     fn wrap_doc(body: &str) -> String {
@@ -2608,10 +2606,7 @@ mod tests {
 
     #[test]
     fn cjk_tokenization_and_word_diff_reuse_unchanged_characters() {
-        assert_eq!(
-            tokenize_for_diff("ModelA模式"),
-            vec!["ModelA", "模", "式"]
-        );
+        assert_eq!(tokenize_for_diff("ModelA模式"), vec!["ModelA", "模", "式"]);
         let old_s = "实验样本处理流程在高温条件下表现稳定";
         let new_s = "高温条件下实验样本处理流程显著优化稳定";
         let spans = compute_word_diff(old_s, new_s);

@@ -12,15 +12,15 @@ use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_file_hex};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
-    CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions, FigureScope, FormatPreset,
-    HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, LintProfile,
-    MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
-    ParaSelector, RichMode, SdtSelector, TableScope, TemplateFillOptions, TemplateValue,
-    TextFormatSpec, TextboxSelector, accept_all_revisions, edit_delete_paragraph,
-    edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset,
-    format_revision_summary_markdown, format_text, inspect_formatting, list_bookmarks,
-    list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs, list_revisions,
-    list_sections, list_styles, list_textboxes, list_xrefs, normalize_color,
+    CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions, FigureScope,
+    FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec,
+    LineSpacingSpec, LintProfile, MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec,
+    PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TableScope,
+    TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector, accept_all_revisions,
+    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts, format_para,
+    format_preset, format_revision_summary_markdown, format_text, inspect_formatting,
+    list_bookmarks, list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs,
+    list_revisions, list_sections, list_styles, list_textboxes, list_xrefs, normalize_color,
     parse_comment_export_format, parse_comments_full, parse_csv_f64_values, parse_csv_strings,
     parse_font_size_pt, parse_length_twips, read_textbox, reject_all_revisions, sdt_get, sdt_list,
     summarize_revisions, table_append_row, table_export, table_set_cell, toggle_checkbox,
@@ -96,23 +96,19 @@ pub struct McpSandbox {
 
 impl McpSandbox {
     pub fn new(allow_dirs: &[PathBuf], read_only: bool) -> Result<Self, String> {
-        let roots_raw: Vec<PathBuf> = if allow_dirs.is_empty() {
-            vec![
-                std::env::current_dir()
-                    .map_err(|e| format!("failed resolving current directory for MCP sandbox: {e}"))?,
-            ]
-        } else {
-            allow_dirs.to_vec()
-        };
+        let roots_raw: Vec<PathBuf> =
+            if allow_dirs.is_empty() {
+                vec![std::env::current_dir().map_err(|e| {
+                    format!("failed resolving current directory for MCP sandbox: {e}")
+                })?]
+            } else {
+                allow_dirs.to_vec()
+            };
 
         let mut allowed_roots = Vec::with_capacity(roots_raw.len());
         for raw in roots_raw {
-            let canon = fs::canonicalize(&raw).map_err(|e| {
-                format!(
-                    "invalid --allow-dir '{}': {e}",
-                    raw.display()
-                )
-            })?;
+            let canon = fs::canonicalize(&raw)
+                .map_err(|e| format!("invalid --allow-dir '{}': {e}", raw.display()))?;
             allowed_roots.push(canon);
         }
 
@@ -127,9 +123,13 @@ impl McpSandbox {
     }
 
     pub fn check_read_path(&self, raw: &Path) -> Result<PathBuf, String> {
-        let canon = fs::canonicalize(raw)
-            .map_err(|e| format!("cannot access '{}': {e}", raw.display()))?;
-        if self.allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        let canon =
+            fs::canonicalize(raw).map_err(|e| format!("cannot access '{}': {e}", raw.display()))?;
+        if self
+            .allowed_roots
+            .iter()
+            .any(|root| canon.starts_with(root))
+        {
             Ok(canon)
         } else {
             Err(format!(
@@ -148,10 +148,7 @@ impl McpSandbox {
         if raw.exists() {
             return self.check_read_path(raw);
         }
-        if raw
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
+        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(format!(
                 "access denied: parent '..' traversal not allowed for new target '{}'",
                 raw.display()
@@ -160,7 +157,10 @@ impl McpSandbox {
         let file_name = raw
             .file_name()
             .ok_or_else(|| format!("invalid output path '{}'", raw.display()))?;
-        let parent = raw.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let parent = raw
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let canon_parent = fs::canonicalize(parent).map_err(|e| {
             format!(
                 "cannot resolve parent directory of '{}': {e}",
@@ -168,7 +168,11 @@ impl McpSandbox {
             )
         })?;
         let candidate = canon_parent.join(file_name);
-        if self.allowed_roots.iter().any(|root| candidate.starts_with(root)) {
+        if self
+            .allowed_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+        {
             Ok(candidate)
         } else {
             Err(format!(
@@ -227,10 +231,7 @@ fn tool_group(name: &str) -> &'static str {
         | "wordx_cite_bib_init"
         | "wordx_cite_edit"
         | "wordx_cite_sync_preview" => "cite",
-        "wordx_figure_list"
-        | "wordx_figure_edit"
-        | "wordx_xref_sync"
-        | "wordx_eq_xref"
+        "wordx_figure_list" | "wordx_figure_edit" | "wordx_xref_sync" | "wordx_eq_xref"
         | "wordx_link" => "xref",
         "wordx_comments_list"
         | "wordx_comments_add"
@@ -548,7 +549,10 @@ impl McpDocCache {
     fn get_if_fresh(&mut self, path: &Path) -> Option<Arc<CachedDoc>> {
         let canon = canonical_cache_path(path);
         let fp = DocFingerprint::from_path(&canon).ok()?;
-        let pos = self.entries.iter().position(|e| e.canonical_path == canon)?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.canonical_path == canon)?;
         if self.entries[pos].fingerprint == fp {
             let entry = self.entries.remove(pos).unwrap();
             self.entries.push_back(Arc::clone(&entry));
@@ -636,12 +640,10 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         "wordx_list" => opt_str(args, "action") != Some("ls"),
         "wordx_sdt" => !matches!(opt_str(args, "action"), Some("list" | "get")),
         "wordx_link" => !matches!(opt_str(args, "action"), Some("list" | "check")),
-        "wordx_cite_sync_preview" => {
-            !matches!(
-                opt_str(args, "action"),
-                Some("prefs_get" | "styles_list" | "styles_search" | "styles_info")
-            )
-        }
+        "wordx_cite_sync_preview" => !matches!(
+            opt_str(args, "action"),
+            Some("prefs_get" | "styles_list" | "styles_search" | "styles_info")
+        ),
         "wordx_sanitize" => opt_bool(args, "inspect_only", false),
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         "wordx_meta" => opt_str(args, "action") != Some("get"),
@@ -825,7 +827,9 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                         let compact =
                             serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
                         let text = if opts.untrusted_fence && is_untrusted_doc_read(name, &args) {
-                            format!("<untrusted_docx_content>\n{compact}\n</untrusted_docx_content>")
+                            format!(
+                                "<untrusted_docx_content>\n{compact}\n</untrusted_docx_content>"
+                            )
                         } else {
                             compact
                         };
@@ -912,8 +916,8 @@ fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, S
         if n == 0 {
             return Ok(None);
         }
-        let line = std::str::from_utf8(&raw_line)
-            .map_err(|e| format!("MCP UTF-8 line error: {e}"))?;
+        let line =
+            std::str::from_utf8(&raw_line).map_err(|e| format!("MCP UTF-8 line error: {e}"))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -952,8 +956,7 @@ fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, S
             reader
                 .read_exact(&mut buf)
                 .map_err(|e| format!("MCP body read error: {e}"))?;
-            let msg = String::from_utf8(buf)
-                .map_err(|e| format!("MCP UTF-8 body error: {e}"))?;
+            let msg = String::from_utf8(buf).map_err(|e| format!("MCP UTF-8 body error: {e}"))?;
             return Ok(Some(msg));
         }
         return Ok(Some(trimmed.to_string()));
@@ -986,9 +989,7 @@ fn opt_bool(args: &Value, field: &str, default: bool) -> bool {
 }
 
 fn opt_usize(args: &Value, field: &str) -> Option<usize> {
-    args.get(field)
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize)
+    args.get(field).and_then(|v| v.as_u64()).map(|n| n as usize)
 }
 
 fn parse_str_list_arg(args: &Value, field: &str) -> Vec<String> {
@@ -1015,9 +1016,7 @@ const DEFAULT_MCP_MAX_BYTES: usize = 48_000;
 
 fn parse_pagination_args(args: &Value) -> (usize, usize, usize) {
     let offset = opt_usize(args, "offset")
-        .or_else(|| {
-            opt_str(args, "cursor").and_then(|s| s.trim().parse::<usize>().ok())
-        })
+        .or_else(|| opt_str(args, "cursor").and_then(|s| s.trim().parse::<usize>().ok()))
         .or_else(|| opt_usize(args, "cursor"))
         .unwrap_or(0);
     let limit = opt_usize(args, "limit").unwrap_or(DEFAULT_MCP_LIMIT).max(1);
@@ -1032,7 +1031,9 @@ fn parse_view(raw: Option<&str>) -> Result<ReadView, String> {
         "final" => Ok(ReadView::Final),
         "original" => Ok(ReadView::Original),
         "markup" => Ok(ReadView::Markup),
-        other => Err(format!("unknown view '{other}' (expected final|original|markup)")),
+        other => Err(format!(
+            "unknown view '{other}' (expected final|original|markup)"
+        )),
     }
 }
 
@@ -1224,7 +1225,9 @@ fn dispatch_tool(
                     in_table: p.in_table,
                     text: render_paragraph_compact(p.span.slice(doc_xml), view),
                 };
-                let item_bytes = serde_json::to_string(&item).map(|s| s.len() + 1).unwrap_or(0);
+                let item_bytes = serde_json::to_string(&item)
+                    .map(|s| s.len() + 1)
+                    .unwrap_or(0);
                 if !items.is_empty()
                     && (items.len() >= limit || bytes_used + item_bytes > max_bytes)
                 {
@@ -1277,16 +1280,12 @@ fn dispatch_tool(
                     search_paragraphs(&cached.doc_xml, &cached.doc_index, pattern, use_regex, view)?
                 } else {
                     let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-                    let part_bytes = pkg
-                        .read_part_bytes(&part_path)
-                        .map_err(|e| e.to_string())?;
+                    let part_bytes = pkg.read_part_bytes(&part_path).map_err(|e| e.to_string())?;
                     search_paragraphs_streaming(&part_bytes, pattern, use_regex, view)?
                 }
             } else {
                 let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-                let part_bytes = pkg
-                    .read_part_bytes(&part_path)
-                    .map_err(|e| e.to_string())?;
+                let part_bytes = pkg.read_part_bytes(&part_path).map_err(|e| e.to_string())?;
                 search_paragraphs_streaming(&part_bytes, pattern, use_regex, view)?
             };
             let paged = paginate_items(hits, offset, limit, max_bytes);
@@ -1372,9 +1371,7 @@ fn dispatch_tool(
                 }
                 "export" => {
                     let format = match opt_str(args, "format") {
-                        Some(raw) => {
-                            parse_comment_export_format(raw).map_err(|e| e.to_string())?
-                        }
+                        Some(raw) => parse_comment_export_format(raw).map_err(|e| e.to_string())?,
                         None => CommentExportFormat::Md,
                     };
                     let include_resolved = opt_bool(args, "include_resolved", true);
@@ -1407,8 +1404,8 @@ fn dispatch_tool(
                     .tables
                     .get(t_idx)
                     .ok_or_else(|| format!("table index {t_idx} out of range"))?;
-                let rows = parse_table_structure(&cached.doc_xml, tbl.span)
-                    .map_err(|e| e.to_string())?;
+                let rows =
+                    parse_table_structure(&cached.doc_xml, tbl.span).map_err(|e| e.to_string())?;
                 serde_json::to_value(rows).map_err(|e| e.to_string())
             } else {
                 #[derive(Serialize)]
@@ -1476,10 +1473,7 @@ fn dispatch_tool(
                     }
                     let mut v = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
                     if let (Some(p), Value::Object(obj)) = (out_path, &mut v) {
-                        obj.insert(
-                            "output".to_string(),
-                            Value::String(p.display().to_string()),
-                        );
+                        obj.insert("output".to_string(), Value::String(p.display().to_string()));
                     }
                     Ok(v)
                 } else {
@@ -1516,7 +1510,8 @@ fn dispatch_tool(
                 serde_json::to_value(paged).map_err(|e| e.to_string())
             } else {
                 Err(
-                    "missing required string argument 'file' (or Zotero library filter)".to_string(),
+                    "missing required string argument 'file' (or Zotero library filter)"
+                        .to_string(),
                 )
             }
         }
@@ -1625,19 +1620,15 @@ fn dispatch_tool(
             match action {
                 "inspect" => {
                     let range_tuple = match opt_str(args, "range") {
-                        Some(r) => {
-                            Some(parse_range(Some(r), cached.doc_index.paragraphs.len())?)
-                        }
+                        Some(r) => Some(parse_range(Some(r), cached.doc_index.paragraphs.len())?),
                         None => None,
                     };
-                    let rep =
-                        inspect_formatting(&cached.doc_xml, &cached.doc_index, range_tuple)
-                            .map_err(|e| e.to_string())?;
+                    let rep = inspect_formatting(&cached.doc_xml, &cached.doc_index, range_tuple)
+                        .map_err(|e| e.to_string())?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "sections" => {
-                    let sections =
-                        list_sections(&cached.doc_xml).map_err(|e| e.to_string())?;
+                    let sections = list_sections(&cached.doc_xml).map_err(|e| e.to_string())?;
                     serde_json::to_value(sections).map_err(|e| e.to_string())
                 }
                 "styles" => {
@@ -1667,7 +1658,9 @@ fn dispatch_tool(
             }
             let latex = req_str(args, "latex")?;
             if opt_bool(args, "numbered", false) {
-                return Err("missing required string argument 'file' when numbered=true".to_string());
+                return Err(
+                    "missing required string argument 'file' when numbered=true".to_string()
+                );
             }
             let display = opt_bool(args, "display", false);
             let omml = compile_latex_to_omml(latex, display).map_err(|e| e.to_string())?;
@@ -1714,11 +1707,13 @@ fn dispatch_tool(
                 } else if let Some(data_file) = opt_str(args, "template_data_file") {
                     let df_path = sandbox.check_read_path(Path::new(data_file))?;
                     let raw = fs::read_to_string(&df_path).map_err(|e| {
-                        format!("failed to read template_data_file '{}': {e}", df_path.display())
+                        format!(
+                            "failed to read template_data_file '{}': {e}",
+                            df_path.display()
+                        )
                     })?;
-                    serde_json::from_str(&raw).map_err(|e| {
-                        format!("invalid JSON in '{}': {e}", df_path.display())
-                    })?
+                    serde_json::from_str(&raw)
+                        .map_err(|e| format!("invalid JSON in '{}': {e}", df_path.display()))?
                 } else {
                     return Err(
                         "missing required argument 'template_data' or 'template_data_file'"
@@ -1897,7 +1892,11 @@ fn dispatch_tool(
             let before = match opt_str(args, "position").unwrap_or("after") {
                 "before" => true,
                 "after" => false,
-                other => return Err(format!("unknown position '{other}' (expected after|before)")),
+                other => {
+                    return Err(format!(
+                        "unknown position '{other}' (expected after|before)"
+                    ));
+                }
             };
             let selector = ParaSelector::from_args(opt_str(args, "para"), opt_str(args, "anchor"))
                 .map_err(|e| e.to_string())?;
@@ -1965,8 +1964,8 @@ fn dispatch_tool(
                 allow_citation_delete: opt_bool(args, "allow_citation_delete", false),
                 word_diff: true,
             };
-            let (updated, rep) =
-                edit_delete_paragraph(&doc_xml, &idx, &selector, &opts).map_err(|e| e.to_string())?;
+            let (updated, rep) = edit_delete_paragraph(&doc_xml, &idx, &selector, &opts)
+                .map_err(|e| e.to_string())?;
             pkg.set_part_string("word/document.xml", &updated);
             let save_rep = commit_package(
                 &mut pkg,
@@ -2014,47 +2013,46 @@ fn dispatch_tool(
                         word_diff: true,
                     };
 
-                    let (updated, rep) = match action {
-                        "set_cell" => {
-                            let table = opt_usize(args, "table")
-                                .ok_or_else(|| "missing 'table' for set_cell".to_string())?;
-                            let row = opt_usize(args, "row")
-                                .ok_or_else(|| "missing 'row' for set_cell".to_string())?;
-                            let col = opt_usize(args, "col")
-                                .ok_or_else(|| "missing 'col' for set_cell".to_string())?;
-                            let text = req_str(args, "text")?;
-                            table_set_cell(&doc_xml, &idx, table, row, col, text, &opts)
-                                .map_err(|e| e.to_string())?
-                        }
-                        "append_row" => {
-                            let table = opt_usize(args, "table")
-                                .ok_or_else(|| "missing 'table' for append_row".to_string())?;
-                            let cells_arr = args
-                                .get("cells")
-                                .and_then(|v| v.as_array())
-                                .ok_or_else(|| {
-                                    "missing string array 'cells' for append_row".to_string()
-                                })?;
-                            let cells: Vec<String> = cells_arr
-                                .iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect();
-                            table_append_row(&doc_xml, &idx, table, &cells, &opts)
-                                .map_err(|e| e.to_string())?
-                        }
-                        "checkbox" => {
-                            let label = req_str(args, "label")?;
-                            let checked = args
-                                .get("checked")
-                                .and_then(|v| v.as_bool())
-                                .ok_or_else(|| {
-                                    "missing boolean 'checked' for checkbox".to_string()
-                                })?;
-                            toggle_checkbox(&doc_xml, &idx, label, checked, &opts)
-                                .map_err(|e| e.to_string())?
-                        }
-                        _ => unreachable!(),
-                    };
+                    let (updated, rep) =
+                        match action {
+                            "set_cell" => {
+                                let table = opt_usize(args, "table")
+                                    .ok_or_else(|| "missing 'table' for set_cell".to_string())?;
+                                let row = opt_usize(args, "row")
+                                    .ok_or_else(|| "missing 'row' for set_cell".to_string())?;
+                                let col = opt_usize(args, "col")
+                                    .ok_or_else(|| "missing 'col' for set_cell".to_string())?;
+                                let text = req_str(args, "text")?;
+                                table_set_cell(&doc_xml, &idx, table, row, col, text, &opts)
+                                    .map_err(|e| e.to_string())?
+                            }
+                            "append_row" => {
+                                let table = opt_usize(args, "table")
+                                    .ok_or_else(|| "missing 'table' for append_row".to_string())?;
+                                let cells_arr = args
+                                    .get("cells")
+                                    .and_then(|v| v.as_array())
+                                    .ok_or_else(|| {
+                                        "missing string array 'cells' for append_row".to_string()
+                                    })?;
+                                let cells: Vec<String> = cells_arr
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect();
+                                table_append_row(&doc_xml, &idx, table, &cells, &opts)
+                                    .map_err(|e| e.to_string())?
+                            }
+                            "checkbox" => {
+                                let label = req_str(args, "label")?;
+                                let checked =
+                                    args.get("checked").and_then(|v| v.as_bool()).ok_or_else(
+                                        || "missing boolean 'checked' for checkbox".to_string(),
+                                    )?;
+                                toggle_checkbox(&doc_xml, &idx, label, checked, &opts)
+                                    .map_err(|e| e.to_string())?
+                            }
+                            _ => unreachable!(),
+                        };
                     pkg.set_part_string("word/document.xml", &updated);
                     let save_rep = commit_package(&mut pkg, &input, &dest, track, commit_opts)?;
                     Ok(json!({
@@ -2185,8 +2183,8 @@ fn dispatch_tool(
                         "destination": save_rep.map(|r| r.destination.display().to_string())
                     });
                     if !cross_reports.is_empty() {
-                        val["cross_docs"] = serde_json::to_value(cross_reports)
-                            .map_err(|e| e.to_string())?;
+                        val["cross_docs"] =
+                            serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
                     }
                     Ok(val)
                 }
@@ -2237,8 +2235,8 @@ fn dispatch_tool(
                         "destination": save_rep.map(|r| r.destination.display().to_string())
                     });
                     if !cross_reports.is_empty() {
-                        val["cross_docs"] = serde_json::to_value(cross_reports)
-                            .map_err(|e| e.to_string())?;
+                        val["cross_docs"] =
+                            serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
                     }
                     Ok(val)
                 }
@@ -2292,7 +2290,9 @@ fn dispatch_tool(
                 "widths" => {
                     let table = opt_usize(args, "table").unwrap_or(0);
                     let percent = opt_bool(args, "percent", false);
-                    let widths: Vec<u32> = if let Some(arr) = args.get("widths").and_then(|v| v.as_array()) {
+                    let widths: Vec<u32> = if let Some(arr) =
+                        args.get("widths").and_then(|v| v.as_array())
+                    {
                         let mut out = Vec::with_capacity(arr.len());
                         for v in arr {
                             let n = v.as_u64().ok_or_else(|| {
@@ -2329,7 +2329,9 @@ fn dispatch_tool(
                                 let n = v.as_u64().ok_or_else(|| {
                                     format!("{field} array entries must be non-negative integers")
                                 })?;
-                                out.push(usize::try_from(n).map_err(|_| format!("{field} overflow"))?);
+                                out.push(
+                                    usize::try_from(n).map_err(|_| format!("{field} overflow"))?,
+                                );
                             }
                             Ok(Some(out))
                         } else if let Some(raw) = opt_str(args, field) {
@@ -2392,25 +2394,26 @@ fn dispatch_tool(
                     }))
                 }
                 "from_csv" => {
-                    let (csv_text, csv_path_opt) = match (opt_str(args, "csv"), opt_str(args, "csv_file")) {
-                        (Some(_), Some(_)) => {
-                            return Err("specify either inline 'csv' or 'csv_file', not both".to_string());
-                        }
-                        (None, None) => {
-                            return Err("missing 'csv' or 'csv_file' for from_csv".to_string());
-                        }
-                        (Some(inline), None) => (inline.to_string(), None),
-                        (None, Some(path_str)) => {
-                            let p = sandbox.check_read_path(Path::new(path_str))?;
-                            let body = fs::read_to_string(&p)
-                                .map_err(|e| format!("failed to read CSV file {}: {e}", p.display()))?;
-                            (body, Some(p))
-                        }
-                    };
-                    let delimiter = resolve_csv_delimiter(
-                        opt_str(args, "delimiter"),
-                        csv_path_opt.as_deref(),
-                    )?;
+                    let (csv_text, csv_path_opt) =
+                        match (opt_str(args, "csv"), opt_str(args, "csv_file")) {
+                            (Some(_), Some(_)) => {
+                                return Err("specify either inline 'csv' or 'csv_file', not both"
+                                    .to_string());
+                            }
+                            (None, None) => {
+                                return Err("missing 'csv' or 'csv_file' for from_csv".to_string());
+                            }
+                            (Some(inline), None) => (inline.to_string(), None),
+                            (None, Some(path_str)) => {
+                                let p = sandbox.check_read_path(Path::new(path_str))?;
+                                let body = fs::read_to_string(&p).map_err(|e| {
+                                    format!("failed to read CSV file {}: {e}", p.display())
+                                })?;
+                                (body, Some(p))
+                            }
+                        };
+                    let delimiter =
+                        resolve_csv_delimiter(opt_str(args, "delimiter"), csv_path_opt.as_deref())?;
                     let rep = apply_table_from_csv(
                         &mut pkg,
                         &csv_text,
@@ -2558,7 +2561,8 @@ fn dispatch_tool(
                     let fig_idx = opt_usize(args, "figure")
                         .ok_or_else(|| "missing 'figure' index for replace".to_string())?;
                     let img = sandbox.check_read_path(Path::new(req_str(args, "image")?))?;
-                    let mut rep = apply_figure_replace(&mut pkg, fig_idx, &img, width_cm, height_cm)?;
+                    let mut rep =
+                        apply_figure_replace(&mut pkg, fig_idx, &img, width_cm, height_cm)?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -2609,7 +2613,10 @@ fn dispatch_tool(
                     let track = opt_bool(args, "track", false);
                     let author = opt_str(args, "author").unwrap_or(&cfg.author);
                     let from = opt_usize(args, "from");
-                    let delta = args.get("delta").and_then(|v| v.as_i64()).map(|d| d as isize);
+                    let delta = args
+                        .get("delta")
+                        .and_then(|v| v.as_i64())
+                        .map(|d| d as isize);
                     let rule = parse_renumber_rule(from, delta, opt_str(args, "map"))?;
                     let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let pre_doc_xml = if cross_docs.is_empty() {
@@ -2647,8 +2654,8 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     });
                     if !cross_reports.is_empty() {
-                        val["cross_docs"] = serde_json::to_value(cross_reports)
-                            .map_err(|e| e.to_string())?;
+                        val["cross_docs"] =
+                            serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
                     }
                     Ok(val)
                 }
@@ -2658,7 +2665,8 @@ fn dispatch_tool(
                     let scope = opt_str(args, "scope").unwrap_or("main");
                     let numbering = opt_str(args, "numbering");
                     let chapter = opt_str(args, "chapter");
-                    let custom_label = opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
+                    let custom_label =
+                        opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
                     let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_figure_sync(
                         &mut pkg,
@@ -2698,8 +2706,8 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     });
                     if !cross_reports.is_empty() {
-                        val["cross_docs"] = serde_json::to_value(cross_reports)
-                            .map_err(|e| e.to_string())?;
+                        val["cross_docs"] =
+                            serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
                     }
                     Ok(val)
                 }
@@ -2709,7 +2717,8 @@ fn dispatch_tool(
                     let scope = opt_str(args, "scope").unwrap_or("main");
                     let numbering = opt_str(args, "numbering");
                     let chapter = opt_str(args, "chapter");
-                    let custom_label = opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
+                    let custom_label =
+                        opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
                     let cross_docs = collect_sandbox_cross_docs(args, sandbox, dry_run)?;
                     let rep = apply_figure_reorder(
                         &mut pkg,
@@ -2752,15 +2761,21 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     });
                     if !cross_reports.is_empty() {
-                        val["cross_docs"] = serde_json::to_value(cross_reports)
-                            .map_err(|e| e.to_string())?;
+                        val["cross_docs"] =
+                            serde_json::to_value(cross_reports).map_err(|e| e.to_string())?;
                     }
                     Ok(val)
                 }
                 "link" => {
                     let scope = opt_str(args, "scope").unwrap_or("main");
-                    let custom_label = opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
-                    let rep = apply_figure_link(&mut pkg, scope, opt_str(args, "numbering"), custom_label)?;
+                    let custom_label =
+                        opt_str(args, "label").or_else(|| opt_str(args, "custom_label"));
+                    let rep = apply_figure_link(
+                        &mut pkg,
+                        scope,
+                        opt_str(args, "numbering"),
+                        custom_label,
+                    )?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -2847,7 +2862,8 @@ fn dispatch_tool(
                     };
                     let (updated, rep) =
                         format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
-                    if opt_bool(args, "sync_numbering", false) && pkg.has_part("word/numbering.xml") {
+                    if opt_bool(args, "sync_numbering", false) && pkg.has_part("word/numbering.xml")
+                    {
                         let numbering_xml = pkg
                             .read_part_string("word/numbering.xml")
                             .map_err(|e| e.to_string())?;
@@ -3049,11 +3065,16 @@ fn dispatch_tool(
                             .and_then(|v| v.as_u64())
                             .map(|n| n.min(u32::MAX as u64) as u32),
                         col_space_twips: match args.get("col_space") {
-                            Some(Value::Number(n)) => n.as_u64().map(|v| v.min(u32::MAX as u64) as u32),
+                            Some(Value::Number(n)) => {
+                                n.as_u64().map(|v| v.min(u32::MAX as u64) as u32)
+                            }
                             Some(Value::String(s)) => Some(parse_twips_or_length(s)?),
                             Some(Value::Null) | None => None,
                             Some(_) => {
-                                return Err("invalid 'col_space' (expected integer twips or length string)".to_string());
+                                return Err(
+                                    "invalid 'col_space' (expected integer twips or length string)"
+                                        .to_string(),
+                                );
                             }
                         },
                         col_sep: args.get("col_sep").and_then(|v| v.as_bool()),
@@ -3077,8 +3098,8 @@ fn dispatch_tool(
                     }));
                 }
                 "preset" => {
-                    let preset = FormatPreset::parse(req_str(args, "preset")?)
-                        .map_err(|e| e.to_string())?;
+                    let preset =
+                        FormatPreset::parse(req_str(args, "preset")?).map_err(|e| e.to_string())?;
                     format_preset(&doc_xml, preset).map_err(|e| e.to_string())?
                 }
                 "page_break" => {
@@ -3269,14 +3290,7 @@ fn dispatch_tool(
                     let clear = opt_bool(args, "clear", false);
                     let section = opt_usize(args, "section");
                     let rep = apply_format_watermark(
-                        &mut pkg,
-                        text,
-                        color,
-                        angle,
-                        font,
-                        size_pt,
-                        clear,
-                        section,
+                        &mut pkg, text, color, angle, font, size_pt, clear, section,
                     )?;
                     let sr = commit_package(
                         &mut pkg,
@@ -3510,8 +3524,7 @@ fn dispatch_tool(
                             *p = sandbox.check_read_path(p)?;
                         }
                     }
-                    BatchOp::FigureReplace { image, .. }
-                    | BatchOp::FigureInsert { image, .. } => {
+                    BatchOp::FigureReplace { image, .. } | BatchOp::FigureInsert { image, .. } => {
                         *image = sandbox.check_read_path(image)?;
                     }
                     BatchOp::Split { out_dir, .. } => {
@@ -3714,11 +3727,7 @@ fn dispatch_tool(
                     let opts = ExportCleanOptions {
                         strip_hidden: opt_bool(args, "strip_hidden", true),
                         strip_comments: opt_bool(args, "strip_comments", true),
-                        normalize_review_colors: opt_bool(
-                            args,
-                            "normalize_review_colors",
-                            false,
-                        ),
+                        normalize_review_colors: opt_bool(args, "normalize_review_colors", false),
                         dry_run,
                         expected_sha256: opt_str(args, "if_match").map(str::to_string),
                     };
@@ -3825,7 +3834,9 @@ fn dispatch_tool(
             if is_split {
                 let src_raw = opt_str(args, "file")
                     .or_else(|| opt_str(args, "base"))
-                    .ok_or_else(|| "missing required string argument 'file' (for split mode)".to_string())?;
+                    .ok_or_else(|| {
+                        "missing required string argument 'file' (for split mode)".to_string()
+                    })?;
                 let input = sandbox.check_read_path(Path::new(src_raw))?;
                 let out_dir = sandbox.check_write_path(Path::new(req_str(args, "out_dir")?))?;
                 let split_by = opt_str(args, "split_by").or_else(|| opt_str(args, "by"));
@@ -3836,15 +3847,7 @@ fn dispatch_tool(
                 let if_match = opt_str(args, "if_match");
                 let pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                 let rep = apply_split_and_write(
-                    &input,
-                    &pkg,
-                    &out_dir,
-                    split_by,
-                    ranges,
-                    prefix,
-                    force,
-                    dry_run,
-                    if_match,
+                    &input, &pkg, &out_dir, split_by, ranges, prefix, force, dry_run, if_match,
                 )?;
                 return serde_json::to_value(rep).map_err(|e| e.to_string());
             }
@@ -4020,9 +4023,8 @@ fn dispatch_tool(
                         }
                     };
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let res = apply_footnote_props(
-                        &mut pkg, kind, section, restart, num_fmt, num_start,
-                    )?;
+                    let res =
+                        apply_footnote_props(&mut pkg, kind, section, restart, num_fmt, num_start)?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -4152,8 +4154,8 @@ fn dispatch_tool(
                     } else {
                         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
                     };
-                    let items = list_hyperlinks(&cached.doc_xml, &rels_xml)
-                        .map_err(|e| e.to_string())?;
+                    let items =
+                        list_hyperlinks(&cached.doc_xml, &rels_xml).map_err(|e| e.to_string())?;
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
                 "check" => {
@@ -4243,7 +4245,8 @@ fn dispatch_tool(
             let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_cite_bib_init(&mut pkg, opt_str(args, "after"), opt_str(args, "style"))?;
+            let rep =
+                apply_cite_bib_init(&mut pkg, opt_str(args, "after"), opt_str(args, "style"))?;
             let sr = commit_package(
                 &mut pkg,
                 &input,
@@ -4398,12 +4401,16 @@ fn dispatch_tool(
                     return serde_json::to_value(rep).map_err(|e| e.to_string());
                 }
                 "styles_install" => {
-                    let csl_file = sandbox.check_read_path(Path::new(req_str(args, "csl_file")?))?;
+                    let csl_file =
+                        sandbox.check_read_path(Path::new(req_str(args, "csl_file")?))?;
                     let styles_dir = match opt_str(args, "styles_dir") {
                         Some(d) => Some(sandbox.check_write_path(Path::new(d))?),
                         None => {
                             let discovered = wordx_cite::discover_zotero_styles_dir(None, None)
-                                .ok_or_else(|| "unable to determine Zotero styles directory; pass styles_dir".to_string())?;
+                                .ok_or_else(|| {
+                                    "unable to determine Zotero styles directory; pass styles_dir"
+                                        .to_string()
+                                })?;
                             Some(sandbox.check_write_path(&discovered)?)
                         }
                     };
@@ -4658,8 +4665,9 @@ fn dispatch_tool(
                     let mut rep = apply_cite_switch_style(&mut pkg, &switch_opts)?;
                     let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     rep.dry_run = dry_run;
-                    rep.destination =
-                        sr.map(|r| wordx_cite::redact_home_path(&r.destination.display().to_string()));
+                    rep.destination = sr.map(|r| {
+                        wordx_cite::redact_home_path(&r.destination.display().to_string())
+                    });
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 other => Err(format!(
@@ -4685,10 +4693,12 @@ fn dispatch_tool(
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
                     let kind = opt_str(args, "kind").unwrap_or("bullet");
-                    let items_arr = args
-                        .get("items")
-                        .and_then(|v| v.as_array())
-                        .ok_or_else(|| "missing string array 'items' for wordx_list add".to_string())?;
+                    let items_arr =
+                        args.get("items")
+                            .and_then(|v| v.as_array())
+                            .ok_or_else(|| {
+                                "missing string array 'items' for wordx_list add".to_string()
+                            })?;
                     let items_raw: Vec<String> = items_arr
                         .iter()
                         .filter_map(|v| v.as_str().map(str::to_string))
@@ -5182,7 +5192,9 @@ fn dispatch_tool(
                                 cats.push(s);
                             }
                             if cats.is_empty() {
-                                return Err("'categories' must contain at least one item".to_string());
+                                return Err(
+                                    "'categories' must contain at least one item".to_string()
+                                );
                             }
                             Some(cats)
                         }
@@ -6382,7 +6394,13 @@ mod tests {
         );
 
         let mut output = Vec::new();
-        run_mcp_server(Cursor::new(input_lines.as_bytes()), &mut output, &sandbox, &cfg).unwrap();
+        run_mcp_server(
+            Cursor::new(input_lines.as_bytes()),
+            &mut output,
+            &sandbox,
+            &cfg,
+        )
+        .unwrap();
         let _ = fs::remove_file(&outside_file);
         let out_str = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
@@ -6398,10 +6416,7 @@ mod tests {
         assert!(tools.len() <= 50);
         for t in tools {
             let name = t["name"].as_str().unwrap();
-            assert!(
-                name.len() <= 48,
-                "MCP tool name '{name}' exceeds 48 chars"
-            );
+            assert!(name.len() <= 48, "MCP tool name '{name}' exceeds 48 chars");
         }
 
         let math: Value = serde_json::from_str(lines[2]).unwrap();
@@ -6430,7 +6445,9 @@ mod tests {
         let dir = std::env::temp_dir().join("wordx_mcp_opts_test");
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("sample.docx");
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -6475,8 +6492,14 @@ mod tests {
             }),
         );
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let out_str = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 4);
@@ -6523,7 +6546,9 @@ mod tests {
         let mut body = String::from(
             r#"<w:p w14:paraId="00000001"><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Methods</w:t></w:r></w:p>"#,
         );
-        body.push_str(r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>TblCell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#);
+        body.push_str(
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>TblCell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        );
         for i in 1..=8 {
             body.push_str(&format!(
                 r#"<w:p><w:ins w:id="{i}" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>Method item {i} payload text</w:t></w:r></w:ins></w:p>"#
@@ -6538,7 +6563,9 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>{body}<w:sectPr/></w:body></w:document>"#
         );
 
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -6596,7 +6623,10 @@ mod tests {
         // 1. wordx_outline + compact JSON (no pretty indentation newlines)
         let r1: Value = serde_json::from_str(lines[0]).unwrap();
         let outline_txt = r1["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(!outline_txt.contains("\n  "), "expected compact JSON, got: {outline_txt}");
+        assert!(
+            !outline_txt.contains("\n  "),
+            "expected compact JSON, got: {outline_txt}"
+        );
         let outline: Value = serde_json::from_str(outline_txt).unwrap();
         assert_eq!(outline["section_count"], 2);
         assert_eq!(outline["headings"][0]["text"], "1. Methods");
@@ -6631,7 +6661,10 @@ mod tests {
         assert_eq!(search_page["total"], 8);
         assert_eq!(search_page["returned"], 2);
         assert_eq!(search_page["next_offset"], 3);
-        assert_eq!(search_page["items"][0]["text"], "Method item 2 payload text");
+        assert_eq!(
+            search_page["items"][0]["text"],
+            "Method item 2 payload text"
+        );
 
         // 5. wordx_review_list pagination with cursor alias
         let r5: Value = serde_json::from_str(lines[4]).unwrap();
@@ -6650,7 +6683,9 @@ mod tests {
         let dir = std::env::temp_dir().join("wordx_mcp_hf_test");
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("hf.docx");
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -6706,8 +6741,14 @@ mod tests {
         );
 
         let mut output = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut output,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let out_str = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 5);
@@ -6733,7 +6774,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("sdt_bm.docx");
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -6819,8 +6862,14 @@ mod tests {
         );
 
         let mut output = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut output,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let out_str = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 7);
@@ -6857,7 +6906,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("cl.docx");
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -6948,8 +6999,14 @@ mod tests {
         );
 
         let mut output = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut output,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let out_str = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 8);
@@ -7004,7 +7061,9 @@ mod tests {
         )
         .unwrap();
 
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -7131,8 +7190,14 @@ mod tests {
         );
 
         let mut output = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut output,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let out_str = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 5);
@@ -7230,7 +7295,13 @@ mod tests {
         let mut cache = McpDocCache::new();
         assert!(cache.get_or_load(&p1).unwrap().doc_xml.contains("doc one"));
         assert!(cache.get_or_load(&p2).unwrap().doc_xml.contains("doc two"));
-        assert!(cache.get_or_load(&p3).unwrap().doc_xml.contains("doc three"));
+        assert!(
+            cache
+                .get_or_load(&p3)
+                .unwrap()
+                .doc_xml
+                .contains("doc three")
+        );
         assert!(cache.get_or_load(&p4).unwrap().doc_xml.contains("doc four"));
         assert_eq!(cache.misses, 4);
         assert_eq!(cache.entries.len(), MAX_CACHE_DOCS);
@@ -7284,8 +7355,14 @@ mod tests {
             }),
         );
         let mut out = Vec::new();
-        run_mcp_server_with_opts(std::io::Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            std::io::Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let lines: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -7351,10 +7428,12 @@ mod tests {
         assert!(res.is_err());
         let resp: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
         assert_eq!(resp["error"]["code"], -32600);
-        assert!(resp["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("exceeds maximum"));
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("exceeds maximum")
+        );
     }
 
     #[test]
@@ -7364,7 +7443,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("prefs.docx");
 
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -7445,8 +7526,14 @@ mod tests {
         );
 
         let mut output = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut output, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut output,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let out_str = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 4);
@@ -7498,7 +7585,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("pag.docx");
 
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -7560,25 +7649,42 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let out_str = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 4);
 
         let l1: Value = serde_json::from_str(lines[0]).unwrap();
-        let lint1: Value = serde_json::from_str(l1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let lint1: Value =
+            serde_json::from_str(l1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         let items1 = lint1["items"].as_array().unwrap();
-        assert!(items1.iter().any(|i| i["code"] == "PAG001" && i["para_idx"] == 0));
+        assert!(
+            items1
+                .iter()
+                .any(|i| i["code"] == "PAG001" && i["para_idx"] == 0)
+        );
 
         let l3: Value = serde_json::from_str(lines[2]).unwrap();
-        let lint2: Value = serde_json::from_str(l3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let lint2: Value =
+            serde_json::from_str(l3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         let items2 = lint2["items"].as_array().unwrap();
         assert!(!items2.iter().any(|i| i["code"] == "PAG001"));
-        assert!(items2.iter().any(|i| i["code"] == "PAG002" && i["para_idx"] == 0));
+        assert!(
+            items2
+                .iter()
+                .any(|i| i["code"] == "PAG002" && i["para_idx"] == 0)
+        );
 
         let l4: Value = serde_json::from_str(lines[3]).unwrap();
-        let insp: Value = serde_json::from_str(l4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let insp: Value =
+            serde_json::from_str(l4["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(insp["paragraphs"][0]["page_break_before"], true);
         assert_eq!(insp["paragraphs"][0]["widow_control"], false);
 
@@ -7618,8 +7724,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let out_str = String::from_utf8(out).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 4);
@@ -7629,7 +7741,8 @@ mod tests {
         let r2: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(r2["result"]["isError"], true);
         let r3: Value = serde_json::from_str(lines[2]).unwrap();
-        let val: Value = serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let val: Value =
+            serde_json::from_str(r3["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(val["ok"], true);
         let r4: Value = serde_json::from_str(lines[3]).unwrap();
         assert_eq!(r4["result"]["isError"], false);
@@ -7797,7 +7910,9 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("fence.docx");
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -7899,7 +8014,10 @@ mod tests {
             .collect();
         assert_eq!(fenced_lines.len(), read_calls.len());
         for (idx, resp) in fenced_lines.iter().enumerate() {
-            assert_eq!(resp["result"]["isError"], false, "call {idx} failed: {resp}");
+            assert_eq!(
+                resp["result"]["isError"], false,
+                "call {idx} failed: {resp}"
+            );
             let text = resp["result"]["content"][0]["text"].as_str().unwrap();
             assert!(
                 text.starts_with("<untrusted_docx_content>\n")
@@ -7936,7 +8054,8 @@ mod tests {
             let name = def["name"].as_str().unwrap();
             let props = def["inputSchema"]["properties"].as_object().unwrap();
             let is_mutating_schema = props.contains_key("dry_run")
-                || (props.contains_key("output") && !matches!(name, "wordx_export" | "wordx_cite_list"));
+                || (props.contains_key("output")
+                    && !matches!(name, "wordx_export" | "wordx_cite_list"));
             if is_mutating_schema {
                 assert!(
                     props.contains_key("if_match"),
@@ -7947,7 +8066,9 @@ mod tests {
 
         // 2. Deterministic error classification across all 8 variants
         assert_eq!(
-            classify_mcp_error("concurrent modification detected (expected sha256 'a', actual 'b')"),
+            classify_mcp_error(
+                "concurrent modification detected (expected sha256 'a', actual 'b')"
+            ),
             McpErrorCode::ConflictSha256
         );
         assert_eq!(
@@ -7989,7 +8110,9 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("target.docx");
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         pkg.set_part_string(
             "[Content_Types].xml",
@@ -8010,10 +8133,8 @@ mod tests {
         .unwrap();
 
         let p = docx_path.display().to_string();
-        let outside_file = std::env::temp_dir().join(format!(
-            "wordx_mcp_err_outside_{}.docx",
-            std::process::id()
-        ));
+        let outside_file =
+            std::env::temp_dir().join(format!("wordx_mcp_err_outside_{}.docx", std::process::id()));
         fs::write(&outside_file, b"outside").unwrap();
         let outside_s = outside_file.display().to_string();
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
@@ -8055,8 +8176,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -8087,7 +8214,8 @@ mod tests {
 
     #[test]
     fn mcp_cite_repair_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_cite_repair_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_cite_repair_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("repair.docx");
@@ -8139,7 +8267,9 @@ mod tests {
         let bib = wordx_cite::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
 
         let long_pref = wordx_cite::default_zotero_pref_xml(
-            Some("http://www.zotero.org/styles/nature-long-padding-to-exceed-255-chars-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+            Some(
+                "http://www.zotero.org/styles/nature-long-padding-to-exceed-255-chars-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            ),
             "sess-mcp",
         );
         let broken_custom = format!(
@@ -8217,8 +8347,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -8241,9 +8377,27 @@ mod tests {
         let rep: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(rep["report"]["rtf_escapes_repaired"].as_array().unwrap().len(), 1);
-        assert_eq!(rep["report"]["citation_ids_reassigned"].as_array().unwrap().len(), 1);
-        assert_eq!(rep["report"]["display_runs_normalized"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            rep["report"]["rtf_escapes_repaired"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            rep["report"]["citation_ids_reassigned"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            rep["report"]["display_runs_normalized"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(rep["report"]["prefs_repaired"]["rechunked"], true);
         assert_eq!(
             rep["report"]["prefs_repaired"]["has_bibliography_updated"],
@@ -8255,7 +8409,10 @@ mod tests {
         let a2: Value =
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(a2["is_clean"], true, "expected clean audit after repair: {a2}");
+        assert_eq!(
+            a2["is_clean"], true,
+            "expected clean audit after repair: {a2}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -8294,8 +8451,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -8377,8 +8540,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -8391,7 +8560,10 @@ mod tests {
         assert!(r1.contains("NoteBox"));
 
         assert_eq!(resps[1]["result"]["isError"], true);
-        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
 
         assert_eq!(resps[2]["result"]["isError"], false);
         let r3: Value =
@@ -8477,8 +8649,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -8566,8 +8744,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -8575,10 +8759,18 @@ mod tests {
             .collect();
         assert_eq!(resps.len(), 4);
 
-        let fast: Value = serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        let cold_search: Value = serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        let full: Value = serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        let warm_search: Value = serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let fast: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let cold_search: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let full: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let warm_search: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
 
         assert_eq!(fast["fast"], true);
         assert_eq!(full["fast"], false);
@@ -8658,8 +8850,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -8667,7 +8865,11 @@ mod tests {
             .collect();
         assert_eq!(resps.len(), 4);
 
-        assert_eq!(resps[0]["result"]["isError"], false, "merge failed: {}", resps[0]);
+        assert_eq!(
+            resps[0]["result"]["isError"], false,
+            "merge failed: {}",
+            resps[0]
+        );
         let r0: Value =
             serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
@@ -8684,7 +8886,10 @@ mod tests {
         assert_eq!(resps[2]["result"]["isError"], true);
         // Existing output with force=true and stale if_match must trigger CONFLICT_SHA256.
         assert_eq!(resps[3]["result"]["isError"], true);
-        assert_eq!(resps[3]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[3]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -8744,8 +8949,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -8849,8 +9060,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -8875,7 +9092,10 @@ mod tests {
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(outer_rows[0]["cells"][0]["has_nested_table"], true);
-        assert_eq!(outer_rows[0]["cells"][0]["text"], "Outer Edited\nOuter After");
+        assert_eq!(
+            outer_rows[0]["cells"][0]["text"],
+            "Outer Edited\nOuter After"
+        );
 
         let inner_rows: Value =
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
@@ -9040,8 +9260,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -9200,8 +9426,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -9218,7 +9450,10 @@ mod tests {
         assert_eq!(insp["security"]["external_tracking_links"], 1);
 
         assert_eq!(resps[1]["result"]["isError"], true);
-        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
 
         let san: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
@@ -9244,7 +9479,15 @@ mod tests {
         let path = dir.join("sub.docx");
         let p = path.display().to_string();
 
-        apply_new(&path, "nature", "a4", Some("Draft"), Some("Jane Doe"), false).unwrap();
+        apply_new(
+            &path,
+            "nature",
+            "a4",
+            Some("Draft"),
+            Some("Jane Doe"),
+            false,
+        )
+        .unwrap();
         let mut pkg = DocxPackage::open(&path).unwrap();
         pkg.set_part_string(
             "word/document.xml",
@@ -9281,8 +9524,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -9307,7 +9556,9 @@ mod tests {
                 .unwrap();
         let after_items = after["items"].as_array().unwrap();
         assert!(
-            !after_items.iter().any(|i| i["code"].as_str().unwrap_or("").starts_with("SUB")),
+            !after_items
+                .iter()
+                .any(|i| i["code"].as_str().unwrap_or("").starts_with("SUB")),
             "expected zero SUB* issues after sanitize, got {after:?}"
         );
 
@@ -9317,10 +9568,8 @@ mod tests {
     #[test]
     fn mcp_cite_sync_preview_styles_and_bib_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_cite_sync_styles_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_cite_sync_styles_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("manuscript.docx");
@@ -9444,8 +9693,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -9504,7 +9759,15 @@ mod tests {
         let p = path.display().to_string();
         let md_out_s = md_out.display().to_string();
 
-        apply_new(&path, "blank", "a4", Some("MD Title"), Some("AuthorX"), true).unwrap();
+        apply_new(
+            &path,
+            "blank",
+            "a4",
+            Some("MD Title"),
+            Some("AuthorX"),
+            true,
+        )
+        .unwrap();
         let sha = sha256_file_hex(&path).unwrap();
         let bad_sha = "0".repeat(64);
 
@@ -9539,8 +9802,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -9549,9 +9818,16 @@ mod tests {
         assert_eq!(resps.len(), 5);
 
         assert_eq!(resps[0]["result"]["isError"], true);
-        assert_eq!(resps[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[0]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
 
-        assert_eq!(resps[1]["result"]["isError"], false, "append md failed: {}", resps[1]);
+        assert_eq!(
+            resps[1]["result"]["isError"], false,
+            "append md failed: {}",
+            resps[1]
+        );
         let app_rep: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
@@ -9585,10 +9861,8 @@ mod tests {
     #[test]
     fn mcp_cite_list_export_bib_ris_json_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_cite_export_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_cite_export_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let docx_path = dir.join("traveling.docx");
@@ -9701,8 +9975,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -9729,7 +10009,13 @@ mod tests {
         // Exported .bib and .ris parse back cleanly via BibFileBackend
         let back_bib = wordx_cite::BibFileBackend::open(&out_bib).unwrap();
         assert_eq!(back_bib.entries().len(), 2);
-        assert_eq!(back_bib.get_by_keys(&["Smith2024", "Lee2023"]).unwrap().len(), 2);
+        assert_eq!(
+            back_bib
+                .get_by_keys(&["Smith2024", "Lee2023"])
+                .unwrap()
+                .len(),
+            2
+        );
 
         let back_ris = wordx_cite::BibFileBackend::open(&out_ris).unwrap();
         assert_eq!(back_ris.entries().len(), 2);
@@ -9809,8 +10095,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -9830,7 +10122,10 @@ mod tests {
         assert_eq!(insp["variables"][0]["name"], "name");
 
         assert_eq!(resps[1]["result"]["isError"], true);
-        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
 
         let fill_rep: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
@@ -9903,8 +10198,14 @@ mod tests {
             }),
         );
         let mut out1 = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs1.as_bytes()), &mut out1, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs1.as_bytes()),
+            &mut out1,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps1: Vec<Value> = String::from_utf8(out1)
             .unwrap()
             .lines()
@@ -9933,15 +10234,24 @@ mod tests {
             }),
         );
         let mut out2 = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs2.as_bytes()), &mut out2, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs2.as_bytes()),
+            &mut out2,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps2: Vec<Value> = String::from_utf8(out2)
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps2[0]["result"]["isError"], true);
-        assert_eq!(resps2[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps2[0]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps2[1]["result"]["isError"], false, "{}", resps2[1]);
         let f_rep: Value =
             serde_json::from_str(resps2[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -9989,8 +10299,14 @@ mod tests {
             }),
         );
         let mut out1 = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs1.as_bytes()), &mut out1, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs1.as_bytes()),
+            &mut out1,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps1: Vec<Value> = String::from_utf8(out1)
             .unwrap()
             .lines()
@@ -10027,15 +10343,24 @@ mod tests {
             }),
         );
         let mut out2 = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs2.as_bytes()), &mut out2, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs2.as_bytes()),
+            &mut out2,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps2: Vec<Value> = String::from_utf8(out2)
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(resps2[0]["result"]["isError"], true);
-        assert_eq!(resps2[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps2[0]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps2[1]["result"]["isError"], false, "{}", resps2[1]);
         assert_eq!(resps2[2]["result"]["isError"], false, "{}", resps2[2]);
         let val: Value =
@@ -10091,7 +10416,15 @@ mod tests {
         )
         .unwrap();
 
-        apply_new(&docx_path, "blank", "a4", Some("CSL"), Some("Tester"), false).unwrap();
+        apply_new(
+            &docx_path,
+            "blank",
+            "a4",
+            Some("CSL"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
         let mut pkg = DocxPackage::open(&docx_path).unwrap();
         pkg.set_part_string(
             "word/document.xml",
@@ -10220,8 +10553,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -10247,10 +10586,7 @@ mod tests {
     #[test]
     fn mcp_xref_sync_pageref_and_lint_xref001_xref002() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_xref_lint_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_xref_lint_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("xref.docx");
@@ -10288,8 +10624,14 @@ mod tests {
             }),
         );
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -10301,7 +10643,10 @@ mod tests {
             serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(sync_val["report"]["pageref_updated"], 1);
-        assert_eq!(sync_val["report"]["broken_refs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            sync_val["report"]["broken_refs"].as_array().unwrap().len(),
+            1
+        );
 
         let lint_val: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -10328,7 +10673,8 @@ mod tests {
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
 
-        let csv_payload = "Group,Score,Notes\n\"A, 1\",95.5,\"中文\n备注\"\nB,88,\"OK \"\"Done\"\"\"\n";
+        let csv_payload =
+            "Group,Score,Notes\n\"A, 1\",95.5,\"中文\n备注\"\nB,88,\"OK \"\"Done\"\"\"\n";
 
         let reqs = format!(
             "{}\n{}\n{}\n{}\n{}\n",
@@ -10351,8 +10697,14 @@ mod tests {
             }),
         );
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -10361,7 +10713,10 @@ mod tests {
         assert_eq!(resps.len(), 5);
         assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
-        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         let create_rep: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
@@ -10375,7 +10730,12 @@ mod tests {
                 .unwrap();
         assert_eq!(exp_rep["format"], "csv");
         assert!(exp_rep["content"].as_str().unwrap().contains("\"A, 1\""));
-        assert!(exp_rep["content"].as_str().unwrap().contains("\"OK \"\"Done\"\"\""));
+        assert!(
+            exp_rep["content"]
+                .as_str()
+                .unwrap()
+                .contains("\"OK \"\"Done\"\"\"")
+        );
 
         let val: Value =
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
@@ -10396,8 +10756,24 @@ mod tests {
         let tp = target.display().to_string();
         let rp = ref_doc.display().to_string();
 
-        apply_new(&target, "blank", "a4", Some("Init"), Some("InitAuthor"), false).unwrap();
-        apply_new(&ref_doc, "nature", "a4", Some("Ref"), Some("RefAuthor"), false).unwrap();
+        apply_new(
+            &target,
+            "blank",
+            "a4",
+            Some("Init"),
+            Some("InitAuthor"),
+            false,
+        )
+        .unwrap();
+        apply_new(
+            &ref_doc,
+            "nature",
+            "a4",
+            Some("Ref"),
+            Some("RefAuthor"),
+            false,
+        )
+        .unwrap();
 
         let mut pkg = DocxPackage::open(&target).unwrap();
         let zot = r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>KEEP_ME</vt:lpwstr></property>"#;
@@ -10418,7 +10794,14 @@ mod tests {
             "word/theme/theme1.xml",
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="T"><a:themeElements/></a:theme>"#,
         );
-        commit_package(&mut rpkg, &ref_doc, &ref_doc, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut rpkg,
+            &ref_doc,
+            &ref_doc,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
 
         let sha = sha256_file_hex(&target).unwrap();
         let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -10454,8 +10837,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -10463,7 +10852,10 @@ mod tests {
             .collect();
         assert_eq!(resps.len(), 5);
         assert_eq!(resps[0]["result"]["isError"], true);
-        assert_eq!(resps[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[0]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
 
         let set_rep: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -10601,8 +10993,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -10624,7 +11022,10 @@ mod tests {
         assert_eq!(val["ok"], true);
 
         assert_eq!(resps[2]["result"]["isError"], true);
-        assert_eq!(resps[2]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[2]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
 
         let unf: Value =
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
@@ -10649,10 +11050,7 @@ mod tests {
     #[test]
     fn mcp_format_watermark_and_page_border_roundtrip_with_if_match() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_wm_pb_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_wm_pb_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("wm_pb.docx");
@@ -10685,8 +11083,14 @@ mod tests {
             }),
         );
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -10694,7 +11098,10 @@ mod tests {
             .collect();
         assert_eq!(resps.len(), 4);
         assert_eq!(resps[0]["result"]["isError"], true);
-        assert_eq!(resps[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[0]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         let val: Value =
@@ -10703,8 +11110,16 @@ mod tests {
         assert_eq!(val["ok"], true, "{val:?}");
 
         let pkg = DocxPackage::open(&path).unwrap();
-        assert!(pkg.read_part_string("word/header1.xml").unwrap().contains("PowerPlusWaterMarkObject1"));
-        assert!(pkg.read_part_string("word/document.xml").unwrap().contains("<w:pgBorders"));
+        assert!(
+            pkg.read_part_string("word/header1.xml")
+                .unwrap()
+                .contains("PowerPlusWaterMarkObject1")
+        );
+        assert!(
+            pkg.read_part_string("word/document.xml")
+                .unwrap()
+                .contains("<w:pgBorders")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -10712,10 +11127,7 @@ mod tests {
     #[test]
     fn mcp_cite_styles_list_search_info_install_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_csl_styles_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_csl_styles_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let src_dir = dir.join("src");
         let styles_dir = dir.join("styles");
@@ -10760,8 +11172,14 @@ mod tests {
             }),
         );
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -10782,7 +11200,10 @@ mod tests {
         let search_v: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(search_v["matches"][0]["slug"], "chinese-gb7714-2015-numeric");
+        assert_eq!(
+            search_v["matches"][0]["slug"],
+            "chinese-gb7714-2015-numeric"
+        );
 
         let info_v: Value =
             serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
@@ -10801,7 +11222,8 @@ mod tests {
 
         assert_eq!(tool_definitions().len(), 50);
 
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_cite_import_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_cite_import_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -10910,8 +11332,14 @@ mod tests {
             }),
         );
         let mut ro_out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(ro_reqs.as_bytes()), &mut ro_out, &sandbox_ro, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(ro_reqs.as_bytes()),
+            &mut ro_out,
+            &sandbox_ro,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let ro_resps: Vec<Value> = String::from_utf8(ro_out)
             .unwrap()
             .lines()
@@ -10919,9 +11347,12 @@ mod tests {
             .collect();
         assert_eq!(ro_resps[0]["result"]["isError"], true);
         assert_eq!(ro_resps[1]["result"]["isError"], false, "{}", ro_resps[1]);
-        let dry_rep: Value =
-            serde_json::from_str(ro_resps[1]["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
+        let dry_rep: Value = serde_json::from_str(
+            ro_resps[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(dry_rep["dry_run"], true);
         assert_eq!(dry_rep["total_parsed"], 2);
         assert_eq!(dry_rep["imported_count"], 1);
@@ -10956,8 +11387,14 @@ mod tests {
             }),
         );
         let mut rw_out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(rw_reqs.as_bytes()), &mut rw_out, &sandbox_rw, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(rw_reqs.as_bytes()),
+            &mut rw_out,
+            &sandbox_rw,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         srv_handle.join().unwrap();
 
         let rw_resps: Vec<Value> = String::from_utf8(rw_out)
@@ -10966,9 +11403,12 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(rw_resps[0]["result"]["isError"], false, "{}", rw_resps[0]);
-        let live_rep: Value =
-            serde_json::from_str(rw_resps[0]["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
+        let live_rep: Value = serde_json::from_str(
+            rw_resps[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(live_rep["dry_run"], false);
         assert_eq!(live_rep["imported_count"], 1);
         assert_eq!(live_rep["skipped_count"], 1);
@@ -10985,7 +11425,15 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let src_path = dir.join("book.docx");
-        apply_new(&src_path, "nature", "a4", Some("Book"), Some("Author"), false).unwrap();
+        apply_new(
+            &src_path,
+            "nature",
+            "a4",
+            Some("Book"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         let mut pkg = DocxPackage::open(&src_path).unwrap();
         pkg.set_part_string(
             "word/document.xml",
@@ -11001,7 +11449,14 @@ mod tests {
                 r#"</w:body></w:document>"#,
             ),
         );
-        commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg,
+            &src_path,
+            &src_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
         let sha0 = sha256_file_hex(&src_path).unwrap();
 
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
@@ -11046,8 +11501,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -11056,7 +11517,10 @@ mod tests {
         assert_eq!(resps.len(), 3);
         assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
-        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         let sp: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
@@ -11066,7 +11530,11 @@ mod tests {
         assert_eq!(files.len(), 2);
         for f in files {
             let val = build_validate_report(Path::new(f.as_str().unwrap())).unwrap();
-            assert!(val.ok, "split slice validation failed: {:?}", val.part_errors);
+            assert!(
+                val.ok,
+                "split slice validation failed: {:?}",
+                val.part_errors
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -11075,15 +11543,21 @@ mod tests {
     #[test]
     fn mcp_comments_export_and_review_summary_fenced_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_comments_summary_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_comments_summary_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("review.docx");
 
-        apply_new(&path, "blank", "a4", Some("Review Test"), Some("Author"), false).unwrap();
+        apply_new(
+            &path,
+            "blank",
+            "a4",
+            Some("Review Test"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         let p = path.display().to_string();
         let cfg = WordxConfig::default();
 
@@ -11176,8 +11650,14 @@ mod tests {
         let unwrap_fenced = |resp: &Value| -> Value {
             assert_eq!(resp["result"]["isError"], false, "{resp}");
             let raw = resp["result"]["content"][0]["text"].as_str().unwrap();
-            assert!(raw.starts_with("<untrusted_docx_content>\n"), "missing fence: {raw}");
-            assert!(raw.ends_with("\n</untrusted_docx_content>"), "missing close fence: {raw}");
+            assert!(
+                raw.starts_with("<untrusted_docx_content>\n"),
+                "missing fence: {raw}"
+            );
+            assert!(
+                raw.ends_with("\n</untrusted_docx_content>"),
+                "missing close fence: {raw}"
+            );
             let inner = raw
                 .strip_prefix("<untrusted_docx_content>\n")
                 .unwrap()
@@ -11191,8 +11671,18 @@ mod tests {
         assert_eq!(md_exp["total_comments"], 2);
         assert_eq!(md_exp["threads"][0]["anchored_text"], "Base");
         assert_eq!(md_exp["threads"][0]["replies"].as_array().unwrap().len(), 1);
-        assert!(md_exp["rendered"].as_str().unwrap().contains("Needs detail"));
-        assert!(md_exp["rendered"].as_str().unwrap().contains("Added detail."));
+        assert!(
+            md_exp["rendered"]
+                .as_str()
+                .unwrap()
+                .contains("Needs detail")
+        );
+        assert!(
+            md_exp["rendered"]
+                .as_str()
+                .unwrap()
+                .contains("Added detail.")
+        );
 
         let csv_exp = unwrap_fenced(&resps[1]);
         assert_eq!(csv_exp["total_threads"], 2);
@@ -11217,17 +11707,20 @@ mod tests {
         assert_eq!(rev_sum["deleted_words"], 1);
         assert_eq!(rev_sum["net_words"], 1);
         assert_eq!(rev_sum["by_author"][0]["author"], "Alice");
-        assert!(rev_sum["markdown"].as_str().unwrap().contains("# Revision Summary"));
+        assert!(
+            rev_sum["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("# Revision Summary")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn mcp_cite_switch_style_roundtrip_and_if_match() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_switch_style_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_switch_style_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let styles_dir = dir.join("styles");
         fs::create_dir_all(&styles_dir).unwrap();
@@ -11244,7 +11737,15 @@ mod tests {
         .unwrap();
 
         let doc_path = dir.join("paper.docx");
-        apply_new(&doc_path, "nature", "a4", Some("Paper"), Some("Author"), false).unwrap();
+        apply_new(
+            &doc_path,
+            "nature",
+            "a4",
+            Some("Paper"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         let entry = wordx_cite::BibEntry {
             key: "SMITH2021".to_string(),
             uri: "http://zotero.org/users/1/items/SMITH2021".to_string(),
@@ -11282,7 +11783,14 @@ mod tests {
                 cite_field = cite_field,
             ),
         );
-        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
         let sha0 = sha256_file_hex(&doc_path).unwrap();
 
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
@@ -11330,8 +11838,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -11340,7 +11854,10 @@ mod tests {
         assert_eq!(resps.len(), 4);
         assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
-        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         let sw: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
@@ -11370,7 +11887,15 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let src_path = dir.join("eq.docx");
-        apply_new(&src_path, "nature", "a4", Some("Eq Paper"), Some("Author"), false).unwrap();
+        apply_new(
+            &src_path,
+            "nature",
+            "a4",
+            Some("Eq Paper"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         let sha0 = sha256_file_hex(&src_path).unwrap();
 
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
@@ -11443,8 +11968,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -11453,7 +11984,10 @@ mod tests {
         assert_eq!(resps.len(), 6);
         assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
-        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
         assert_eq!(resps[4]["result"]["isError"], false, "{}", resps[4]);
@@ -11485,9 +12019,19 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let src_path = dir.join("chart_mcp.docx");
-        apply_new(&src_path, "blank", "a4", Some("ChartDoc"), Some("Author"), false).unwrap();
+        apply_new(
+            &src_path,
+            "blank",
+            "a4",
+            Some("ChartDoc"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
 
-        let empty_zip: Vec<u8> = b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
         let mut xlsx_pkg = DocxPackage::from_bytes(empty_zip).unwrap();
         xlsx_pkg.set_part_string(
             "[Content_Types].xml",
@@ -11520,7 +12064,9 @@ mod tests {
                 r#"<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/><Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/></Types>"#,
             ),
         );
-        let doc_rels = pkg.read_part_string("word/_rels/document.xml.rels").unwrap();
+        let doc_rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
         pkg.set_part_string(
             "word/_rels/document.xml.rels",
             &doc_rels.replace(
@@ -11532,7 +12078,10 @@ mod tests {
             "word/charts/_rels/chart1.xml.rels",
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/></Relationships>"#,
         );
-        pkg.set_part_bytes("word/embeddings/Microsoft_Excel_Worksheet1.xlsx", xlsx_bytes);
+        pkg.set_part_bytes(
+            "word/embeddings/Microsoft_Excel_Worksheet1.xlsx",
+            xlsx_bytes,
+        );
         pkg.set_part_string(
             "word/charts/chart1.xml",
             concat!(
@@ -11554,7 +12103,14 @@ mod tests {
                 r#"<w:body><w:p><w:r><w:drawing><wp:inline><wp:docPr id="5" name="Chart 1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId90"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
             ),
         );
-        commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg,
+            &src_path,
+            &src_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
         let sha0 = sha256_file_hex(&src_path).unwrap();
 
         let src_s = src_path.display().to_string();
@@ -11593,11 +12149,24 @@ mod tests {
         assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert!(resps[0]["result"]["tools"].as_array().unwrap().len() <= 50);
         assert_eq!(resps[1]["result"]["isError"], false);
-        assert!(resps[1]["result"]["content"][0]["text"].as_str().unwrap().contains("<untrusted_docx_content>"));
+        assert!(
+            resps[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<untrusted_docx_content>")
+        );
         assert_eq!(resps[2]["result"]["isError"], false);
-        assert!(resps[2]["result"]["content"][0]["text"].as_str().unwrap().contains("<untrusted_docx_content>"));
+        assert!(
+            resps[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<untrusted_docx_content>")
+        );
         assert_eq!(resps[3]["result"]["isError"], true);
-        assert_eq!(resps[3]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[3]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps[4]["result"]["isError"], false, "{}", resps[4]);
         let upd: Value =
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
@@ -11644,12 +12213,21 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_sync_fields_{}_{ts}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_sync_fields_{}_{ts}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let src_path = dir.join("sync_mcp.docx");
-        apply_new(&src_path, "blank", "a4", Some("SyncMCP"), Some("Author"), false).unwrap();
+        apply_new(
+            &src_path,
+            "blank",
+            "a4",
+            Some("SyncMCP"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         {
             let mut pkg = DocxPackage::open(&src_path).unwrap();
             pkg.remove_part("word/settings.xml");
@@ -11663,7 +12241,14 @@ mod tests {
                     r#"</w:body></w:document>"#,
                 ),
             );
-            commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+            commit_package(
+                &mut pkg,
+                &src_path,
+                &src_path,
+                false,
+                CommitOptions::default(),
+            )
+            .unwrap();
         }
         let sha0 = sha256_file_hex(&src_path).unwrap();
         let bad_sha = "0".repeat(64);
@@ -11675,7 +12260,8 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf);
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
             let _ = stream.flush();
         });
 
@@ -11695,7 +12281,8 @@ mod tests {
             &cfg,
         )
         .unwrap();
-        let ro_resp: Value = serde_json::from_str(String::from_utf8(ro_out).unwrap().trim()).unwrap();
+        let ro_resp: Value =
+            serde_json::from_str(String::from_utf8(ro_out).unwrap().trim()).unwrap();
         assert_eq!(ro_resp["result"]["isError"], true);
 
         let rw_sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
@@ -11741,7 +12328,10 @@ mod tests {
             .collect();
         assert_eq!(resps.len(), 3);
         assert_eq!(resps[0]["result"]["isError"], true);
-        assert_eq!(resps[0]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[0]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps[1]["result"]["isError"], false, "{}", resps[1]);
         let rep: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
@@ -11765,18 +12355,27 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_dotx_fonts_{}_{ts}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_dotx_fonts_{}_{ts}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         // 1. All wordx new presets must produce 0 FONT001/FONT002 noise even under Submission.
-        for preset in ["blank", "academic-en", "academic-zh", "nature", "cover-letter"] {
+        for preset in [
+            "blank",
+            "academic-en",
+            "academic-zh",
+            "nature",
+            "cover-letter",
+        ] {
             let p = dir.join(format!("preset_{preset}.docx"));
             apply_new(&p, preset, "a4", Some("Paper"), Some("Author"), false).unwrap();
             let pkg = DocxPackage::open(&p).unwrap();
             let issues = build_lint_issues(&pkg, wordx_review::LintProfile::Submission).unwrap();
             assert!(
-                !issues.iter().any(|i| i.code == "FONT001" || i.code == "FONT002"),
+                !issues
+                    .iter()
+                    .any(|i| i.code == "FONT001" || i.code == "FONT002"),
                 "unexpected FONT lint on preset {preset}: {issues:?}"
             );
         }
@@ -11785,10 +12384,13 @@ mod tests {
         let dotx_path = dir.join("tmpl.dotx");
         apply_new(&dotx_path, "nature", "a4", Some("Tmpl"), Some("Lab"), false).unwrap();
         let mut tpkg = DocxPackage::open(&dotx_path).unwrap();
-        let ct = tpkg.read_part_string("[Content_Types].xml").unwrap().replace(
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
-        );
+        let ct = tpkg
+            .read_part_string("[Content_Types].xml")
+            .unwrap()
+            .replace(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+            );
         tpkg.set_part_string("[Content_Types].xml", &ct);
         tpkg.set_part_string(
             "word/settings.xml",
@@ -11823,7 +12425,14 @@ mod tests {
                 r#"<w:body><w:p><w:r><w:rPr><w:rFonts w:ascii="CustomDisplay"/></w:rPr><w:t>TmplBody</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="UnembeddedFancy"/></w:rPr><w:t>Fancy</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
             ),
         );
-        commit_package(&mut tpkg, &dotx_path, &dotx_path, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut tpkg,
+            &dotx_path,
+            &dotx_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
 
         let out_doc = dir.join("from_dotx.docx");
         let dotx_s = dotx_path.display().to_string();
@@ -11870,7 +12479,11 @@ mod tests {
         assert!(val.ok, "dotx validate failed: {:?}", val.part_errors);
         let lint_sub = build_lint_issues(&out_pkg, wordx_review::LintProfile::Submission).unwrap();
         assert!(lint_sub.iter().any(|i| i.code == "FONT001"));
-        assert!(lint_sub.iter().any(|i| i.code == "FONT002" && i.message.contains("UnembeddedFancy")));
+        assert!(
+            lint_sub
+                .iter()
+                .any(|i| i.code == "FONT002" && i.message.contains("UnembeddedFancy"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -11881,7 +12494,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_fig_audit_{}_{ts}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_fig_audit_{}_{ts}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src_dir = dir.join("figs_src");
@@ -11906,7 +12520,15 @@ mod tests {
         fs::write(src_dir.join("photo.jpg"), &emb_jpg).unwrap();
 
         let doc_path = dir.join("figs.docx");
-        apply_new(&doc_path, "blank", "a4", Some("FigAudit"), Some("Author"), false).unwrap();
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("FigAudit"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         let mut pkg = DocxPackage::open(&doc_path).unwrap();
         pkg.set_part_bytes("word/media/fig4.png", emb_png);
         pkg.set_part_bytes("word/media/photo.jpg", emb_jpg);
@@ -11918,7 +12540,9 @@ mod tests {
                 r#"<Default Extension="png" ContentType="image/png"/><Default Extension="jpg" ContentType="image/jpeg"/></Types>"#,
             ),
         );
-        let rels = pkg.read_part_string("word/_rels/document.xml.rels").unwrap();
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
         pkg.set_part_string(
             "word/_rels/document.xml.rels",
             &rels.replace(
@@ -11937,14 +12561,19 @@ mod tests {
                 r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
             ),
         );
-        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
 
         let doc_s = doc_path.display().to_string();
         let src_s = src_dir.display().to_string();
-        let outside_dir = std::env::temp_dir().join(format!(
-            "wordx_fig_outside_{}",
-            std::process::id()
-        ));
+        let outside_dir =
+            std::env::temp_dir().join(format!("wordx_fig_outside_{}", std::process::id()));
         fs::create_dir_all(&outside_dir).unwrap();
         let outside_s = outside_dir.display().to_string();
         let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
@@ -11986,11 +12615,19 @@ mod tests {
         assert!(txt.contains("FIG_ASPECT_DISTORTION"));
         assert!(txt.contains("\"fresh\""));
         assert_eq!(resps[2]["result"]["isError"], true);
-        assert!(resps[2]["result"]["content"][0]["text"].as_str().unwrap().contains("outside allowed MCP sandbox"));
+        assert!(
+            resps[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("outside allowed MCP sandbox")
+        );
 
         // Verify $HOME redaction helper works cleanly.
         if let Some(home) = std::env::var_os("HOME") {
-            let sample = format!("{}/figures/fig4.png", home.to_string_lossy().trim_end_matches('/'));
+            let sample = format!(
+                "{}/figures/fig4.png",
+                home.to_string_lossy().trim_end_matches('/')
+            );
             assert_eq!(wordx_cite::redact_home_path(&sample), "~/figures/fig4.png");
         }
 
@@ -12003,7 +12640,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("wd.docx");
-        apply_new(&src_path, "blank", "a4", Some("Draft"), Some("Author"), false).unwrap();
+        apply_new(
+            &src_path,
+            "blank",
+            "a4",
+            Some("Draft"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
 
         let mut pkg = DocxPackage::open(&src_path).unwrap();
         pkg.set_part_string(
@@ -12017,7 +12662,14 @@ mod tests {
                 r#"</w:body></w:document>"#,
             ),
         );
-        commit_package(&mut pkg, &src_path, &src_path, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg,
+            &src_path,
+            &src_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
 
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
         let opts = McpOptions::default();
@@ -12061,8 +12713,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -12094,10 +12752,7 @@ mod tests {
     #[test]
     fn mcp_cite_audit_and_lint_naked_superscript_fenced_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_naked_sup_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_naked_sup_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("naked.docx");
@@ -12132,8 +12787,14 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_lint", "arguments": { "file": &p, "profile": "nature" } } }),
         );
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -12168,15 +12829,20 @@ mod tests {
 
     #[test]
     fn mcp_cite_edit_merge_adjacent_fields_if_match_and_audit_duplicates() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_cite_merge_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_cite_merge_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let doc_path = dir.join("merge.docx");
-        apply_new(&doc_path, "nature", "a4", Some("Paper"), Some("Author"), false).unwrap();
+        apply_new(
+            &doc_path,
+            "nature",
+            "a4",
+            Some("Paper"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
 
         let mk = |key: &str, family: &str, doi: &str| wordx_cite::BibEntry {
             key: key.to_string(),
@@ -12194,13 +12860,18 @@ mod tests {
             }),
         };
         let e1 = mk("K1", "Smith", "10.1038/s41558-024-0010-1");
-        let e1_dup = mk("K1_DUP", "Smith", "https://doi.org/10.1038/S41558-024-0010-1");
+        let e1_dup = mk(
+            "K1_DUP",
+            "Smith",
+            "https://doi.org/10.1038/S41558-024-0010-1",
+        );
         let e2 = mk("K2", "Hu", "10.1038/s41558-024-0020-2");
         let e3 = mk("K3", "Lee", "10.1038/s41558-024-0030-3");
 
         let f1 = wordx_cite::ZoteroLiveBuilder::build_field_xml("cm1", &[e1], "1", true).unwrap();
-        let f2 = wordx_cite::ZoteroLiveBuilder::build_field_xml("cm2", &[e2, e3], "2\u{2013}3", true)
-            .unwrap();
+        let f2 =
+            wordx_cite::ZoteroLiveBuilder::build_field_xml("cm2", &[e2, e3], "2\u{2013}3", true)
+                .unwrap();
         let f3 =
             wordx_cite::ZoteroLiveBuilder::build_field_xml("cm3", &[e1_dup], "4", true).unwrap();
 
@@ -12224,7 +12895,14 @@ mod tests {
                 f3 = f3,
             ),
         );
-        commit_package(&mut pkg, &doc_path, &doc_path, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
         let sha0 = sha256_file_hex(&doc_path).unwrap();
 
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
@@ -12271,8 +12949,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -12284,11 +12968,20 @@ mod tests {
         let audit_val: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(audit_val["duplicate_bibliography_works"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            audit_val["duplicate_bibliography_works"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         assert_eq!(resps[2]["result"]["isError"], true);
         assert_eq!(resps[3]["result"]["isError"], true);
-        assert_eq!(resps[3]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[3]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps[4]["result"]["isError"], false, "{}", resps[4]);
         let mg: Value =
             serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
@@ -12306,14 +12999,19 @@ mod tests {
 
     #[test]
     fn mcp_lint_acronym_plural_and_duplicate_symbol_fenced_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_acr_sym_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_acr_sym_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("nomenclature.docx");
-        apply_new(&path, "nature", "a4", Some("Nomenclature"), Some("Author"), false).unwrap();
+        apply_new(
+            &path,
+            "nature",
+            "a4",
+            Some("Nomenclature"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         {
             let mut pkg = DocxPackage::open(&path).unwrap();
             pkg.set_part_string(
@@ -12342,8 +13040,14 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_lint", "arguments": { "file": &p, "profile": "nature" } } }),
         );
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -12371,10 +13075,8 @@ mod tests {
 
     #[test]
     fn mcp_merge_feedback_three_way_comments_only_and_if_match() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_merge_feedback_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_merge_feedback_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -12384,7 +13086,15 @@ mod tests {
         let out_p = dir.join("merged.docx");
         let out_comments_p = dir.join("merged_comments_only.docx");
 
-        apply_new(&base_p, "nature", "a4", Some("Paper"), Some("Author"), false).unwrap();
+        apply_new(
+            &base_p,
+            "nature",
+            "a4",
+            Some("Paper"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         let mut pkg_b = DocxPackage::open(&base_p).unwrap();
         pkg_b.set_part_string(
             "word/document.xml",
@@ -12399,7 +13109,14 @@ mod tests {
                 r#"<w:sectPr/></w:body></w:document>"#
             ),
         );
-        commit_package(&mut pkg_b, &base_p, &base_p, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg_b,
+            &base_p,
+            &base_p,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
 
         // Co-author A edits p0 only.
         fs::copy(&base_p, &into_p).unwrap();
@@ -12417,7 +13134,14 @@ mod tests {
                 r#"<w:sectPr/></w:body></w:document>"#
             ),
         );
-        commit_package(&mut pkg_a, &into_p, &into_p, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg_a,
+            &into_p,
+            &into_p,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
         let into_sha = sha256_file_hex(&into_p).unwrap();
 
         // Co-author B edits p0 (conflicting) AND p1 (tracked + comment).
@@ -12445,7 +13169,14 @@ mod tests {
                 r#"</w:comments>"#
             ),
         );
-        commit_package(&mut pkg_from, &from_p, &from_p, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg_from,
+            &from_p,
+            &from_p,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
 
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
         let opts = McpOptions::default();
@@ -12509,8 +13240,14 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -12519,7 +13256,10 @@ mod tests {
         assert_eq!(resps.len(), 5);
         assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
-        assert_eq!(resps[1]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[1]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
 
         assert_eq!(resps[2]["result"]["isError"], false, "{}", resps[2]);
         let r3: Value =
@@ -12546,16 +13286,22 @@ mod tests {
 
     #[test]
     fn mcp_cross_doc_renumber_and_sync_frontmatter_parity() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_cross_doc_fm_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_mcp_cross_doc_fm_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let main_path = dir.join("Main.docx");
         let ed_path = dir.join("Extended_Data.docx");
-        apply_new(&main_path, "nature", "a4", Some("Main"), Some("Author"), false).unwrap();
+        apply_new(
+            &main_path,
+            "nature",
+            "a4",
+            Some("Main"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
         apply_new(&ed_path, "nature", "a4", Some("ED"), Some("Author"), false).unwrap();
 
         let mut main_pkg = DocxPackage::open(&main_path).unwrap();
@@ -12573,8 +13319,14 @@ mod tests {
                 r#"<w:sectPr/></w:body></w:document>"#,
             ),
         );
-        commit_package(&mut main_pkg, &main_path, &main_path, false, CommitOptions::default())
-            .unwrap();
+        commit_package(
+            &mut main_pkg,
+            &main_path,
+            &main_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
 
         let mut ed_pkg = DocxPackage::open(&ed_path).unwrap();
         ed_pkg.set_part_string(
@@ -12587,7 +13339,14 @@ mod tests {
                 r#"<w:sectPr/></w:body></w:document>"#,
             ),
         );
-        commit_package(&mut ed_pkg, &ed_path, &ed_path, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut ed_pkg,
+            &ed_path,
+            &ed_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
         let ed_sha0 = sha256_file_hex(&ed_path).unwrap();
 
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
@@ -12655,8 +13414,14 @@ mod tests {
 
         let _ = ed_sha0;
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()
@@ -12670,14 +13435,22 @@ mod tests {
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(fig_res["cross_docs"].as_array().unwrap().len(), 1);
-        assert!(fig_res["cross_docs"][0]["report"]["replacements"].as_u64().unwrap() >= 2);
+        assert!(
+            fig_res["cross_docs"][0]["report"]["replacements"]
+                .as_u64()
+                .unwrap()
+                >= 2
+        );
 
         let fm_chk: Value =
             serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(fm_chk["all_in_sync"], false);
         assert_eq!(resps[3]["result"]["isError"], true);
-        assert_eq!(resps[3]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[3]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
 
         assert_eq!(resps[4]["result"]["isError"], false, "{}", resps[4]);
         let fm_sync: Value =
@@ -12703,16 +13476,21 @@ mod tests {
 
     #[test]
     fn mcp_format_line_number_style_and_review_export_clean() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_issue152_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("wordx_mcp_issue152_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
         let tracked = dir.join("tracked.docx");
         let clean = dir.join("clean.docx");
-        apply_new(&tracked, "nature", "a4", Some("Paper"), Some("Author"), false).unwrap();
+        apply_new(
+            &tracked,
+            "nature",
+            "a4",
+            Some("Paper"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
 
         let mut pkg = DocxPackage::open(&tracked).unwrap();
         pkg.set_part_string(
@@ -12745,7 +13523,14 @@ mod tests {
                 r#"</w:comments>"#,
             ),
         );
-        commit_package(&mut pkg, &tracked, &tracked, false, CommitOptions::default()).unwrap();
+        commit_package(
+            &mut pkg,
+            &tracked,
+            &tracked,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
         let sha0 = sha256_file_hex(&tracked).unwrap();
 
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
@@ -12842,7 +13627,10 @@ mod tests {
         assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
         assert_eq!(resps[1]["result"]["isError"], true);
         assert_eq!(resps[2]["result"]["isError"], true);
-        assert_eq!(resps[2]["result"]["structuredContent"]["code"], "CONFLICT_SHA256");
+        assert_eq!(
+            resps[2]["result"]["structuredContent"]["code"],
+            "CONFLICT_SHA256"
+        );
         assert_eq!(resps[3]["result"]["isError"], false, "{}", resps[3]);
         assert_eq!(sha256_file_hex(&tracked).unwrap(), sha1);
 
@@ -12872,7 +13660,8 @@ mod tests {
             let name = def["name"].as_str().unwrap();
             let props = def["inputSchema"]["properties"].as_object().unwrap();
             let is_mutating_schema = props.contains_key("dry_run")
-                || (props.contains_key("output") && !matches!(name, "wordx_export" | "wordx_cite_list"));
+                || (props.contains_key("output")
+                    && !matches!(name, "wordx_export" | "wordx_cite_list"));
             if is_mutating_schema {
                 mutating_count += 1;
                 assert!(
@@ -12914,8 +13703,14 @@ mod tests {
             }
         });
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(format!("{req}\n").as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(format!("{req}\n").as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resp: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
         assert_eq!(resp["result"]["isError"], false, "{resp}");
 
@@ -12928,7 +13723,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let doc = dir.join("doc.docx");
-        apply_new(&doc, "nature", "a4", Some("Table Test"), Some("Author"), false).unwrap();
+        apply_new(
+            &doc,
+            "nature",
+            "a4",
+            Some("Table Test"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
 
         let csv_payload = "ColA,ColB\nAlpha,10\nBeta,20\n";
         let mut pkg = DocxPackage::open(&doc).unwrap();
@@ -12983,8 +13786,14 @@ mod tests {
             .unwrap(),
         );
         let mut out = Vec::new();
-        run_mcp_server_with_opts(Cursor::new(reqs.as_bytes()), &mut out, &sandbox, &opts, &cfg)
-            .unwrap();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
         let resps: Vec<Value> = String::from_utf8(out)
             .unwrap()
             .lines()

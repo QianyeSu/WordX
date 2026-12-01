@@ -151,7 +151,14 @@ fn cli_returns_semantic_exit_codes_0_1_2_3_and_check_dir_scans_bounded() {
 
     // check-dir non-recursive (skips ~$clean.docx and sub/warn.docx) -> exit 0
     let out_cd_shallow = Command::new(bin)
-        .args(["check-dir", "--profile", "academic", "--fail-on", "warning", "--json"])
+        .args([
+            "check-dir",
+            "--profile",
+            "academic",
+            "--fail-on",
+            "warning",
+            "--json",
+        ])
         .arg(&dir)
         .output()
         .unwrap();

@@ -443,8 +443,8 @@ fn strip_attached_template_rels(rels_xml: &str, removed_rids: &[String]) -> Stri
             tag_end
         };
         let tag_slice = &rels_xml[start..tag_end];
-        let is_attached_type = extract_attr_value(tag_slice, "Type")
-            .is_some_and(|t| t.ends_with("/attachedTemplate"));
+        let is_attached_type =
+            extract_attr_value(tag_slice, "Type").is_some_and(|t| t.ends_with("/attachedTemplate"));
         let is_removed_id = extract_attr_value(tag_slice, "Id")
             .is_some_and(|id| removed_rids.iter().any(|r| r == &id));
         out.push_str(&rels_xml[cursor..start]);
@@ -883,7 +883,11 @@ mod tests {
         )
         .unwrap();
         let pkg2 = DocxPackage::open(&existing).unwrap();
-        assert!(pkg2.read_part_string("word/document.xml").unwrap().contains("Overwritten"));
+        assert!(
+            pkg2.read_part_string("word/document.xml")
+                .unwrap()
+                .contains("Overwritten")
+        );
 
         // Verify no leftover .tmp or .backup_session files in dir.
         for entry in fs::read_dir(&dir).unwrap() {
@@ -898,7 +902,8 @@ mod tests {
     }
 
     #[test]
-    fn instantiates_dotx_rewrites_content_type_strips_attached_template_clears_body_and_rejects_macros() {
+    fn instantiates_dotx_rewrites_content_type_strips_attached_template_clears_body_and_rejects_macros()
+     {
         let dir = std::env::temp_dir().join(format!("wordx_dotx_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -913,10 +918,13 @@ mod tests {
         })
         .unwrap();
         let mut tpkg = crate::DocxPackage::from_bytes(base_bytes).unwrap();
-        let ct = tpkg.read_part_string("[Content_Types].xml").unwrap().replace(
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
-        );
+        let ct = tpkg
+            .read_part_string("[Content_Types].xml")
+            .unwrap()
+            .replace(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+            );
         tpkg.set_part_string("[Content_Types].xml", &ct);
         tpkg.set_part_string(
             "word/settings.xml",
@@ -942,7 +950,8 @@ mod tests {
                 r#"</w:body></w:document>"#,
             ),
         );
-        tpkg.save_atomic(&dotx_path, crate::SaveOptions::default()).unwrap();
+        tpkg.save_atomic(&dotx_path, crate::SaveOptions::default())
+            .unwrap();
 
         // 1. Keep body (clear_body=false)
         let keep_out = dir.join("from_template_keep.docx");
@@ -963,14 +972,41 @@ mod tests {
         let keep_ct = keep_pkg.read_part_string("[Content_Types].xml").unwrap();
         assert!(!keep_ct.contains("template.main+xml"));
         assert!(keep_ct.contains("document.main+xml"));
-        assert!(!keep_pkg.read_part_string("word/settings.xml").unwrap().contains("attachedTemplate"));
-        assert!(keep_pkg.read_part_string("word/settings.xml").unwrap().contains("defaultTabStop"));
-        let keep_srels = keep_pkg.read_part_string("word/_rels/settings.xml.rels").unwrap();
+        assert!(
+            !keep_pkg
+                .read_part_string("word/settings.xml")
+                .unwrap()
+                .contains("attachedTemplate")
+        );
+        assert!(
+            keep_pkg
+                .read_part_string("word/settings.xml")
+                .unwrap()
+                .contains("defaultTabStop")
+        );
+        let keep_srels = keep_pkg
+            .read_part_string("word/_rels/settings.xml.rels")
+            .unwrap();
         assert!(!keep_srels.contains("attachedTemplate"));
         assert!(keep_srels.contains("rId10"));
-        assert!(keep_pkg.read_part_string("word/document.xml").unwrap().contains("Placeholder Template Paragraph"));
-        assert!(keep_pkg.read_part_string("docProps/core.xml").unwrap().contains("My Paper"));
-        assert!(keep_pkg.read_part_string("docProps/core.xml").unwrap().contains("Alice"));
+        assert!(
+            keep_pkg
+                .read_part_string("word/document.xml")
+                .unwrap()
+                .contains("Placeholder Template Paragraph")
+        );
+        assert!(
+            keep_pkg
+                .read_part_string("docProps/core.xml")
+                .unwrap()
+                .contains("My Paper")
+        );
+        assert!(
+            keep_pkg
+                .read_part_string("docProps/core.xml")
+                .unwrap()
+                .contains("Alice")
+        );
         assert!(keep_pkg.has_part("word/header1.xml"));
 
         // 2. Clear body (clear_body=true) while preserving <w:sectPr> and header/styles
@@ -996,14 +1032,26 @@ mod tests {
         // 3. Reject .dotm and embedded vbaProject.bin
         let dotm_path = dir.join("macro.dotm");
         fs::copy(&dotx_path, &dotm_path).unwrap();
-        let err_dotm = instantiate_from_dotx(&dotm_path, &dir.join("bad1.docx"), &DotxInstantiateOpts::default()).unwrap_err();
+        let err_dotm = instantiate_from_dotx(
+            &dotm_path,
+            &dir.join("bad1.docx"),
+            &DotxInstantiateOpts::default(),
+        )
+        .unwrap_err();
         assert!(err_dotm.to_string().contains(".dotm"));
 
         let mut vba_pkg = crate::DocxPackage::open(&dotx_path).unwrap();
         vba_pkg.set_part_bytes("word/vbaProject.bin", vec![1, 2, 3]);
         let vba_dotx = dir.join("with_vba.dotx");
-        vba_pkg.save_atomic(&vba_dotx, crate::SaveOptions::default()).unwrap();
-        let err_vba = instantiate_from_dotx(&vba_dotx, &dir.join("bad2.docx"), &DotxInstantiateOpts::default()).unwrap_err();
+        vba_pkg
+            .save_atomic(&vba_dotx, crate::SaveOptions::default())
+            .unwrap();
+        let err_vba = instantiate_from_dotx(
+            &vba_dotx,
+            &dir.join("bad2.docx"),
+            &DotxInstantiateOpts::default(),
+        )
+        .unwrap_err();
         assert!(err_vba.to_string().contains("vbaProject"));
 
         let _ = fs::remove_dir_all(&dir);

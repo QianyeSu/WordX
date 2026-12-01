@@ -1,4 +1,5 @@
 pub mod accept;
+pub mod bookmarks;
 pub mod chart;
 pub mod comments;
 pub mod diff;
@@ -9,7 +10,6 @@ pub mod format;
 pub mod hyperlinks;
 pub mod layout;
 pub mod lint;
-pub mod bookmarks;
 pub mod markdown;
 pub mod merge;
 pub mod merge_feedback;
@@ -37,22 +37,21 @@ pub use accept::{
     scan_and_clean_review_colors, strip_comment_entries_from_content_types,
     strip_comment_entries_from_rels, strip_comments_from_document_xml, summarize_revisions,
 };
-pub use comments::{
-    AddCommentResult, CommentExportFormat, CommentExportOptions, CommentExportReport, CommentItem,
-    CommentReplyItem, CommentThread, DeleteCommentResult, add_comment, add_comment_with_range,
-    delete_comment, ensure_comments_in_content_types, ensure_comments_in_rels,
-    export_comments_threads, parse_comment_export_format, parse_comments, parse_comments_full,
-    parse_comments_with_anchors, resolve_comment,
-};
 pub use bookmarks::{
     AddBookmarkResult, BookmarkInfo, BookmarkIssue, DeleteBookmarkResult, add_bookmark,
     delete_bookmark, list_bookmarks, validate_bookmarks,
 };
 pub use chart::{
     ChartAxisInfo, ChartInfo, ChartSeriesInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec,
-    NestedXlsxPackage, XlsxCellUpdate, XlsxCellValue, inspect_chart, list_charts,
-    parse_chart_xml, parse_csv_f64_values, parse_csv_strings, update_chart_data,
-    update_xlsx_worksheet_cells,
+    NestedXlsxPackage, XlsxCellUpdate, XlsxCellValue, inspect_chart, list_charts, parse_chart_xml,
+    parse_csv_f64_values, parse_csv_strings, update_chart_data, update_xlsx_worksheet_cells,
+};
+pub use comments::{
+    AddCommentResult, CommentExportFormat, CommentExportOptions, CommentExportReport, CommentItem,
+    CommentReplyItem, CommentThread, DeleteCommentResult, add_comment, add_comment_with_range,
+    delete_comment, ensure_comments_in_content_types, ensure_comments_in_rels,
+    export_comments_threads, parse_comment_export_format, parse_comments, parse_comments_full,
+    parse_comments_with_anchors, resolve_comment,
 };
 pub use diff::{DiffReport, diff_documents};
 pub use edit::{
@@ -76,6 +75,14 @@ pub use footnotes::{
     convert_note, delete_note, delete_note_with_opts, ensure_notes_in_content_types,
     ensure_notes_in_rels, list_notes,
 };
+pub use format::{
+    AlignKind, DocGridKind, EmbeddedFontRef, FontTableAuditReport, FontTableEntry,
+    FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode,
+    LineNumberStyleSpec, LineSpacingSpec, OrientationKind, PageLayoutSpec, PaperKind,
+    ParaFormatSpec, ParaScope, TextFormatSpec, audit_font_table, format_math, format_page,
+    format_para, format_preset, format_text, inspect_formatting, is_safe_standard_font,
+    normalize_color, parse_font_size_pt, parse_length_twips,
+};
 pub use hyperlinks::{
     AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, add_hyperlink, list_hyperlinks,
     validate_hyperlinks,
@@ -90,75 +97,9 @@ pub use layout::{
     set_page_border, set_section_page_numbers, unlink_header_footer, update_section_layout,
     wrap_range_as_landscape_section,
 };
-pub use numbering::{
-    AddListOptions, AddListResult, ListItemInput, ListKind, NumberedParaInfo, RestartListResult,
-    add_list_items, add_list_items_with_opts, ensure_numbering_in_content_types,
-    ensure_numbering_in_rels, list_numbered_paragraphs, restart_list_range,
-};
-pub use sanitize::{
-    DocPrDuplicate, DocPrFixReport, MediaAuditReport, MetadataReport, SanitizeReport,
-    SecurityAuditReport, SecurityFinding, SecurityRelStripResult, SecurityThreatKind,
-    anonymize_authors_in_xml, audit_media_references, audit_package_security,
-    classify_dangerous_rel_uri, collect_part_rel_ids, find_duplicate_docpr_ids,
-    fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part,
-    normalize_macro_enabled_content_types, prune_content_type_overrides_for_parts,
-    prune_unused_media_rels_in_xml, resolve_rel_target, sanitize_app_xml, sanitize_core_xml,
-    source_part_for_rels, strip_external_template_in_settings, strip_hidden_text_in_xml,
-    strip_rsids_in_xml, strip_security_refs_in_xml, strip_security_rels_in_xml,
-};
-pub use sdt::{
-    SdtDetail, SdtInfo, SdtKind, SdtSelector, SdtSetReport, sdt_get, sdt_list, sdt_set,
-};
-pub use split::{
-    ParaRangeSpec, SplitByKind, SplitOptions, SplitPackageWrite, SplitReport, SplitSliceInfo,
-    SplitSliceOutput, parse_para_ranges, split_package,
-};
-pub use stats::{
-    DocStatsReport, SectionStats, StatsOptions, StatsView, compute_document_stats,
-    extract_inline_outline_lvl, infer_heading_level_from_name, is_cjk_ideograph,
-    parse_styles_heading_levels, sync_app_xml_stats,
-};
-pub use meta::{
-    MetaGetReport, MetaSetResult, MetaSetSpec, apply_meta_set, inspect_full_metadata,
-    parse_custom_properties,
-};
-pub use styles::{
-    StyleDef, StyleImportOptions, StyleImportReport, StyleSpec, TocKind, apply_paragraph_style,
-    clear_direct_formatting, create_or_update_style, default_minimal_styles_xml,
-    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
-    ensure_theme_in_rels, import_styles_xml, insert_toc_field, list_styles, resolve_style_id,
-    sync_line_number_character_style,
-};
-pub use xref::{
-    CrossDocRenumberOptions, CrossDocRenumberReport, DanglingRef, EquationBlock, EquationKind,
-    EquationSyncReport, FigureBlock, FigureReorderReport, FigureScope, FigureSyncReport,
-    FrontMatterDiffItem, FrontMatterParagraph, FrontMatterRole, FrontMatterSnapshot,
-    FrontMatterSyncOptions, FrontMatterSyncReport, LabelKey, LinkEquationXrefReport,
-    LinkTableXrefReport, LinkXrefReport, NumberedEqLayout, NumberedEqOptions, NumberedEqReport,
-    NumberingMode, OrphanCaption, RenumberEdit, TableBlock, TableReorderReport, TableScope,
-    TableSyncReport, XrefEntry, XrefOptions, XrefSyncReport, detect_equation_blocks,
-    detect_equation_blocks_with_opts, detect_figure_blocks, detect_figure_blocks_with_opts,
-    detect_table_blocks, detect_table_blocks_with_opts, extract_front_matter, find_orphan_captions,
-    insert_numbered_equation, link_equation_xrefs, link_equation_xrefs_with_opts,
-    link_figure_xrefs, link_figure_xrefs_with_opts, link_table_xrefs, link_table_xrefs_with_opts,
-    list_xrefs, renumber_cross_doc_mentions, reorder_figures, reorder_figures_by_label,
-    reorder_tables, reorder_tables_by_label, sync_equations_auto, sync_equations_auto_with_opts,
-    sync_figures_auto, sync_figures_auto_with_opts, sync_front_matter_paragraphs,
-    sync_native_xrefs, sync_tables_auto, sync_tables_auto_with_opts,
-};
-pub use format::{
-    AlignKind, DocGridKind, EmbeddedFontRef, FontTableAuditReport, FontTableEntry,
-    FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode,
-    LineNumberStyleSpec, LineSpacingSpec, OrientationKind, PageLayoutSpec, PaperKind,
-    ParaFormatSpec, ParaScope, TextFormatSpec, audit_font_table, format_math, format_page,
-    format_para, format_preset, format_text, inspect_formatting, is_safe_standard_font,
-    normalize_color, parse_font_size_pt, parse_length_twips,
-};
-pub use wordx_omml::{MathFormatOptions, MathFormatReport};
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
-    lint_document, lint_document_with_styles, lint_font_table_parts,
-    lint_submission_package_parts,
+    lint_document, lint_document_with_styles, lint_font_table_parts, lint_submission_package_parts,
 };
 pub use markdown::{
     AppendMarkdownOptions, AppendMarkdownReport, ExportMarkdownOptions, ExportMarkdownResult,
@@ -171,7 +112,44 @@ pub use merge::{
 pub use merge_feedback::{
     MergeConflictItem, MergeFeedbackOptions, MergeFeedbackReport, merge_coauthor_feedback,
 };
+pub use meta::{
+    MetaGetReport, MetaSetResult, MetaSetSpec, apply_meta_set, inspect_full_metadata,
+    parse_custom_properties,
+};
+pub use numbering::{
+    AddListOptions, AddListResult, ListItemInput, ListKind, NumberedParaInfo, RestartListResult,
+    add_list_items, add_list_items_with_opts, ensure_numbering_in_content_types,
+    ensure_numbering_in_rels, list_numbered_paragraphs, restart_list_range,
+};
 pub use rich::{RichMode, compile_inline_xml};
+pub use sanitize::{
+    DocPrDuplicate, DocPrFixReport, MediaAuditReport, MetadataReport, SanitizeReport,
+    SecurityAuditReport, SecurityFinding, SecurityRelStripResult, SecurityThreatKind,
+    anonymize_authors_in_xml, audit_media_references, audit_package_security,
+    classify_dangerous_rel_uri, collect_part_rel_ids, find_duplicate_docpr_ids,
+    fix_duplicate_docpr_ids_in_parts, inspect_metadata, is_macro_or_activex_part,
+    normalize_macro_enabled_content_types, prune_content_type_overrides_for_parts,
+    prune_unused_media_rels_in_xml, resolve_rel_target, sanitize_app_xml, sanitize_core_xml,
+    source_part_for_rels, strip_external_template_in_settings, strip_hidden_text_in_xml,
+    strip_rsids_in_xml, strip_security_refs_in_xml, strip_security_rels_in_xml,
+};
+pub use sdt::{SdtDetail, SdtInfo, SdtKind, SdtSelector, SdtSetReport, sdt_get, sdt_list, sdt_set};
+pub use split::{
+    ParaRangeSpec, SplitByKind, SplitOptions, SplitPackageWrite, SplitReport, SplitSliceInfo,
+    SplitSliceOutput, parse_para_ranges, split_package,
+};
+pub use stats::{
+    DocStatsReport, SectionStats, StatsOptions, StatsView, compute_document_stats,
+    extract_inline_outline_lvl, infer_heading_level_from_name, is_cjk_ideograph,
+    parse_styles_heading_levels, sync_app_xml_stats,
+};
+pub use styles::{
+    StyleDef, StyleImportOptions, StyleImportReport, StyleSpec, TocKind, apply_paragraph_style,
+    clear_direct_formatting, create_or_update_style, default_minimal_styles_xml,
+    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
+    ensure_theme_in_rels, import_styles_xml, insert_toc_field, list_styles, resolve_style_id,
+    sync_line_number_character_style,
+};
 pub use table_edit::{
     CellMarginsSpec, CellVAlign, TableExportFormat, TableExportReport, TableFormulaReport,
     TableFromCsvOptions, TableFromCsvReport, TableHAlign, TablePreset, TablePropsSpec,
@@ -191,6 +169,24 @@ pub use textbox::{
     read_textbox, replace_textbox_text, resolve_textbox,
 };
 pub use track::TrackChangeBuilder;
+pub use wordx_omml::{MathFormatOptions, MathFormatReport};
+pub use xref::{
+    CrossDocRenumberOptions, CrossDocRenumberReport, DanglingRef, EquationBlock, EquationKind,
+    EquationSyncReport, FigureBlock, FigureReorderReport, FigureScope, FigureSyncReport,
+    FrontMatterDiffItem, FrontMatterParagraph, FrontMatterRole, FrontMatterSnapshot,
+    FrontMatterSyncOptions, FrontMatterSyncReport, LabelKey, LinkEquationXrefReport,
+    LinkTableXrefReport, LinkXrefReport, NumberedEqLayout, NumberedEqOptions, NumberedEqReport,
+    NumberingMode, OrphanCaption, RenumberEdit, TableBlock, TableReorderReport, TableScope,
+    TableSyncReport, XrefEntry, XrefOptions, XrefSyncReport, detect_equation_blocks,
+    detect_equation_blocks_with_opts, detect_figure_blocks, detect_figure_blocks_with_opts,
+    detect_table_blocks, detect_table_blocks_with_opts, extract_front_matter, find_orphan_captions,
+    insert_numbered_equation, link_equation_xrefs, link_equation_xrefs_with_opts,
+    link_figure_xrefs, link_figure_xrefs_with_opts, link_table_xrefs, link_table_xrefs_with_opts,
+    list_xrefs, renumber_cross_doc_mentions, reorder_figures, reorder_figures_by_label,
+    reorder_tables, reorder_tables_by_label, sync_equations_auto, sync_equations_auto_with_opts,
+    sync_figures_auto, sync_figures_auto_with_opts, sync_front_matter_paragraphs,
+    sync_native_xrefs, sync_tables_auto, sync_tables_auto_with_opts,
+};
 
 #[derive(Debug, Error)]
 pub enum ReviewError {
@@ -227,22 +223,6 @@ pub(crate) fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
 pub(crate) fn is_bytes_disabled_on_off(bytes: &[u8]) -> bool {
     let t = trim_ascii_bytes(bytes);
     t == b"0" || t.eq_ignore_ascii_case(b"false") || t.eq_ignore_ascii_case(b"off")
-}
-
-#[inline]
-pub(crate) fn bytes_to_cow_str(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => std::borrow::Cow::Borrowed(s),
-        Err(_) => String::from_utf8_lossy(bytes),
-    }
-}
-
-#[inline]
-pub(crate) fn bytes_to_string(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-    }
 }
 
 #[cfg(test)]
@@ -385,7 +365,8 @@ mod tests {
 
         let (d2, _) = table_set_cell(&d1, &idx1, 0, 0, 0, "Mouse", &opts).unwrap();
         let idx2 = DocumentIndex::parse(&d2).unwrap();
-        let (d3, _) = table_append_row(&d2, &idx2, 0, &["Stand".into(), "□OptionA".into()], &opts).unwrap();
+        let (d3, _) =
+            table_append_row(&d2, &idx2, 0, &["Stand".into(), "□OptionA".into()], &opts).unwrap();
         let idx3 = DocumentIndex::parse(&d3).unwrap();
         assert_eq!(idx3.tables[0].rows, 2);
 
@@ -435,7 +416,9 @@ mod tests {
         let (d1, rep) = format_text(
             doc,
             &idx,
-            &ParaScope::All { include_tables: true },
+            &ParaScope::All {
+                include_tables: true,
+            },
             &TextFormatSpec {
                 font: Some("Times New Roman".to_string()),
                 east_asia: Some("宋体".to_string()),
@@ -577,7 +560,11 @@ mod tests {
         )
         .unwrap();
         assert!(media.unused_media_parts.is_empty());
-        assert!(find_duplicate_docpr_ids(&[("word/document.xml", doc)]).unwrap().is_empty());
+        assert!(
+            find_duplicate_docpr_ids(&[("word/document.xml", doc)])
+                .unwrap()
+                .is_empty()
+        );
         let sec = audit_package_security(
             &["word/document.xml".to_string()],
             &[("word/document.xml", doc)],

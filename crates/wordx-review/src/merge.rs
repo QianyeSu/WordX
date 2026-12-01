@@ -195,10 +195,10 @@ struct MergeState {
     max_rev_id: i64,
 }
 
-fn read_attr_unescaped(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+fn read_attr_unescaped(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
-            if let Ok(v) = attr.unescape_value() {
+            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                 return Some(v.into_owned());
             }
         }
@@ -282,12 +282,12 @@ pub(crate) fn parse_rels(rels_xml: &str) -> Result<Vec<RelRecord>, ReviewError> 
         {
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e)
-                if e.local_name().as_ref() == b"Relationship" =>
+                if e.local_name().as_ref() == "Relationship" =>
             {
-                let id = read_attr_unescaped(e, b"Id").unwrap_or_default();
-                let rel_type = read_attr_unescaped(e, b"Type").unwrap_or_default();
-                let target = read_attr_unescaped(e, b"Target").unwrap_or_default();
-                let target_mode = read_attr_unescaped(e, b"TargetMode");
+                let id = read_attr_unescaped(e, "Id").unwrap_or_default();
+                let rel_type = read_attr_unescaped(e, "Type").unwrap_or_default();
+                let target = read_attr_unescaped(e, "Target").unwrap_or_default();
+                let target_mode = read_attr_unescaped(e, "TargetMode");
                 if !id.is_empty() && !target.is_empty() {
                     out.push(RelRecord {
                         id,
@@ -305,7 +305,10 @@ pub(crate) fn parse_rels(rels_xml: &str) -> Result<Vec<RelRecord>, ReviewError> 
 
 fn max_rid_in_rels(rels: &[RelRecord]) -> usize {
     rels.iter()
-        .filter_map(|r| r.id.strip_prefix("rId").and_then(|s| s.parse::<usize>().ok()))
+        .filter_map(|r| {
+            r.id.strip_prefix("rId")
+                .and_then(|s| s.parse::<usize>().ok())
+        })
         .max()
         .unwrap_or(0)
 }
@@ -341,16 +344,14 @@ fn ensure_ct_override(
             .map_err(|e| ReviewError::Xml(e.to_string()))?
         {
             Event::Eof => break,
-            Event::Start(ref e) | Event::Empty(ref e)
-                if e.local_name().as_ref() == b"Override" =>
-            {
-                if read_attr_unescaped(e, b"PartName")
+            Event::Start(ref e) | Event::Empty(ref e) if e.local_name().as_ref() == "Override" => {
+                if read_attr_unescaped(e, "PartName")
                     .is_some_and(|p| p.eq_ignore_ascii_case(&part_name))
                 {
                     return Ok((ct_xml.to_string(), false));
                 }
             }
-            Event::End(ref e) if e.local_name().as_ref() == b"Types" => {
+            Event::End(ref e) if e.local_name().as_ref() == "Types" => {
                 close_offset = Some(ev_start);
             }
             _ => {}
@@ -380,10 +381,7 @@ fn ensure_styles_in_rels(rels_xml: &str) -> Result<String, ReviewError> {
     append_rels_entries(rels_xml, &[tag])
 }
 
-fn allocate_unique_media(
-    existing_entries: &mut BTreeSet<String>,
-    ext: &str,
-) -> (String, String) {
+fn allocate_unique_media(existing_entries: &mut BTreeSet<String>, ext: &str) -> (String, String) {
     let mut snapshot: Vec<String> = existing_entries.iter().cloned().collect();
     loop {
         let (full_path, rel_target) = next_media_paths(&snapshot, ext);
@@ -394,7 +392,10 @@ fn allocate_unique_media(
     }
 }
 
-fn allocate_unique_hf_path(existing_entries: &mut BTreeSet<String>, is_header: bool) -> (String, String) {
+fn allocate_unique_hf_path(
+    existing_entries: &mut BTreeSet<String>,
+    is_header: bool,
+) -> (String, String) {
     let prefix = if is_header { "header" } else { "footer" };
     let mut idx = 1usize;
     loop {
@@ -461,7 +462,7 @@ pub(crate) fn find_root_open_tag_span(xml: &str) -> Option<(usize, usize)> {
         let ev_start = reader.buffer_position() as usize;
         match reader.read_event() {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.name().as_ref() == b"w:document" =>
+                if e.name().as_ref() == "w:document" =>
             {
                 let ev_end = reader.buffer_position() as usize;
                 return Some((ev_start, ev_end));
@@ -487,23 +488,29 @@ fn scan_base_doc_ids(
         {
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
-                let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let qn = e.name().as_ref().to_string();
                 match qn.as_str() {
                     "w:bookmarkStart" => {
-                        if let Some(id) = read_attr_unescaped(e, b"w:id").and_then(|v| v.parse::<i64>().ok()) {
+                        if let Some(id) =
+                            read_attr_unescaped(e, "w:id").and_then(|v| v.parse::<i64>().ok())
+                        {
                             *max_bookmark_id = (*max_bookmark_id).max(id);
                         }
-                        if let Some(name) = read_attr_unescaped(e, b"w:name") {
+                        if let Some(name) = read_attr_unescaped(e, "w:name") {
                             used_bookmark_names.insert(name);
                         }
                     }
                     "w:bookmarkEnd" => {
-                        if let Some(id) = read_attr_unescaped(e, b"w:id").and_then(|v| v.parse::<i64>().ok()) {
+                        if let Some(id) =
+                            read_attr_unescaped(e, "w:id").and_then(|v| v.parse::<i64>().ok())
+                        {
                             *max_bookmark_id = (*max_bookmark_id).max(id);
                         }
                     }
                     other if is_revision_id_element(other) => {
-                        if let Some(id) = read_attr_unescaped(e, b"w:id").and_then(|v| v.parse::<i64>().ok()) {
+                        if let Some(id) =
+                            read_attr_unescaped(e, "w:id").and_then(|v| v.parse::<i64>().ok())
+                        {
                             *max_rev_id = (*max_rev_id).max(id);
                         }
                     }
@@ -526,37 +533,42 @@ fn collect_fragment_usage(xml: &str, usage: &mut PartUsage) -> Result<(), Review
         {
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
-                let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let qn = e.name().as_ref().to_string();
                 for attr in e.attributes().flatten() {
-                    let k = String::from_utf8_lossy(attr.key.as_ref());
-                    if is_rid_attr_name(&k) {
-                        if let Ok(v) = attr.unescape_value() {
+                    if is_rid_attr_name(attr.key.as_ref()) {
+                        if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                             usage.rids.insert(v.into_owned());
                         }
                     }
                 }
                 match qn.as_str() {
                     "w:numId" => {
-                        if let Some(v) = read_attr_unescaped(e, b"w:val").and_then(|s| s.parse::<u64>().ok()) {
+                        if let Some(v) =
+                            read_attr_unescaped(e, "w:val").and_then(|s| s.parse::<u64>().ok())
+                        {
                             if v > 0 {
                                 usage.num_ids.insert(v);
                             }
                         }
                     }
                     "w:pStyle" | "w:rStyle" | "w:tblStyle" => {
-                        if let Some(v) = read_attr_unescaped(e, b"w:val") {
+                        if let Some(v) = read_attr_unescaped(e, "w:val") {
                             usage.style_ids.insert(v);
                         }
                     }
                     "w:footnoteReference" => {
-                        if let Some(v) = read_attr_unescaped(e, b"w:id").and_then(|s| s.parse::<i64>().ok()) {
+                        if let Some(v) =
+                            read_attr_unescaped(e, "w:id").and_then(|s| s.parse::<i64>().ok())
+                        {
                             if v > 0 {
                                 usage.footnote_ids.insert(v);
                             }
                         }
                     }
                     "w:endnoteReference" => {
-                        if let Some(v) = read_attr_unescaped(e, b"w:id").and_then(|s| s.parse::<i64>().ok()) {
+                        if let Some(v) =
+                            read_attr_unescaped(e, "w:id").and_then(|s| s.parse::<i64>().ok())
+                        {
                             if v > 0 {
                                 usage.endnote_ids.insert(v);
                             }
@@ -593,21 +605,21 @@ fn parse_styles_entries(styles_xml: &str) -> Result<Vec<StyleEntry>, ReviewError
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if depth == 0 && e.name().as_ref() == b"w:style" {
+                if depth == 0 && e.name().as_ref() == "w:style" {
                     depth = 1;
                     start = ev_start;
-                    style_id = read_attr_unescaped(e, b"w:styleId").unwrap_or_default();
-                    style_type = read_attr_unescaped(e, b"w:type").unwrap_or_default();
-                    is_default = read_attr_unescaped(e, b"w:default")
+                    style_id = read_attr_unescaped(e, "w:styleId").unwrap_or_default();
+                    style_type = read_attr_unescaped(e, "w:type").unwrap_or_default();
+                    is_default = read_attr_unescaped(e, "w:default")
                         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"));
                     name = None;
                     refs.clear();
                 } else if depth > 0 {
                     depth += 1;
                     match e.name().as_ref() {
-                        b"w:name" if depth == 2 => name = read_attr_unescaped(e, b"w:val"),
-                        b"w:basedOn" | b"w:next" | b"w:link" if depth == 2 => {
-                            if let Some(v) = read_attr_unescaped(e, b"w:val") {
+                        "w:name" if depth == 2 => name = read_attr_unescaped(e, "w:val"),
+                        "w:basedOn" | "w:next" | "w:link" if depth == 2 => {
+                            if let Some(v) = read_attr_unescaped(e, "w:val") {
                                 refs.push(v);
                             }
                         }
@@ -616,14 +628,14 @@ fn parse_styles_entries(styles_xml: &str) -> Result<Vec<StyleEntry>, ReviewError
                 }
             }
             Event::Empty(ref e) => {
-                if depth == 0 && e.name().as_ref() == b"w:style" {
-                    let id = read_attr_unescaped(e, b"w:styleId").unwrap_or_default();
+                if depth == 0 && e.name().as_ref() == "w:style" {
+                    let id = read_attr_unescaped(e, "w:styleId").unwrap_or_default();
                     if !id.is_empty() {
                         out.push(StyleEntry {
                             style_id: id,
-                            style_type: read_attr_unescaped(e, b"w:type").unwrap_or_default(),
+                            style_type: read_attr_unescaped(e, "w:type").unwrap_or_default(),
                             name: None,
-                            is_default: read_attr_unescaped(e, b"w:default")
+                            is_default: read_attr_unescaped(e, "w:default")
                                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on")),
                             refs: Vec::new(),
                             raw_xml: styles_xml[ev_start..ev_end].to_string(),
@@ -631,9 +643,9 @@ fn parse_styles_entries(styles_xml: &str) -> Result<Vec<StyleEntry>, ReviewError
                     }
                 } else if depth == 1 {
                     match e.name().as_ref() {
-                        b"w:name" => name = read_attr_unescaped(e, b"w:val"),
-                        b"w:basedOn" | b"w:next" | b"w:link" => {
-                            if let Some(v) = read_attr_unescaped(e, b"w:val") {
+                        "w:name" => name = read_attr_unescaped(e, "w:val"),
+                        "w:basedOn" | "w:next" | "w:link" => {
+                            if let Some(v) = read_attr_unescaped(e, "w:val") {
                                 refs.push(v);
                             }
                         }
@@ -686,8 +698,8 @@ fn parse_numbering_parts(
             Event::Start(ref e) => {
                 if depth == 0 {
                     match e.name().as_ref() {
-                        b"w:abstractNum" => {
-                            if let Some(id) = read_attr_unescaped(e, b"w:abstractNumId")
+                        "w:abstractNum" => {
+                            if let Some(id) = read_attr_unescaped(e, "w:abstractNumId")
                                 .and_then(|s| s.parse::<u64>().ok())
                             {
                                 mode = 1;
@@ -696,8 +708,8 @@ fn parse_numbering_parts(
                                 cur_id = id;
                             }
                         }
-                        b"w:num" => {
-                            if let Some(id) = read_attr_unescaped(e, b"w:numId")
+                        "w:num" => {
+                            if let Some(id) = read_attr_unescaped(e, "w:numId")
                                 .and_then(|s| s.parse::<u64>().ok())
                             {
                                 mode = 2;
@@ -711,16 +723,16 @@ fn parse_numbering_parts(
                     }
                 } else {
                     depth += 1;
-                    if mode == 2 && depth == 2 && e.name().as_ref() == b"w:abstractNumId" {
+                    if mode == 2 && depth == 2 && e.name().as_ref() == "w:abstractNumId" {
                         cur_abs_ref =
-                            read_attr_unescaped(e, b"w:val").and_then(|s| s.parse::<u64>().ok());
+                            read_attr_unescaped(e, "w:val").and_then(|s| s.parse::<u64>().ok());
                     }
                 }
             }
             Event::Empty(ref e) if depth == 1 => {
-                if mode == 2 && e.name().as_ref() == b"w:abstractNumId" {
+                if mode == 2 && e.name().as_ref() == "w:abstractNumId" {
                     cur_abs_ref =
-                        read_attr_unescaped(e, b"w:val").and_then(|s| s.parse::<u64>().ok());
+                        read_attr_unescaped(e, "w:val").and_then(|s| s.parse::<u64>().ok());
                 }
             }
             Event::End(_) if depth > 0 => {
@@ -750,8 +762,8 @@ fn parse_numbering_parts(
 
 fn parse_notes_entries(notes_xml: &str, kind: NoteKind) -> Result<Vec<NoteEntry>, ReviewError> {
     let note_tag = match kind {
-        NoteKind::Footnote => b"w:footnote".as_slice(),
-        NoteKind::Endnote => b"w:endnote".as_slice(),
+        NoteKind::Footnote => "w:footnote",
+        NoteKind::Endnote => "w:endnote",
     };
     let mut reader = Reader::from_str(notes_xml);
     reader.config_mut().trim_text(false);
@@ -773,13 +785,13 @@ fn parse_notes_entries(notes_xml: &str, kind: NoteKind) -> Result<Vec<NoteEntry>
                 if depth == 0 && e.name().as_ref() == note_tag {
                     depth = 1;
                     start = ev_start;
-                    cur_id = read_attr_unescaped(e, b"w:id").and_then(|s| s.parse::<i64>().ok());
+                    cur_id = read_attr_unescaped(e, "w:id").and_then(|s| s.parse::<i64>().ok());
                 } else if depth > 0 {
                     depth += 1;
                 }
             }
             Event::Empty(ref e) if depth == 0 && e.name().as_ref() == note_tag => {
-                if let Some(id) = read_attr_unescaped(e, b"w:id").and_then(|s| s.parse::<i64>().ok())
+                if let Some(id) = read_attr_unescaped(e, "w:id").and_then(|s| s.parse::<i64>().ok())
                 {
                     out.push(NoteEntry {
                         id,
@@ -822,9 +834,7 @@ fn remap_abstract_num_xml(
 
         let name = match ev {
             Event::Eof => break,
-            Event::Start(ref e) | Event::Empty(ref e) => {
-                String::from_utf8_lossy(e.name().as_ref()).into_owned()
-            }
+            Event::Start(ref e) | Event::Empty(ref e) => e.name().as_ref().to_string(),
             _ => continue,
         };
         let tag = &raw_xml[ev_start..ev_end];
@@ -882,9 +892,7 @@ fn remap_num_instance_xml(
 
         let name = match ev {
             Event::Eof => break,
-            Event::Start(ref e) | Event::Empty(ref e) => {
-                String::from_utf8_lossy(e.name().as_ref()).into_owned()
-            }
+            Event::Start(ref e) | Event::Empty(ref e) => e.name().as_ref().to_string(),
             _ => continue,
         };
         let tag = &raw_xml[ev_start..ev_end];
@@ -940,9 +948,7 @@ fn remap_style_xml(
 
         let name = match ev {
             Event::Eof => break,
-            Event::Start(ref e) | Event::Empty(ref e) => {
-                String::from_utf8_lossy(e.name().as_ref()).into_owned()
-            }
+            Event::Start(ref e) | Event::Empty(ref e) => e.name().as_ref().to_string(),
             _ => continue,
         };
         let tag = &raw_xml[ev_start..ev_end];
@@ -1061,14 +1067,14 @@ fn remap_xml_fragment(
                 });
             }
             Event::End(ref e) => {
-                if e.name().as_ref() == b"w:instrText" {
+                if e.name().as_ref() == "w:instrText" {
                     in_instr_text = false;
                 }
             }
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let is_empty = matches!(ev, Event::Empty(_));
-                let qn = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                let qn = e.name().as_ref().to_string();
+                let local = e.local_name().as_ref().to_string();
                 if qn == "w:instrText" && !is_empty {
                     in_instr_text = true;
                 }
@@ -1114,9 +1120,10 @@ fn remap_xml_fragment(
                                 };
                                 patches.replace(val_span, new_id);
                             } else if attr.name == "w:name" {
-                                let decoded = read_attr_unescaped(e, b"w:name")
+                                let decoded = read_attr_unescaped(e, "w:name")
                                     .unwrap_or_else(|| raw_val.to_string());
-                                let target_name = if let Some(existing) = bm_name_map.get(&decoded) {
+                                let target_name = if let Some(existing) = bm_name_map.get(&decoded)
+                                {
                                     existing.clone()
                                 } else if !state.used_bookmark_names.contains(&decoded) {
                                     state.used_bookmark_names.insert(decoded.clone());
@@ -1151,7 +1158,7 @@ fn remap_xml_fragment(
                             patches.replace(val_span, new_id);
                         }
                         "w:hyperlink" if attr.name == "w:anchor" => {
-                            let decoded = read_attr_unescaped(e, b"w:anchor")
+                            let decoded = read_attr_unescaped(e, "w:anchor")
                                 .unwrap_or_else(|| raw_val.to_string());
                             if let Some(new_anchor) = bm_name_map.get(&decoded) {
                                 patches.replace(val_span, escape_xml_attr(new_anchor));
@@ -1171,7 +1178,8 @@ fn remap_xml_fragment(
                                 }
                             }
                         }
-                        _ if local == "docPr" && (attr.name == "id" || attr.name.ends_with(":id")) =>
+                        _ if local == "docPr"
+                            && (attr.name == "id" || attr.name.ends_with(":id")) =>
                         {
                             let new_id = if let Some(existing) = docpr_id_map.get(raw_val) {
                                 existing.clone()
@@ -1389,7 +1397,11 @@ fn ensure_base_notes_part(
     ))
 }
 
-fn insert_before_closing_tag(xml: &str, close_tag: &str, insertion: &str) -> Result<String, ReviewError> {
+fn insert_before_closing_tag(
+    xml: &str,
+    close_tag: &str,
+    insertion: &str,
+) -> Result<String, ReviewError> {
     if insertion.is_empty() {
         return Ok(xml.to_string());
     }
@@ -1569,7 +1581,9 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
         .as_ref()
         .map(|s| s.span.start)
         .unwrap_or(base_close_start);
-    let mut has_prior_content = !base_doc_xml[base_open_end..base_content_end].trim().is_empty();
+    let mut has_prior_content = !base_doc_xml[base_open_end..base_content_end]
+        .trim()
+        .is_empty();
     let mut current_sect_pr = base_trailing_slot
         .as_ref()
         .map(|s| s.span.slice(&base_doc_xml).to_string());
@@ -1640,7 +1654,8 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                 }
             }
             for st in &part_styles {
-                if needed_ids.contains(&st.style_id) || !state.base_style_ids.contains(&st.style_id) {
+                if needed_ids.contains(&st.style_id) || !state.base_style_ids.contains(&st.style_id)
+                {
                     needed_ids.insert(st.style_id.clone());
                 }
             }
@@ -1661,7 +1676,9 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                 if !state.base_style_ids.contains(&st.style_id) {
                     state.base_style_ids.insert(st.style_id.clone());
                     state.all_style_ids.insert(st.style_id.clone());
-                    state.base_style_raw.insert(st.style_id.clone(), st.raw_xml.clone());
+                    state
+                        .base_style_raw
+                        .insert(st.style_id.clone(), st.raw_xml.clone());
                     styles_to_import.push((st, None, None));
                 } else if opts.preserve_styles {
                     let identical = state
@@ -1768,8 +1785,11 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:styles>"#.to_string()
             });
             if state.base_styles_xml.is_none() {
-                let (ct_out, _) =
-                    ensure_ct_override(&state.base_ct_xml, "/word/styles.xml", STYLES_CONTENT_TYPE)?;
+                let (ct_out, _) = ensure_ct_override(
+                    &state.base_ct_xml,
+                    "/word/styles.xml",
+                    STYLES_CONTENT_TYPE,
+                )?;
                 state.base_ct_xml = ct_out;
                 state.base_rels_xml = ensure_styles_in_rels(&state.base_rels_xml)?;
                 state.max_rid = state
@@ -1778,8 +1798,8 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
             }
             let mut rendered_styles = Vec::with_capacity(styles_to_import.len());
             for (st, new_sid, suffix_lbl) in styles_to_import {
-                let has_default =
-                    !st.style_type.is_empty() && state.base_default_style_types.contains(&st.style_type);
+                let has_default = !st.style_type.is_empty()
+                    && state.base_default_style_types.contains(&st.style_type);
                 let strip_default = st.is_default && (has_default || new_sid.is_some());
                 if st.is_default && !strip_default && !st.style_type.is_empty() {
                     state.base_default_style_types.insert(st.style_type.clone());
@@ -1799,8 +1819,11 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                 )?);
                 styles_imported += 1;
             }
-            state.base_styles_xml =
-                Some(insert_before_closing_tag(&sxml, "</w:styles>", &rendered_styles.concat())?);
+            state.base_styles_xml = Some(insert_before_closing_tag(
+                &sxml,
+                "</w:styles>",
+                &rendered_styles.concat(),
+            )?);
         }
 
         // 3. Copy & remap document relationships, media, and referenced headers/footers.
@@ -2038,7 +2061,8 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
             MergeBreakKind::None => {}
             MergeBreakKind::Page => {
                 if has_prior_content {
-                    appended_chunks.push(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#.to_string());
+                    appended_chunks
+                        .push(r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#.to_string());
                 }
             }
             MergeBreakKind::Section => {
@@ -2103,7 +2127,8 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
     let mut doc_patches = PatchSet::new();
     match (final_trailing_slot, opts.break_kind) {
         (Some(slot), MergeBreakKind::Section) => {
-            let final_sect = current_sect_pr.unwrap_or_else(|| slot.span.slice(&base_doc_xml).to_string());
+            let final_sect =
+                current_sect_pr.unwrap_or_else(|| slot.span.slice(&base_doc_xml).to_string());
             doc_patches.replace(slot.span, format!("{combined_payload}{final_sect}"));
         }
         (Some(slot), _) => {
@@ -2175,7 +2200,8 @@ mod tests {
             }
         }
         fn with_str(mut self, name: &str, body: &str) -> Self {
-            self.parts.insert(name.to_string(), body.as_bytes().to_vec());
+            self.parts
+                .insert(name.to_string(), body.as_bytes().to_vec());
             self
         }
         fn with_bytes(mut self, name: &str, data: Vec<u8>) -> Self {
@@ -2286,8 +2312,17 @@ mod tests {
         assert_eq!(rep.total_notes_remapped, 1);
 
         // Verify base media was NEVER read during merge (passthrough streaming invariant).
-        assert!(!base.read_log.borrow().iter().any(|p| p == "word/media/image1.png"));
-        assert_eq!(base.read_part_bytes("word/media/image2.jpg").unwrap(), vec![9, 8, 7, 6]);
+        assert!(
+            !base
+                .read_log
+                .borrow()
+                .iter()
+                .any(|p| p == "word/media/image1.png")
+        );
+        assert_eq!(
+            base.read_part_bytes("word/media/image2.jpg").unwrap(),
+            vec![9, 8, 7, 6]
+        );
 
         let out_doc = String::from_utf8(base.parts["word/document.xml"].clone()).unwrap();
         assert!(DocumentIndex::parse(&out_doc).is_ok());
@@ -2363,7 +2398,11 @@ mod tests {
         let doc_page = String::from_utf8(base_page.parts["word/document.xml"].clone()).unwrap();
         assert_eq!(doc_page.matches(r#"<w:br w:type="page"/>"#).count(), 2);
         let idx_page = DocumentIndex::parse(&doc_page).unwrap();
-        let texts: Vec<&str> = idx_page.paragraphs.iter().map(|p| p.final_text.as_str()).collect();
+        let texts: Vec<&str> = idx_page
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .collect();
         assert_eq!(texts, vec!["P0", " ", "P1", " ", "P2"]);
 
         let mut base_none = MemPkg::new()
@@ -2383,7 +2422,11 @@ mod tests {
         let doc_none = String::from_utf8(base_none.parts["word/document.xml"].clone()).unwrap();
         assert!(!doc_none.contains(r#"<w:br w:type="page"/>"#));
         let idx_none = DocumentIndex::parse(&doc_none).unwrap();
-        let texts_none: Vec<&str> = idx_none.paragraphs.iter().map(|p| p.final_text.as_str()).collect();
+        let texts_none: Vec<&str> = idx_none
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .collect();
         assert_eq!(texts_none, vec!["P0", "P1", "P2"]);
     }
 }

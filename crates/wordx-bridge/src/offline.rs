@@ -18,7 +18,11 @@ impl WordBridge for OfflineWordBridge {
         Ok(())
     }
 
-    fn locate_phrase(&self, _doc_path: &Path, _phrase: &str) -> Result<Option<PageLine>, BridgeError> {
+    fn locate_phrase(
+        &self,
+        _doc_path: &Path,
+        _phrase: &str,
+    ) -> Result<Option<PageLine>, BridgeError> {
         Err(BridgeError::UnsupportedPlatform)
     }
 

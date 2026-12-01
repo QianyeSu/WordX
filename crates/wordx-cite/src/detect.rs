@@ -226,14 +226,17 @@ fn extract_plain_w_t(fragment: &str) -> String {
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Eof) | Err(_) => break,
-            Ok(quick_xml::events::Event::Start(ref e)) if e.name().as_ref() == b"w:t" => {
+            Ok(quick_xml::events::Event::Start(ref e)) if e.name().as_ref() == "w:t" => {
                 in_t = true;
             }
-            Ok(quick_xml::events::Event::End(ref e)) if e.name().as_ref() == b"w:t" => {
+            Ok(quick_xml::events::Event::End(ref e)) if e.name().as_ref() == "w:t" => {
                 in_t = false;
             }
             Ok(quick_xml::events::Event::Text(ref e)) if in_t => {
-                if let Ok(t) = e.unescape() {
+                out.push_str(&e.xml10_content());
+            }
+            Ok(quick_xml::events::Event::GeneralRef(ref e)) if in_t => {
+                if let Ok(t) = wordx_span::decode_general_ref(e) {
                     out.push_str(&t);
                 }
             }

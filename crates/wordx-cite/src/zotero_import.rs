@@ -401,11 +401,7 @@ pub fn bib_entry_to_connector_item_with_options(
     }
     if let Some(doi_raw) = csl_field_str(csl, &["DOI", "doi"]) {
         let cleaned = strip_doi_prefix(&doi_raw);
-        let doi = if cleaned.is_empty() {
-            doi_raw
-        } else {
-            cleaned
-        };
+        let doi = if cleaned.is_empty() { doi_raw } else { cleaned };
         obj.insert("DOI".to_string(), json!(doi));
     }
     if let Some(isbn) = csl_field_str(csl, &["ISBN", "isbn"]) {
@@ -527,9 +523,8 @@ fn entry_normalized_title_year(entry: &BibEntry) -> Option<(String, String)> {
             .unwrap_or("")
     };
     let norm_title = normalize_title(title)?;
-    let year = extract_4digit_year(&entry.year).or_else(|| {
-        format_csl_date(entry).and_then(|d| extract_4digit_year(&d))
-    })?;
+    let year = extract_4digit_year(&entry.year)
+        .or_else(|| format_csl_date(entry).and_then(|d| extract_4digit_year(&d)))?;
     Some((norm_title, year))
 }
 
@@ -553,12 +548,15 @@ fn deduplicate_entries(
             Some(ex.key.clone())
         };
         if let Some(ref doi) = ex_doi {
-            seen_dois.entry(doi.clone()).or_insert_with(|| ex_key.clone());
+            seen_dois
+                .entry(doi.clone())
+                .or_insert_with(|| ex_key.clone());
         }
         if let Some(ty) = entry_normalized_title_year(ex) {
-            seen_title_years
-                .entry(ty)
-                .or_insert(ExistingFingerprint { key: ex_key, doi: ex_doi });
+            seen_title_years.entry(ty).or_insert(ExistingFingerprint {
+                key: ex_key,
+                doi: ex_doi,
+            });
         }
     }
 
@@ -605,10 +603,9 @@ fn deduplicate_entries(
             seen_dois.entry(d).or_insert_with(|| self_key.clone());
         }
         if let Some(ty_key) = ty {
-            seen_title_years.entry(ty_key).or_insert(ExistingFingerprint {
-                key: self_key,
-                doi,
-            });
+            seen_title_years
+                .entry(ty_key)
+                .or_insert(ExistingFingerprint { key: self_key, doi });
         }
         accepted.push(entry.clone());
     }
@@ -650,7 +647,9 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, CiteError> {
             }
         }
         let end = line_end.ok_or_else(|| {
-            CiteError::Connector("truncated chunked HTTP response from Zotero Connector".to_string())
+            CiteError::Connector(
+                "truncated chunked HTTP response from Zotero Connector".to_string(),
+            )
         })?;
         let line_bytes = if end > pos && raw[end - 1] == b'\r' {
             &raw[pos..end - 1]
@@ -661,9 +660,8 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, CiteError> {
             CiteError::Connector(format!("non-UTF-8 chunk header from Zotero Connector: {e}"))
         })?;
         let hex_len = line_str.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_len, 16).map_err(|e| {
-            CiteError::Connector(format!("invalid chunk size '{hex_len}': {e}"))
-        })?;
+        let chunk_len = usize::from_str_radix(hex_len, 16)
+            .map_err(|e| CiteError::Connector(format!("invalid chunk size '{hex_len}': {e}")))?;
         pos = end + 1;
         if chunk_len == 0 {
             break;
@@ -815,7 +813,9 @@ fn connector_ping(port: u16) -> Result<(), CiteError> {
     }
 }
 
-fn connector_get_selected_collection(port: u16) -> Result<Option<ZoteroConnectorCollection>, String> {
+fn connector_get_selected_collection(
+    port: u16,
+) -> Result<Option<ZoteroConnectorCollection>, String> {
     let (status, body) = match connector_http_request(
         port,
         "POST",
@@ -831,13 +831,18 @@ fn connector_get_selected_collection(port: u16) -> Result<Option<ZoteroConnector
             "Zotero Connector /connector/getSelectedCollection returned HTTP {status}"
         ));
     }
-    let val: Value = serde_json::from_str(&body).map_err(|e| {
-        format!("failed to parse /connector/getSelectedCollection JSON: {e}")
-    })?;
+    let val: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("failed to parse /connector/getSelectedCollection JSON: {e}"))?;
     Ok(Some(ZoteroConnectorCollection {
         id: val.get("id").and_then(Value::as_i64),
-        key: val.get("key").and_then(Value::as_str).map(ToString::to_string),
-        name: val.get("name").and_then(Value::as_str).map(ToString::to_string),
+        key: val
+            .get("key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        name: val
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
         library_id: val.get("libraryID").and_then(Value::as_i64),
         library_name: val
             .get("libraryName")
@@ -997,10 +1002,8 @@ pub fn import_bib_files_to_zotero(
     let mut sqlite_db = None;
 
     if opts.skip_duplicates {
-        match ZoteroSqliteBackend::discover_and_open(
-            opts.db.as_deref(),
-            opts.config_db.as_deref(),
-        ) {
+        match ZoteroSqliteBackend::discover_and_open(opts.db.as_deref(), opts.config_db.as_deref())
+        {
             Ok(backend) => {
                 sqlite_db = Some(redact_path_display(backend.db_path()));
                 existing_entries = backend.all_citable_entries()?;
@@ -1030,7 +1033,11 @@ pub fn import_bib_files_to_zotero(
         return Ok(ZoteroImportReport {
             port,
             total_parsed,
-            imported_count: if opts.dry_run { connector_items.len() } else { 0 },
+            imported_count: if opts.dry_run {
+                connector_items.len()
+            } else {
+                0
+            },
             skipped_count,
             skipped_items,
             imported_titles,
@@ -1376,10 +1383,13 @@ mod tests {
         assert_eq!(report.total_parsed, 5);
         assert_eq!(report.imported_count, 2);
         assert_eq!(report.skipped_count, 3);
-        assert_eq!(report.imported_titles, vec![
-            "Deleted Item That Can Be Reimported",
-            "Novel Solver Feedback"
-        ]);
+        assert_eq!(
+            report.imported_titles,
+            vec![
+                "Deleted Item That Can Be Reimported",
+                "Novel Solver Feedback"
+            ]
+        );
         assert_eq!(report.skipped_items[0].key, "DupDoi");
         assert_eq!(report.skipped_items[0].reason, "duplicate_doi");
         assert_eq!(
@@ -1459,10 +1469,7 @@ mod tests {
                             ("HTTP/1.1 201 Created", "[]".to_string())
                         }
                     }
-                    ("POST", "/connector/updateSession") => (
-                        "HTTP/1.1 200 OK",
-                        "{}".to_string(),
-                    ),
+                    ("POST", "/connector/updateSession") => ("HTTP/1.1 200 OK", "{}".to_string()),
                     other => (
                         "HTTP/1.1 404 Not Found",
                         format!("unexpected request: {other:?}"),
@@ -1496,7 +1503,10 @@ mod tests {
         assert_eq!(report.skipped_count, 0);
         assert_eq!(report.session_ids.len(), 2);
         assert_eq!(
-            report.active_collection.as_ref().and_then(|c| c.name.as_deref()),
+            report
+                .active_collection
+                .as_ref()
+                .and_then(|c| c.name.as_deref()),
             Some("Adaptive Paper")
         );
 
@@ -1511,7 +1521,10 @@ mod tests {
             .collect();
         assert_eq!(save_reqs.len(), 3);
         assert_eq!(
-            save_reqs[1].headers.get("x-zotero-connector-api-version").map(String::as_str),
+            save_reqs[1]
+                .headers
+                .get("x-zotero-connector-api-version")
+                .map(String::as_str),
             Some("3")
         );
         let batch1: Value = serde_json::from_str(&save_reqs[1].body).unwrap();
@@ -1562,10 +1575,7 @@ mod tests {
             "~/Zotero/zotero.sqlite"
         );
         assert_eq!(
-            redact_home_with(
-                r"C:\Users\bob\Zotero\zotero.sqlite",
-                Some(r"C:\Users\bob")
-            ),
+            redact_home_with(r"C:\Users\bob\Zotero\zotero.sqlite", Some(r"C:\Users\bob")),
             r"~\Zotero\zotero.sqlite"
         );
 
@@ -1603,38 +1613,98 @@ mod tests {
         // Default (split_cjk_names = false): single-field {"name": ...}, never {"firstName": "", "lastName": ...}
         let unsplit = bib_entry_to_connector_item(&entries[0], &[]);
         let creators_unsplit = unsplit["creators"].as_array().unwrap();
-        assert_eq!(creators_unsplit[0], json!({ "creatorType": "author", "name": "张三" }));
-        assert_eq!(creators_unsplit[1], json!({ "creatorType": "author", "name": "李四" }));
-        assert_eq!(creators_unsplit[2], json!({ "creatorType": "author", "name": "欧阳明" }));
-        assert_eq!(creators_unsplit[7], json!({ "creatorType": "author", "name": "清华大学" }));
-        assert_eq!(creators_unsplit[8], json!({ "creatorType": "author", "name": "气象局" }));
-        assert_eq!(creators_unsplit[9], json!({ "creatorType": "author", "name": "编辑部" }));
+        assert_eq!(
+            creators_unsplit[0],
+            json!({ "creatorType": "author", "name": "张三" })
+        );
+        assert_eq!(
+            creators_unsplit[1],
+            json!({ "creatorType": "author", "name": "李四" })
+        );
+        assert_eq!(
+            creators_unsplit[2],
+            json!({ "creatorType": "author", "name": "欧阳明" })
+        );
+        assert_eq!(
+            creators_unsplit[7],
+            json!({ "creatorType": "author", "name": "清华大学" })
+        );
+        assert_eq!(
+            creators_unsplit[8],
+            json!({ "creatorType": "author", "name": "气象局" })
+        );
+        assert_eq!(
+            creators_unsplit[9],
+            json!({ "creatorType": "author", "name": "编辑部" })
+        );
         assert_eq!(
             creators_unsplit[10],
             json!({ "creatorType": "author", "firstName": "Wei", "lastName": "Wang" })
         );
-        assert_eq!(creators_unsplit[11], json!({ "creatorType": "editor", "name": "欧阳震华" }));
-        assert_eq!(creators_unsplit[12], json!({ "creatorType": "editor", "name": "人民出版社" }));
+        assert_eq!(
+            creators_unsplit[11],
+            json!({ "creatorType": "editor", "name": "欧阳震华" })
+        );
+        assert_eq!(
+            creators_unsplit[12],
+            json!({ "creatorType": "editor", "name": "人民出版社" })
+        );
 
         // Opt-in split_cjk_names = true: 1-char & compound Chinese surnames split; institutions untouched.
         let split = bib_entry_to_connector_item_with_options(&entries[0], &[], true);
         let creators_split = split["creators"].as_array().unwrap();
-        assert_eq!(creators_split[0], json!({ "creatorType": "author", "firstName": "三", "lastName": "张" }));
-        assert_eq!(creators_split[1], json!({ "creatorType": "author", "firstName": "四", "lastName": "李" }));
-        assert_eq!(creators_split[2], json!({ "creatorType": "author", "firstName": "明", "lastName": "欧阳" }));
-        assert_eq!(creators_split[3], json!({ "creatorType": "author", "firstName": "迁", "lastName": "司马" }));
-        assert_eq!(creators_split[4], json!({ "creatorType": "author", "firstName": "婉儿", "lastName": "上官" }));
-        assert_eq!(creators_split[5], json!({ "creatorType": "author", "firstName": "亮", "lastName": "诸葛" }));
-        assert_eq!(creators_split[6], json!({ "creatorType": "author", "firstName": "朔", "lastName": "东方" }));
-        assert_eq!(creators_split[7], json!({ "creatorType": "author", "name": "清华大学" }));
-        assert_eq!(creators_split[8], json!({ "creatorType": "author", "name": "气象局" }));
-        assert_eq!(creators_split[9], json!({ "creatorType": "author", "name": "编辑部" }));
+        assert_eq!(
+            creators_split[0],
+            json!({ "creatorType": "author", "firstName": "三", "lastName": "张" })
+        );
+        assert_eq!(
+            creators_split[1],
+            json!({ "creatorType": "author", "firstName": "四", "lastName": "李" })
+        );
+        assert_eq!(
+            creators_split[2],
+            json!({ "creatorType": "author", "firstName": "明", "lastName": "欧阳" })
+        );
+        assert_eq!(
+            creators_split[3],
+            json!({ "creatorType": "author", "firstName": "迁", "lastName": "司马" })
+        );
+        assert_eq!(
+            creators_split[4],
+            json!({ "creatorType": "author", "firstName": "婉儿", "lastName": "上官" })
+        );
+        assert_eq!(
+            creators_split[5],
+            json!({ "creatorType": "author", "firstName": "亮", "lastName": "诸葛" })
+        );
+        assert_eq!(
+            creators_split[6],
+            json!({ "creatorType": "author", "firstName": "朔", "lastName": "东方" })
+        );
+        assert_eq!(
+            creators_split[7],
+            json!({ "creatorType": "author", "name": "清华大学" })
+        );
+        assert_eq!(
+            creators_split[8],
+            json!({ "creatorType": "author", "name": "气象局" })
+        );
+        assert_eq!(
+            creators_split[9],
+            json!({ "creatorType": "author", "name": "编辑部" })
+        );
         assert_eq!(
             creators_split[10],
             json!({ "creatorType": "author", "firstName": "Wei", "lastName": "Wang" })
         );
-        assert_eq!(creators_split[11], json!({ "creatorType": "editor", "firstName": "震华", "lastName": "欧阳" }));
-        assert_eq!(creators_split[12], json!({ "creatorType": "editor", "name": "人民出版社" }));
+        assert_eq!(
+            creators_split[11],
+            json!({ "creatorType": "editor", "firstName": "震华", "lastName": "欧阳" })
+        );
+        assert_eq!(
+            creators_split[12],
+            json!({ "creatorType": "editor", "name": "人民出版社" })
+        );
 
         // Fallback first_author entry without CSL author array
         let fallback_entry = BibEntry {
@@ -1683,7 +1753,8 @@ mod tests {
                     ),
                     ("POST", "/connector/getSelectedCollection") => (
                         "HTTP/1.1 200 OK",
-                        json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] }).to_string(),
+                        json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] })
+                            .to_string(),
                     ),
                     ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
                     other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
@@ -1710,13 +1781,25 @@ mod tests {
         assert_eq!(rep.imported_count, 1);
 
         let reqs = recorded.lock().unwrap();
-        let save_req = reqs.iter().find(|r| r.path == "/connector/saveItems").unwrap();
+        let save_req = reqs
+            .iter()
+            .find(|r| r.path == "/connector/saveItems")
+            .unwrap();
         let body: Value = serde_json::from_str(&save_req.body).unwrap();
         let creators = body["items"][0]["creators"].as_array().unwrap();
-        assert_eq!(creators[0], json!({ "creatorType": "author", "firstName": "三", "lastName": "张" }));
-        assert_eq!(creators[1], json!({ "creatorType": "author", "firstName": "明", "lastName": "欧阳" }));
+        assert_eq!(
+            creators[0],
+            json!({ "creatorType": "author", "firstName": "三", "lastName": "张" })
+        );
+        assert_eq!(
+            creators[1],
+            json!({ "creatorType": "author", "firstName": "明", "lastName": "欧阳" })
+        );
         for inst in &creators[2..] {
-            assert!(inst.get("name").is_some(), "institutional author should remain single-field: {inst}");
+            assert!(
+                inst.get("name").is_some(),
+                "institutional author should remain single-field: {inst}"
+            );
             assert!(inst.get("firstName").is_none());
         }
 

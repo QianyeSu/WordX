@@ -161,10 +161,7 @@ pub fn validate_citations(_xml: &str, index: &DocumentIndex) -> CitationValidati
                             para_idx: field.para_idx,
                             message: format!("corrupted EndNote EN.CITE XML: {err}"),
                             snippet: snippet(
-                                field
-                                    .fld_data
-                                    .as_deref()
-                                    .unwrap_or(field.instr_text.trim()),
+                                field.fld_data.as_deref().unwrap_or(field.instr_text.trim()),
                             ),
                         });
                     }

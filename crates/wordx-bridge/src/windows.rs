@@ -18,8 +18,7 @@ use crate::{
 #[cfg(target_os = "windows")]
 pub struct WindowsWordBridge;
 
-pub(crate) const PS_UTF8_PRELUDE: &str =
-    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;";
+pub(crate) const PS_UTF8_PRELUDE: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;";
 
 #[cfg(target_os = "windows")]
 const PS_LIVE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -82,7 +81,10 @@ pub(crate) fn windows_lock_file_paths(doc_path: &Path) -> Vec<PathBuf> {
         let Some(name) = doc_path.file_name().and_then(|n| n.to_str()) else {
             return Vec::new();
         };
-        return vec![PathBuf::from(format!("~${name}")), PathBuf::from(format!(".~{name}"))];
+        return vec![
+            PathBuf::from(format!("~${name}")),
+            PathBuf::from(format!(".~{name}")),
+        ];
     };
     let sep = &raw[sep_idx..=sep_idx];
     let dir = &raw[..sep_idx];
@@ -265,7 +267,11 @@ Write-Output $result
     )
 }
 
-pub(crate) fn build_export_pdf_script(abs_doc_str: &str, doc_name: &str, abs_out_str: &str) -> String {
+pub(crate) fn build_export_pdf_script(
+    abs_doc_str: &str,
+    doc_name: &str,
+    abs_out_str: &str,
+) -> String {
     format!(
         r#"{PS_UTF8_PRELUDE}
 $ErrorActionPreference = 'Stop'
@@ -419,7 +425,11 @@ impl WordBridge for WindowsWordBridge {
         Ok(())
     }
 
-    fn locate_phrase(&self, doc_path: &Path, phrase: &str) -> Result<Option<PageLine>, BridgeError> {
+    fn locate_phrase(
+        &self,
+        doc_path: &Path,
+        phrase: &str,
+    ) -> Result<Option<PageLine>, BridgeError> {
         let abs = fs::canonicalize(doc_path).unwrap_or_else(|_| absolutize_path(doc_path));
         let abs_str = clean_windows_path(&abs);
         let name = abs
@@ -556,7 +566,8 @@ mod tests {
         assert!(s_locate.contains("$word.Quit()"));
         assert!(s_locate.contains("finally"));
 
-        let s_pdf = build_export_pdf_script(r"C:\docs\paper.docx", "paper.docx", r"C:\docs\out.pdf");
+        let s_pdf =
+            build_export_pdf_script(r"C:\docs\paper.docx", "paper.docx", r"C:\docs\out.pdf");
         assert!(s_pdf.starts_with(PS_UTF8_PRELUDE));
         assert!(s_pdf.contains("SaveAs2"));
         assert!(s_pdf.contains("$doc.Close(0)"));
@@ -571,10 +582,7 @@ mod tests {
     #[test]
     fn decodes_utf8_bom_and_invalid_gbk_bytes_without_panics() {
         assert_eq!(decode_ps_bytes(b"\xEF\xBB\xBFLIVE\r\n"), "LIVE");
-        assert_eq!(
-            decode_ps_bytes("  实验样本 \n".as_bytes()),
-            "实验样本"
-        );
+        assert_eq!(decode_ps_bytes("  实验样本 \n".as_bytes()), "实验样本");
         // Invalid GBK/CP936 bytes mixed with ASCII must never panic.
         let gbk = b"ERR: \xCE\xC4\xBC\xFE locked\r\n";
         let decoded = decode_ps_bytes(gbk);
@@ -602,14 +610,12 @@ mod tests {
         );
         assert!(is_timeout_error(&timeout_err));
 
-        let od_err = classify_windows_error(
-            "COM Error 0x800A141F: Save failed",
-            onedrive_doc,
-            false,
-        );
+        let od_err =
+            classify_windows_error("COM Error 0x800A141F: Save failed", onedrive_doc, false);
         assert!(matches!(od_err, BridgeError::Automation(ref m) if m.contains("OneDrive")));
 
-        let wps_err = classify_windows_error("sharing violation", Path::new(r"C:\tmp\a.docx"), true);
+        let wps_err =
+            classify_windows_error("sharing violation", Path::new(r"C:\tmp\a.docx"), true);
         assert!(matches!(wps_err, BridgeError::Automation(ref m) if m.contains("wps.exe")));
 
         let ro_err = classify_windows_error(

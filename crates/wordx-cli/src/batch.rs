@@ -37,8 +37,8 @@ use crate::format_cmds::{
 use crate::review_cmds::{apply_comments_resolve, apply_review_accept, apply_review_reject};
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_insert_row,
-    apply_table_link, apply_table_merge, apply_table_reorder, apply_table_split,
-    apply_table_style, apply_table_sync, apply_table_widths,
+    apply_table_link, apply_table_merge, apply_table_reorder, apply_table_split, apply_table_style,
+    apply_table_sync, apply_table_widths,
 };
 
 #[derive(Debug, Deserialize)]
@@ -674,7 +674,6 @@ pub fn execute_batch_script(
     config_zotero_db: Option<&Path>,
     commit: CommitOptions,
 ) -> Result<BatchSummary, String> {
-
     let default_track = cli_track.or(script.track_changes).unwrap_or(false);
     let author = script.author.unwrap_or_else(|| cli_author.to_string());
     let dest = output.unwrap_or(input);
@@ -706,7 +705,11 @@ pub fn execute_batch_script(
                     track_changes: use_track,
                     author: author.clone(),
                     date_iso: None,
-                    mode: if plain { RichMode::Plain } else { RichMode::Markup },
+                    mode: if plain {
+                        RichMode::Plain
+                    } else {
+                        RichMode::Markup
+                    },
                     allow_citation_delete: false,
                     word_diff,
                 };
@@ -755,7 +758,11 @@ pub fn execute_batch_script(
                     track_changes: use_track,
                     author: author.clone(),
                     date_iso: None,
-                    mode: if plain { RichMode::Plain } else { RichMode::Markup },
+                    mode: if plain {
+                        RichMode::Plain
+                    } else {
+                        RichMode::Markup
+                    },
                     allow_citation_delete: false,
                     word_diff: true,
                 };
@@ -782,7 +789,11 @@ pub fn execute_batch_script(
                     track_changes: use_track,
                     author: author.clone(),
                     date_iso: None,
-                    mode: if plain { RichMode::Plain } else { RichMode::Markup },
+                    mode: if plain {
+                        RichMode::Plain
+                    } else {
+                        RichMode::Markup
+                    },
                     allow_citation_delete: false,
                     word_diff: true,
                 };
@@ -833,14 +844,17 @@ pub fn execute_batch_script(
                     track_changes: use_track,
                     author: author.clone(),
                     date_iso: None,
-                    mode: if markup { RichMode::Markup } else { RichMode::Plain },
+                    mode: if markup {
+                        RichMode::Markup
+                    } else {
+                        RichMode::Plain
+                    },
                     allow_citation_delete: false,
                     word_diff: true,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
-                let (updated, _) =
-                    table_set_cell(doc_xml, idx, table, row, col, &text, &opts)
-                        .map_err(|e| format!("op[{step_idx}] table_set_cell: {e}"))?;
+                let (updated, _) = table_set_cell(doc_xml, idx, table, row, col, &text, &opts)
+                    .map_err(|e| format!("op[{step_idx}] table_set_cell: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
                 cached_doc = None;
                 details.push(format!("table_set_cell t{table} ({row},{col})"));
@@ -857,7 +871,11 @@ pub fn execute_batch_script(
                     track_changes: use_track,
                     author: author.clone(),
                     date_iso: None,
-                    mode: if markup { RichMode::Markup } else { RichMode::Plain },
+                    mode: if markup {
+                        RichMode::Markup
+                    } else {
+                        RichMode::Plain
+                    },
                     allow_citation_delete: false,
                     word_diff: true,
                 };
@@ -1070,7 +1088,10 @@ pub fn execute_batch_script(
                     .map_err(|e| format!("op[{step_idx}] format_preset: {e}"))?;
                 pkg.set_part_string("word/document.xml", &updated);
                 cached_doc = None;
-                details.push(format!("format_preset {preset} ({} updates)", rep.items_updated));
+                details.push(format!(
+                    "format_preset {preset} ({} updates)",
+                    rep.items_updated
+                ));
             }
             BatchOp::CiteInject {
                 para,
@@ -1382,13 +1403,7 @@ pub fn execute_batch_script(
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
                 let rep = apply_table_insert_row(
-                    &mut pkg,
-                    table,
-                    before_row,
-                    &cells,
-                    markup,
-                    use_track,
-                    &author,
+                    &mut pkg, table, before_row, &cells, markup, use_track, &author,
                 )
                 .map_err(|e| format!("op[{step_idx}] table_insert_row: {e}"))?;
                 cached_doc = None;
@@ -1552,15 +1567,24 @@ pub fn execute_batch_script(
                 )
                 .map_err(|e| format!("op[{step_idx}] cite_edit: {e}"))?;
                 cached_doc = None;
-                details.push(format!("cite_edit #{} ({:?})", rep.field_index, rep.item_keys));
+                details.push(format!(
+                    "cite_edit #{} ({:?})",
+                    rep.field_index, rep.item_keys
+                ));
             }
-            BatchOp::CiteSyncPreview { style_mode, with_bib } => {
+            BatchOp::CiteSyncPreview {
+                style_mode,
+                with_bib,
+            } => {
                 let mode = parse_preview_cite_style(style_mode.as_deref().unwrap_or("nature"))
                     .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
                 let rep = apply_cite_sync_preview_with_opts(&mut pkg, mode, with_bib)
                     .map_err(|e| format!("op[{step_idx}] cite_sync_preview: {e}"))?;
                 cached_doc = None;
-                details.push(format!("cite_sync_preview ({} updated)", rep.fields_updated));
+                details.push(format!(
+                    "cite_sync_preview ({} updated)",
+                    rep.fields_updated
+                ));
             }
             BatchOp::FormatPageBreak { after } => {
                 apply_format_page_break(&mut pkg, &after)
@@ -1687,9 +1711,7 @@ pub fn execute_batch_script(
                 .map_err(|e| format!("op[{step_idx}] split: {e}"))?;
                 details.push(format!(
                     "split {} chunks ({}) -> {}",
-                    rep.report.chunks_created,
-                    rep.report.mode,
-                    rep.out_dir
+                    rep.report.chunks_created, rep.report.mode, rep.out_dir
                 ));
             }
         }
@@ -1701,7 +1723,9 @@ pub fn execute_batch_script(
         ops_executed: details.len(),
         track_changes_enabled: track_used,
         dry_run,
-        destination: save_rep.as_ref().map(|r| r.destination.display().to_string()),
+        destination: save_rep
+            .as_ref()
+            .map(|r| r.destination.display().to_string()),
         raw_copied_entries: save_rep.as_ref().map(|r| r.raw_copied_entries),
         rewritten_entries: save_rep.as_ref().map(|r| r.rewritten_entries),
         details,

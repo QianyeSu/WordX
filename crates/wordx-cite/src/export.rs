@@ -277,7 +277,10 @@ fn extract_zotero_field(
     }
 }
 
-fn derive_zotero_explicit_key(data: &Map<String, Value>, source_uri: Option<&str>) -> Option<String> {
+fn derive_zotero_explicit_key(
+    data: &Map<String, Value>,
+    source_uri: Option<&str>,
+) -> Option<String> {
     if let Some(k) = data
         .get("citation-key")
         .and_then(|v| v.as_str())
@@ -597,7 +600,10 @@ fn serialize_bibtex(entries: &[MergedEntry], keys: &[String]) -> String {
             fields.push(("author", authors.join(" and ")));
         }
         if let Some(title) = str_or_num(entry.csl.get("title")) {
-            fields.push(("title", format!("{{{}}}", sanitize_bibtex_field_val(&title))));
+            fields.push((
+                "title",
+                format!("{{{}}}", sanitize_bibtex_field_val(&title)),
+            ));
         }
         if let Some(container) = str_or_num(entry.csl.get("container-title")) {
             let fname = if matches!(csl_type, "paper-conference" | "chapter") {
@@ -733,7 +739,13 @@ mod tests {
     use crate::backend::{BibEntry, ZoteroLiveBuilder};
     use crate::bib_file::{parse_bibtex, parse_ris};
 
-    fn sample_zotero_entry(key: &str, family: &str, given: &str, title: &str, doi: &str) -> BibEntry {
+    fn sample_zotero_entry(
+        key: &str,
+        family: &str,
+        given: &str,
+        title: &str,
+        doi: &str,
+    ) -> BibEntry {
         BibEntry {
             key: key.to_string(),
             uri: format!("http://zotero.org/users/999/items/{key}"),
@@ -830,7 +842,8 @@ mod tests {
         assert_eq!(parsed_ris[2].csl_json["page"], "100-109");
 
         // 3. CSL-JSON export
-        let json_rep = export_embedded_citations_in_parts(&parts, BibExportFormat::CslJson).unwrap();
+        let json_rep =
+            export_embedded_citations_in_parts(&parts, BibExportFormat::CslJson).unwrap();
         let parsed_json: Vec<Value> = serde_json::from_str(&json_rep.content).unwrap();
         assert_eq!(parsed_json.len(), 3);
         assert_eq!(parsed_json[0]["id"], "Smith2024");

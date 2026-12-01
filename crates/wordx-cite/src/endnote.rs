@@ -216,11 +216,21 @@ impl EndNoteCiteEntry {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .or_else(|| r.full_title.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+                .or_else(|| {
+                    r.full_title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
             if let Some(c) = container {
                 csl.insert("container-title".to_string(), json!(c));
             }
-            if let Some(st) = r.short_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(st) = r
+                .short_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 csl.insert("title-short".to_string(), json!(st));
             }
             if let Some(v) = r.volume.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -232,7 +242,12 @@ impl EndNoteCiteEntry {
             if let Some(pg) = r.pages.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 csl.insert("page".to_string(), json!(pg));
             }
-            if let Some(pub_str) = r.publisher.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(pub_str) = r
+                .publisher
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 csl.insert("publisher".to_string(), json!(pub_str));
             }
             if let Some(doi) = r.doi.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -262,7 +277,12 @@ impl EndNoteCiteEntry {
             .and_then(|r| r.year.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| self.year.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                self.year
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("");
         if let Some(y) = extract_4digit_year(year_str) {
             if let Ok(yn) = y.parse::<i64>() {
@@ -309,10 +329,7 @@ fn decode_base64_val(b: u8) -> Option<u8> {
 }
 
 pub(crate) fn decode_base64_rfc4648(input: &str) -> Result<Vec<u8>, CiteError> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.is_empty() {
         return Ok(Vec::new());
     }
@@ -503,20 +520,70 @@ pub fn parse_endnote_en_cite_field(
     let mut cite = CiteCapture::default();
     let mut cites = Vec::new();
 
+    let push_cite_text = |cite: &mut CiteCapture, stack: &[String], txt: &str| {
+        if txt.is_empty() {
+            return;
+        }
+        let in_record = stack.iter().any(|s| s == "record");
+        if in_record {
+            if stack.iter().any(|s| s == "author") && stack.iter().any(|s| s == "authors") {
+                cite.cur_author.push_str(txt);
+            } else if stack.iter().any(|s| s == "rec-number") {
+                cite.rec_number.push_str(txt);
+            } else if stack.iter().any(|s| s == "ref-type") {
+                cite.ref_type_num.push_str(txt);
+            } else if stack.iter().any(|s| s == "title") {
+                cite.title.push_str(txt);
+            } else if stack.iter().any(|s| s == "secondary-title") {
+                cite.secondary_title.push_str(txt);
+            } else if stack.iter().any(|s| s == "short-title") {
+                cite.short_title.push_str(txt);
+            } else if stack.iter().any(|s| s == "full-title") {
+                cite.full_title.push_str(txt);
+            } else if stack.iter().any(|s| s == "pages") {
+                cite.pages.push_str(txt);
+            } else if stack.iter().any(|s| s == "volume") {
+                cite.volume.push_str(txt);
+            } else if stack.iter().any(|s| s == "number") {
+                cite.number.push_str(txt);
+            } else if stack.iter().any(|s| s == "year") && stack.iter().any(|s| s == "dates") {
+                cite.year.push_str(txt);
+            } else if stack.iter().any(|s| s == "publisher") {
+                cite.publisher.push_str(txt);
+            } else if stack.iter().any(|s| s == "electronic-resource-num") {
+                cite.doi.push_str(txt);
+            } else if stack.iter().any(|s| s == "url") {
+                cite.url.push_str(txt);
+            }
+        } else {
+            match stack.last().map(String::as_str) {
+                Some("Author") => cite.cite_author.push_str(txt),
+                Some("Year") => cite.cite_year.push_str(txt),
+                Some("RecNum") => cite.cite_recnum.push_str(txt),
+                Some("Prefix") => cite.cite_prefix.push_str(txt),
+                Some("Suffix") => cite.cite_suffix.push_str(txt),
+                Some("Pages") => cite.cite_pages.push_str(txt),
+                Some("DisplayText") => cite.cite_display.push_str(txt),
+                _ => {}
+            }
+        }
+    };
+
     loop {
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_string();
                 if name == "Cite" {
                     in_cite = true;
                     cite = CiteCapture::default();
                     for attr in e.attributes().flatten() {
                         let k = attr.key.as_ref();
-                        let val = String::from_utf8_lossy(&attr.value);
-                        if k == b"ExcludeAuth" && val.trim() == "1" {
+                        let val = wordx_span::decode_attr_value(&attr)
+                            .unwrap_or(std::borrow::Cow::Borrowed(""));
+                        if k == "ExcludeAuth" && val.trim() == "1" {
                             cite.exclude_author = true;
-                        } else if k == b"ExcludeYear" && val.trim() == "1" {
+                        } else if k == "ExcludeYear" && val.trim() == "1" {
                             cite.exclude_year = true;
                         }
                     }
@@ -527,9 +594,10 @@ pub fn parse_endnote_en_cite_field(
                         cite.cur_author.clear();
                     } else if name == "ref-type" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"name" {
-                                cite.ref_type_attr =
-                                    String::from_utf8_lossy(&attr.value).trim().to_string();
+                            if attr.key.as_ref() == "name" {
+                                if let Ok(v) = wordx_span::decode_attr_value(&attr) {
+                                    cite.ref_type_attr = v.trim().to_string();
+                                }
                             }
                         }
                     }
@@ -537,18 +605,19 @@ pub fn parse_endnote_en_cite_field(
                 stack.push(name);
             }
             Ok(Event::Empty(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_string();
                 if in_cite && name == "ref-type" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"name" {
-                            cite.ref_type_attr =
-                                String::from_utf8_lossy(&attr.value).trim().to_string();
+                        if attr.key.as_ref() == "name" {
+                            if let Ok(v) = wordx_span::decode_attr_value(&attr) {
+                                cite.ref_type_attr = v.trim().to_string();
+                            }
                         }
                     }
                 }
             }
             Ok(Event::End(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_string();
                 if in_cite && name == "author" && stack.iter().any(|s| s == "authors") {
                     let a = cite.cur_author.trim().to_string();
                     if !a.is_empty() {
@@ -597,64 +666,20 @@ pub fn parse_endnote_en_cite_field(
                 }
             }
             Ok(Event::Text(ref e)) if in_cite => {
-                let Ok(txt) = e.unescape() else {
-                    continue;
-                };
-                if txt.is_empty() {
-                    continue;
-                }
-                let in_record = stack.iter().any(|s| s == "record");
-                if in_record {
-                    if stack.iter().any(|s| s == "author") && stack.iter().any(|s| s == "authors")
-                    {
-                        cite.cur_author.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "rec-number") {
-                        cite.rec_number.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "ref-type") {
-                        cite.ref_type_num.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "title") {
-                        cite.title.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "secondary-title") {
-                        cite.secondary_title.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "short-title") {
-                        cite.short_title.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "full-title") {
-                        cite.full_title.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "pages") {
-                        cite.pages.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "volume") {
-                        cite.volume.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "number") {
-                        cite.number.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "year") && stack.iter().any(|s| s == "dates")
-                    {
-                        cite.year.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "publisher") {
-                        cite.publisher.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "electronic-resource-num") {
-                        cite.doi.push_str(&txt);
-                    } else if stack.iter().any(|s| s == "url") {
-                        cite.url.push_str(&txt);
-                    }
-                } else {
-                    match stack.last().map(String::as_str) {
-                        Some("Author") => cite.cite_author.push_str(&txt),
-                        Some("Year") => cite.cite_year.push_str(&txt),
-                        Some("RecNum") => cite.cite_recnum.push_str(&txt),
-                        Some("Prefix") => cite.cite_prefix.push_str(&txt),
-                        Some("Suffix") => cite.cite_suffix.push_str(&txt),
-                        Some("Pages") => cite.cite_pages.push_str(&txt),
-                        Some("DisplayText") => cite.cite_display.push_str(&txt),
-                        _ => {}
-                    }
+                let txt = e.xml10_content();
+                push_cite_text(&mut cite, &stack, &txt);
+            }
+            Ok(Event::GeneralRef(ref e)) if in_cite => {
+                if let Ok(txt) = wordx_span::decode_general_ref(e) {
+                    push_cite_text(&mut cite, &stack, &txt);
                 }
             }
             Ok(Event::CData(ref e)) if in_cite => {
-                let txt = String::from_utf8_lossy(e.as_ref()).into_owned();
+                let txt = e.as_ref();
                 if stack.iter().any(|s| s == "author") && stack.iter().any(|s| s == "authors") {
-                    cite.cur_author.push_str(&txt);
+                    cite.cur_author.push_str(txt);
                 } else if stack.iter().any(|s| s == "title") {
-                    cite.title.push_str(&txt);
+                    cite.title.push_str(txt);
                 }
             }
             Err(err) => {
@@ -675,8 +700,7 @@ pub fn unformat_endnote_citations(
     doc_xml: &str,
     index: &DocumentIndex,
 ) -> Result<(String, UnformatEndNoteReport), CiteError> {
-    let (updated, report) =
-        unformat_endnote_part_inner(None, doc_xml, index)?;
+    let (updated, report) = unformat_endnote_part_inner(None, doc_xml, index)?;
     Ok((updated, report))
 }
 
@@ -979,11 +1003,9 @@ mod tests {
         let idx = DocumentIndex::parse(&doc).unwrap();
         assert!(crate::validate::validate_citations(&doc, &idx).is_ok());
 
-        let exported = crate::export::export_embedded_citations(
-            &doc,
-            crate::export::BibExportFormat::Bibtex,
-        )
-        .unwrap();
+        let exported =
+            crate::export::export_embedded_citations(&doc, crate::export::BibExportFormat::Bibtex)
+                .unwrap();
         assert_eq!(exported.endnote_entries, 1);
         assert!(exported.content.contains("Adaptive Solver Study"));
         assert!(exported.content.contains("10.1000/adaptive.2024"));

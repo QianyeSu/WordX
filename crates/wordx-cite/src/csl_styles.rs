@@ -297,7 +297,11 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
                 "zh-CN",
                 "numeric",
                 PreviewCiteStyle::Gbt7714Numeric,
-                &["gbt7714", "chinese-gb7714-2015-numeric", "gb-t-7714-numeric"],
+                &[
+                    "gbt7714",
+                    "chinese-gb7714-2015-numeric",
+                    "gb-t-7714-numeric",
+                ],
             ),
             catalog_entry(
                 "gbt7714-author-year",
@@ -334,8 +338,8 @@ pub fn builtin_journal_catalog() -> &'static [JournalAlias] {
     })
 }
 
-fn local_name(raw: &[u8]) -> &[u8] {
-    match raw.iter().rposition(|&b| b == b':') {
+fn local_name(raw: &str) -> &str {
+    match raw.rfind(':') {
         Some(pos) => &raw[pos + 1..],
         None => raw,
     }
@@ -417,7 +421,7 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
     let mut seen_info = false;
     let mut in_info = false;
     let mut info_depth = 0usize;
-    let mut active_tag: Option<Vec<u8>> = None;
+    let mut active_tag: Option<String> = None;
 
     let mut default_locale: Option<String> = None;
     let mut style_class: Option<String> = None;
@@ -436,27 +440,30 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
         match xml_reader.read_event_into(&mut buf) {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) => {
-                let ln = local_name(e.name().as_ref()).to_vec();
+                let ln = local_name(e.name().as_ref()).to_string();
                 if !seen_style_root {
-                    if ln != b"style" {
+                    if ln != "style" {
                         return Err(CiteError::BibParse(format!(
-                            "invalid CSL file: expected <style> root element, got <{}>",
-                            std::str::from_utf8(&ln).unwrap_or("?")
+                            "invalid CSL file: expected <style> root element, got <{ln}>"
                         )));
                     }
                     seen_style_root = true;
                     for a in e.attributes().flatten() {
                         match local_name(a.key.as_ref()) {
-                            b"default-locale" => {
-                                if let Ok(v) = a.unescape_value() {
+                            "default-locale" => {
+                                if let Ok(v) =
+                                    a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                {
                                     let t = v.trim();
                                     if !t.is_empty() {
                                         default_locale = Some(t.to_string());
                                     }
                                 }
                             }
-                            b"class" => {
-                                if let Ok(v) = a.unescape_value() {
+                            "class" => {
+                                if let Ok(v) =
+                                    a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                {
                                     let t = v.trim();
                                     if !t.is_empty() {
                                         style_class = Some(t.to_string());
@@ -466,31 +473,35 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                             _ => {}
                         }
                     }
-                } else if !in_info && ln == b"info" {
+                } else if !in_info && ln == "info" {
                     seen_info = true;
                     in_info = true;
                     info_depth = 1;
                 } else if in_info {
                     info_depth += 1;
                     if info_depth == 2 {
-                        match ln.as_slice() {
-                            b"id" | b"title" | b"title-short" | b"issn" | b"eissn" => {
+                        match ln.as_str() {
+                            "id" | "title" | "title-short" | "issn" | "eissn" => {
                                 text_buf.clear();
                                 active_tag = Some(ln);
                             }
-                            b"category" => {
+                            "category" => {
                                 for a in e.attributes().flatten() {
                                     match local_name(a.key.as_ref()) {
-                                        b"citation-format" => {
-                                            if let Ok(v) = a.unescape_value() {
+                                        "citation-format" => {
+                                            if let Ok(v) = a.normalized_value(
+                                                quick_xml::XmlVersion::Implicit1_0,
+                                            ) {
                                                 let t = v.trim();
                                                 if !t.is_empty() {
                                                     citation_format = Some(t.to_string());
                                                 }
                                             }
                                         }
-                                        b"field" => {
-                                            if let Ok(v) = a.unescape_value() {
+                                        "field" => {
+                                            if let Ok(v) = a.normalized_value(
+                                                quick_xml::XmlVersion::Implicit1_0,
+                                            ) {
                                                 let t = v.trim();
                                                 if !t.is_empty() && !fields.iter().any(|f| f == t) {
                                                     fields.push(t.to_string());
@@ -501,19 +512,24 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                                     }
                                 }
                             }
-                            b"link" => {
+                            "link" => {
                                 let mut rel_is_parent = false;
                                 let mut href_val: Option<String> = None;
                                 for a in e.attributes().flatten() {
                                     match local_name(a.key.as_ref()) {
-                                        b"rel" => {
-                                            if let Ok(v) = a.unescape_value() {
-                                                rel_is_parent =
-                                                    v.trim().eq_ignore_ascii_case("independent-parent");
+                                        "rel" => {
+                                            if let Ok(v) = a.normalized_value(
+                                                quick_xml::XmlVersion::Implicit1_0,
+                                            ) {
+                                                rel_is_parent = v
+                                                    .trim()
+                                                    .eq_ignore_ascii_case("independent-parent");
                                             }
                                         }
-                                        b"href" => {
-                                            if let Ok(v) = a.unescape_value() {
+                                        "href" => {
+                                            if let Ok(v) = a.normalized_value(
+                                                quick_xml::XmlVersion::Implicit1_0,
+                                            ) {
                                                 let t = v.trim();
                                                 if !t.is_empty() {
                                                     href_val = Some(t.to_string());
@@ -535,19 +551,23 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
             Ok(Event::Empty(ref e)) => {
                 if in_info && info_depth == 1 {
                     match local_name(e.name().as_ref()) {
-                        b"category" => {
+                        "category" => {
                             for a in e.attributes().flatten() {
                                 match local_name(a.key.as_ref()) {
-                                    b"citation-format" => {
-                                        if let Ok(v) = a.unescape_value() {
+                                    "citation-format" => {
+                                        if let Ok(v) =
+                                            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                        {
                                             let t = v.trim();
                                             if !t.is_empty() {
                                                 citation_format = Some(t.to_string());
                                             }
                                         }
                                     }
-                                    b"field" => {
-                                        if let Ok(v) = a.unescape_value() {
+                                    "field" => {
+                                        if let Ok(v) =
+                                            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                        {
                                             let t = v.trim();
                                             if !t.is_empty() && !fields.iter().any(|f| f == t) {
                                                 fields.push(t.to_string());
@@ -558,19 +578,23 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                                 }
                             }
                         }
-                        b"link" => {
+                        "link" => {
                             let mut rel_is_parent = false;
                             let mut href_val: Option<String> = None;
                             for a in e.attributes().flatten() {
                                 match local_name(a.key.as_ref()) {
-                                    b"rel" => {
-                                        if let Ok(v) = a.unescape_value() {
+                                    "rel" => {
+                                        if let Ok(v) =
+                                            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                        {
                                             rel_is_parent =
                                                 v.trim().eq_ignore_ascii_case("independent-parent");
                                         }
                                     }
-                                    b"href" => {
-                                        if let Ok(v) = a.unescape_value() {
+                                    "href" => {
+                                        if let Ok(v) =
+                                            a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                        {
                                             let t = v.trim();
                                             if !t.is_empty() {
                                                 href_val = Some(t.to_string());
@@ -590,16 +614,19 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
             }
             Ok(Event::Text(ref e)) => {
                 if active_tag.is_some() {
-                    if let Ok(t) = e.unescape() {
+                    text_buf.push_str(&e.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if active_tag.is_some() {
+                    if let Ok(t) = wordx_span::decode_general_ref(e) {
                         text_buf.push_str(&t);
                     }
                 }
             }
             Ok(Event::CData(ref e)) => {
                 if active_tag.is_some() {
-                    if let Ok(s) = std::str::from_utf8(e.as_ref()) {
-                        text_buf.push_str(s);
-                    }
+                    text_buf.push_str(e.as_ref());
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -607,17 +634,17 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                 let ln = local_name(qname.as_ref());
                 if in_info {
                     if let Some(ref tag) = active_tag {
-                        if info_depth == 2 && tag.as_slice() == ln {
+                        if info_depth == 2 && tag.as_str() == ln {
                             let val = text_buf.trim();
                             if !val.is_empty() {
                                 match ln {
-                                    b"id" if id.is_empty() => id = val.to_string(),
-                                    b"title" if title.is_empty() => title = val.to_string(),
-                                    b"title-short" if title_short.is_none() => {
+                                    "id" if id.is_empty() => id = val.to_string(),
+                                    "title" if title.is_empty() => title = val.to_string(),
+                                    "title-short" if title_short.is_none() => {
                                         title_short = Some(val.to_string());
                                     }
-                                    b"issn" if issn.is_none() => issn = Some(val.to_string()),
-                                    b"eissn" if eissn.is_none() => eissn = Some(val.to_string()),
+                                    "issn" if issn.is_none() => issn = Some(val.to_string()),
+                                    "eissn" if eissn.is_none() => eissn = Some(val.to_string()),
                                     _ => {}
                                 }
                             }
@@ -626,7 +653,7 @@ pub fn parse_csl_style_header_from_reader<R: BufRead>(
                         }
                     }
                     info_depth = info_depth.saturating_sub(1);
-                    if info_depth == 0 || ln == b"info" {
+                    if info_depth == 0 || ln == "info" {
                         // Early-exit immediately at </info> without scanning <citation>/<bibliography>.
                         break;
                     }
@@ -861,8 +888,7 @@ fn infer_preview_style(
     default_locale: Option<&str>,
 ) -> PreviewCiteStyle {
     let low = slug.to_ascii_lowercase();
-    let is_zh = default_locale
-        .is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"))
+    let is_zh = default_locale.is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"))
         || low.contains("gb7714")
         || low.contains("gbt7714")
         || low.contains("gb-t-7714");
@@ -939,9 +965,15 @@ pub fn resolve_journal_style(
         if matches_alias {
             let inst = find_installed_match(&installed, entry);
             return Ok(ResolvedJournalStyle {
-                style_uri: inst.map(|s| s.id.clone()).unwrap_or_else(|| entry.style_uri.clone()),
-                slug: inst.map(|s| s.slug.clone()).unwrap_or_else(|| entry.slug.clone()),
-                title: inst.map(|s| s.title.clone()).unwrap_or_else(|| entry.title.clone()),
+                style_uri: inst
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| entry.style_uri.clone()),
+                slug: inst
+                    .map(|s| s.slug.clone())
+                    .unwrap_or_else(|| entry.slug.clone()),
+                title: inst
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| entry.title.clone()),
                 default_locale: inst
                     .and_then(|s| s.default_locale.clone())
                     .unwrap_or_else(|| entry.default_locale.clone()),
@@ -1050,7 +1082,10 @@ pub fn get_csl_style_info(
             || entry.style_uri.eq_ignore_ascii_case(&low)
             || entry.aliases.iter().any(|a| a.eq_ignore_ascii_case(&low))
         {
-            return Ok(alias_to_csl_info(entry, find_installed_match(&installed, entry)));
+            return Ok(alias_to_csl_info(
+                entry,
+                find_installed_match(&installed, entry),
+            ));
         }
     }
 
@@ -1159,7 +1194,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("wordx_csl_{tag}_{}_{}", std::process::id(), nanos));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_csl_{tag}_{}_{}", std::process::id(), nanos));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1184,7 +1220,10 @@ mod tests {
             r#"<citation><unclosed_tag_after_info>"#,
         );
         let info = parse_csl_style_header(xml, None).unwrap();
-        assert_eq!(info.id, "http://www.zotero.org/styles/chinese-gb7714-2015-numeric");
+        assert_eq!(
+            info.id,
+            "http://www.zotero.org/styles/chinese-gb7714-2015-numeric"
+        );
         assert_eq!(info.slug, "chinese-gb7714-2015-numeric");
         assert_eq!(info.title_short.as_deref(), Some("GB/T 7714-2015"));
         assert_eq!(info.citation_format.as_deref(), Some("numeric"));
@@ -1193,7 +1232,10 @@ mod tests {
         assert_eq!(info.issn.as_deref(), Some("1000-0001"));
         assert_eq!(info.eissn.as_deref(), Some("2000-0002"));
         assert_eq!(info.fields, vec!["generic-base".to_string()]);
-        assert!(info.builtin_aliases.contains(&"gbt7714-numeric".to_string()));
+        assert!(
+            info.builtin_aliases
+                .contains(&"gbt7714-numeric".to_string())
+        );
     }
 
     #[test]
@@ -1254,7 +1296,11 @@ mod tests {
         .unwrap();
 
         let bad_csl = src_dir.join("broken.csl");
-        fs::write(&bad_csl, "<style><info><id>missing-title</id></info></style>").unwrap();
+        fs::write(
+            &bad_csl,
+            "<style><info><id>missing-title</id></info></style>",
+        )
+        .unwrap();
         assert!(install_csl_style(&bad_csl, Some(&styles_dir), false).is_err());
 
         // Dry-run install does not write
@@ -1275,10 +1321,20 @@ mod tests {
 
         let builtins = list_csl_styles(Some(&styles_dir), None, true).unwrap();
         assert_eq!(builtins.styles.len(), 20);
-        assert!(builtins.styles.iter().any(|s| s.slug == "nature" && s.installed));
+        assert!(
+            builtins
+                .styles
+                .iter()
+                .any(|s| s.slug == "nature" && s.installed)
+        );
 
         let search_res = search_csl_styles("climate", Some(&styles_dir)).unwrap();
-        assert!(search_res.matches.iter().any(|m| m.slug == "journal-of-climate" && m.installed));
+        assert!(
+            search_res
+                .matches
+                .iter()
+                .any(|m| m.slug == "journal-of-climate" && m.installed)
+        );
 
         let info_j = get_csl_style_info("jclim", Some(&styles_dir)).unwrap();
         assert!(info_j.installed);

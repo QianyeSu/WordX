@@ -71,7 +71,8 @@ pub fn resolved_item_to_citation_item(item: &ResolvedCitationItem, fallback_id: 
         .unwrap_or_else(|| json!(fallback_id));
     let mut item_data = e.csl_json.clone();
     if let Some(obj) = item_data.as_object_mut() {
-        obj.entry("id".to_string()).or_insert_with(|| item_id.clone());
+        obj.entry("id".to_string())
+            .or_insert_with(|| item_id.clone());
     }
 
     let mut map = serde_json::Map::new();
@@ -105,20 +106,10 @@ pub fn resolved_item_to_citation_item(item: &ResolvedCitationItem, fallback_id: 
         map.insert("label".to_string(), json!(lbl));
     }
 
-    if let Some(pfx) = item
-        .spec
-        .prefix
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(pfx) = item.spec.prefix.as_deref().filter(|s| !s.trim().is_empty()) {
         map.insert("prefix".to_string(), json!(pfx));
     }
-    if let Some(sfx) = item
-        .spec
-        .suffix
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(sfx) = item.spec.suffix.as_deref().filter(|s| !s.trim().is_empty()) {
         map.insert("suffix".to_string(), json!(sfx));
     }
     if item.spec.suppress_author {
@@ -222,13 +213,7 @@ impl ZoteroLiveBuilder {
                 },
             })
             .collect();
-        Self::build_field_xml_with_specs(
-            citation_id,
-            &resolved,
-            display_text,
-            superscript,
-            style,
-        )
+        Self::build_field_xml_with_specs(citation_id, &resolved, display_text, superscript, style)
     }
 
     pub fn build_field_xml_with_specs(
@@ -393,7 +378,10 @@ impl EndnoteTempBuilder {
     }
 
     /// Renders EndNote temporary citation XML inheriting `style`.
-    pub fn build_temp_xml_styled(entries: &[BibEntry], style: &RunStyle) -> Result<String, CiteError> {
+    pub fn build_temp_xml_styled(
+        entries: &[BibEntry],
+        style: &RunStyle,
+    ) -> Result<String, CiteError> {
         let label = Self::format_label(entries)?;
         Ok(RunBuilder::from_style(label, style).build_xml())
     }

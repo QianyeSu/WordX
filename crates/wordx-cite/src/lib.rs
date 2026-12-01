@@ -42,18 +42,18 @@ pub use bib_sync::{
     sync_zotero_citation_previews_in_parts_with_opts, sync_zotero_citation_previews_with_options,
     sync_zotero_citation_previews_with_opts,
 };
-pub use custom_props::{
-    CustomXmlCiteMetadata, ZoteroPrefs, ZoteroPrefsPatch, chunk_zotero_pref,
-    default_zotero_pref_xml, ensure_custom_props_in_content_types,
-    ensure_custom_props_in_root_rels, ensure_zotero_prefs, inspect_custom_xml_zotero_metadata,
-    mark_zotero_has_bibliography, parse_zotero_pref_xml, read_zotero_prefs, write_zotero_prefs,
-};
 pub use csl_styles::{
     CslStyleInfo, JournalAlias, ResolvedJournalStyle, StyleInstallReport, StyleListReport,
     StyleSearchReport, builtin_catalog_by_slug, builtin_journal_catalog, get_csl_style_info,
     install_csl_style, list_csl_styles, parse_csl_style_file, parse_csl_style_header,
     parse_csl_style_header_from_reader, redact_home_path, resolve_journal_style,
     scan_installed_csl_styles, search_csl_styles,
+};
+pub use custom_props::{
+    CustomXmlCiteMetadata, ZoteroPrefs, ZoteroPrefsPatch, chunk_zotero_pref,
+    default_zotero_pref_xml, ensure_custom_props_in_content_types,
+    ensure_custom_props_in_root_rels, ensure_zotero_prefs, inspect_custom_xml_zotero_metadata,
+    mark_zotero_has_bibliography, parse_zotero_pref_xml, read_zotero_prefs, write_zotero_prefs,
 };
 pub use detect::{
     CitationKind, DetectedCitation, classify_instr, detect_citations, detect_citations_in_part,
@@ -140,7 +140,8 @@ mod tests {
             csl_json: json!({"id": 109, "type": "article-journal", "title": "Test paper"}),
         };
 
-        let field_xml = ZoteroLiveBuilder::build_field_xml("vFAQagDP", &[entry], "1", true).unwrap();
+        let field_xml =
+            ZoteroLiveBuilder::build_field_xml("vFAQagDP", &[entry], "1", true).unwrap();
         let doc = wrap_body(&format!("<w:body><w:p>{field_xml}</w:p></w:body>"));
         let idx = DocumentIndex::parse(&doc).unwrap();
         let rep = validate_citations(&doc, &idx);

@@ -189,7 +189,10 @@ pub fn compression_for_part(name: &str) -> CompressionMethod {
     let Some((_, ext)) = base.rsplit_once('.') else {
         return CompressionMethod::Deflated;
     };
-    if PRECOMPRESSED_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+    if PRECOMPRESSED_EXTS
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    {
         CompressionMethod::Stored
     } else {
         CompressionMethod::Deflated
@@ -299,14 +302,14 @@ pub fn resolve_rel_target_checked(rels_part: &str, target: &str) -> Result<Strin
     }
 
     let rels_segs: Vec<&str> = rels_norm.split('/').collect();
-    let base_segments: &[&str] = if rels_segs.len() >= 2 && rels_segs[rels_segs.len() - 2] == "_rels"
-    {
-        &rels_segs[..rels_segs.len() - 2]
-    } else if rels_segs.len() > 1 {
-        &rels_segs[..rels_segs.len() - 1]
-    } else {
-        &[]
-    };
+    let base_segments: &[&str] =
+        if rels_segs.len() >= 2 && rels_segs[rels_segs.len() - 2] == "_rels" {
+            &rels_segs[..rels_segs.len() - 2]
+        } else if rels_segs.len() > 1 {
+            &rels_segs[..rels_segs.len() - 1]
+        } else {
+            &[]
+        };
 
     let mut stack: Vec<&str> = if target.starts_with('/') {
         Vec::new()
@@ -482,9 +485,9 @@ fn build_entry_index<R: Read + Seek>(
         let raw_file = archive.by_index_raw(i)?;
         let uncompressed = raw_file.size();
         let compressed = raw_file.compressed_size();
-        let raw_name = raw_file.name();
+        let raw_name = raw_file.name()?;
         let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
-        let norm = validate_archive_entry_name(raw_name, is_dir)?;
+        let norm = validate_archive_entry_name(&raw_name, is_dir)?;
 
         if uncompressed > limits.max_part_bytes {
             return Err(PkgError::ZipBombLimitExceeded(format!(
@@ -528,7 +531,18 @@ fn read_bounded_zip_entry<R: Read>(
     let init_cap = declared.min(1024 * 1024) as usize;
     let mut buf = Vec::with_capacity(init_cap);
     let limit = max_part_bytes.saturating_add(1);
-    entry.by_ref().take(limit).read_to_end(&mut buf)?;
+    if let Err(err) = entry.by_ref().take(limit).read_to_end(&mut buf) {
+        if err.kind() == std::io::ErrorKind::InvalidData
+            && err
+                .to_string()
+                .contains("larger than its declared uncompressed size")
+        {
+            return Err(PkgError::ZipBombLimitExceeded(format!(
+                "part '{part_name}' decompressed beyond declared size ({declared} bytes)"
+            )));
+        }
+        return Err(err.into());
+    }
     if (buf.len() as u64) > max_part_bytes {
         return Err(PkgError::ZipBombLimitExceeded(format!(
             "part '{part_name}' decompressed beyond max_part_bytes={max_part_bytes}"
@@ -587,10 +601,7 @@ impl DocxPackage {
     }
 
     /// Loads a `.docx` container from raw ZIP bytes while enforcing custom [`PackageLimits`].
-    pub fn from_bytes_with_limits(
-        bytes: Vec<u8>,
-        limits: PackageLimits,
-    ) -> Result<Self, PkgError> {
+    pub fn from_bytes_with_limits(bytes: Vec<u8>, limits: PackageLimits) -> Result<Self, PkgError> {
         let mut cursor = Cursor::new(&bytes);
         let raw_entry_names = read_raw_cd_entry_names(&mut cursor, &limits)?;
         cursor.set_position(0);
@@ -867,9 +878,9 @@ impl DocxPackage {
 
         for i in 0..archive.len() {
             let raw_file = archive.by_index_raw(i)?;
-            let raw_name = raw_file.name();
+            let raw_name = raw_file.name()?;
             let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
-            let norm = validate_archive_entry_name(raw_name, is_dir)?;
+            let norm = validate_archive_entry_name(&raw_name, is_dir)?;
             if self.removed_parts.contains(&norm) {
                 continue;
             }
@@ -882,7 +893,7 @@ impl DocxPackage {
                 writer.start_file(&norm, opts)?;
                 writer.write_all(new_bytes)?;
                 rewritten += 1;
-            } else if raw_file.name().contains('\\') {
+            } else if raw_name.contains('\\') {
                 // Normalize backslash entry names into valid forward-slash ZIP paths.
                 drop(raw_file);
                 let mut entry = archive.by_index(i)?;
@@ -1098,8 +1109,14 @@ mod tests {
         assert!(pkg.has_part("word/media/image1.png"));
         let (out_bytes, _, _) = pkg.save_to_bytes().unwrap();
         let ar = ZipArchive::new(Cursor::new(&out_bytes)).unwrap();
-        assert!(ar.file_names().any(|n| n == "word/media/image1.png"));
-        assert!(!ar.file_names().any(|n| n.contains('\\')));
+        assert!(
+            ar.file_names()
+                .any(|n| n.as_deref().ok() == Some("word/media/image1.png"))
+        );
+        assert!(
+            !ar.file_names()
+                .any(|n| n.map(|s| s.contains('\\')).unwrap_or(false))
+        );
     }
 
     #[test]
@@ -1219,8 +1236,16 @@ mod tests {
             .map(|i| ((i * 31 + 7) % 251) as u8)
             .collect();
         let src_bytes = build_sample_docx_bytes(&[
-            ("word/media/large.bin", &large_bin, CompressionMethod::Stored),
-            ("word/styles.xml", b"<w:styles/>", CompressionMethod::Deflated),
+            (
+                "word/media/large.bin",
+                &large_bin,
+                CompressionMethod::Stored,
+            ),
+            (
+                "word/styles.xml",
+                b"<w:styles/>",
+                CompressionMethod::Deflated,
+            ),
         ]);
         fs::write(&src_path, &src_bytes).unwrap();
 
@@ -1238,7 +1263,10 @@ mod tests {
             pkg.read_part_bytes("word/nonexistent.xml"),
             Err(PkgError::MissingPart(_))
         ));
-        assert_eq!(pkg.read_part_bytes("word/media/large.bin").unwrap(), large_bin);
+        assert_eq!(
+            pkg.read_part_bytes("word/media/large.bin").unwrap(),
+            large_bin
+        );
 
         pkg.set_part_string("word/document.xml", "<w:document><w:body/></w:document>");
         pkg.remove_part("word/styles.xml");
@@ -1298,11 +1326,23 @@ mod tests {
     #[test]
     fn detects_duplicate_zip_entries_and_reports_part_sizes() {
         let mut raw_bytes = build_sample_docx_bytes(&[
-            ("word/media/unique.png", b"1234567", CompressionMethod::Stored),
+            (
+                "word/media/unique.png",
+                b"1234567",
+                CompressionMethod::Stored,
+            ),
             ("word/media/dup.png", b"abc", CompressionMethod::Stored),
             ("word/media/duq.png", b"defg", CompressionMethod::Stored),
-            ("word/media/slash.png", b"12345", CompressionMethod::Deflated),
-            ("word\\media\\slash.png", b"67890", CompressionMethod::Deflated),
+            (
+                "word/media/slash.png",
+                b"12345",
+                CompressionMethod::Deflated,
+            ),
+            (
+                "word\\media\\slash.png",
+                b"67890",
+                CompressionMethod::Deflated,
+            ),
         ]);
 
         // Replace identical-length filename "word/media/duq.png" -> "word/media/dup.png"
@@ -1388,11 +1428,8 @@ mod tests {
 
         // 4. High compression ratio (>100:1 on >1 MiB entry) rejected BEFORE decompression by default limits.
         let zeros_2mib = vec![0u8; 2 * 1024 * 1024];
-        let bomb_bytes = build_sample_docx_bytes(&[(
-            "word/bomb.bin",
-            &zeros_2mib,
-            CompressionMethod::Deflated,
-        )]);
+        let bomb_bytes =
+            build_sample_docx_bytes(&[("word/bomb.bin", &zeros_2mib, CompressionMethod::Deflated)]);
         let err_ratio = DocxPackage::from_bytes(bomb_bytes.clone()).unwrap_err();
         assert!(matches!(err_ratio, PkgError::ZipBombLimitExceeded(_)));
 
@@ -1700,7 +1737,10 @@ mod tests {
         let file = fs::File::open(&dest).unwrap();
         let mut disk_ar = ZipArchive::new(BufReader::new(file)).unwrap();
         assert_eq!(
-            disk_ar.by_name("word/media/added.png").unwrap().compression(),
+            disk_ar
+                .by_name("word/media/added.png")
+                .unwrap()
+                .compression(),
             CompressionMethod::Stored
         );
         assert_eq!(
@@ -1718,9 +1758,21 @@ mod tests {
         let path = dir.join("batch.docx");
 
         let raw = build_sample_docx_bytes(&[
-            ("word/styles.xml", b"<w:styles/>", CompressionMethod::Deflated),
-            ("word/settings.xml", b"<w:settings/>", CompressionMethod::Deflated),
-            ("word/comments.xml", b"<w:comments/>", CompressionMethod::Deflated),
+            (
+                "word/styles.xml",
+                b"<w:styles/>",
+                CompressionMethod::Deflated,
+            ),
+            (
+                "word/settings.xml",
+                b"<w:settings/>",
+                CompressionMethod::Deflated,
+            ),
+            (
+                "word/comments.xml",
+                b"<w:comments/>",
+                CompressionMethod::Deflated,
+            ),
             ("word/old.xml", b"<w:old/>", CompressionMethod::Deflated),
         ]);
         fs::write(&path, &raw).unwrap();
@@ -1748,7 +1800,10 @@ mod tests {
             batch.get("word/document.xml").unwrap(),
             &pkg.read_part_string("word/document.xml").unwrap()
         );
-        assert_eq!(batch.get("word/styles.xml").unwrap(), "<w:styles edited=\"1\"/>");
+        assert_eq!(
+            batch.get("word/styles.xml").unwrap(),
+            "<w:styles edited=\"1\"/>"
+        );
         assert_eq!(batch.get("word/settings.xml").unwrap(), "<w:settings/>");
         assert_eq!(batch.get("word/comments.xml").unwrap(), "<w:comments/>");
         assert_eq!(batch.get("word/added.xml").unwrap(), "<w:added/>");
@@ -1766,7 +1821,10 @@ mod tests {
             .read_parts_batch(&["word/styles.xml", "word/settings.xml", "word/missing.xml"])
             .unwrap();
         assert_eq!(mem_batch.get("word/styles.xml").unwrap(), b"<w:styles/>");
-        assert_eq!(mem_batch.get("word/settings.xml").unwrap(), b"<w:settings/>");
+        assert_eq!(
+            mem_batch.get("word/settings.xml").unwrap(),
+            b"<w:settings/>"
+        );
         assert!(!mem_batch.contains_key("word/missing.xml"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -1813,21 +1871,28 @@ mod tests {
         // 5. Wire into DocxPackage::read_part_string and read_parts_batch_strings.
         let base = build_scaffold_bytes(&NewDocOptions::default()).unwrap();
         let mut pkg = DocxPackage::from_bytes(base).unwrap();
-        pkg.try_set_part_bytes("word/document.xml", utf16_le).unwrap();
+        pkg.try_set_part_bytes("word/document.xml", utf16_le)
+            .unwrap();
         pkg.try_set_part_bytes("word/styles.xml", utf8_bom).unwrap();
-        pkg.try_set_part_bytes("word/settings.xml", utf16_be).unwrap();
+        pkg.try_set_part_bytes("word/settings.xml", utf16_be)
+            .unwrap();
 
         assert_eq!(pkg.read_part_string("word/document.xml").unwrap(), xml);
         let batch = pkg
-            .read_parts_batch_strings(&["word/document.xml", "word/styles.xml", "word/settings.xml"])
+            .read_parts_batch_strings(&[
+                "word/document.xml",
+                "word/styles.xml",
+                "word/settings.xml",
+            ])
             .unwrap();
         assert_eq!(batch.get("word/document.xml").unwrap(), xml);
         assert_eq!(batch.get("word/styles.xml").unwrap(), xml);
         assert_eq!(batch.get("word/settings.xml").unwrap(), xml);
 
         // 6. Odd byte tail and unpaired surrogate fail cleanly with PkgError::Encoding.
-        let err_odd = decode_xml_bytes_to_string("word/bad.xml", vec![0xFF, 0xFE, 0x41, 0x00, 0x42])
-            .unwrap_err();
+        let err_odd =
+            decode_xml_bytes_to_string("word/bad.xml", vec![0xFF, 0xFE, 0x41, 0x00, 0x42])
+                .unwrap_err();
         assert!(matches!(err_odd, PkgError::Encoding { .. }));
 
         let err_surr =

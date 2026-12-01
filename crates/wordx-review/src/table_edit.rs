@@ -152,8 +152,8 @@ fn build_cloned_row_xml(
             // Do not clone nested <w:tbl> into newly appended/inserted rows; replace cloned cell
             // body after <w:tcPr> cleanly while leaving template_row untouched in doc_xml.
             let tc_slice = cell.span.slice(doc_xml);
-            let tc_open_end = cell.span.start
-                + tc_slice.find('>').map(|i| i + 1).unwrap_or(tc_slice.len());
+            let tc_open_end =
+                cell.span.start + tc_slice.find('>').map(|i| i + 1).unwrap_or(tc_slice.len());
             let body_start = cell.tc_pr_end.unwrap_or(tc_open_end);
             let body_end = cell.span.end.saturating_sub("</w:tc>".len());
             if tc_slice.ends_with("</w:tc>") && body_start <= body_end {
@@ -216,14 +216,14 @@ fn find_row_tr_pr_span(row_xml: &str) -> Result<(usize, Option<ByteSpan>), Revie
             Event::Eof => break,
             Event::Start(ref e) => {
                 depth += 1;
-                if depth == 1 && e.name().as_ref() == b"w:tr" {
+                if depth == 1 && e.name().as_ref() == "w:tr" {
                     tr_open_end = ev_end;
-                } else if depth == 2 && e.name().as_ref() == b"w:trPr" && tr_pr_start.is_none() {
+                } else if depth == 2 && e.name().as_ref() == "w:trPr" && tr_pr_start.is_none() {
                     tr_pr_start = Some(ev_start);
                 }
             }
             Event::Empty(ref e) => {
-                if depth == 1 && e.name().as_ref() == b"w:trPr" && tr_pr_start.is_none() {
+                if depth == 1 && e.name().as_ref() == "w:trPr" && tr_pr_start.is_none() {
                     return Ok((
                         tr_open_end,
                         Some(ByteSpan {
@@ -234,7 +234,7 @@ fn find_row_tr_pr_span(row_xml: &str) -> Result<(usize, Option<ByteSpan>), Revie
                 }
             }
             Event::End(ref e) => {
-                if depth == 2 && e.name().as_ref() == b"w:trPr" {
+                if depth == 2 && e.name().as_ref() == "w:trPr" {
                     if let Some(s) = tr_pr_start {
                         return Ok((
                             tr_open_end,
@@ -576,8 +576,7 @@ pub fn table_delete_row_tracked(
                 let first = cluster.runs.first().unwrap();
                 let last = cluster.runs.last().unwrap();
                 if let Some(ins) = &cluster.ins_wrapper {
-                    let at_start =
-                        first.run_span.start == ins.ins_span.start + ins.open_tag.len();
+                    let at_start = first.run_span.start == ins.ins_span.start + ins.open_tag.len();
                     let at_end = last.run_span.end + "</w:ins>".len() == ins.ins_span.end;
                     let s = if at_start {
                         ins.ins_span.start
@@ -637,7 +636,7 @@ fn is_empty_dummy_cell_para(para_xml: &str) -> bool {
                 depth += 1;
                 let local = e.local_name();
                 let lb = local.as_ref();
-                if ppr_depth == 0 && depth == 2 && lb == b"pPr" {
+                if ppr_depth == 0 && depth == 2 && lb == "pPr" {
                     ppr_depth = depth;
                     continue;
                 }
@@ -646,26 +645,26 @@ fn is_empty_dummy_cell_para(para_xml: &str) -> bool {
                 }
                 if matches!(
                     lb,
-                    b"delText"
-                        | b"instrText"
-                        | b"oMath"
-                        | b"oMathPara"
-                        | b"drawing"
-                        | b"pict"
-                        | b"object"
-                        | b"sym"
-                        | b"noBreakHyphen"
-                        | b"fldChar"
-                        | b"fldSimple"
-                        | b"hyperlink"
-                        | b"sdt"
-                        | b"commentRangeStart"
-                        | b"commentRangeEnd"
-                        | b"commentReference"
-                        | b"bookmarkStart"
-                        | b"bookmarkEnd"
-                        | b"footnoteReference"
-                        | b"endnoteReference"
+                    "delText"
+                        | "instrText"
+                        | "oMath"
+                        | "oMathPara"
+                        | "drawing"
+                        | "pict"
+                        | "object"
+                        | "sym"
+                        | "noBreakHyphen"
+                        | "fldChar"
+                        | "fldSimple"
+                        | "hyperlink"
+                        | "sdt"
+                        | "commentRangeStart"
+                        | "commentRangeEnd"
+                        | "commentReference"
+                        | "bookmarkStart"
+                        | "bookmarkEnd"
+                        | "footnoteReference"
+                        | "endnoteReference"
                 ) {
                     return false;
                 }
@@ -677,38 +676,40 @@ fn is_empty_dummy_cell_para(para_xml: &str) -> bool {
                 let local = e.local_name();
                 if matches!(
                     local.as_ref(),
-                    b"br"
-                        | b"cr"
-                        | b"tab"
-                        | b"sym"
-                        | b"noBreakHyphen"
-                        | b"drawing"
-                        | b"pict"
-                        | b"object"
-                        | b"fldChar"
-                        | b"fldSimple"
-                        | b"commentRangeStart"
-                        | b"commentRangeEnd"
-                        | b"commentReference"
-                        | b"bookmarkStart"
-                        | b"bookmarkEnd"
-                        | b"footnoteReference"
-                        | b"endnoteReference"
+                    "br" | "cr"
+                        | "tab"
+                        | "sym"
+                        | "noBreakHyphen"
+                        | "drawing"
+                        | "pict"
+                        | "object"
+                        | "fldChar"
+                        | "fldSimple"
+                        | "commentRangeStart"
+                        | "commentRangeEnd"
+                        | "commentReference"
+                        | "bookmarkStart"
+                        | "bookmarkEnd"
+                        | "footnoteReference"
+                        | "endnoteReference"
                 ) {
                     return false;
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if ppr_depth == 0 {
-                    if let Ok(t) = e.unescape() {
-                        if !t.is_empty() {
-                            return false;
-                        }
-                    }
+                if ppr_depth == 0 && !e.xml10_content().is_empty() {
+                    return false;
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                if ppr_depth == 0
+                    && !wordx_span::decode_general_ref(e).map_or(true, |t| t.is_empty())
+                {
+                    return false;
                 }
             }
             Ok(Event::End(ref e)) => {
-                if ppr_depth == depth && e.local_name().as_ref() == b"pPr" {
+                if ppr_depth == depth && e.local_name().as_ref() == "pPr" {
                     ppr_depth = 0;
                 }
                 depth = depth.saturating_sub(1);
@@ -746,13 +747,10 @@ pub fn table_convert_to_text(
     let mut pr_depth = 0usize;
     let mut active_para: Option<(usize, usize)> = None; // (start_offset, depth)
 
-    let is_structural_marker = |qname: &[u8]| -> bool {
+    let is_structural_marker = |qname: &str| -> bool {
         matches!(
             qname,
-            b"w:commentRangeStart"
-                | b"w:commentRangeEnd"
-                | b"w:bookmarkStart"
-                | b"w:bookmarkEnd"
+            "w:commentRangeStart" | "w:commentRangeEnd" | "w:bookmarkStart" | "w:bookmarkEnd"
         )
     };
 
@@ -769,7 +767,7 @@ pub fn table_convert_to_text(
                 depth += 1;
                 let qn = e.name();
                 let qname = qn.as_ref();
-                if qname == b"mc:Fallback" {
+                if qname == "mc:Fallback" {
                     fallback_depth += 1;
                     continue;
                 }
@@ -783,13 +781,13 @@ pub fn table_convert_to_text(
                     continue;
                 }
                 match qname {
-                    b"w:tblPr" | b"w:tblGrid" | b"w:trPr" | b"w:tcPr" => {
+                    "w:tblPr" | "w:tblGrid" | "w:trPr" | "w:tcPr" => {
                         pr_depth = depth;
                     }
-                    b"w:tc" => {
+                    "w:tc" => {
                         tc_stack.push(Vec::new());
                     }
-                    b"w:p" if !tc_stack.is_empty() => {
+                    "w:p" if !tc_stack.is_empty() => {
                         active_para = Some((ev_start, depth));
                     }
                     _ => {}
@@ -804,7 +802,7 @@ pub fn table_convert_to_text(
                 }
                 let qn = e.name();
                 let qname = qn.as_ref();
-                if qname == b"w:p" && !tc_stack.is_empty() {
+                if qname == "w:p" && !tc_stack.is_empty() {
                     let p_xml = tbl_xml[ev_start..ev_end].to_string();
                     if let Some(cur_tc) = tc_stack.last_mut() {
                         cur_tc.push((p_xml, true));
@@ -824,7 +822,7 @@ pub fn table_convert_to_text(
                 let qn = e.name();
                 let qname = qn.as_ref();
 
-                if qname == b"mc:Fallback" {
+                if qname == "mc:Fallback" {
                     fallback_depth = fallback_depth.saturating_sub(1);
                     continue;
                 }
@@ -832,7 +830,7 @@ pub fn table_convert_to_text(
                     continue;
                 }
                 if let Some((p_start, p_depth)) = active_para {
-                    if closing_depth == p_depth && qname == b"w:p" {
+                    if closing_depth == p_depth && qname == "w:p" {
                         let p_xml = tbl_xml[p_start..ev_end].to_string();
                         let is_dummy = is_empty_dummy_cell_para(&p_xml);
                         if let Some(cur_tc) = tc_stack.last_mut() {
@@ -844,13 +842,13 @@ pub fn table_convert_to_text(
                 }
                 if pr_depth > 0 {
                     if closing_depth == pr_depth
-                        && matches!(qname, b"w:tblPr" | b"w:tblGrid" | b"w:trPr" | b"w:tcPr")
+                        && matches!(qname, "w:tblPr" | "w:tblGrid" | "w:trPr" | "w:tcPr")
                     {
                         pr_depth = 0;
                     }
                     continue;
                 }
-                if qname == b"w:tc" {
+                if qname == "w:tc" {
                     if let Some(mut items) = tc_stack.pop() {
                         while items.last().is_some_and(|(_, is_dummy)| *is_dummy) {
                             items.pop();
@@ -1075,34 +1073,34 @@ struct CellBorderSlot {
     tc_pr: Option<PrContainerSpan>,
 }
 
-fn is_post_tbl_borders_child(name: &[u8]) -> bool {
+fn is_post_tbl_borders_child(name: &str) -> bool {
     matches!(
         name,
-        b"w:shd"
-            | b"w:tblLayout"
-            | b"w:tblCellMar"
-            | b"w:tblLook"
-            | b"w:tblCaption"
-            | b"w:tblDescription"
-            | b"w:tblPrChange"
+        "w:shd"
+            | "w:tblLayout"
+            | "w:tblCellMar"
+            | "w:tblLook"
+            | "w:tblCaption"
+            | "w:tblDescription"
+            | "w:tblPrChange"
     )
 }
 
-fn is_post_tc_borders_child(name: &[u8]) -> bool {
+fn is_post_tc_borders_child(name: &str) -> bool {
     matches!(
         name,
-        b"w:shd"
-            | b"w:noWrap"
-            | b"w:tcMar"
-            | b"w:textDirection"
-            | b"w:tcFitText"
-            | b"w:vAlign"
-            | b"w:hideMark"
-            | b"w:headers"
-            | b"w:cellIns"
-            | b"w:cellDel"
-            | b"w:cellMerge"
-            | b"w:tcPrChange"
+        "w:shd"
+            | "w:noWrap"
+            | "w:tcMar"
+            | "w:textDirection"
+            | "w:tcFitText"
+            | "w:vAlign"
+            | "w:hideMark"
+            | "w:headers"
+            | "w:cellIns"
+            | "w:cellDel"
+            | "w:cellMerge"
+            | "w:tcPrChange"
     )
 }
 
@@ -1124,10 +1122,7 @@ fn patch_borders_container(
                     .strip_suffix("/>")
                     .map(str::trim_end)
                     .unwrap_or(open_str);
-                patches.replace(
-                    pr.full_span,
-                    format!("{prefix}>{borders_xml}</{tag_name}>"),
-                );
+                patches.replace(pr.full_span, format!("{prefix}>{borders_xml}</{tag_name}>"));
             } else if let Some(offset) = pr.insert_before_child.or(pr.close_start) {
                 patches.insert_at(offset, borders_xml);
             }
@@ -1225,7 +1220,7 @@ pub fn table_style_preset(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:tbl" {
+                if qn.as_ref() == "w:tbl" {
                     tbl_depth += 1;
                     if tbl_depth == 1 && tbl_open_end.is_none() {
                         tbl_open_end = Some(base + ev_end);
@@ -1236,7 +1231,7 @@ pub fn table_style_preset(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:tblPr" if tbl_pr.is_none() && cur_row_idx.is_none() => {
+                    "w:tblPr" if tbl_pr.is_none() && cur_row_idx.is_none() => {
                         in_tbl_pr = true;
                         tbl_pr = Some(PrContainerSpan::new(
                             ByteSpan {
@@ -1246,7 +1241,7 @@ pub fn table_style_preset(
                             false,
                         ));
                     }
-                    b"w:tblBorders" if in_tbl_pr => {
+                    "w:tblBorders" if in_tbl_pr => {
                         in_tbl_borders = true;
                         tbl_borders_start = base + ev_start;
                     }
@@ -1259,25 +1254,29 @@ pub fn table_style_preset(
                             }
                         }
                     }
-                    b"w:tr" => {
+                    "w:tr" => {
                         cur_row_idx = Some(next_row_idx);
                         next_row_idx += 1;
                         cur_tr_open_end = Some(base + ev_end);
                         cur_tr_pr_span = None;
                         in_tr_pr = false;
                     }
-                    b"w:trPr" if cur_row_idx.is_some() && cur_cell.is_none() && cur_tr_pr_span.is_none() => {
+                    "w:trPr"
+                        if cur_row_idx.is_some()
+                            && cur_cell.is_none()
+                            && cur_tr_pr_span.is_none() =>
+                    {
                         in_tr_pr = true;
                         cur_tr_pr_start = base + ev_start;
                     }
-                    b"w:tc" if cur_row_idx.is_some() => {
+                    "w:tc" if cur_row_idx.is_some() => {
                         cur_cell = Some(CellBorderSlot {
                             row_idx: cur_row_idx.unwrap(),
                             tc_open_end: base + ev_end,
                             tc_pr: None,
                         });
                     }
-                    b"w:tcPr" if cur_cell.is_some() => {
+                    "w:tcPr" if cur_cell.is_some() => {
                         if let Some(ref mut cell) = cur_cell {
                             if cell.tc_pr.is_none() {
                                 in_tc_pr = true;
@@ -1291,7 +1290,7 @@ pub fn table_style_preset(
                             }
                         }
                     }
-                    b"w:tcBorders" if in_tc_pr => {
+                    "w:tcBorders" if in_tc_pr => {
                         in_tc_borders = true;
                         tc_borders_start = base + ev_start;
                     }
@@ -1315,7 +1314,7 @@ pub fn table_style_preset(
                 }
                 let qn = e.name();
                 match qn.as_ref() {
-                    b"w:tblPr" if tbl_pr.is_none() && cur_row_idx.is_none() => {
+                    "w:tblPr" if tbl_pr.is_none() && cur_row_idx.is_none() => {
                         tbl_pr = Some(PrContainerSpan::new(
                             ByteSpan {
                                 start: base + ev_start,
@@ -1324,7 +1323,7 @@ pub fn table_style_preset(
                             true,
                         ));
                     }
-                    b"w:tblBorders" if in_tbl_pr => {
+                    "w:tblBorders" if in_tbl_pr => {
                         if let Some(ref mut pr) = tbl_pr {
                             pr.existing_borders = Some(ByteSpan {
                                 start: base + ev_start,
@@ -1341,13 +1340,17 @@ pub fn table_style_preset(
                             }
                         }
                     }
-                    b"w:trPr" if cur_row_idx.is_some() && cur_cell.is_none() && cur_tr_pr_span.is_none() => {
+                    "w:trPr"
+                        if cur_row_idx.is_some()
+                            && cur_cell.is_none()
+                            && cur_tr_pr_span.is_none() =>
+                    {
                         cur_tr_pr_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
                         });
                     }
-                    b"w:tcPr" if cur_cell.is_some() => {
+                    "w:tcPr" if cur_cell.is_some() => {
                         if let Some(ref mut cell) = cur_cell {
                             if cell.tc_pr.is_none() {
                                 cell.tc_pr = Some(PrContainerSpan::new(
@@ -1360,7 +1363,7 @@ pub fn table_style_preset(
                             }
                         }
                     }
-                    b"w:tcBorders" if in_tc_pr => {
+                    "w:tcBorders" if in_tc_pr => {
                         if let Some(ref mut cell) = cur_cell {
                             if let Some(ref mut pr) = cell.tc_pr {
                                 pr.existing_borders = Some(ByteSpan {
@@ -1386,7 +1389,7 @@ pub fn table_style_preset(
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:tbl" {
+                if qn.as_ref() == "w:tbl" {
                     tbl_depth = tbl_depth.saturating_sub(1);
                     continue;
                 }
@@ -1394,7 +1397,7 @@ pub fn table_style_preset(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:tblBorders" if in_tbl_borders => {
+                    "w:tblBorders" if in_tbl_borders => {
                         in_tbl_borders = false;
                         if let Some(ref mut pr) = tbl_pr {
                             pr.existing_borders = Some(ByteSpan {
@@ -1403,21 +1406,21 @@ pub fn table_style_preset(
                             });
                         }
                     }
-                    b"w:tblPr" if in_tbl_pr => {
+                    "w:tblPr" if in_tbl_pr => {
                         in_tbl_pr = false;
                         if let Some(ref mut pr) = tbl_pr {
                             pr.close_start = Some(base + ev_start);
                             pr.full_span.end = base + ev_end;
                         }
                     }
-                    b"w:trPr" if in_tr_pr => {
+                    "w:trPr" if in_tr_pr => {
                         in_tr_pr = false;
                         cur_tr_pr_span = Some(ByteSpan {
                             start: cur_tr_pr_start,
                             end: base + ev_end,
                         });
                     }
-                    b"w:tcBorders" if in_tc_borders => {
+                    "w:tcBorders" if in_tc_borders => {
                         in_tc_borders = false;
                         if let Some(ref mut cell) = cur_cell {
                             if let Some(ref mut pr) = cell.tc_pr {
@@ -1428,7 +1431,7 @@ pub fn table_style_preset(
                             }
                         }
                     }
-                    b"w:tcPr" if in_tc_pr => {
+                    "w:tcPr" if in_tc_pr => {
                         in_tc_pr = false;
                         if let Some(ref mut cell) = cur_cell {
                             if let Some(ref mut pr) = cell.tc_pr {
@@ -1437,14 +1440,14 @@ pub fn table_style_preset(
                             }
                         }
                     }
-                    b"w:tc" => {
+                    "w:tc" => {
                         in_tc_pr = false;
                         in_tc_borders = false;
                         if let Some(cell) = cur_cell.take() {
                             cell_slots.push(cell);
                         }
                     }
-                    b"w:tr" => {
+                    "w:tr" => {
                         if let (Some(r_idx), Some(open_end)) =
                             (cur_row_idx.take(), cur_tr_open_end.take())
                         {
@@ -1460,7 +1463,9 @@ pub fn table_style_preset(
     }
 
     let tbl_insert_offset = tbl_open_end.ok_or_else(|| {
-        ReviewError::Edit(format!("failed to locate <w:tbl> opening tag for table {table_idx}"))
+        ReviewError::Edit(format!(
+            "failed to locate <w:tbl> opening tag for table {table_idx}"
+        ))
     })?;
 
     let mut patches = PatchSet::new();
@@ -1643,10 +1648,10 @@ fn render_pr_container(tag_name: &str, children: &[(String, String)]) -> String 
     }
 }
 
-fn read_attr_str(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+fn read_attr_str(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
-            if let Ok(v) = attr.unescape_value() {
+            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                 return Some(v.into_owned());
             }
         }
@@ -1674,14 +1679,14 @@ fn parse_tc_pr_direct_children(tc_pr_xml: &str) -> Result<Vec<(String, String)>,
             Event::Start(ref e) => {
                 if depth == 1 {
                     child_start = ev_start;
-                    child_name = crate::bytes_to_string(e.name().as_ref());
+                    child_name = e.name().as_ref().to_string();
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
                 if depth == 1 {
                     children.push((
-                        crate::bytes_to_string(e.name().as_ref()),
+                        e.name().as_ref().to_string(),
                         tc_pr_xml[ev_start..ev_end].to_string(),
                     ));
                 }
@@ -1725,13 +1730,13 @@ fn extract_cell_tc_pr_children(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if depth == 1 && e.name().as_ref() == b"w:tcPr" {
+                if depth == 1 && e.name().as_ref() == "w:tcPr" {
                     tc_pr_start = ev_start;
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                if depth == 1 && e.name().as_ref() == b"w:tcPr" {
+                if depth == 1 && e.name().as_ref() == "w:tcPr" {
                     tc_pr_span = Some(ByteSpan {
                         start: cell.span.start + ev_start,
                         end: cell.span.start + ev_end,
@@ -1741,7 +1746,7 @@ fn extract_cell_tc_pr_children(
             }
             Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
-                if depth == 1 && e.name().as_ref() == b"w:tcPr" {
+                if depth == 1 && e.name().as_ref() == "w:tcPr" {
                     tc_pr_span = Some(ByteSpan {
                         start: cell.span.start + tc_pr_start,
                         end: cell.span.start + ev_end,
@@ -1788,9 +1793,9 @@ fn parse_tc_w_dxa(children: &[(String, String)]) -> Option<u32> {
     let (_, raw) = children.iter().find(|(n, _)| n == "w:tcW")?;
     let mut reader = Reader::from_str(raw);
     if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-        let w_type = read_attr_str(e, b"w:type").unwrap_or_else(|| "dxa".to_string());
+        let w_type = read_attr_str(e, "w:type").unwrap_or_else(|| "dxa".to_string());
         if w_type == "dxa" || w_type.is_empty() {
-            return read_attr_str(e, b"w:w").and_then(|v| v.trim().parse::<u32>().ok());
+            return read_attr_str(e, "w:w").and_then(|v| v.trim().parse::<u32>().ok());
         }
     }
     None
@@ -1973,15 +1978,15 @@ fn patch_paragraph_h_align(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if depth == 0 && e.name().as_ref() == b"w:p" {
+                if depth == 0 && e.name().as_ref() == "w:p" {
                     p_open_end = Some(para_span.start + ev_end);
-                } else if depth == 1 && e.name().as_ref() == b"w:pPr" {
+                } else if depth == 1 && e.name().as_ref() == "w:pPr" {
                     ppr_start = ev_start;
                 }
                 depth += 1;
             }
             Event::Empty(ref e) => {
-                if depth == 1 && e.name().as_ref() == b"w:pPr" {
+                if depth == 1 && e.name().as_ref() == "w:pPr" {
                     ppr_span = Some(ByteSpan {
                         start: para_span.start + ev_start,
                         end: para_span.start + ev_end,
@@ -1991,7 +1996,7 @@ fn patch_paragraph_h_align(
             }
             Event::End(ref e) => {
                 depth = depth.saturating_sub(1);
-                if depth == 1 && e.name().as_ref() == b"w:pPr" {
+                if depth == 1 && e.name().as_ref() == "w:pPr" {
                     ppr_span = Some(ByteSpan {
                         start: para_span.start + ppr_start,
                         end: para_span.start + ev_end,
@@ -2037,7 +2042,7 @@ fn row_has_tbl_header(tr_children: &[(String, String)]) -> bool {
     };
     let mut reader = Reader::from_str(raw);
     if let Ok(Event::Start(ref e) | Event::Empty(ref e)) = reader.read_event() {
-        if let Some(val) = read_attr_str(e, b"w:val") {
+        if let Some(val) = read_attr_str(e, "w:val") {
             return !matches!(val.trim(), "0" | "false" | "off");
         }
     }
@@ -2077,7 +2082,7 @@ fn extract_tbl_and_row_prs(
             Event::Eof => break,
             Event::Start(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:tbl" {
+                if qn.as_ref() == "w:tbl" {
                     tbl_depth += 1;
                     if tbl_depth == 1 && tbl_open_end.is_none() {
                         tbl_open_end = Some(base + ev_end);
@@ -2088,21 +2093,23 @@ fn extract_tbl_and_row_prs(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:tblPr" if tbl_pr_span.is_none() && cur_row_open_end.is_none() => {
+                    "w:tblPr" if tbl_pr_span.is_none() && cur_row_open_end.is_none() => {
                         in_tbl_pr = true;
                         tbl_pr_start = base + ev_start;
                     }
-                    b"w:tr" => {
+                    "w:tr" => {
                         cur_row_open_end = Some(base + ev_end);
                         cur_tr_pr_span = None;
                         in_tr_pr = false;
                         in_tc = false;
                     }
-                    b"w:trPr" if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() => {
+                    "w:trPr"
+                        if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() =>
+                    {
                         in_tr_pr = true;
                         tr_pr_start = base + ev_start;
                     }
-                    b"w:tc" if cur_row_open_end.is_some() => {
+                    "w:tc" if cur_row_open_end.is_some() => {
                         in_tc = true;
                     }
                     _ => {}
@@ -2113,13 +2120,15 @@ fn extract_tbl_and_row_prs(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:tblPr" if tbl_pr_span.is_none() && cur_row_open_end.is_none() => {
+                    "w:tblPr" if tbl_pr_span.is_none() && cur_row_open_end.is_none() => {
                         tbl_pr_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
                         });
                     }
-                    b"w:trPr" if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() => {
+                    "w:trPr"
+                        if cur_row_open_end.is_some() && !in_tc && cur_tr_pr_span.is_none() =>
+                    {
                         cur_tr_pr_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
@@ -2130,7 +2139,7 @@ fn extract_tbl_and_row_prs(
             }
             Event::End(ref e) => {
                 let qn = e.name();
-                if qn.as_ref() == b"w:tbl" {
+                if qn.as_ref() == "w:tbl" {
                     tbl_depth = tbl_depth.saturating_sub(1);
                     continue;
                 }
@@ -2138,24 +2147,24 @@ fn extract_tbl_and_row_prs(
                     continue;
                 }
                 match qn.as_ref() {
-                    b"w:tblPr" if in_tbl_pr => {
+                    "w:tblPr" if in_tbl_pr => {
                         in_tbl_pr = false;
                         tbl_pr_span = Some(ByteSpan {
                             start: tbl_pr_start,
                             end: base + ev_end,
                         });
                     }
-                    b"w:trPr" if in_tr_pr => {
+                    "w:trPr" if in_tr_pr => {
                         in_tr_pr = false;
                         cur_tr_pr_span = Some(ByteSpan {
                             start: tr_pr_start,
                             end: base + ev_end,
                         });
                     }
-                    b"w:tc" => {
+                    "w:tc" => {
                         in_tc = false;
                     }
-                    b"w:tr" => {
+                    "w:tr" => {
                         if let Some(open_end) = cur_row_open_end.take() {
                             row_prs.push((open_end, cur_tr_pr_span.take()));
                         }
@@ -2169,9 +2178,8 @@ fn extract_tbl_and_row_prs(
         }
     }
 
-    let open_end = tbl_open_end.ok_or_else(|| {
-        ReviewError::Edit("failed to locate <w:tbl> opening tag".to_string())
-    })?;
+    let open_end = tbl_open_end
+        .ok_or_else(|| ReviewError::Edit("failed to locate <w:tbl> opening tag".to_string()))?;
     Ok((open_end, tbl_pr_span, row_prs))
 }
 
@@ -2383,7 +2391,12 @@ pub fn table_set_props(
                 );
             }
             let mar_xml = render_pr_container("w:tblCellMar", &mar_children);
-            upsert_ranked_child(&mut tbl_children, "w:tblCellMar", mar_xml, tbl_pr_child_rank);
+            upsert_ranked_child(
+                &mut tbl_children,
+                "w:tblCellMar",
+                mar_xml,
+                tbl_pr_child_rank,
+            );
         }
 
         let tbl_pr_xml = render_pr_container("w:tblPr", &tbl_children);
@@ -2946,24 +2959,12 @@ pub fn table_set_formula(
             }
             values.iter().sum::<f64>() / (values.len() as f64)
         }
-        FormulaFunc::Min => values
-            .iter()
-            .copied()
-            .reduce(f64::min)
-            .ok_or_else(|| {
-                ReviewError::Edit(format!(
-                    "formula '{expr}' found no numeric cells for MIN"
-                ))
-            })?,
-        FormulaFunc::Max => values
-            .iter()
-            .copied()
-            .reduce(f64::max)
-            .ok_or_else(|| {
-                ReviewError::Edit(format!(
-                    "formula '{expr}' found no numeric cells for MAX"
-                ))
-            })?,
+        FormulaFunc::Min => values.iter().copied().reduce(f64::min).ok_or_else(|| {
+            ReviewError::Edit(format!("formula '{expr}' found no numeric cells for MIN"))
+        })?,
+        FormulaFunc::Max => values.iter().copied().reduce(f64::max).ok_or_else(|| {
+            ReviewError::Edit(format!("formula '{expr}' found no numeric cells for MAX"))
+        })?,
     };
 
     let norm_expr = format!("={}({})", func.as_str(), norm_args.join(","));
@@ -3107,9 +3108,7 @@ fn escape_rfc4180_field(field: &str, delimiter: char) -> String {
     out
 }
 
-fn extract_normalized_table_matrix(
-    rows: &[TableRowSpan],
-) -> (Vec<Vec<String>>, usize, bool) {
+fn extract_normalized_table_matrix(rows: &[TableRowSpan]) -> (Vec<Vec<String>>, usize, bool) {
     let num_cols = rows
         .iter()
         .map(|r| r.cells.iter().map(|c| c.grid_span.max(1)).sum::<usize>())
@@ -3400,8 +3399,8 @@ pub fn table_from_csv(
         } else {
             "<w:trPr><w:cantSplit/></w:trPr>"
         };
-        let tc_borders = preset_cell_borders_xml(effective_preset, r_idx, num_rows, false)
-            .unwrap_or_default();
+        let tc_borders =
+            preset_cell_borders_xml(effective_preset, r_idx, num_rows, false).unwrap_or_default();
         let is_header_row = opts.has_header && r_idx == 0;
 
         let mut cells_xml = String::new();
@@ -3546,7 +3545,8 @@ pub fn table_merge_cells(
     let mut patches = PatchSet::new();
     for (offset_r, intersecting) in per_row_cells.iter().enumerate() {
         let lead = intersecting[0];
-        let (tc_open_tag, tc_pr_span, mut tc_pr_children) = extract_cell_tc_pr_children(doc_xml, lead)?;
+        let (tc_open_tag, tc_pr_span, mut tc_pr_children) =
+            extract_cell_tc_pr_children(doc_xml, lead)?;
 
         // Sum dxa widths across horizontally merged cells if present.
         let mut width_sum = 0u32;
@@ -3656,7 +3656,10 @@ pub fn table_merge_cells(
         };
 
         let tc_pr_xml = render_tc_pr(&tc_pr_children);
-        patches.replace(lead.span, format!("{tc_open_tag}{tc_pr_xml}{paras_xml}</w:tc>"));
+        patches.replace(
+            lead.span,
+            format!("{tc_open_tag}{tc_pr_xml}{paras_xml}</w:tc>"),
+        );
 
         for extra in &intersecting[1..] {
             patches.delete(extra.span);
@@ -3677,23 +3680,23 @@ fn parse_tbl_grid_col_widths(doc_xml: &str, tbl_span: ByteSpan) -> Vec<u32> {
         match reader.read_event() {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(ref e)) => {
-                if e.name().as_ref() == b"w:tbl" {
+                if e.name().as_ref() == "w:tbl" {
                     tbl_depth += 1;
-                } else if tbl_depth == 1 && e.name().as_ref() == b"w:tblGrid" {
+                } else if tbl_depth == 1 && e.name().as_ref() == "w:tblGrid" {
                     in_grid = true;
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if tbl_depth == 1 && in_grid && e.name().as_ref() == b"w:gridCol" {
-                    if let Some(w) = read_attr_str(e, b"w:w").and_then(|v| v.parse::<u32>().ok()) {
+                if tbl_depth == 1 && in_grid && e.name().as_ref() == "w:gridCol" {
+                    if let Some(w) = read_attr_str(e, "w:w").and_then(|v| v.parse::<u32>().ok()) {
                         widths.push(w);
                     }
                 }
             }
             Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == b"w:tbl" {
+                if e.name().as_ref() == "w:tbl" {
                     tbl_depth = tbl_depth.saturating_sub(1);
-                } else if tbl_depth == 1 && e.name().as_ref() == b"w:tblGrid" {
+                } else if tbl_depth == 1 && e.name().as_ref() == "w:tblGrid" {
                     break;
                 }
             }
@@ -3783,7 +3786,8 @@ pub fn table_split_cell(
         };
 
         let span = cell.grid_span.max(1);
-        let (tc_open_tag, tc_pr_span, mut tc_pr_children) = extract_cell_tc_pr_children(doc_xml, cell)?;
+        let (tc_open_tag, tc_pr_span, mut tc_pr_children) =
+            extract_cell_tc_pr_children(doc_xml, cell)?;
         let orig_w = parse_tc_w_dxa(&tc_pr_children);
 
         tc_pr_children.retain(|(n, _)| n != "w:gridSpan" && n != "w:vMerge");
@@ -3942,7 +3946,7 @@ pub fn table_set_col_widths(
         match ev {
             Event::Eof => break,
             Event::Start(ref e) => {
-                if e.name().as_ref() == b"w:tbl" {
+                if e.name().as_ref() == "w:tbl" {
                     tbl_depth += 1;
                     if tbl_depth == 1 && tbl_open_end.is_none() {
                         tbl_open_end = Some(base + ev_end);
@@ -3953,17 +3957,17 @@ pub fn table_set_col_widths(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:tblPr" if tbl_pr_end.is_none() => in_tbl_pr = true,
-                    b"w:tblW" if in_tbl_pr => {
+                    "w:tblPr" if tbl_pr_end.is_none() => in_tbl_pr = true,
+                    "w:tblW" if in_tbl_pr => {
                         tbl_w_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
                         });
                     }
-                    b"w:tblGrid" if tbl_grid_span.is_none() => {
+                    "w:tblGrid" if tbl_grid_span.is_none() => {
                         grid_start = base + ev_start;
                     }
-                    b"w:tr" => break,
+                    "w:tr" => break,
                     _ => {}
                 }
             }
@@ -3972,16 +3976,16 @@ pub fn table_set_col_widths(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:tblPr" if tbl_pr_end.is_none() => {
+                    "w:tblPr" if tbl_pr_end.is_none() => {
                         tbl_pr_end = Some(base + ev_end);
                     }
-                    b"w:tblW" if in_tbl_pr => {
+                    "w:tblW" if in_tbl_pr => {
                         tbl_w_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
                         });
                     }
-                    b"w:tblGrid" if tbl_grid_span.is_none() => {
+                    "w:tblGrid" if tbl_grid_span.is_none() => {
                         tbl_grid_span = Some(ByteSpan {
                             start: base + ev_start,
                             end: base + ev_end,
@@ -3991,7 +3995,7 @@ pub fn table_set_col_widths(
                 }
             }
             Event::End(ref e) => {
-                if e.name().as_ref() == b"w:tbl" {
+                if e.name().as_ref() == "w:tbl" {
                     tbl_depth = tbl_depth.saturating_sub(1);
                     continue;
                 }
@@ -3999,11 +4003,11 @@ pub fn table_set_col_widths(
                     continue;
                 }
                 match e.name().as_ref() {
-                    b"w:tblPr" if in_tbl_pr => {
+                    "w:tblPr" if in_tbl_pr => {
                         in_tbl_pr = false;
                         tbl_pr_end = Some(base + ev_end);
                     }
-                    b"w:tblGrid" if tbl_grid_span.is_none() => {
+                    "w:tblGrid" if tbl_grid_span.is_none() => {
                         tbl_grid_span = Some(ByteSpan {
                             start: grid_start,
                             end: base + ev_end,
@@ -4180,7 +4184,7 @@ fn try_toggle_w14_checkbox(
                 Event::Start(ref e) | Event::Empty(ref e) => {
                     let is_start = matches!(ev, Event::Start(_));
                     match e.name().as_ref() {
-                        b"w:sdt" => {
+                        "w:sdt" => {
                             if is_start {
                                 if sdt_depth == 0 {
                                     in_sdt = true;
@@ -4192,29 +4196,28 @@ fn try_toggle_w14_checkbox(
                                 sdt_depth += 1;
                             }
                         }
-                        b"w:sdtContent" if in_sdt && is_start => {
+                        "w:sdtContent" if in_sdt && is_start => {
                             in_sdt_content = true;
                         }
-                        b"w14:checkbox" if in_sdt => {
+                        "w14:checkbox" if in_sdt => {
                             has_checkbox = true;
                         }
-                        b"w14:checked" if in_sdt => {
+                        "w14:checked" if in_sdt => {
                             checked_span = Some(ByteSpan {
                                 start: para.span.start + ev_start,
                                 end: para.span.start + ev_end,
                             });
                         }
-                        b"w:alias" | b"w:tag" if in_sdt => {
+                        "w:alias" | "w:tag" if in_sdt => {
                             for attr in e.attributes().flatten() {
-                                if attr.key.as_ref() == b"w:val" {
-                                    let val = crate::bytes_to_cow_str(&attr.value);
-                                    if val.contains(label) {
+                                if attr.key.as_ref() == "w:val" {
+                                    if attr.value.contains(label) {
                                         alias_or_tag_matches = true;
                                     }
                                 }
                             }
                         }
-                        b"w:t" if in_sdt_content && is_start => {
+                        "w:t" if in_sdt_content && is_start => {
                             in_t = true;
                             t_text_start = ev_end;
                         }
@@ -4222,7 +4225,7 @@ fn try_toggle_w14_checkbox(
                     }
                 }
                 Event::End(ref e) => match e.name().as_ref() {
-                    b"w:t" if in_t => {
+                    "w:t" if in_t => {
                         in_t = false;
                         if content_t_span.is_none() {
                             content_t_span = Some(ByteSpan {
@@ -4231,10 +4234,10 @@ fn try_toggle_w14_checkbox(
                             });
                         }
                     }
-                    b"w:sdtContent" if in_sdt => {
+                    "w:sdtContent" if in_sdt => {
                         in_sdt_content = false;
                     }
-                    b"w:sdt" if sdt_depth > 0 => {
+                    "w:sdt" if sdt_depth > 0 => {
                         sdt_depth -= 1;
                         if sdt_depth == 0 {
                             if has_checkbox
@@ -4465,7 +4468,11 @@ mod tests {
         let rows_s = parse_table_structure(&split, idx_s.tables[0].span).unwrap();
         assert_eq!(rows_s[0].cells.len(), 3);
         assert_eq!(rows_s[1].cells.len(), 3);
-        assert!(rows_s.iter().all(|r| r.cells.iter().all(|c| c.grid_span == 1 && c.v_merge.is_none())));
+        assert!(rows_s.iter().all(|r| {
+            r.cells
+                .iter()
+                .all(|c| c.grid_span == 1 && c.v_merge.is_none())
+        }));
     }
 
     #[test]
@@ -4719,8 +4726,7 @@ mod tests {
             r#"</w:tbl></w:body></w:document>"#
         );
 
-        let (apa_doc, apa_rep) =
-            table_style_preset(doc, 0, TablePreset::Apa, true, true).unwrap();
+        let (apa_doc, apa_rep) = table_style_preset(doc, 0, TablePreset::Apa, true, true).unwrap();
         assert_eq!(apa_rep.action, "table_style_apa");
         assert!(apa_doc.contains(r#"<w:top w:val="single" w:sz="6" w:space="0" w:color="auto"/>"#));
         assert!(apa_doc.contains(r#"<w:insideV w:val="none"/>"#));
@@ -4728,14 +4734,20 @@ mod tests {
         let (ieee_doc, ieee_rep) =
             table_style_preset(doc, 0, TablePreset::Ieee, true, true).unwrap();
         assert_eq!(ieee_rep.action, "table_style_ieee");
-        assert!(ieee_doc.contains(r#"<w:top w:val="double" w:sz="4" w:space="0" w:color="auto"/>"#));
-        assert!(ieee_doc.contains(r#"<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#));
+        assert!(
+            ieee_doc.contains(r#"<w:top w:val="double" w:sz="4" w:space="0" w:color="auto"/>"#)
+        );
+        assert!(
+            ieee_doc.contains(r#"<w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#)
+        );
 
         // Transitioning from three-line/ieee to Grid replaces leftover w:val="none" cell borders.
         let (grid_doc, grid_rep) =
             table_style_preset(&ieee_doc, 0, TablePreset::Grid, false, true).unwrap();
         assert_eq!(grid_rep.action, "table_style_grid");
-        assert!(grid_doc.contains(r#"<w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#));
+        assert!(
+            grid_doc.contains(r#"<w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>"#)
+        );
         assert!(!grid_doc.contains(r#"<w:left w:val="none"/>"#));
 
         // Props: table-level --h-align center + --preset three-line + margins -> strict CT_TblPr order.
@@ -4775,14 +4787,30 @@ mod tests {
         .unwrap();
         let idx = DocumentIndex::parse(&cell_aligned).unwrap();
         let rows = parse_table_structure(&cell_aligned, idx.tables[0].span).unwrap();
-        assert!(!rows[0].cells[1].span.slice(&cell_aligned).contains(r#"<w:jc w:val="right"/>"#));
-        assert!(rows[1].cells[1].span.slice(&cell_aligned).contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#));
-        assert!(rows[2].cells[1].span.slice(&cell_aligned).contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#));
+        assert!(
+            !rows[0].cells[1]
+                .span
+                .slice(&cell_aligned)
+                .contains(r#"<w:jc w:val="right"/>"#)
+        );
+        assert!(
+            rows[1].cells[1]
+                .span
+                .slice(&cell_aligned)
+                .contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#)
+        );
+        assert!(
+            rows[2].cells[1]
+                .span
+                .slice(&cell_aligned)
+                .contains(r#"<w:pPr><w:jc w:val="right"/></w:pPr>"#)
+        );
     }
 
     #[test]
     fn table_set_formula_evaluates_directions_ranges_gridspan_and_nested_tables() {
-        let inner_tbl = r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>999</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+        let inner_tbl =
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>999</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
         let doc = format!(
             concat!(
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
@@ -4880,14 +4908,19 @@ mod tests {
         assert!(doc_with_tbl.contains("<w:tblHeader/>"));
         assert!(doc_with_tbl.contains(r#"<w:top w:val="single" w:sz="12""#));
         assert!(doc_with_tbl.contains(r#"<w:bottom w:val="single" w:sz="6""#));
-        assert!(doc_with_tbl.find("Results Section").unwrap() < doc_with_tbl.find("<w:tbl>").unwrap());
+        assert!(
+            doc_with_tbl.find("Results Section").unwrap() < doc_with_tbl.find("<w:tbl>").unwrap()
+        );
         assert!(doc_with_tbl.find("</w:tbl>").unwrap() < doc_with_tbl.find("<w:sectPr>").unwrap());
 
         // Export back as CSV, TSV, MD, JSON and verify exact lossless RFC-4180 roundtrip.
         let exp_csv = table_export(&doc_with_tbl, 0, TableExportFormat::Csv).unwrap();
         assert_eq!(exp_csv.rows, 3);
         assert_eq!(exp_csv.cols, 3);
-        assert_eq!(exp_csv.matrix[0], vec!["Metric, Unit", "Quote \"Test\"", "中文列"]);
+        assert_eq!(
+            exp_csv.matrix[0],
+            vec!["Metric, Unit", "Quote \"Test\"", "中文列"]
+        );
         assert_eq!(exp_csv.matrix[1], vec!["Line1\nLine2", "42", "气候模型"]);
         assert_eq!(exp_csv.matrix[2], vec!["Alpha", "3.14", ""]);
         assert!(exp_csv.content.contains("\"Metric, Unit\""));
@@ -4898,10 +4931,17 @@ mod tests {
         assert_eq!(parsed_back, exp_csv.matrix);
 
         let exp_tsv = table_export(&doc_with_tbl, 0, TableExportFormat::Tsv).unwrap();
-        assert_eq!(parse_delimited_csv(&exp_tsv.content, '\t').unwrap(), exp_csv.matrix);
+        assert_eq!(
+            parse_delimited_csv(&exp_tsv.content, '\t').unwrap(),
+            exp_csv.matrix
+        );
 
         let exp_md = table_export(&doc_with_tbl, 0, TableExportFormat::Md).unwrap();
-        assert!(exp_md.content.contains("| Metric, Unit | Quote \"Test\" | 中文列 |"));
+        assert!(
+            exp_md
+                .content
+                .contains("| Metric, Unit | Quote \"Test\" | 中文列 |")
+        );
         assert!(exp_md.content.contains("Line1<br>Line2"));
 
         let exp_json = table_export(&doc_with_tbl, 0, TableExportFormat::Json).unwrap();
@@ -4978,10 +5018,16 @@ mod tests {
         // Rejecting all revisions deletes both newly inserted rows cleanly!
         let idx_ins = DocumentIndex::parse(&inserted).unwrap();
         let revs = crate::accept::list_revisions(&inserted, &idx_ins);
-        assert!(revs.iter().any(|r| r.kind == "ins" && r.author == "Reviewer"));
+        assert!(
+            revs.iter()
+                .any(|r| r.kind == "ins" && r.author == "Reviewer")
+        );
         let (rejected_ins, _) = crate::accept::reject_all_revisions(&inserted, &idx_ins).unwrap();
-        let rows_after_reject =
-            parse_table_structure(&rejected_ins, DocumentIndex::parse(&rejected_ins).unwrap().tables[0].span).unwrap();
+        let rows_after_reject = parse_table_structure(
+            &rejected_ins,
+            DocumentIndex::parse(&rejected_ins).unwrap().tables[0].span,
+        )
+        .unwrap();
         assert_eq!(rows_after_reject.len(), 2);
         assert_eq!(rows_after_reject[1].cells[0].text, "Alpha");
 
@@ -4989,8 +5035,11 @@ mod tests {
         let (accepted_ins, _) = crate::accept::accept_all_revisions(&inserted, &idx_ins).unwrap();
         assert!(!accepted_ins.contains("<w:ins"));
         assert!(accepted_ins.contains("<w:cantSplit/>"));
-        let rows_after_accept =
-            parse_table_structure(&accepted_ins, DocumentIndex::parse(&accepted_ins).unwrap().tables[0].span).unwrap();
+        let rows_after_accept = parse_table_structure(
+            &accepted_ins,
+            DocumentIndex::parse(&accepted_ins).unwrap().tables[0].span,
+        )
+        .unwrap();
         assert_eq!(rows_after_accept.len(), 4);
         assert_eq!(rows_after_accept[1].cells[0].text, "Gamma");
         assert_eq!(rows_after_accept[3].cells[0].text, "Beta");
@@ -5011,8 +5060,11 @@ mod tests {
         let (restored, _) = crate::accept::reject_all_revisions(&deleted_tr, &idx_del).unwrap();
         assert!(!restored.contains("<w:del"));
         assert!(!restored.contains("<w:delText"));
-        let rows_restored =
-            parse_table_structure(&restored, DocumentIndex::parse(&restored).unwrap().tables[0].span).unwrap();
+        let rows_restored = parse_table_structure(
+            &restored,
+            DocumentIndex::parse(&restored).unwrap().tables[0].span,
+        )
+        .unwrap();
         assert_eq!(rows_restored.len(), 2);
         assert_eq!(rows_restored[1].cells[0].text, "Alpha");
         assert_eq!(rows_restored[1].cells[1].text, "1.0");
@@ -5021,8 +5073,11 @@ mod tests {
         let (accepted_del, _) = crate::accept::accept_all_revisions(&deleted_tr, &idx_del).unwrap();
         assert!(!accepted_del.contains("Alpha"));
         assert!(!accepted_del.contains("<w:del"));
-        let rows_deleted =
-            parse_table_structure(&accepted_del, DocumentIndex::parse(&accepted_del).unwrap().tables[0].span).unwrap();
+        let rows_deleted = parse_table_structure(
+            &accepted_del,
+            DocumentIndex::parse(&accepted_del).unwrap().tables[0].span,
+        )
+        .unwrap();
         assert_eq!(rows_deleted.len(), 1);
         assert_eq!(rows_deleted[0].cells[0].text, "Metric");
     }
@@ -5059,10 +5114,22 @@ mod tests {
 
         let out_idx = DocumentIndex::parse(&converted).unwrap();
         assert_eq!(out_idx.tables.len(), 0);
-        let texts: Vec<&str> = out_idx.paragraphs.iter().map(|p| p.final_text.as_str()).collect();
+        let texts: Vec<&str> = out_idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .collect();
         assert_eq!(
             texts,
-            vec!["Before", "Cell 1", "Math: ", "OuterBefore", "NestedCell", "Final", "After"]
+            vec![
+                "Before",
+                "Cell 1",
+                "Math: ",
+                "OuterBefore",
+                "NestedCell",
+                "Final",
+                "After"
+            ]
         );
     }
 }

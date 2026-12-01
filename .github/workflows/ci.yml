@@ -5,34 +5,156 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_REF="origin/${{ github.base_ref }}"
+          CHANGED=$(git diff --name-only "${BASE_REF}...HEAD" || true)
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          RUN_RUST=$(python3 - <<'PY' "$CHANGED"
+          import fnmatch
+          import sys
+
+          files = [line.strip() for line in sys.argv[1].splitlines() if line.strip()]
+          doc_globs = [
+              "docs/*",
+              "docs/**",
+              "README.md",
+              "ARCHITECTURE.md",
+              "skills/*",
+              "skills/**",
+              ".readthedocs.yaml",
+              "LICENSE*",
+              "benchmarks/*",
+              "benchmarks/**",
+              "*.md",
+          ]
+          if not files:
+              print("true")
+              sys.exit(0)
+          for f in files:
+              if not any(fnmatch.fnmatch(f, pat) for pat in doc_globs):
+                  print("true")
+                  sys.exit(0)
+          print("false")
+          PY
+          )
+          echo "rust=$RUN_RUST" >> "$GITHUB_OUTPUT"
+          echo "RUST_REQUIRED=$RUN_RUST"
+
+      - name: Version guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = cargo["workspace"]["package"]["version"]
+          assert re.match(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$", ver), f"Invalid SemVer in Cargo.toml: {ver!r}"
+
+          if os.environ.get("EVENT_NAME") == "pull_request":
+              base_ref = f"origin/{os.environ['BASE_REF']}"
+              base_raw = subprocess.check_output(["git", "show", f"{base_ref}:Cargo.toml"], text=True)
+              base_ver = tomllib.loads(base_raw)["workspace"]["package"]["version"]
+              if ver != base_ver:
+                  existing_tags = subprocess.check_output(["git", "tag", "-l", f"v{ver}"], text=True).strip()
+                  assert not existing_tags, f"Cargo.toml bumped to {ver}, but tag v{ver} already exists!"
+                  print(f"VERSION_BUMP_GUARD_OK {base_ver} -> {ver}")
+                  raise SystemExit(0)
+          print(f"VERSION_GUARD_OK version={ver}")
+          PY
+
+  rust-quality:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check rustdoc without warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+
+      - name: Check Clippy correctness lints
+        run: cargo clippy --workspace --all-targets --profile fast-test -- -A clippy::all -D clippy::correctness
+
   test-and-smoke:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run workspace tests
+      - name: Run workspace tests (fast-test)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --workspace
+        run: cargo test --profile fast-test --workspace
 
-      - name: Build wordx binary
+      - name: Build wordx binary (fast-test)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --bin wordx
+        run: cargo build --profile fast-test --bin wordx
 
       - name: CLI & MCP smoke test
         shell: bash
@@ -48,7 +170,7 @@ jobs:
           cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
           expected_ver = cargo["workspace"]["package"]["version"]
           exe = "wordx.exe" if os.name == "nt" else "wordx"
-          wordx = str((pathlib.Path("target/debug") / exe).resolve())
+          wordx = str((pathlib.Path("target/fast-test") / exe).resolve())
 
           ver_out = subprocess.check_output([wordx, "--version"], text=True).strip()
           assert ver_out == f"wordx {expected_ver}", f"unexpected --version: {ver_out!r}"
@@ -130,13 +252,16 @@ jobs:
           PY
 
   docs-check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
         with:
-          node-version: "20"
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
 
       - name: Check JS syntax
         run: |
@@ -166,6 +291,10 @@ jobs:
               "wordx-win32-x64",
           }
           assert set(npm_meta.get("optionalDependencies", {}).keys()) == expected_platforms, npm_meta
+
+          assert pathlib.Path(".readthedocs.yaml").is_file(), "missing .readthedocs.yaml"
+          assert pathlib.Path("docs/index.html").is_file(), "missing docs/index.html"
+          assert pathlib.Path("docs/assets/wordx-promo.mp4").is_file(), "missing docs/assets/wordx-promo.mp4"
           print(f"RELEASE_MANIFEST_OK cargo_version={ver}")
           PY
 

@@ -28,8 +28,7 @@ impl BibFileBackend {
         let is_json = ext.eq_ignore_ascii_case("json")
             || trimmed.starts_with('[')
             || trimmed.starts_with('{');
-        let is_ris = !is_json
-            && (ext.eq_ignore_ascii_case("ris") || trimmed.starts_with("TY  -"));
+        let is_ris = !is_json && (ext.eq_ignore_ascii_case("ris") || trimmed.starts_with("TY  -"));
 
         let entries = if is_json {
             parse_csl_json(&raw)?
@@ -235,7 +234,8 @@ pub fn parse_bibtex(input: &str) -> Result<Vec<BibEntry>, CiteError> {
         }
         i += 1;
         let type_start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
         {
             i += 1;
         }
@@ -329,7 +329,8 @@ fn parse_bibtex_body(entry_type: &str, body: &str) -> Result<Option<BibEntry>, C
         .and_then(|s| extract_year(s))
         .unwrap_or_default();
 
-    let (authors, mut first_author) = parse_bibtex_authors(fields.get("author").map(String::as_str).unwrap_or(""));
+    let (authors, mut first_author) =
+        parse_bibtex_authors(fields.get("author").map(String::as_str).unwrap_or(""));
     if first_author.is_empty() {
         first_author = "Unknown".to_string();
     }
@@ -346,7 +347,11 @@ fn parse_bibtex_body(entry_type: &str, body: &str) -> Result<Option<BibEntry>, C
         "container-title",
         fields.get("journal").or_else(|| fields.get("booktitle")),
     );
-    insert_opt(&mut csl, "container-title-short", fields.get("shortjournal"));
+    insert_opt(
+        &mut csl,
+        "container-title-short",
+        fields.get("shortjournal"),
+    );
     insert_opt(&mut csl, "volume", fields.get("volume"));
     insert_opt(
         &mut csl,
@@ -357,7 +362,15 @@ fn parse_bibtex_body(entry_type: &str, body: &str) -> Result<Option<BibEntry>, C
     insert_opt(&mut csl, "DOI", fields.get("doi"));
     insert_opt(&mut csl, "URL", fields.get("url"));
     insert_opt(&mut csl, "publisher", fields.get("publisher"));
-    insert_opt(&mut csl, "_record_number", fields.get("note").filter(|n| n.starts_with('#')).map(|n| n.trim_start_matches('#').to_string()).as_ref());
+    insert_opt(
+        &mut csl,
+        "_record_number",
+        fields
+            .get("note")
+            .filter(|n| n.starts_with('#'))
+            .map(|n| n.trim_start_matches('#').to_string())
+            .as_ref(),
+    );
 
     if !authors.is_empty() {
         csl.insert("author".to_string(), Value::Array(authors));
@@ -593,7 +606,11 @@ pub fn parse_ris(input: &str) -> Result<Vec<BibEntry>, CiteError> {
             csl.insert("title".to_string(), json!(title));
         }
         insert_opt(&mut csl, "container-title", rec.journal.as_ref());
-        insert_opt(&mut csl, "container-title-short", rec.short_journal.as_ref());
+        insert_opt(
+            &mut csl,
+            "container-title-short",
+            rec.short_journal.as_ref(),
+        );
         insert_opt(&mut csl, "volume", rec.volume.as_ref());
         insert_opt(&mut csl, "issue", rec.issue.as_ref());
         insert_opt(&mut csl, "page", page.as_ref());
@@ -806,9 +823,9 @@ pub(crate) fn parse_csl_value(root: &Value) -> Result<Vec<BibEntry>, CiteError> 
     let mut entries = Vec::with_capacity(items.len());
     let mut used_keys: HashSet<String> = HashSet::new();
     for item in items {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| CiteError::BibParse("each CSL-JSON entry must be a JSON object".into()))?;
+        let obj = item.as_object().ok_or_else(|| {
+            CiteError::BibParse("each CSL-JSON entry must be a JSON object".into())
+        })?;
         entries.push(csl_object_to_bib_entry(obj, &mut used_keys));
     }
     Ok(entries)
@@ -874,7 +891,11 @@ pub(crate) fn csl_object_to_bib_entry(
             .or_else(|| raw.strip_prefix("urn:wordx:csljson:"))
         {
             let k = k.trim();
-            if k.is_empty() { None } else { Some(k.to_string()) }
+            if k.is_empty() {
+                None
+            } else {
+                Some(k.to_string())
+            }
         } else if !raw.contains('/') && !raw.contains(' ') {
             Some(raw.to_string())
         } else {
@@ -1050,7 +1071,8 @@ ER  -
         assert_eq!(entries[0].year, "2013");
         assert_eq!(entries[0].csl_json["page"], "940-944");
 
-        let xml = EndnoteTempBuilder::build_temp_xml_styled(&entries, &RunStyle::default()).unwrap();
+        let xml =
+            EndnoteTempBuilder::build_temp_xml_styled(&entries, &RunStyle::default()).unwrap();
         assert!(xml.contains("{Frierson, 2013 #42}"));
     }
 
@@ -1116,7 +1138,11 @@ ER  -
         assert_eq!(ris_hits[0].key, "R1");
 
         // Non-matching multi-token AND must return empty
-        assert!(bib_backend.search_entries("Müller Nature 2024", 10).is_empty());
+        assert!(
+            bib_backend
+                .search_entries("Müller Nature 2024", 10)
+                .is_empty()
+        );
         // DOI + journal + given name multi-token matching
         let doi_hits = bib_backend.search_entries("Wei 10.1038 climate", 10);
         assert_eq!(doi_hits.len(), 1);
@@ -1154,10 +1180,7 @@ ER  -
         let parsed = parse_csl_json(arr_json).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].key, "Smith2024");
-        assert_eq!(
-            parsed[0].uri,
-            "http://zotero.org/users/99/items/ABCD1234"
-        );
+        assert_eq!(parsed[0].uri, "http://zotero.org/users/99/items/ABCD1234");
         assert_eq!(parsed[0].first_author, "Smith");
         assert_eq!(parsed[0].year, "2024");
         assert_eq!(parsed[1].key, "Zhang2023");

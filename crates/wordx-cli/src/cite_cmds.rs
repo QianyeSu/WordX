@@ -10,9 +10,9 @@ use wordx_cite::{
     CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder,
     ExportedBibReport, MutateCitationResult, PreviewCiteStyle, ResolvedCitationItem,
     StyleInstallReport, StyleListReport, StyleSearchReport, SyncPreviewItem, SyncPreviewOptions,
-    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions, ZoteroImportReport,
-    ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch, ZoteroSearchFilter,
-    ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
+    SyncPreviewReport, UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions,
+    ZoteroImportReport, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
+    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
     collect_cited_keys_and_dois, detect_citations_in_part, discover_zotero_styles_dir,
     ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
     export_embedded_citations_in_parts, format_author_year_items, generate_citation_id,
@@ -98,9 +98,8 @@ pub fn search_citations_data_with_bbt(
         if bib_file.is_some() {
             return Err("cannot combine --bbt with --bib".to_string());
         }
-        let has_sqlite_filters = filter.collection.is_some()
-            || !filter.tags.is_empty()
-            || !filter.item_types.is_empty();
+        let has_sqlite_filters =
+            filter.collection.is_some() || !filter.tags.is_empty() || !filter.item_types.is_empty();
         if !has_sqlite_filters {
             let client = BbtClient::new(
                 bbt_endpoint.unwrap_or(DEFAULT_BBT_ENDPOINT),
@@ -157,8 +156,8 @@ pub fn search_citations_data_with_bbt(
         }
         return Ok((backend.path().display().to_string(), hits));
     }
-    let backend =
-        ZoteroSqliteBackend::discover_and_open(explicit_db, config_override).map_err(|e| e.to_string())?;
+    let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
+        .map_err(|e| e.to_string())?;
     let hits = backend
         .search_entries_filtered(query, limit, filter)
         .map_err(|e| e.to_string())?;
@@ -170,8 +169,8 @@ pub fn cmd_cite_db_info(
     config_override: Option<&Path>,
     json_out: bool,
 ) -> Result<(), String> {
-    let backend =
-        ZoteroSqliteBackend::discover_and_open(explicit_db, config_override).map_err(|e| e.to_string())?;
+    let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
+        .map_err(|e| e.to_string())?;
     let info = backend.db_info().map_err(|e| e.to_string())?;
 
     if json_out {
@@ -405,8 +404,8 @@ pub fn resolve_inject_display_and_locator_label(
 pub fn parse_item_specs_json(raw: &str) -> Result<Vec<CitationItemSpec>, String> {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') {
-        let single: CitationItemSpec =
-            serde_json::from_str(trimmed).map_err(|e| format!("invalid citation item spec JSON: {e}"))?;
+        let single: CitationItemSpec = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid citation item spec JSON: {e}"))?;
         Ok(vec![single])
     } else {
         serde_json::from_str(trimmed).map_err(|e| format!("invalid citation item specs JSON: {e}"))
@@ -506,10 +505,10 @@ fn resolve_target_part_path(part: Option<&str>) -> Result<&'static str, String> 
 }
 
 fn locate_note_span(xml: &str, part_path: &str, note_id: u64) -> Result<ByteSpan, String> {
-    let tag_bytes: &[u8] = if part_path == "word/endnotes.xml" {
-        b"w:endnote"
+    let tag_name = if part_path == "word/endnotes.xml" {
+        "w:endnote"
     } else {
-        b"w:footnote"
+        "w:footnote"
     };
     let id_str = note_id.to_string();
     let mut reader = Reader::from_str(xml);
@@ -522,16 +521,14 @@ fn locate_note_span(xml: &str, part_path: &str, note_id: u64) -> Result<ByteSpan
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == tag_bytes => {
+            Event::Start(ref e) if e.name().as_ref() == tag_name => {
                 let mut id_match = false;
                 let mut is_separator = false;
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == b"w:id"
-                        && String::from_utf8_lossy(&attr.value) == id_str
-                    {
+                    if attr.key.as_ref() == "w:id" && attr.value.as_ref() == id_str {
                         id_match = true;
-                    } else if attr.key.as_ref() == b"w:type" {
-                        let t = String::from_utf8_lossy(&attr.value);
+                    } else if attr.key.as_ref() == "w:type" {
+                        let t = attr.value.as_ref();
                         if t.eq_ignore_ascii_case("separator")
                             || t.eq_ignore_ascii_case("continuationSeparator")
                         {
@@ -543,7 +540,7 @@ fn locate_note_span(xml: &str, part_path: &str, note_id: u64) -> Result<ByteSpan
                     active_start = Some((ev_start, is_separator));
                 }
             }
-            Event::End(ref e) if e.name().as_ref() == tag_bytes => {
+            Event::End(ref e) if e.name().as_ref() == tag_name => {
                 if let Some((st, is_sep)) = active_start.take() {
                     if is_sep {
                         return Err(format!(
@@ -566,10 +563,10 @@ fn find_enclosing_note_id(xml: &str, part_path: &str, para_span: ByteSpan) -> Op
     if part_path == "word/document.xml" {
         return None;
     }
-    let tag_bytes: &[u8] = if part_path == "word/endnotes.xml" {
-        b"w:endnote"
+    let tag_name = if part_path == "word/endnotes.xml" {
+        "w:endnote"
     } else {
-        b"w:footnote"
+        "w:footnote"
     };
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -584,16 +581,16 @@ fn find_enclosing_note_id(xml: &str, part_path: &str, para_span: ByteSpan) -> Op
         let ev_end = reader.buffer_position() as usize;
         match ev {
             Event::Eof => break,
-            Event::Start(ref e) if e.name().as_ref() == tag_bytes => {
+            Event::Start(ref e) if e.name().as_ref() == tag_name => {
                 let mut id_val = None;
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == b"w:id" {
-                        id_val = String::from_utf8_lossy(&attr.value).parse::<u64>().ok();
+                    if attr.key.as_ref() == "w:id" {
+                        id_val = attr.value.parse::<u64>().ok();
                     }
                 }
                 active = Some((ev_start, id_val));
             }
-            Event::End(ref e) if e.name().as_ref() == tag_bytes => {
+            Event::End(ref e) if e.name().as_ref() == tag_name => {
                 if let Some((st, id_val)) = active.take() {
                     if st <= para_span.start && para_span.end <= ev_end {
                         return id_val;
@@ -697,9 +694,7 @@ pub fn apply_cite_inject_with_bbt(
         );
     }
     if note_id.is_some() && part_path == "word/document.xml" {
-        return Err(
-            "--note-id requires --part footnotes or --part endnotes".to_string(),
-        );
+        return Err("--note-id requires --part footnotes or --part endnotes".to_string());
     }
     if part_path != "word/document.xml"
         && note_id.is_none()
@@ -745,7 +740,9 @@ pub fn apply_cite_inject_with_bbt(
                         format!("Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}")
                     })?;
                 let items = backend.get_by_keys(&key_refs).map_err(|sql_err| {
-                    format!("Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}")
+                    format!(
+                        "Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}"
+                    )
                 })?;
                 (backend.db_path().display().to_string(), items)
             }
@@ -786,15 +783,22 @@ pub fn apply_cite_inject_with_bbt(
         .collect();
 
     let has_rich_specs = resolved_items.iter().any(|r| {
-        r.spec.locator.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || r.spec.prefix.as_deref().is_some_and(|s| !s.trim().is_empty())
-            || r.spec.suffix.as_deref().is_some_and(|s| !s.trim().is_empty())
+        r.spec
+            .locator
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || r.spec
+                .prefix
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || r.spec
+                .suffix
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
             || r.spec.suppress_author
     });
 
-    let doc_xml = pkg
-        .read_part_string(part_path)
-        .map_err(|e| e.to_string())?;
+    let doc_xml = pkg.read_part_string(part_path).map_err(|e| e.to_string())?;
     let index = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
 
     let (target_para, resolved_note_id) = if let Some((t_idx, r_idx, c_idx)) = table_cell {
@@ -820,17 +824,16 @@ pub fn apply_cite_inject_with_bbt(
         let mut chosen_span = cell.paragraph_spans.last().copied();
         if let Some(needle) = after.filter(|s| !s.is_empty()) {
             for p_sp in &cell.paragraph_spans {
-                let clusters = extract_editable_clusters(&doc_xml, *p_sp)
-                    .map_err(|e| e.to_string())?;
+                let clusters =
+                    extract_editable_clusters(&doc_xml, *p_sp).map_err(|e| e.to_string())?;
                 if clusters.iter().any(|c| c.combined_text.contains(needle)) {
                     chosen_span = Some(*p_sp);
                     break;
                 }
             }
         }
-        let target_sp = chosen_span.ok_or_else(|| {
-            format!("table {t_idx} row {r_idx} col {c_idx} has no paragraph")
-        })?;
+        let target_sp = chosen_span
+            .ok_or_else(|| format!("table {t_idx} row {r_idx} col {c_idx} has no paragraph"))?;
         let found = index
             .paragraphs
             .iter()
@@ -846,7 +849,9 @@ pub fn apply_cite_inject_with_bbt(
             .filter(|p| p.span.start >= note_span.start && p.span.end <= note_span.end)
             .collect();
         if note_paras.is_empty() {
-            return Err(format!("note w:id='{nid}' in {part_path} has no paragraphs"));
+            return Err(format!(
+                "note w:id='{nid}' in {part_path} has no paragraphs"
+            ));
         }
         let found = if para.is_some() || anchor.is_some() {
             let selector = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
@@ -861,8 +866,8 @@ pub fn apply_cite_inject_with_bbt(
         } else if let Some(needle) = after.filter(|s| !s.is_empty()) {
             let mut matched = None;
             for p in &note_paras {
-                let clusters = extract_editable_clusters(&doc_xml, p.span)
-                    .map_err(|e| e.to_string())?;
+                let clusters =
+                    extract_editable_clusters(&doc_xml, p.span).map_err(|e| e.to_string())?;
                 if clusters.iter().any(|c| c.combined_text.contains(needle)) {
                     matched = Some(*p);
                     break;
@@ -1078,9 +1083,8 @@ fn default_display_label(entries: &[BibEntry], mode: CitationInsertMode) -> Stri
     match mode {
         CitationInsertMode::Live => format!("[{}]", joined.join("; ")),
         CitationInsertMode::Placeholder => format!("[Ref: {}]", joined.join("; ")),
-        CitationInsertMode::EndnoteTemp => {
-            EndnoteTempBuilder::format_label(entries).unwrap_or_else(|_| format!("{{{}}}", joined.join("; ")))
-        }
+        CitationInsertMode::EndnoteTemp => EndnoteTempBuilder::format_label(entries)
+            .unwrap_or_else(|_| format!("{{{}}}", joined.join("; "))),
     }
 }
 
@@ -1266,7 +1270,9 @@ pub fn apply_cite_bib_init(
         pkg.set_part_string("docProps/custom.xml", &custom_xml);
         if !had_custom {
             if pkg.has_part("_rels/.rels") {
-                let rels = pkg.read_part_string("_rels/.rels").map_err(|e| e.to_string())?;
+                let rels = pkg
+                    .read_part_string("_rels/.rels")
+                    .map_err(|e| e.to_string())?;
                 let (new_rels, rel_changed) =
                     ensure_custom_props_in_root_rels(&rels).map_err(|e| e.to_string())?;
                 if rel_changed {
@@ -1576,7 +1582,11 @@ pub fn apply_cite_sync_preview_with_options(
     opts: SyncPreviewOptions,
 ) -> Result<SyncPreviewReport, String> {
     let mut part_pairs = Vec::new();
-    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+    for fixed in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
         if pkg.has_part(fixed) {
             let xml = pkg.read_part_string(fixed).map_err(|e| e.to_string())?;
             part_pairs.push((fixed.to_string(), xml));
@@ -1663,7 +1673,10 @@ pub fn cmd_cite_sync_preview(
                 .unwrap_or_default()
         );
         for c in &rep.changes {
-            println!("  field #{}: '{}' -> '{}'", c.field_index, c.before, c.after);
+            println!(
+                "  field #{}: '{}' -> '{}'",
+                c.field_index, c.before, c.after
+            );
         }
     }
     Ok(())
@@ -1746,12 +1759,18 @@ pub fn cmd_cite_prefs_get(path: &Path, json_out: bool) -> Result<(), String> {
         );
         println!("  Store References        : {:?}", p.store_references);
         if !rep.custom_xml_metadata.is_empty() {
-            println!("  customXml parts         : {}", rep.custom_xml_metadata.len());
+            println!(
+                "  customXml parts         : {}",
+                rep.custom_xml_metadata.len()
+            );
         }
     } else {
         println!("No ZOTERO_PREF_* entries found in docProps/custom.xml.");
         if !rep.custom_xml_metadata.is_empty() {
-            println!("Found {} customXml/item*.xml part(s).", rep.custom_xml_metadata.len());
+            println!(
+                "Found {} customXml/item*.xml part(s).",
+                rep.custom_xml_metadata.len()
+            );
         }
     }
     Ok(())
@@ -1779,7 +1798,9 @@ pub fn apply_cite_prefs_set(
         pkg.set_part_string("docProps/custom.xml", &updated_custom);
         if !had_custom {
             if pkg.has_part("_rels/.rels") {
-                let rels = pkg.read_part_string("_rels/.rels").map_err(|e| e.to_string())?;
+                let rels = pkg
+                    .read_part_string("_rels/.rels")
+                    .map_err(|e| e.to_string())?;
                 let (new_rels, rel_changed) =
                     ensure_custom_props_in_root_rels(&rels).map_err(|e| e.to_string())?;
                 if rel_changed {
@@ -1847,7 +1868,11 @@ pub fn cmd_cite_prefs_set(
 
 pub fn collect_citation_audit_parts(pkg: &DocxPackage) -> Result<Vec<(String, String)>, String> {
     let mut part_names = Vec::new();
-    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+    for fixed in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
         if pkg.has_part(fixed) {
             part_names.push(fixed.to_string());
         }
@@ -1982,14 +2007,23 @@ pub fn cmd_cite_audit(
     if !rep.orphan_fld_chars.is_empty() {
         println!("  Orphan <w:fldChar> ({}):", rep.orphan_fld_chars.len());
         for o in &rep.orphan_fld_chars {
-            let loc = o.para_idx.map(|p| format!("p{p}")).unwrap_or_else(|| "doc".to_string());
-            println!("    - {} ({loc}, byte {}): {}", o.part, o.byte_offset, o.kind);
+            let loc = o
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
+            println!(
+                "    - {} ({loc}, byte {}): {}",
+                o.part, o.byte_offset, o.kind
+            );
         }
     }
     if !rep.field_errors.is_empty() {
         println!("  Field/Payload Errors ({}):", rep.field_errors.len());
         for e in &rep.field_errors {
-            let loc = e.para_idx.map(|p| format!("p{p}")).unwrap_or_else(|| "doc".to_string());
+            let loc = e
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
             println!(
                 "    - {} ({loc}, field {} {:?}): {} | {}",
                 e.part, e.field_index, e.kind, e.message, e.snippet
@@ -2006,7 +2040,10 @@ pub fn cmd_cite_audit(
                 .locations
                 .iter()
                 .map(|l| {
-                    let p = l.para_idx.map(|idx| format!("p{idx}")).unwrap_or_else(|| "?".to_string());
+                    let p = l
+                        .para_idx
+                        .map(|idx| format!("p{idx}"))
+                        .unwrap_or_else(|| "?".to_string());
                     format!("{}:{p}", l.part)
                 })
                 .collect();
@@ -2040,7 +2077,10 @@ pub fn cmd_cite_audit(
             rep.track_changes_hazards.len()
         );
         for h in &rep.track_changes_hazards {
-            let loc = h.para_idx.map(|p| format!("p{p}")).unwrap_or_else(|| "doc".to_string());
+            let loc = h
+                .para_idx
+                .map(|p| format!("p{p}"))
+                .unwrap_or_else(|| "doc".to_string());
             println!(
                 "    - {} ({loc}, manager={}): {} | {}",
                 h.part, h.manager, h.reason, h.snippet
@@ -2048,7 +2088,10 @@ pub fn cmd_cite_audit(
         }
     }
     if !rep.preference_issues.is_empty() {
-        println!("  Zotero Preference Issues ({}):", rep.preference_issues.len());
+        println!(
+            "  Zotero Preference Issues ({}):",
+            rep.preference_issues.len()
+        );
         for p in &rep.preference_issues {
             println!("    - [{}] {}", p.kind, p.message);
         }
@@ -2145,8 +2188,8 @@ pub fn apply_cite_repair(pkg: &mut DocxPackage) -> Result<CiteRepairReport, Stri
         None
     };
 
-    let res = repair_citations_in_parts(&parts_ref, custom_xml.as_deref())
-        .map_err(|e| e.to_string())?;
+    let res =
+        repair_citations_in_parts(&parts_ref, custom_xml.as_deref()).map_err(|e| e.to_string())?;
 
     for (part_name, updated_xml) in &res.updated_parts {
         pkg.set_part_string(part_name, updated_xml);
@@ -2156,7 +2199,9 @@ pub fn apply_cite_repair(pkg: &mut DocxPackage) -> Result<CiteRepairReport, Stri
         pkg.set_part_string("docProps/custom.xml", updated_custom);
         if res.custom_xml_created {
             if pkg.has_part("_rels/.rels") {
-                let rels = pkg.read_part_string("_rels/.rels").map_err(|e| e.to_string())?;
+                let rels = pkg
+                    .read_part_string("_rels/.rels")
+                    .map_err(|e| e.to_string())?;
                 let (new_rels, rel_changed) =
                     ensure_custom_props_in_root_rels(&rels).map_err(|e| e.to_string())?;
                 if rel_changed {
@@ -2263,7 +2308,11 @@ pub fn apply_cite_export_bib(
         ])
         .map_err(|e| e.to_string())?;
     let mut parts_owned: Vec<(&str, &String)> = Vec::new();
-    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+    for fixed in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
         if let Some(xml) = batch.get(fixed) {
             parts_owned.push((fixed, xml));
         }
@@ -2323,15 +2372,17 @@ fn ensure_pkg_zotero_prefs(pkg: &mut DocxPackage, style_id: Option<&str>) -> Res
         None
     };
     let sess = generate_citation_id();
-    let (custom_xml, changed) =
-        ensure_zotero_prefs(existing_custom.as_deref(), style_id, &sess).map_err(|e| e.to_string())?;
+    let (custom_xml, changed) = ensure_zotero_prefs(existing_custom.as_deref(), style_id, &sess)
+        .map_err(|e| e.to_string())?;
     if !changed {
         return Ok(false);
     }
     pkg.set_part_string("docProps/custom.xml", &custom_xml);
     if !had_custom {
         if pkg.has_part("_rels/.rels") {
-            let rels = pkg.read_part_string("_rels/.rels").map_err(|e| e.to_string())?;
+            let rels = pkg
+                .read_part_string("_rels/.rels")
+                .map_err(|e| e.to_string())?;
             let (new_rels, rel_changed) =
                 ensure_custom_props_in_root_rels(&rels).map_err(|e| e.to_string())?;
             if rel_changed {
@@ -2423,14 +2474,18 @@ pub fn apply_cite_upgrade_temp(
         ])
         .map_err(|e| e.to_string())?;
     let mut parts_owned: Vec<(&str, &String)> = Vec::new();
-    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+    for fixed in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
         if let Some(xml) = batch.get(fixed) {
             parts_owned.push((fixed, xml));
         }
     }
     let parts_ref: Vec<(&str, &str)> = parts_owned.iter().map(|(n, x)| (*n, x.as_str())).collect();
-    let (updated_parts, rep) =
-        upgrade_temp_citations_in_parts(&parts_ref, &library, superscript).map_err(|e| e.to_string())?;
+    let (updated_parts, rep) = upgrade_temp_citations_in_parts(&parts_ref, &library, superscript)
+        .map_err(|e| e.to_string())?;
     for (part_name, updated_xml) in updated_parts {
         pkg.set_part_string(&part_name, &updated_xml);
     }
@@ -2454,7 +2509,13 @@ pub fn cmd_cite_upgrade_temp(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_cite_upgrade_temp(&mut pkg, explicit_db, config_override, bib_file, superscript)?;
+    let rep = apply_cite_upgrade_temp(
+        &mut pkg,
+        explicit_db,
+        config_override,
+        bib_file,
+        superscript,
+    )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     if json_out {
@@ -2488,7 +2549,11 @@ pub fn apply_cite_unformat_endnote(pkg: &mut DocxPackage) -> Result<UnformatEndN
         ])
         .map_err(|e| e.to_string())?;
     let mut parts_owned: Vec<(&str, &String)> = Vec::new();
-    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+    for fixed in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
         if let Some(xml) = batch.get(fixed) {
             parts_owned.push((fixed, xml));
         }
@@ -2835,7 +2900,11 @@ fn validate_package_parts_for_cite(pkg: &DocxPackage) -> Result<(), String> {
             verify_well_formed_xml(&xml).map_err(|e| format!("{part}: {e}"))?;
         }
     }
-    for cite_part in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+    for cite_part in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
         if pkg.has_part(cite_part) {
             let xml = pkg.read_part_string(cite_part).map_err(|e| e.to_string())?;
             let idx = DocumentIndex::parse(&xml).map_err(|e| format!("{cite_part}: {e}"))?;
@@ -2862,8 +2931,8 @@ pub fn apply_cite_switch_style(
     pkg: &mut DocxPackage,
     opts: &CiteSwitchStyleOptions,
 ) -> Result<CiteSwitchStyleReport, String> {
-    let resolved =
-        resolve_journal_style(&opts.style, opts.styles_dir.as_deref()).map_err(|e| e.to_string())?;
+    let resolved = resolve_journal_style(&opts.style, opts.styles_dir.as_deref())
+        .map_err(|e| e.to_string())?;
     let styles_dir_display = discover_zotero_styles_dir(opts.styles_dir.as_deref(), None)
         .map(|d| redact_home_path(&d.display().to_string()));
     let effective_locale = opts
@@ -3060,7 +3129,11 @@ pub fn apply_cite_merge(
         None => None,
     };
     let mut part_pairs = Vec::new();
-    for fixed in ["word/document.xml", "word/footnotes.xml", "word/endnotes.xml"] {
+    for fixed in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
         if pkg.has_part(fixed) {
             let xml = pkg.read_part_string(fixed).map_err(|e| e.to_string())?;
             part_pairs.push((fixed.to_string(), xml));
@@ -3271,7 +3344,14 @@ mod tests {
         pkg
     }
 
-    fn write_minimal_csl(dir: &Path, filename: &str, id: &str, title: &str, fmt: &str, locale: &str) {
+    fn write_minimal_csl(
+        dir: &Path,
+        filename: &str,
+        id: &str,
+        title: &str,
+        fmt: &str,
+        locale: &str,
+    ) {
         let xml = format!(
             concat!(
                 r#"<?xml version="1.0" encoding="utf-8"?>"#,
@@ -3359,14 +3439,13 @@ mod tests {
         .unwrap();
         assert!(!rep_apa.bib_initialized);
         assert!(!rep_apa.installed_in_zotero);
-        assert!(rep_apa
-            .warnings
-            .iter()
-            .any(|w| w.contains("already exists")));
-        assert!(rep_apa
-            .warnings
-            .iter()
-            .any(|w| w.contains("not installed")));
+        assert!(
+            rep_apa
+                .warnings
+                .iter()
+                .any(|w| w.contains("already exists"))
+        );
+        assert!(rep_apa.warnings.iter().any(|w| w.contains("not installed")));
         assert_eq!(rep_apa.locale, "en-US");
         assert_eq!(rep_apa.preview_style, PreviewCiteStyle::Apa7);
 
@@ -3395,14 +3474,17 @@ mod tests {
         loop {
             match reader.read_event().unwrap() {
                 Event::Eof => break,
-                Event::Start(ref e) if e.local_name().as_ref() == b"lpwstr" => {
+                Event::Start(ref e) if e.local_name().as_ref() == "lpwstr" => {
                     in_lpwstr = true;
                     chunk_buf.clear();
                 }
                 Event::Text(ref e) if in_lpwstr => {
-                    chunk_buf.push_str(&e.unescape().unwrap());
+                    chunk_buf.push_str(&e.xml10_content());
                 }
-                Event::End(ref e) if e.local_name().as_ref() == b"lpwstr" => {
+                Event::GeneralRef(ref e) if in_lpwstr => {
+                    chunk_buf.push_str(&wordx_span::decode_general_ref(e).unwrap());
+                }
+                Event::End(ref e) if e.local_name().as_ref() == "lpwstr" => {
                     assert!(
                         chunk_buf.chars().count() <= 255,
                         "chunk len {} > 255: {}",
@@ -3553,7 +3635,8 @@ mod tests {
     }
 
     #[test]
-    fn cite_sync_preview_patches_styles_xml_snaptogrid_in_ct_style_order_and_clears_cjk_layout_drift() {
+    fn cite_sync_preview_patches_styles_xml_snaptogrid_in_ct_style_order_and_clears_cjk_layout_drift()
+     {
         let e1 = sample_bib_entry("ZH1", "Zhang", "San", "2024");
         let f1 = ZoteroLiveBuilder::build_field_xml("cid1", &[e1], "[1]", false).unwrap();
         let bibl = concat!(
@@ -3623,7 +3706,8 @@ mod tests {
             ),
         );
 
-        let before = crate::commands::build_lint_issues(&pkg, wordx_review::LintProfile::Nature).unwrap();
+        let before =
+            crate::commands::build_lint_issues(&pkg, wordx_review::LintProfile::Nature).unwrap();
         assert!(
             before.iter().any(|i| i.code == "CJK_LAYOUT_DRIFT"),
             "expected pre-sync CJK_LAYOUT_DRIFT: {before:?}"
@@ -3644,10 +3728,16 @@ mod tests {
         let ppr_pos = styles_after
             .find(r#"<w:pPr><w:snapToGrid w:val="0"/></w:pPr>"#)
             .unwrap();
-        let rpr_pos = styles_after.find(r#"<w:rPr><w:sz w:val="21"/></w:rPr>"#).unwrap();
-        assert!(based_pos < ppr_pos && ppr_pos < rpr_pos, "styles_after={styles_after}");
+        let rpr_pos = styles_after
+            .find(r#"<w:rPr><w:sz w:val="21"/></w:rPr>"#)
+            .unwrap();
+        assert!(
+            based_pos < ppr_pos && ppr_pos < rpr_pos,
+            "styles_after={styles_after}"
+        );
 
-        let after = crate::commands::build_lint_issues(&pkg, wordx_review::LintProfile::Nature).unwrap();
+        let after =
+            crate::commands::build_lint_issues(&pkg, wordx_review::LintProfile::Nature).unwrap();
         assert!(
             !after.iter().any(|i| i.code == "CJK_LAYOUT_DRIFT"),
             "expected CJK_LAYOUT_DRIFT cleared: {after:?}"

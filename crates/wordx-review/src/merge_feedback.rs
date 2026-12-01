@@ -201,10 +201,7 @@ fn norm_text_fp(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn align_base_to_target(
-    base: &[ParagraphSpan],
-    target: &[ParagraphSpan],
-) -> Vec<Option<usize>> {
+fn align_base_to_target(base: &[ParagraphSpan], target: &[ParagraphSpan]) -> Vec<Option<usize>> {
     let mut map: Vec<Option<usize>> = vec![None; base.len()];
     let mut used_target = vec![false; target.len()];
 
@@ -214,8 +211,7 @@ fn align_base_to_target(
             continue;
         };
         if let Some(t_i) = target.iter().enumerate().find_map(|(idx, tp)| {
-            if !used_target[idx] && norm_para_id(tp.para_id.as_deref()).as_deref() == Some(&b_pid)
-            {
+            if !used_target[idx] && norm_para_id(tp.para_id.as_deref()).as_deref() == Some(&b_pid) {
                 Some(idx)
             } else {
                 None
@@ -229,7 +225,12 @@ fn align_base_to_target(
     // Pass 2: fallback by normalized final/original text fingerprint when paraId differs or is absent.
     let target_fps: Vec<(String, String)> = target
         .iter()
-        .map(|tp| (norm_text_fp(&tp.final_text), norm_text_fp(&tp.original_text)))
+        .map(|tp| {
+            (
+                norm_text_fp(&tp.final_text),
+                norm_text_fp(&tp.original_text),
+            )
+        })
         .collect();
 
     for (b_i, bp) in base.iter().enumerate() {
@@ -363,18 +364,14 @@ fn extract_revision_authors(para_xml: &str) -> Result<Vec<String>, ReviewError> 
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let name = e.name();
-                let qn = std::str::from_utf8(name.as_ref())
-                    .map_err(|err| ReviewError::Xml(err.to_string()))?;
+                let qn = name.as_ref();
                 if is_revision_id_element(qn)
-                    || matches!(
-                        qn,
-                        "w:moveFromRangeStart" | "w:moveToRangeStart"
-                    )
+                    || matches!(qn, "w:moveFromRangeStart" | "w:moveToRangeStart")
                 {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"w:author" {
+                        if attr.key.as_ref() == "w:author" {
                             let val = attr
-                                .unescape_value()
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .map_err(|err| ReviewError::Xml(err.to_string()))?
                                 .into_owned();
                             let trimmed = val.trim().to_string();
@@ -404,13 +401,12 @@ fn collect_comment_ids_in_xml(para_xml: &str) -> Result<Vec<String>, ReviewError
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 let name = e.name();
-                let qn = std::str::from_utf8(name.as_ref())
-                    .map_err(|err| ReviewError::Xml(err.to_string()))?;
+                let qn = name.as_ref();
                 if matches!(qn, "w:commentRangeStart" | "w:commentReference") {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"w:id" {
+                        if attr.key.as_ref() == "w:id" {
                             let val = attr
-                                .unescape_value()
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .map_err(|err| ReviewError::Xml(err.to_string()))?
                                 .into_owned();
                             if !val.is_empty() && seen.insert(val.clone()) {
@@ -452,8 +448,7 @@ fn prepare_spliced_paragraph(
             Event::Eof => break,
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let name = e.name();
-                let qn = std::str::from_utf8(name.as_ref())
-                    .map_err(|err| ReviewError::Xml(err.to_string()))?;
+                let qn = name.as_ref();
                 let tag = &stripped[ev_start..ev_end];
 
                 if first_p && qn == "w:p" {
@@ -466,8 +461,8 @@ fn prepare_spliced_paragraph(
                             };
                             let raw_val = &tag[attr.val_start..attr.val_end];
                             let upper = raw_val.trim().to_ascii_uppercase();
-                            let differs_from_into = into_para_id_upper
-                                .is_some_and(|ip| ip != upper);
+                            let differs_from_into =
+                                into_para_id_upper.is_some_and(|ip| ip != upper);
                             if differs_from_into && used_doc_para_ids.contains(&upper) {
                                 if let Some(ip_raw) = into_para_id_raw {
                                     patches.replace(val_span, escape_xml_attr(ip_raw));
@@ -563,7 +558,8 @@ where
             }
         }
         if !missing_by_para.is_empty() {
-            *into_doc_xml = anchor_comment_ids_on_paragraphs(into_doc_xml, &cur_idx, &missing_by_para)?;
+            *into_doc_xml =
+                anchor_comment_ids_on_paragraphs(into_doc_xml, &cur_idx, &missing_by_para)?;
             doc_changed = true;
         }
     }
@@ -661,10 +657,7 @@ where
     let mut anchors_by_para: BTreeMap<usize, Vec<String>> = BTreeMap::new();
 
     for c in &from_comments {
-        let Some(from_para_idx) = c
-            .para_idx
-            .or_else(|| from_ref_para.get(&c.id).copied())
-        else {
+        let Some(from_para_idx) = c.para_idx.or_else(|| from_ref_para.get(&c.id).copied()) else {
             continue;
         };
         let Some(&into_para_idx) = from_to_into_para.get(&from_para_idx) else {
@@ -872,9 +865,9 @@ fn anchor_comment_ids_on_paragraphs(
 
         let p_xml = para.span.slice(doc_xml);
         if let Some(rel_close) = p_xml.rfind("</w:p>") {
-            let start_offset = para.p_pr_end.unwrap_or_else(|| {
-                para.span.start + p_xml.find('>').map(|i| i + 1).unwrap_or(0)
-            });
+            let start_offset = para
+                .p_pr_end
+                .unwrap_or_else(|| para.span.start + p_xml.find('>').map(|i| i + 1).unwrap_or(0));
             let end_offset = para.span.start + rel_close;
             if start_offset == end_offset {
                 patches.insert_at(start_offset, format!("{starts}{ends}"));
@@ -1003,7 +996,10 @@ mod tests {
         assert_eq!(rep.conflicts[0].para_idx, 0);
         assert_eq!(rep.conflicts[0].para_id.as_deref(), Some("00000001"));
         assert_eq!(rep.conflicts[0].into_text, "First revised intro sentence.");
-        assert_eq!(rep.conflicts[0].from_text, "First alternate intro sentence.");
+        assert_eq!(
+            rep.conflicts[0].from_text,
+            "First alternate intro sentence."
+        );
         assert_eq!(rep.conflicts[0].from_authors, vec!["AuthorB".to_string()]);
         assert_eq!(rep.comments_imported, 1);
         assert_eq!(rep.comments_skipped_duplicate, 1);

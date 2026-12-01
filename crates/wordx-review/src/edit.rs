@@ -42,10 +42,11 @@ impl ParaSelector {
                     }
                     return Ok(Self::Bookmark(clean.to_string()));
                 }
-                let idx = t
-                    .trim_start_matches('p')
-                    .parse::<usize>()
-                    .map_err(|_| ReviewError::Edit(format!("invalid paragraph selector '{p}' (expected pN, id:HEX, or bm:NAME)")))?;
+                let idx = t.trim_start_matches('p').parse::<usize>().map_err(|_| {
+                    ReviewError::Edit(format!(
+                        "invalid paragraph selector '{p}' (expected pN, id:HEX, or bm:NAME)"
+                    ))
+                })?;
                 Ok(Self::Index(idx))
             }
             (None, Some(a)) => {
@@ -125,10 +126,12 @@ pub fn resolve_paragraph<'a>(
     selector: &ParaSelector,
 ) -> Result<&'a ParagraphSpan, ReviewError> {
     match selector {
-        ParaSelector::Index(i) => index
-            .paragraphs
-            .get(*i)
-            .ok_or_else(|| ReviewError::Edit(format!("paragraph index p{i} out of range (0..{})", index.paragraphs.len()))),
+        ParaSelector::Index(i) => index.paragraphs.get(*i).ok_or_else(|| {
+            ReviewError::Edit(format!(
+                "paragraph index p{i} out of range (0..{})",
+                index.paragraphs.len()
+            ))
+        }),
         ParaSelector::ParaId(hex) => index
             .paragraphs
             .iter()
@@ -137,7 +140,9 @@ pub fn resolve_paragraph<'a>(
                     .as_deref()
                     .is_some_and(|id| id.eq_ignore_ascii_case(hex))
             })
-            .ok_or_else(|| ReviewError::Edit(format!("no paragraph found with w14:paraId '{hex}'"))),
+            .ok_or_else(|| {
+                ReviewError::Edit(format!("no paragraph found with w14:paraId '{hex}'"))
+            }),
         ParaSelector::Bookmark(name) => {
             let bm = index
                 .bookmarks
@@ -147,10 +152,9 @@ pub fn resolve_paragraph<'a>(
             let pidx = bm.para_idx.ok_or_else(|| {
                 ReviewError::Edit(format!("bookmark '{name}' is not inside a paragraph"))
             })?;
-            index
-                .paragraphs
-                .get(pidx)
-                .ok_or_else(|| ReviewError::Edit(format!("bookmark '{name}' paragraph index out of range")))
+            index.paragraphs.get(pidx).ok_or_else(|| {
+                ReviewError::Edit(format!("bookmark '{name}' paragraph index out of range"))
+            })
         }
         ParaSelector::Anchor(needle) => {
             let matches: Vec<&ParagraphSpan> = index
@@ -164,7 +168,11 @@ pub fn resolve_paragraph<'a>(
                 ))),
                 1 => Ok(matches[0]),
                 n => {
-                    let ids: Vec<String> = matches.iter().take(6).map(|p| format!("p{}", p.index)).collect();
+                    let ids: Vec<String> = matches
+                        .iter()
+                        .take(6)
+                        .map(|p| format!("p{}", p.index))
+                        .collect();
                     Err(ReviewError::Edit(format!(
                         "anchor '{needle}' matched {n} paragraphs ({}); narrow the anchor or use --para",
                         ids.join(", ")
@@ -346,14 +354,16 @@ where
                         pbuf.clear();
                     }
                 };
-                let flush_ins =
-                    |rbuf: &mut String, dst: &mut String, builder: &mut TrackChangeBuilder| -> Result<(), ReviewError> {
-                        if !rbuf.is_empty() {
-                            dst.push_str(&builder.wrap_insertion(rbuf)?);
-                            rbuf.clear();
-                        }
-                        Ok(())
-                    };
+                let flush_ins = |rbuf: &mut String,
+                                 dst: &mut String,
+                                 builder: &mut TrackChangeBuilder|
+                 -> Result<(), ReviewError> {
+                    if !rbuf.is_empty() {
+                        dst.push_str(&builder.wrap_insertion(rbuf)?);
+                        rbuf.clear();
+                    }
+                    Ok(())
+                };
 
                 for tok in &new_toks[new_start..new_end] {
                     match tok {
@@ -405,18 +415,21 @@ fn gap_is_cross_format_safe(gap_xml: &str) -> bool {
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                 if !matches!(
                     e.name().as_ref(),
-                    b"w:ins" | b"w:proofErr" | b"w:noProof" | b"w:rPr"
+                    "w:ins" | "w:proofErr" | "w:noProof" | "w:rPr"
                 ) {
                     return false;
                 }
             }
             Ok(Event::End(ref e)) => {
-                if !matches!(e.name().as_ref(), b"w:ins" | b"w:proofErr" | b"w:noProof" | b"w:rPr") {
+                if !matches!(
+                    e.name().as_ref(),
+                    "w:ins" | "w:proofErr" | "w:noProof" | "w:rPr"
+                ) {
                     return false;
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if !e.as_ref().iter().all(|b| b.is_ascii_whitespace()) {
+                if !e.as_ref().bytes().all(|b| b.is_ascii_whitespace()) {
                     return false;
                 }
             }
@@ -616,7 +629,8 @@ pub(crate) fn replace_in_para_span(
                 // Close outer <w:ins> only if we need tracked <w:del> or <m:oMath> splitting.
                 if let Some(tb_ref) = tb.as_deref_mut() {
                     for (m_start, m_end) in &match_ranges {
-                        let seg_before = emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
+                        let seg_before =
+                            emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
                         if !seg_before.is_empty() {
                             rebuilt.push_str(&seg_before);
                         }
@@ -625,7 +639,8 @@ pub(crate) fn replace_in_para_span(
                         {
                             rebuilt.push_str("</w:ins>");
                         }
-                        let del_inner = emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
+                        let del_inner =
+                            emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
                         rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
                         rebuilt.push_str(&compile_inline_xml(
                             new_text,
@@ -644,17 +659,25 @@ pub(crate) fn replace_in_para_span(
                         let trim_pos = rebuilt.len() - ins.open_tag.len();
                         rebuilt.truncate(trim_pos);
                     }
-                    let patch_start = if first_run.run_span.start == ins.ins_span.start + ins.open_tag.len() {
-                        ins.ins_span.start
-                    } else {
-                        first_run.run_span.start
-                    };
-                    let patch_end = if last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end {
+                    let patch_start =
+                        if first_run.run_span.start == ins.ins_span.start + ins.open_tag.len() {
+                            ins.ins_span.start
+                        } else {
+                            first_run.run_span.start
+                        };
+                    let patch_end = if last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end
+                    {
                         ins.ins_span.end
                     } else {
                         last_run.run_span.end
                     };
-                    patches.replace(ByteSpan { start: patch_start, end: patch_end }, rebuilt);
+                    patches.replace(
+                        ByteSpan {
+                            start: patch_start,
+                            end: patch_end,
+                        },
+                        rebuilt,
+                    );
                     count += match_ranges.len();
                     continue 'cluster_loop;
                 }
@@ -695,7 +718,8 @@ pub(crate) fn replace_in_para_span(
                         )?;
                         rebuilt.push_str(&tracked_diff);
                     } else {
-                        let del_inner = emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
+                        let del_inner =
+                            emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
                         rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
                         rebuilt.push_str(&compile_inline_xml(
                             new_text,
@@ -705,12 +729,7 @@ pub(crate) fn replace_in_para_span(
                         )?);
                     }
                 } else {
-                    rebuilt.push_str(&compile_inline_xml(
-                        new_text,
-                        &tpl.run_style,
-                        mode,
-                        None,
-                    )?);
+                    rebuilt.push_str(&compile_inline_xml(new_text, &tpl.run_style, mode, None)?);
                 }
                 cursor = *m_end;
             }
@@ -833,8 +852,8 @@ fn build_single_cluster_replacement(
         let ins_xml = compile_inline_xml(new_text, default_style, mode, Some(tb))?;
 
         if let Some(ins) = &cluster.ins_wrapper {
-            let at_ins_start =
-                prefix.is_empty() && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
+            let at_ins_start = prefix.is_empty()
+                && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
             let at_ins_end =
                 suffix.is_empty() && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
 
@@ -948,9 +967,18 @@ fn apply_cross_cluster_replace(
     let mut groups: Vec<&[EditableCluster]> = Vec::new();
     let mut g_start = 0usize;
     for i in 1..clusters.len() {
-        let prev_end = clusters[i - 1].runs.last().map(|r| r.run_span.end).unwrap_or(0);
-        let next_start = clusters[i].runs.first().map(|r| r.run_span.start).unwrap_or(0);
-        let safe = prev_end <= next_start && gap_is_cross_format_safe(&doc_xml[prev_end..next_start]);
+        let prev_end = clusters[i - 1]
+            .runs
+            .last()
+            .map(|r| r.run_span.end)
+            .unwrap_or(0);
+        let next_start = clusters[i]
+            .runs
+            .first()
+            .map(|r| r.run_span.start)
+            .unwrap_or(0);
+        let safe =
+            prev_end <= next_start && gap_is_cross_format_safe(&doc_xml[prev_end..next_start]);
         if !safe {
             groups.push(&clusters[g_start..i]);
             g_start = i;
@@ -965,8 +993,12 @@ fn apply_cross_cluster_replace(
         }
         // Flatten runs across the group while remembering each run's cluster ins_wrapper.
         let mut combined = String::new();
-        let mut flat_runs: Vec<(&EditableRun, Option<&wordx_span::InsWrapperInfo>, usize, usize)> =
-            Vec::new();
+        let mut flat_runs: Vec<(
+            &EditableRun,
+            Option<&wordx_span::InsWrapperInfo>,
+            usize,
+            usize,
+        )> = Vec::new();
         for c in group {
             for r in &c.runs {
                 let s = combined.len();
@@ -1009,7 +1041,9 @@ fn apply_cross_cluster_replace(
         let suffix_len = l_e - last_me;
 
         let patch_start = if let Some(ins) = first_ins {
-            if prefix_len == 0 && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len() {
+            if prefix_len == 0
+                && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len()
+            {
                 ins.ins_span.start
             } else {
                 first_run.run_span.start
@@ -1037,7 +1071,13 @@ fn apply_cross_cluster_replace(
             };
 
         for (ms, me) in &match_ranges {
-            emit_flat_slice(&flat_runs[first_idx..=last_idx], &mut out, &mut open_ins, cursor, *ms);
+            emit_flat_slice(
+                &flat_runs[first_idx..=last_idx],
+                &mut out,
+                &mut open_ins,
+                cursor,
+                *ms,
+            );
             if open_ins.is_some() {
                 out.push_str("</w:ins>");
                 open_ins = None;
@@ -1120,7 +1160,13 @@ fn apply_cross_cluster_replace(
             }
             cursor = *me;
         }
-        emit_flat_slice(&flat_runs[first_idx..=last_idx], &mut out, &mut open_ins, cursor, l_e);
+        emit_flat_slice(
+            &flat_runs[first_idx..=last_idx],
+            &mut out,
+            &mut open_ins,
+            cursor,
+            l_e,
+        );
 
         if patch_end == last_run.run_span.end {
             // Re-open last_ins if the original </w:ins> remains after patch_end.
@@ -1150,7 +1196,12 @@ fn apply_cross_cluster_replace(
 }
 
 fn emit_flat_slice<'a>(
-    slice_runs: &[(&'a EditableRun, Option<&'a wordx_span::InsWrapperInfo>, usize, usize)],
+    slice_runs: &[(
+        &'a EditableRun,
+        Option<&'a wordx_span::InsWrapperInfo>,
+        usize,
+        usize,
+    )],
     out: &mut String,
     open_ins: &mut Option<&'a wordx_span::InsWrapperInfo>,
     s: usize,
@@ -1177,7 +1228,11 @@ fn emit_flat_slice<'a>(
             }
             *open_ins = r_ins;
         }
-        out.push_str(&build_run_with_rpr(r.rpr_xml.as_deref(), &r.text[ss..se], false));
+        out.push_str(&build_run_with_rpr(
+            r.rpr_xml.as_deref(),
+            &r.text[ss..se],
+            false,
+        ));
     }
 }
 
@@ -1277,7 +1332,8 @@ pub fn edit_delete_paragraph(
     let mut tb = TrackChangeBuilder::new(&opts.author, &date_iso, index.revision_stats.max_id);
     let tpl = extract_para_style_template(para.span.slice(doc_xml));
     let p_del_id = tb.alloc_id();
-    let new_ppr = inject_ppr_revision_marker(&tpl.p_pr_xml, "del", p_del_id, &opts.author, &date_iso);
+    let new_ppr =
+        inject_ppr_revision_marker(&tpl.p_pr_xml, "del", p_del_id, &opts.author, &date_iso);
 
     if let Some(ppr_end) = para.p_pr_end {
         let p_open_end = para.span.start
@@ -1425,10 +1481,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep.replacements, 1);
-        assert!(updated.contains(r#"<w:r><w:t xml:space="preserve"> converges steadily.</w:t></w:r>"#));
+        assert!(
+            updated.contains(r#"<w:r><w:t xml:space="preserve"> converges steadily.</w:t></w:r>"#)
+        );
         assert!(updated.contains("<w:b/><w:bCs/>"));
         let idx2 = DocumentIndex::parse(&updated).unwrap();
-        assert_eq!(idx2.paragraphs[0].final_text, "Newton method converges steadily.");
+        assert_eq!(
+            idx2.paragraphs[0].final_text,
+            "Newton method converges steadily."
+        );
     }
 
     #[test]
@@ -1483,7 +1544,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep_m.replacements, 2);
-        assert!(u_m.contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">mid </w:t></w:r>"#));
+        assert!(
+            u_m.contains(r#"<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">mid </w:t></w:r>"#)
+        );
         assert_eq!(
             DocumentIndex::parse(&u_m).unwrap().paragraphs[0].final_text,
             "bar mid bar end"
@@ -1562,7 +1625,18 @@ mod tests {
             allow_citation_delete: false,
             word_diff: true,
         };
-        assert!(edit_replace_text(doc, &idx, &ParaSelector::Index(0), "Old Name", "New Name", false, &opts).is_err());
+        assert!(
+            edit_replace_text(
+                doc,
+                &idx,
+                &ParaSelector::Index(0),
+                "Old Name",
+                "New Name",
+                false,
+                &opts
+            )
+            .is_err()
+        );
 
         let (updated, rep) = edit_replace_text_with_opts(
             doc,
@@ -1623,9 +1697,7 @@ mod tests {
         assert!(updated.contains(&format!(
             r#"<w:r>{rpr}<w:delText>analyze</w:delText></w:r></w:del>"#
         )));
-        assert!(updated.contains(&format!(
-            r#"<w:r>{rpr}<w:t>quantify</w:t></w:r></w:ins>"#
-        )));
+        assert!(updated.contains(&format!(r#"<w:r>{rpr}<w:t>quantify</w:t></w:r></w:ins>"#)));
         assert!(updated.contains(&format!(
             r#"<w:r>{rpr}<w:t xml:space="preserve"> weak trends</w:t></w:r>"#
         )));
@@ -1633,8 +1705,14 @@ mod tests {
         assert!(updated.contains("<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>"));
 
         let idx_wd = DocumentIndex::parse(&updated).unwrap();
-        assert_eq!(idx_wd.paragraphs[0].original_text, "Here we analyze weak trends");
-        assert_eq!(idx_wd.paragraphs[0].final_text, "Here we quantify weak trends");
+        assert_eq!(
+            idx_wd.paragraphs[0].original_text,
+            "Here we analyze weak trends"
+        );
+        assert_eq!(
+            idx_wd.paragraphs[0].final_text,
+            "Here we quantify weak trends"
+        );
         assert_eq!(idx_wd.math_spans.len(), 1);
         assert!(!idx_wd.math_spans[0].wrapped_in_revision);
 
@@ -1854,7 +1932,11 @@ mod tests {
         .unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("protected") || msg.contains("barrier") || msg.contains("boundary") || msg.contains("not found") || msg.contains("span"),
+            msg.contains("protected")
+                || msg.contains("barrier")
+                || msg.contains("boundary")
+                || msg.contains("not found")
+                || msg.contains("span"),
             "unexpected straddle error: {msg}"
         );
     }

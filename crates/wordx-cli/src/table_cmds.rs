@@ -76,7 +76,15 @@ pub fn cmd_table_sync(
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_sync(&mut pkg, scope, numbering, chapter, custom_label, track, author)?;
+    let rep = apply_table_sync(
+        &mut pkg,
+        scope,
+        numbering,
+        chapter,
+        custom_label,
+        track,
+        author,
+    )?;
     let _save_rep = commit_package(&mut pkg, input, dest, track, commit.clone())?;
     let cross_reports = if cross_docs.is_empty() {
         Vec::new()
@@ -311,8 +319,8 @@ pub fn apply_table_link(
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) =
-        link_table_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts).map_err(|e| e.to_string())?;
+    let (updated, rep) = link_table_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     enable_update_fields_in_settings(pkg)?;
     Ok(rep)
@@ -458,13 +466,7 @@ pub fn cmd_table_insert_row(
     let cells: Vec<String> = cells_raw.split(delimiter).map(str::to_string).collect();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let rep = apply_table_insert_row(
-        &mut pkg,
-        table_idx,
-        before_row,
-        &cells,
-        markup,
-        track,
-        author,
+        &mut pkg, table_idx, before_row, &cells, markup, track, author,
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
@@ -519,7 +521,14 @@ pub fn apply_table_delete_row_with_opts(
     row_idx: usize,
     allow_citation_delete: bool,
 ) -> Result<EditReport, String> {
-    apply_table_delete_row_tracked(pkg, table_idx, row_idx, allow_citation_delete, false, "WordX")
+    apply_table_delete_row_tracked(
+        pkg,
+        table_idx,
+        row_idx,
+        allow_citation_delete,
+        false,
+        "WordX",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1249,8 +1258,8 @@ pub fn apply_table_set_formula(
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) =
-        table_set_formula(&doc_xml, table_idx, row_idx, col_idx, expr).map_err(|e| e.to_string())?;
+    let (updated, rep) = table_set_formula(&doc_xml, table_idx, row_idx, col_idx, expr)
+        .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
     ensure_settings_update_fields_complete(pkg)?;
     Ok(rep)
@@ -1411,7 +1420,10 @@ pub fn apply_table_from_csv(
     Ok(rep)
 }
 
-pub fn resolve_csv_delimiter(delimiter_raw: Option<&str>, csv_path: Option<&Path>) -> Result<char, String> {
+pub fn resolve_csv_delimiter(
+    delimiter_raw: Option<&str>,
+    csv_path: Option<&Path>,
+) -> Result<char, String> {
     if let Some(raw) = delimiter_raw {
         if raw == "\\t" || raw.eq_ignore_ascii_case("tab") {
             return Ok('\t');
@@ -1420,7 +1432,9 @@ pub fn resolve_csv_delimiter(delimiter_raw: Option<&str>, csv_path: Option<&Path
         if let (Some(c), None) = (chars.next(), chars.next()) {
             return Ok(c);
         }
-        return Err(format!("invalid delimiter '{raw}' (expected single character or \\t)"));
+        return Err(format!(
+            "invalid delimiter '{raw}' (expected single character or \\t)"
+        ));
     }
     if csv_path
         .and_then(|p| p.extension())
@@ -1450,7 +1464,9 @@ pub fn cmd_table_from_csv(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_table_from_csv(&mut pkg, &csv_text, after, preset_raw, has_header, delimiter)?;
+    let rep = apply_table_from_csv(
+        &mut pkg, &csv_text, after, preset_raw, has_header, delimiter,
+    )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     #[derive(Serialize)]
@@ -1612,7 +1628,10 @@ mod tests {
         let parsed = wordx_review::parse_delimited_csv(&tsv_raw, '\t').unwrap();
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0], vec!["Region, Name", "Mean", "Note"]);
-        assert_eq!(parsed[1], vec!["North \"Arctic\"", "1.25", "Line A\nLine B"]);
+        assert_eq!(
+            parsed[1],
+            vec!["North \"Arctic\"", "1.25", "Line A\nLine B"]
+        );
         assert_eq!(parsed[2], vec!["South", "0.75", "中文测试"]);
 
         let pkg_exp = DocxPackage::open(&path).unwrap();
@@ -1628,10 +1647,8 @@ mod tests {
 
     #[test]
     fn cli_tracked_delete_row_and_convert_to_text_validate_cleanly() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_table_track_unwrap_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("wordx_table_track_unwrap_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tbl.docx");
@@ -1671,17 +1688,31 @@ mod tests {
         assert!(doc_del.contains("<w:trPr>"));
         assert!(doc_del.contains("<w:delText>Alpha</w:delText>"));
         let val_del = build_validate_report(&path).unwrap();
-        assert!(val_del.ok, "tracked delete validate failed: {:?}", val_del.part_errors);
+        assert!(
+            val_del.ok,
+            "tracked delete validate failed: {:?}",
+            val_del.part_errors
+        );
 
         // Convert-to-text into separate output preserves Track Changes and validates cleanly.
-        cmd_table_convert_to_text(&path, Some(&converted_path), 0, CommitOptions::default(), false)
-            .unwrap();
+        cmd_table_convert_to_text(
+            &path,
+            Some(&converted_path),
+            0,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
         let pkg_conv = DocxPackage::open(&converted_path).unwrap();
         let doc_conv = pkg_conv.read_part_string("word/document.xml").unwrap();
         assert!(!doc_conv.contains("<w:tbl>"));
         assert!(doc_conv.contains("<w:delText>Alpha</w:delText>"));
         let val_conv = build_validate_report(&converted_path).unwrap();
-        assert!(val_conv.ok, "convert-to-text validate failed: {:?}", val_conv.part_errors);
+        assert!(
+            val_conv.ok,
+            "convert-to-text validate failed: {:?}",
+            val_conv.part_errors
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

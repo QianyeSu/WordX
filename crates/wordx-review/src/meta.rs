@@ -11,8 +11,7 @@ use crate::sanitize::{MetadataReport, inspect_metadata};
 const CUSTOM_PROPS_FMTID: &str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}";
 const CORE_PROPS_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
-const CORE_PROPS_CONTENT_TYPE: &str =
-    "application/vnd.openxmlformats-package.core-properties+xml";
+const CORE_PROPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-package.core-properties+xml";
 const APP_PROPS_REL_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties";
 const APP_PROPS_CONTENT_TYPE: &str =
@@ -119,14 +118,14 @@ pub fn parse_custom_properties(
             .map_err(|e| ReviewError::Xml(e.to_string()))?
         {
             Event::Eof => break,
-            Event::Start(ref e) if e.local_name().as_ref() == b"property" => {
+            Event::Start(ref e) if e.local_name().as_ref() == "property" => {
                 prop_depth += 1;
                 if prop_depth == 1 {
                     let name = e
                         .attributes()
                         .flatten()
-                        .find(|a| a.key.as_ref() == b"name")
-                        .map(|a| crate::bytes_to_string(&a.value))
+                        .find(|a| a.key.as_ref() == "name")
+                        .map(|a| a.value.to_string())
                         .unwrap_or_default();
                     let is_zot = is_zotero_pref_name(name.trim());
                     if is_zot {
@@ -135,12 +134,12 @@ pub fn parse_custom_properties(
                     active = Some((name, is_zot, String::new()));
                 }
             }
-            Event::Empty(ref e) if e.local_name().as_ref() == b"property" && prop_depth == 0 => {
+            Event::Empty(ref e) if e.local_name().as_ref() == "property" && prop_depth == 0 => {
                 let name = e
                     .attributes()
                     .flatten()
-                    .find(|a| a.key.as_ref() == b"name")
-                    .map(|a| crate::bytes_to_string(&a.value))
+                    .find(|a| a.key.as_ref() == "name")
+                    .map(|a| a.value.to_string())
                     .unwrap_or_default();
                 if is_zotero_pref_name(name.trim()) {
                     zotero_pref_count += 1;
@@ -151,13 +150,20 @@ pub fn parse_custom_properties(
             Event::Text(ref e) => {
                 if let Some((_, is_zot, ref mut buf)) = active {
                     if !is_zot {
-                        if let Ok(t) = e.unescape() {
+                        buf.push_str(&e.xml10_content());
+                    }
+                }
+            }
+            Event::GeneralRef(ref e) => {
+                if let Some((_, is_zot, ref mut buf)) = active {
+                    if !is_zot {
+                        if let Ok(t) = wordx_span::decode_general_ref(e) {
                             buf.push_str(&t);
                         }
                     }
                 }
             }
-            Event::End(ref e) if e.local_name().as_ref() == b"property" => {
+            Event::End(ref e) if e.local_name().as_ref() == "property" => {
                 if prop_depth == 1 {
                     if let Some((name, is_zot, buf)) = active.take() {
                         if !is_zot && !name.is_empty() {
@@ -232,9 +238,9 @@ fn upsert_flat_xml_elements(
                     let local_bytes = e.local_name();
                     if let Some(&(local_name, _, _)) = fields
                         .iter()
-                        .find(|(loc, _, _)| loc.as_bytes() == local_bytes.as_ref())
+                        .find(|(loc, _, _)| *loc == local_bytes.as_ref())
                     {
-                        let qn = crate::bytes_to_string(e.name().as_ref());
+                        let qn = e.name().as_ref().to_string();
                         active = Some((local_name.to_string(), qn, ev_end));
                     }
                 }
@@ -249,7 +255,7 @@ fn upsert_flat_xml_elements(
                     let local_bytes = e.local_name();
                     if let Some(&(local_name, tag_qname, _)) = fields
                         .iter()
-                        .find(|(loc, _, _)| loc.as_bytes() == local_bytes.as_ref())
+                        .find(|(loc, _, _)| *loc == local_bytes.as_ref())
                     {
                         found.entry(local_name.to_string()).or_insert(FoundElem {
                             inner_or_empty_span: ByteSpan {
@@ -355,15 +361,13 @@ fn upsert_custom_xml(
             Event::Eof => break,
             Event::Start(ref e) => {
                 depth += 1;
-                if depth == 2 && e.local_name().as_ref() == b"property" {
+                if depth == 2 && e.local_name().as_ref() == "property" {
                     let mut name = String::new();
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            b"name" => name = crate::bytes_to_string(&attr.value),
-                            b"pid" => {
-                                if let Ok(v) =
-                                    std::str::from_utf8(&attr.value).unwrap_or("").parse::<i64>()
-                                {
+                            "name" => name = attr.value.to_string(),
+                            "pid" => {
+                                if let Ok(v) = attr.value.parse::<i64>() {
                                     max_pid = max_pid.max(v);
                                 }
                             }
@@ -383,15 +387,13 @@ fn upsert_custom_xml(
                         start: ev_start,
                         end: ev_end,
                     });
-                } else if depth == 1 && e.local_name().as_ref() == b"property" {
+                } else if depth == 1 && e.local_name().as_ref() == "property" {
                     let mut name = String::new();
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            b"name" => name = crate::bytes_to_string(&attr.value),
-                            b"pid" => {
-                                if let Ok(v) =
-                                    std::str::from_utf8(&attr.value).unwrap_or("").parse::<i64>()
-                                {
+                            "name" => name = attr.value.to_string(),
+                            "pid" => {
+                                if let Ok(v) = attr.value.parse::<i64>() {
                                     max_pid = max_pid.max(v);
                                 }
                             }
@@ -403,7 +405,9 @@ fn upsert_custom_xml(
                     } else if !name.is_empty() {
                         let open = format!(
                             "{}>",
-                            custom_xml[ev_start..ev_end].trim_end_matches("/>").trim_end()
+                            custom_xml[ev_start..ev_end]
+                                .trim_end_matches("/>")
+                                .trim_end()
                         );
                         existing.insert(
                             name,
@@ -507,12 +511,10 @@ pub(crate) fn ensure_override_in_ct(
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.local_name().as_ref() == b"Override" =>
+                if e.local_name().as_ref() == "Override" =>
             {
                 for attr in e.attributes().flatten() {
-                    if attr.key.as_ref() == b"PartName"
-                        && attr.value.as_ref() == part_name.as_bytes()
-                    {
+                    if attr.key.as_ref() == "PartName" && attr.value.as_ref() == part_name {
                         return Ok((ct_xml.to_string(), false));
                     }
                 }
@@ -548,23 +550,22 @@ pub(crate) fn ensure_rel_in_rels(
         match reader.read_event() {
             Ok(Event::Eof) => break,
             Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if e.local_name().as_ref() == b"Relationship" =>
+                if e.local_name().as_ref() == "Relationship" =>
             {
                 let mut is_match = false;
                 for attr in e.attributes().flatten() {
                     match attr.key.as_ref() {
-                        b"Id" => {
-                            if let Ok(s) = std::str::from_utf8(&attr.value) {
-                                if let Some(n) = s.strip_prefix("rId").and_then(|d| d.parse().ok())
-                                {
-                                    max_id = max_id.max(n);
-                                }
+                        "Id" => {
+                            if let Some(n) =
+                                attr.value.strip_prefix("rId").and_then(|d| d.parse().ok())
+                            {
+                                max_id = max_id.max(n);
                             }
                         }
-                        b"Type" if attr.value.as_ref() == rel_type.as_bytes() => {
+                        "Type" if attr.value.as_ref() == rel_type => {
                             is_match = true;
                         }
-                        b"Target" if attr.value.as_ref() == target.as_bytes() => {
+                        "Target" if attr.value.as_ref() == target => {
                             is_match = true;
                         }
                         _ => {}
@@ -804,9 +805,15 @@ mod tests {
         assert!(ct_out.contains("/docProps/app.xml"));
 
         let got = inspect_full_metadata(Some(core), Some(app), Some(custom)).unwrap();
-        assert_eq!(got.core_app.title.as_deref(), Some("Adaptive Solver Benchmark"));
+        assert_eq!(
+            got.core_app.title.as_deref(),
+            Some("Adaptive Solver Benchmark")
+        );
         assert_eq!(got.core_app.creator.as_deref(), Some("Lead Author"));
-        assert_eq!(got.core_app.keywords.as_deref(), Some("climate, circulation"));
+        assert_eq!(
+            got.core_app.keywords.as_deref(),
+            Some("climate, circulation")
+        );
         assert_eq!(got.core_app.company.as_deref(), Some("Ocean Institute"));
         assert_eq!(got.custom.get("GrantID").map(String::as_str), Some("G-999"));
         assert_eq!(
