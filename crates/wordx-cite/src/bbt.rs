@@ -330,11 +330,11 @@ mod tests {
                         "jsonrpc": "2.0",
                         "id": 1,
                         "result": [{
-                            "citekey": "Chemke2024",
+                            "citekey": "Smith2024",
                             "itemKey": "ZOTKEY01",
                             "type": "article-journal",
-                            "title": "Hadley Cell Contraction",
-                            "creators": [{ "creatorType": "author", "firstName": "Rei", "lastName": "Chemke" }],
+                            "title": "Adaptive Mesh Contraction",
+                            "creators": [{ "creatorType": "author", "firstName": "Alice", "lastName": "Smith" }],
                             "publicationTitle": "Nature Climate Change",
                             "date": "2024"
                         }]
@@ -343,19 +343,19 @@ mod tests {
                         let csl = json!([
                             {
                                 "id": "http://zotero.org/users/99/items/ZOTKEY01",
-                                "citation-key": "Chemke2024",
+                                "citation-key": "Smith2024",
                                 "type": "article-journal",
-                                "title": "Hadley Cell Contraction",
-                                "author": [{ "family": "Chemke", "given": "Rei" }],
+                                "title": "Adaptive Mesh Contraction",
+                                "author": [{ "family": "Smith", "given": "Alice" }],
                                 "container-title": "Nature Climate Change",
                                 "issued": { "date-parts": [[2024]] }
                             },
                             {
                                 "id": "http://zotero.org/users/99/items/ZOTKEY02",
-                                "citation-key": "Smith2023",
+                                "citation-key": "Taylor2023",
                                 "type": "book",
-                                "title": "Atmospheric Dynamics",
-                                "author": [{ "family": "Smith", "given": "Alice" }],
+                                "title": "Numerical Dynamics",
+                                "author": [{ "family": "Taylor", "given": "Bob" }],
                                 "issued": { "date-parts": [[2023]] }
                             }
                         ]);
@@ -385,16 +385,16 @@ mod tests {
         serve_mock_bbt(listener, 2, 0);
 
         let client = BbtClient::new(format!("http://{addr}"), Duration::from_millis(500));
-        let hits = client.search_entries("Chemke", 5).unwrap();
+        let hits = client.search_entries("Smith", 5).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].key, "Chemke2024");
-        assert_eq!(hits[0].first_author, "Chemke");
+        assert_eq!(hits[0].key, "Smith2024");
+        assert_eq!(hits[0].first_author, "Smith");
         assert_eq!(hits[0].year, "2024");
 
-        let resolved = client.resolve_citekeys(&["@Smith2023", "Chemke2024"]).unwrap();
+        let resolved = client.resolve_citekeys(&["@Taylor2023", "Smith2024"]).unwrap();
         assert_eq!(resolved.len(), 2);
-        assert_eq!(resolved[0].key, "Smith2023");
-        assert_eq!(resolved[1].key, "Chemke2024");
+        assert_eq!(resolved[0].key, "Taylor2023");
+        assert_eq!(resolved[1].key, "Smith2024");
     }
 
     #[test]
@@ -405,7 +405,7 @@ mod tests {
         drop(closed_listener);
 
         let offline = BbtClient::new(closed_addr.to_string(), Duration::from_millis(150));
-        assert!(offline.resolve_citekeys(&["Chemke2024"]).is_err());
+        assert!(offline.resolve_citekeys(&["Smith2024"]).is_err());
 
         // Slow server hits strict 150ms read timeout
         let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -414,7 +414,7 @@ mod tests {
 
         let client = BbtClient::new(slow_addr.to_string(), Duration::from_millis(150));
         let t0 = Instant::now();
-        let res = client.search_entries("Chemke", 5);
+        let res = client.search_entries("Smith", 5);
         assert!(res.is_err());
         assert!(
             t0.elapsed() < Duration::from_millis(400),

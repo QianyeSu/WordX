@@ -302,13 +302,13 @@ mod tests {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <b:Sources xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography">
   <b:Source>
-    <b:Tag>Chemke2020</b:Tag>
+    <b:Tag>Smith2020</b:Tag>
     <b:SourceType>JournalArticle</b:SourceType>
     <b:Author><b:Author><b:NameList>
-      <b:Person><b:Last>Chemke</b:Last><b:First>Rei</b:First></b:Person>
+      <b:Person><b:Last>Smith</b:Last><b:First>Alice</b:First></b:Person>
       <b:Person><b:Last>Polvani</b:Last><b:First>Lorenzo</b:First><b:Middle>M.</b:Middle></b:Person>
     </b:NameList></b:Author></b:Author>
-    <b:Title>Hadley cell contraction</b:Title>
+    <b:Title>Adaptive mesh contraction</b:Title>
     <b:JournalName>Nature Climate Change</b:JournalName>
     <b:Year>2020</b:Year>
     <b:Volume>10</b:Volume>
@@ -327,11 +327,11 @@ mod tests {
 
         let sources = scan_word_sources_in_parts(&[("customXml/item1.xml", xml)]).unwrap();
         assert_eq!(sources.len(), 2);
-        assert_eq!(sources[0].tag, "Chemke2020");
+        assert_eq!(sources[0].tag, "Smith2020");
         assert_eq!(sources[0].authors.len(), 2);
         let bib0 = sources[0].to_bib_entry();
-        assert_eq!(bib0.key, "Chemke2020");
-        assert_eq!(bib0.first_author, "Chemke");
+        assert_eq!(bib0.key, "Smith2020");
+        assert_eq!(bib0.first_author, "Smith");
         assert_eq!(bib0.year, "2020");
         assert_eq!(bib0.csl_json["type"], "article-journal");
         assert_eq!(bib0.csl_json["DOI"], "10.1038/s41558-020-0001");

@@ -958,7 +958,7 @@ mod tests {
     fn normalize_omml_xml_fixes_fonts_sty_and_minus_via_patchset_and_is_idempotent() {
         let xml = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p>"#,
-            r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><w:t>1970-2020</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/></w:rPr><w:t>2020-2025</w:t></w:r>"#,
             r#"<m:oMath>"#,
             r#"<m:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><m:t>x-y</m:t></m:r>"#,
             r#"<m:r><m:t>-1</m:t></m:r>"#,
@@ -981,7 +981,7 @@ mod tests {
         assert_eq!(rep.minus_fixed, 2);
 
         // Prose run outside <m:oMath> and <m:nor/> run inside <m:oMath> are untouched.
-        assert!(updated.contains("<w:t>1970-2020</w:t>"));
+        assert!(updated.contains("<w:t>2020-2025</w:t>"));
         assert!(updated.contains("<m:t>multi-model</m:t>"));
         // Math runs are normalized.
         assert!(updated.contains("<m:t>x\u{2212}y</m:t>"));

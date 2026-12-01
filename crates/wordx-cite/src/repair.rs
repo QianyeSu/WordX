@@ -860,7 +860,7 @@ mod tests {
 
     #[test]
     fn repairs_broken_rtf_escapes_without_touching_valid_citations() {
-        let e1 = sample_entry("K1", "Chemke", "2020");
+        let e1 = sample_entry("K1", "Smith", "2020");
         let e2 = sample_entry("K2", "Frierson", "2013");
 
         let valid_field =
@@ -894,7 +894,7 @@ mod tests {
 
     #[test]
     fn repairs_duplicate_ids_across_parts_empty_display_and_broken_pref_chunks() {
-        let e1 = sample_entry("K1", "Chemke", "2020");
+        let e1 = sample_entry("K1", "Smith", "2020");
         let e2 = sample_entry("K2", "Smith", "2021");
 
         // Duplicate citationID across document.xml and footnotes.xml, plus empty display run

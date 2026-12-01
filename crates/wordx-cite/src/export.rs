@@ -756,10 +756,10 @@ mod tests {
     #[test]
     fn extracts_deduplicates_and_roundtrips_zotero_and_endnote_to_bib_ris_json() {
         let z1 = sample_zotero_entry(
-            "KCHEMKE1",
-            "Chemke",
-            "Rei",
-            "Hadley Cell Contraction",
+            "KSMITH1",
+            "Smith",
+            "Alice",
+            "Adaptive Mesh Contraction",
             "10.1038/s41558-024-0001",
         );
         let z2 = sample_zotero_entry(
@@ -777,21 +777,21 @@ mod tests {
         let endnote_xml = concat!(
             "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
             "<w:r><w:instrText xml:space=\"preserve\"> ADDIN EN.CITE &lt;EndNote&gt;",
-            "&lt;Cite&gt;&lt;Author&gt;Chemke&lt;/Author&gt;&lt;Year&gt;2024&lt;/Year&gt;&lt;RecNum&gt;41&lt;/RecNum&gt;",
+            "&lt;Cite&gt;&lt;Author&gt;Smith&lt;/Author&gt;&lt;Year&gt;2024&lt;/Year&gt;&lt;RecNum&gt;41&lt;/RecNum&gt;",
             "&lt;record&gt;&lt;rec-number&gt;41&lt;/rec-number&gt;&lt;ref-type name=\"Journal Article\"&gt;17&lt;/ref-type&gt;",
-            "&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;Chemke, Rei&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;",
-            "&lt;titles&gt;&lt;title&gt;Hadley Cell Contraction&lt;/title&gt;&lt;secondary-title&gt;Nature Climate Change&lt;/secondary-title&gt;&lt;/titles&gt;",
+            "&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;Smith, Alice&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;",
+            "&lt;titles&gt;&lt;title&gt;Adaptive Mesh Contraction&lt;/title&gt;&lt;secondary-title&gt;Nature Climate Change&lt;/secondary-title&gt;&lt;/titles&gt;",
             "&lt;electronic-resource-num&gt;https://doi.org/10.1038/s41558-024-0001&lt;/electronic-resource-num&gt;",
             "&lt;dates&gt;&lt;year&gt;2024&lt;/year&gt;&lt;/dates&gt;&lt;/record&gt;&lt;/Cite&gt;",
-            "&lt;Cite&gt;&lt;Author&gt;Smith&lt;/Author&gt;&lt;Year&gt;2023&lt;/Year&gt;&lt;RecNum&gt;72&lt;/RecNum&gt;",
+            "&lt;Cite&gt;&lt;Author&gt;Taylor&lt;/Author&gt;&lt;Year&gt;2023&lt;/Year&gt;&lt;RecNum&gt;72&lt;/RecNum&gt;",
             "&lt;record&gt;&lt;rec-number&gt;72&lt;/rec-number&gt;&lt;ref-type name=\"Conference Paper\"&gt;10&lt;/ref-type&gt;",
-            "&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;&lt;style face=\"normal\"&gt;Smith, Alice&lt;/style&gt;&lt;/author&gt;",
-            "&lt;author&gt;Jones, Bob&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;",
+            "&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;&lt;style face=\"normal\"&gt;Taylor, Bob&lt;/style&gt;&lt;/author&gt;",
+            "&lt;author&gt;Jones, Carol&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;",
             "&lt;titles&gt;&lt;title&gt;Neural Weather Forecasting&lt;/title&gt;&lt;secondary-title&gt;ICML Proceedings&lt;/secondary-title&gt;&lt;/titles&gt;",
             "&lt;pages&gt;100-109&lt;/pages&gt;&lt;dates&gt;&lt;year&gt;2023&lt;/year&gt;&lt;/dates&gt;&lt;/record&gt;&lt;/Cite&gt;",
             "&lt;/EndNote&gt; </w:instrText></w:r>",
             "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
-            "<w:r><w:t>(Chemke 2024; Smith et al. 2023)</w:t></w:r>",
+            "<w:r><w:t>(Smith 2024; Taylor et al. 2023)</w:t></w:r>",
             "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
         );
 
@@ -814,10 +814,10 @@ mod tests {
         assert_eq!(bib_rep.zotero_entries, 3);
         assert_eq!(bib_rep.endnote_entries, 2);
         assert_eq!(bib_rep.unique_entries, 3);
-        assert_eq!(bib_rep.keys, vec!["Chemke2024", "Ref2024", "Smith2023"]);
+        assert_eq!(bib_rep.keys, vec!["Ref2024", "Smith2024", "Taylor2023"]);
         let parsed_bib = parse_bibtex(&bib_rep.content).unwrap();
         assert_eq!(parsed_bib.len(), 3);
-        assert_eq!(parsed_bib[0].first_author, "Chemke");
+        assert_eq!(parsed_bib[1].first_author, "Smith");
         assert_eq!(parsed_bib[2].csl_json["type"], "paper-conference");
 
         // 2. RIS export & roundtrip parse_ris
@@ -831,8 +831,8 @@ mod tests {
         let json_rep = export_embedded_citations_in_parts(&parts, BibExportFormat::CslJson).unwrap();
         let parsed_json: Vec<Value> = serde_json::from_str(&json_rep.content).unwrap();
         assert_eq!(parsed_json.len(), 3);
-        assert_eq!(parsed_json[0]["id"], "Chemke2024");
-        assert_eq!(parsed_json[1]["title"], "东亚季风演变特征");
+        assert_eq!(parsed_json[0]["title"], "东亚季风演变特征");
+        assert_eq!(parsed_json[1]["id"], "Smith2024");
     }
 
     #[test]

@@ -450,7 +450,7 @@ mod tests {
     fn prooferr_and_noproof_do_not_split_editable_cluster_and_skip_fallback() {
         let doc = concat!(
             r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
-            r#"<w:r><w:t xml:space="preserve">Hadley </w:t></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve">Adaptive </w:t></w:r>"#,
             r#"<w:proofErr w:type="spellStart"/>"#,
             r#"<w:r><w:rPr><w:noProof/><w:b/></w:rPr><w:t>circu</w:t></w:r>"#,
             r#"<w:proofErr w:type="spellEnd"/>"#,
@@ -461,7 +461,7 @@ mod tests {
         let idx = DocumentIndex::parse(doc).unwrap();
         let clusters = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
         assert_eq!(clusters.len(), 1);
-        assert_eq!(clusters[0].combined_text, "Hadley circulation weakens");
+        assert_eq!(clusters[0].combined_text, "Adaptive circulation weakens");
         assert_eq!(clusters[0].runs.len(), 4);
 
         // Replacing from run 1 to run 2 absorbs the intervening <w:proofErr w:type="spellEnd"/> cleanly.
@@ -475,7 +475,7 @@ mod tests {
         );
         let updated = patches.apply(doc).unwrap();
         let idx2 = DocumentIndex::parse(&updated).unwrap();
-        assert_eq!(idx2.paragraphs[0].final_text, "Hadley cell weakens");
+        assert_eq!(idx2.paragraphs[0].final_text, "Adaptive cell weakens");
     }
 
     #[test]

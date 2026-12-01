@@ -749,13 +749,13 @@ mod tests {
     #[test]
     fn upgrades_citekey_and_author_year_temp_markers_preserving_mustache_and_math() {
         let lib = vec![
-            lib_entry("Chemke2020", "Chemke", "2020", Some("41")),
-            lib_entry("Smith2023", "Smith", "2023", Some("72")),
+            lib_entry("Smith2020", "Smith", "2020", Some("41")),
+            lib_entry("Taylor2023", "Taylor", "2023", Some("72")),
         ];
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<w:document xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
-            r#"<w:p><w:r><w:t xml:space="preserve">Template {{user_var}} stays, see [@Chemke2020, p. 12; cf. @Smith2023] and split {Che</w:t></w:r><w:r><w:t>mke, 2020 #41}.</w:t></w:r><m:oMath><m:r><m:t>{x}</m:t></m:r></m:oMath></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Template {{user_var}} stays, see [@Smith2020, p. 12; cf. @Taylor2023] and split {Smi</w:t></w:r><w:r><w:t>th, 2020 #41}.</w:t></w:r><m:oMath><m:r><m:t>{x}</m:t></m:r></m:oMath></w:p>"#,
             r#"<w:p><w:r><w:t>Unknown [@Missing2099] stays.</w:t></w:r></w:p>"#,
             r#"</w:body></w:document>"#,
         );
@@ -766,8 +766,8 @@ mod tests {
         assert!(updated.contains("{{user_var}}"));
         assert!(updated.contains("<m:oMath><m:r><m:t>{x}</m:t></m:r></m:oMath>"));
         assert!(updated.contains("[@Missing2099]"));
-        assert!(!updated.contains("[@Chemke2020"));
-        assert!(!updated.contains("{Chemke, 2020 #41}"));
+        assert!(!updated.contains("[@Smith2020"));
+        assert!(!updated.contains("{Smith, 2020 #41}"));
         assert!(updated.contains("ADDIN ZOTERO_ITEM CSL_CITATION"));
 
         let idx = DocumentIndex::parse(&updated).unwrap();

@@ -571,8 +571,8 @@ mod tests {
     fn decodes_utf8_bom_and_invalid_gbk_bytes_without_panics() {
         assert_eq!(decode_ps_bytes(b"\xEF\xBB\xBFLIVE\r\n"), "LIVE");
         assert_eq!(
-            decode_ps_bytes("  哈德莱环流 \n".as_bytes()),
-            "哈德莱环流"
+            decode_ps_bytes("  实验样本 \n".as_bytes()),
+            "实验样本"
         );
         // Invalid GBK/CP936 bytes mixed with ASCII must never panic.
         let gbk = b"ERR: \xCE\xC4\xBC\xFE locked\r\n";

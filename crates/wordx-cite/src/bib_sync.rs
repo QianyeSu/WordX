@@ -2262,9 +2262,9 @@ mod tests {
 
     #[test]
     fn builds_bib_field_and_mutates_and_syncs_nature_and_author_year_previews() {
-        let e1 = sample_entry("K1", &["Chemke", "Coumou"], "2024");
+        let e1 = sample_entry("K1", &["Smith", "Coumou"], "2024");
         let e2 = sample_entry("K2", &["Hu"], "2018");
-        let e3 = sample_entry("K3", &["Smith", "Jones", "Lee"], "2021");
+        let e3 = sample_entry("K3", &["Taylor", "Jones", "Lee"], "2021");
 
         let f1 = ZoteroLiveBuilder::build_field_xml("cidA", &[e1.clone()], "?", false).unwrap();
         let f2 = ZoteroLiveBuilder::build_field_xml(
@@ -2298,20 +2298,20 @@ mod tests {
         assert_eq!(n_idx.fields[1].display_text, "1\u{2013}3");
         assert_eq!(n_idx.fields[2].display_text, "1,3");
 
-        // Author-Year sync -> (Chemke & Coumou, 2024), (Chemke & Coumou, 2024; Hu, 2018; Smith et al., 2021)
+        // Author-Year sync -> (Smith & Coumou, 2024), (Smith & Coumou, 2024; Hu, 2018; Taylor et al., 2021)
         let (ay_doc, ay_rep) =
             sync_zotero_citation_previews(&nature_doc, PreviewCiteStyle::AuthorYear).unwrap();
         assert_eq!(ay_rep.fields_updated, 3);
         let ay_idx = DocumentIndex::parse(&ay_doc).unwrap();
         assert!(validate_citations(&ay_doc, &ay_idx).is_ok());
-        assert_eq!(ay_idx.fields[0].display_text, "(Chemke & Coumou, 2024)");
+        assert_eq!(ay_idx.fields[0].display_text, "(Smith & Coumou, 2024)");
         assert_eq!(
             ay_idx.fields[1].display_text,
-            "(Chemke & Coumou, 2024; Hu, 2018; Smith et al., 2021)"
+            "(Smith & Coumou, 2024; Hu, 2018; Taylor et al., 2021)"
         );
         assert_eq!(
             ay_idx.fields[2].display_text,
-            "(Chemke & Coumou, 2024; Smith et al., 2021)"
+            "(Smith & Coumou, 2024; Taylor et al., 2021)"
         );
 
         // Mutate cidC: append K2 and remove K1 -> left with K3 + K2
@@ -2324,14 +2324,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mut_res.item_keys, vec!["K3", "K2"]);
-        assert_eq!(mut_res.display_text, "(Smith et al., 2021; Hu, 2018)");
+        assert_eq!(mut_res.display_text, "(Taylor et al., 2021; Hu, 2018)");
         let m_idx = DocumentIndex::parse(&mut_res.updated_doc_xml).unwrap();
         assert!(validate_citations(&mut_res.updated_doc_xml, &m_idx).is_ok());
     }
 
     #[test]
     fn detects_track_changes_touching_zotero_fields() {
-        let e1 = sample_entry("K1", &["Chemke"], "2024");
+        let e1 = sample_entry("K1", &["Smith"], "2024");
         let f1 = ZoteroLiveBuilder::build_field_xml("cid1", &[e1], "1", true).unwrap();
         let doc = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="5" w:author="Reviewer" w:date="2026-11-30T00:00:00Z">{f1}</w:ins></w:p></w:body></w:document>"#
@@ -2344,7 +2344,7 @@ mod tests {
 
     #[test]
     fn format_author_year_and_mutate_specs_preserve_untouched_attrs() {
-        let e1 = sample_entry("K1", &["Chemke"], "2024");
+        let e1 = sample_entry("K1", &["Smith"], "2024");
         let e2 = sample_entry("K2", &["Hu"], "2018");
 
         let field = ZoteroLiveBuilder::build_field_xml_with_specs(
@@ -2421,15 +2421,15 @@ mod tests {
 
         // Also verify BibTeX URN URIs (`urn:wordx:bibtex:<key>`) match bare citation keys
         let bib_entry = BibEntry {
-            key: "Chemke2024".to_string(),
-            uri: "urn:wordx:bibtex:Chemke2024".to_string(),
-            title: "Hadley".to_string(),
-            first_author: "Chemke".to_string(),
+            key: "Smith2024".to_string(),
+            uri: "urn:wordx:bibtex:Smith2024".to_string(),
+            title: "Adaptive".to_string(),
+            first_author: "Smith".to_string(),
             year: "2024".to_string(),
             csl_json: json!({
-                "id": "urn:wordx:bibtex:Chemke2024",
+                "id": "urn:wordx:bibtex:Smith2024",
                 "type": "article-journal",
-                "author": [{ "family": "Chemke" }],
+                "author": [{ "family": "Smith" }],
                 "issued": { "date-parts": [[2024]] }
             }),
         };
@@ -2438,7 +2438,7 @@ mod tests {
             &[ResolvedCitationItem {
                 entry: bib_entry,
                 spec: CitationItemSpec {
-                    key: "Chemke2024".to_string(),
+                    key: "Smith2024".to_string(),
                     locator: Some("7".to_string()),
                     label: Some("section".to_string()),
                     prefix: None,
@@ -2460,7 +2460,7 @@ mod tests {
             &[],
             &[],
             &[CitationItemSpec {
-                key: "Chemke2024".to_string(),
+                key: "Smith2024".to_string(),
                 prefix: Some("cf.".to_string()),
                 ..Default::default()
             }],
@@ -2528,7 +2528,7 @@ mod tests {
             "BK2",
             "book",
             "Climate Dynamics",
-            &[("Chemke", "Rei")],
+            &[("Smith", "Alice")],
             "Springer",
             "2022",
             "",
@@ -2719,9 +2719,9 @@ mod tests {
 
     #[test]
     fn merges_explicit_fields_preserving_attrs_deduplicating_and_rejecting_cross_para() {
-        let mut e1 = sample_entry("K1", &["Chemke"], "2024");
+        let mut e1 = sample_entry("K1", &["Smith"], "2024");
         e1.csl_json["DOI"] = json!("10.1038/s41558-024-0001-x");
-        let mut e1_dup_doi = sample_entry("K1_DUP", &["Chemke"], "2024");
+        let mut e1_dup_doi = sample_entry("K1_DUP", &["Smith"], "2024");
         e1_dup_doi.csl_json["DOI"] = json!("https://doi.org/10.1038/S41558-024-0001-X");
         let e2 = sample_entry("K2", &["Hu"], "2018");
 
@@ -2804,7 +2804,7 @@ mod tests {
 
     #[test]
     fn merges_adjacent_citation_runs_and_preserves_prose_separated_fields() {
-        let e1 = sample_entry("K1", &["Chemke"], "2024");
+        let e1 = sample_entry("K1", &["Smith"], "2024");
         let e2 = sample_entry("K2", &["Hu"], "2018");
         let e3 = sample_entry("K3", &["Lee"], "2020");
         let e4 = sample_entry("K4", &["Wang"], "2021");

@@ -2665,15 +2665,15 @@ mod tests {
     fn indexes_fldsimple_fields_with_instr_and_display_text() {
         let doc = concat!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
-            r#"<w:p><w:fldSimple w:instr=" CITATION Chemke2020 \l 1033 "><w:r><w:t>(Chemke, 2020)</w:t></w:r></w:fldSimple>"#,
+            r#"<w:p><w:fldSimple w:instr=" CITATION Smith2020 \l 1033 "><w:r><w:t>(Smith, 2020)</w:t></w:r></w:fldSimple>"#,
             r#"<w:fldSimple w:instr=" BIBLIOGRAPHY "/></w:p>"#,
             r#"</w:body></w:document>"#,
         );
         let idx = DocumentIndex::parse(doc).unwrap();
         assert_eq!(idx.simple_fields_count, 2);
         assert_eq!(idx.fields.len(), 2);
-        assert_eq!(idx.fields[0].instr_text, " CITATION Chemke2020 \\l 1033 ");
-        assert_eq!(idx.fields[0].display_text, "(Chemke, 2020)");
+        assert_eq!(idx.fields[0].instr_text, " CITATION Smith2020 \\l 1033 ");
+        assert_eq!(idx.fields[0].display_text, "(Smith, 2020)");
         assert!(idx.fields[0].balanced);
         assert!(idx.fields[0].separate_run_span.is_some());
         assert_eq!(idx.fields[1].instr_text, " BIBLIOGRAPHY ");
@@ -2687,7 +2687,7 @@ mod tests {
         let doc = concat!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>"#,
-            r#"<w:p w14:paraId="1A2B"><w:pPr><w:pStyle w:val="标题一"/></w:pPr><w:ins w:id="1" w:author="千叶苏"><w:r><w:t>哈德莱环流</w:t></w:r></w:ins></w:p>"#,
+            r#"<w:p w14:paraId="1A2B"><w:pPr><w:pStyle w:val="标题一"/></w:pPr><w:ins w:id="1" w:author="Author A"><w:r><w:t>实验样本</w:t></w:r></w:ins></w:p>"#,
             r#"<w:sdt><w:sdtPr><w:tag w:val="ZOTERO_TEST"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Ref</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
             r#"</w:body></w:document>"#,
         );
@@ -2695,7 +2695,7 @@ mod tests {
         assert!(idx.ignorable_ok);
         assert_eq!(idx.paragraphs[0].style.as_deref(), Some("标题一"));
         assert_eq!(idx.paragraphs[0].para_id.as_deref(), Some("1A2B"));
-        assert_eq!(idx.revision_stats.authors, vec!["千叶苏"]);
+        assert_eq!(idx.revision_stats.authors, vec!["Author A"]);
         assert_eq!(idx.sdt_citation_spans.len(), 1);
     }
 

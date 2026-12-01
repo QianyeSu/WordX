@@ -32,16 +32,16 @@ mod tests {
 
     #[test]
     fn compiles_and_extracts_flux_and_super_subscripts() {
-        let flux = compile_latex_to_omml(r"u'v'", false).unwrap();
-        assert!(flux.contains("<m:sSup>"));
-        assert!(lint_omml(&flux).is_empty());
-        assert_eq!(extract_readable_math(&flux), "u'v'");
+        let term = compile_latex_to_omml(r"x^2", false).unwrap();
+        assert!(term.contains("<m:sSup>"));
+        assert!(lint_omml(&term).is_empty());
+        assert_eq!(extract_readable_math(&term), "x^2");
 
-        let psi = compile_latex_to_omml(r"\psi^{\mathrm{KE}}", false).unwrap();
-        assert!(psi.contains("ψ"));
-        assert!(psi.contains(r#"<m:sty m:val="p"/>"#));
-        assert!(lint_omml(&psi).is_empty());
-        assert_eq!(extract_readable_math(&psi), r"ψ^{KE}");
+        let alpha = compile_latex_to_omml(r"\alpha^{\mathrm{max}}", false).unwrap();
+        assert!(alpha.contains("α"));
+        assert!(alpha.contains(r#"<m:sty m:val="p"/>"#));
+        assert!(lint_omml(&alpha).is_empty());
+        assert_eq!(extract_readable_math(&alpha), r"α^{max}");
     }
 
     #[test]

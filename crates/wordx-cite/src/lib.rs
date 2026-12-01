@@ -190,13 +190,13 @@ mod tests {
             key: "K1".to_string(),
             uri: "http://zotero.org/users/1/items/K1".to_string(),
             title: "Body Study".to_string(),
-            first_author: "Chemke".to_string(),
+            first_author: "Smith".to_string(),
             year: "2020".to_string(),
             csl_json: json!({
                 "id": 1,
                 "type": "article-journal",
                 "title": "Body Study",
-                "author": [{ "family": "Chemke" }],
+                "author": [{ "family": "Smith" }],
                 "issued": { "date-parts": [[2020]] }
             }),
         };

@@ -86,7 +86,7 @@ impl EndNoteCiteEntry {
     }
 
     /// Formats one `<Cite>` entry as the interior of an EndNote temporary marker
-    /// (e.g., `Chemke, 2020 #41`, preserving `Prefix`, `Pages`, `Suffix`, and `ExcludeAuth`).
+    /// (e.g., `Smith, 2020 #41`, preserving `Prefix`, `Pages`, `Suffix`, and `ExcludeAuth`).
     pub fn format_temp_segment(&self) -> String {
         let mut base = String::new();
         if let Some(ref pfx) = self.prefix {
@@ -743,24 +743,24 @@ mod tests {
         let field = concat!(
             "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
             "<w:r><w:instrText xml:space=\"preserve\"> ADDIN EN.CITE &lt;EndNote&gt;",
-            "&lt;Cite&gt;&lt;Author&gt;Chemke&lt;/Author&gt;&lt;Year&gt;2020&lt;/Year&gt;&lt;RecNum&gt;41&lt;/RecNum&gt;",
+            "&lt;Cite&gt;&lt;Author&gt;Smith&lt;/Author&gt;&lt;Year&gt;2020&lt;/Year&gt;&lt;RecNum&gt;41&lt;/RecNum&gt;",
             "&lt;Prefix&gt;see &lt;/Prefix&gt;&lt;Suffix&gt;, Fig. 2&lt;/Suffix&gt;&lt;Pages&gt;12-15&lt;/Pages&gt;",
-            "&lt;DisplayText&gt;(see Chemke, 2020, 12-15, Fig. 2)&lt;/DisplayText&gt;",
+            "&lt;DisplayText&gt;(see Smith, 2020, 12-15, Fig. 2)&lt;/DisplayText&gt;",
             "&lt;record&gt;&lt;rec-number&gt;41&lt;/rec-number&gt;&lt;ref-type name=\"Journal Article\"&gt;17&lt;/ref-type&gt;",
-            "&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;Chemke, Rei&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;",
-            "&lt;titles&gt;&lt;title&gt;Hadley Cell Contraction&lt;/title&gt;&lt;/titles&gt;",
+            "&lt;contributors&gt;&lt;authors&gt;&lt;author&gt;Smith, Alice&lt;/author&gt;&lt;/authors&gt;&lt;/contributors&gt;",
+            "&lt;titles&gt;&lt;title&gt;Adaptive Mesh Contraction&lt;/title&gt;&lt;/titles&gt;",
             "&lt;dates&gt;&lt;year&gt;2020&lt;/year&gt;&lt;/dates&gt;&lt;/record&gt;&lt;/Cite&gt;",
-            "&lt;Cite&gt;&lt;Author&gt;Smith&lt;/Author&gt;&lt;Year&gt;2023&lt;/Year&gt;&lt;RecNum&gt;72&lt;/RecNum&gt;&lt;/Cite&gt;",
+            "&lt;Cite&gt;&lt;Author&gt;Taylor&lt;/Author&gt;&lt;Year&gt;2023&lt;/Year&gt;&lt;RecNum&gt;72&lt;/RecNum&gt;&lt;/Cite&gt;",
             "&lt;/EndNote&gt; </w:instrText></w:r>",
             "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
-            "<w:r><w:t>(see Chemke, 2020; Smith, 2023)</w:t></w:r>",
+            "<w:r><w:t>(see Smith, 2020; Taylor, 2023)</w:t></w:r>",
             "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
         );
         let bib_field = concat!(
             "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>",
             "<w:r><w:instrText xml:space=\"preserve\"> ADDIN EN.REFLIST </w:instrText></w:r>",
             "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>",
-            "<w:r><w:t>Chemke, R. (2020)</w:t></w:r>",
+            "<w:r><w:t>Smith, A. (2020)</w:t></w:r>",
             "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>"
         );
         let doc = format!(
@@ -776,7 +776,7 @@ mod tests {
         assert_eq!(parsed.cites[0].pages.as_deref(), Some("12-15"));
         assert_eq!(
             parsed.to_temp_marker().as_deref(),
-            Some("{see\\Chemke, 2020 #41@12-15, Fig. 2; Smith, 2023 #72}")
+            Some("{see\\Smith, 2020 #41@12-15, Fig. 2; Taylor, 2023 #72}")
         );
 
         let (unformatted, rep) = unformat_endnote_citations(&doc, &idx).unwrap();
@@ -785,7 +785,7 @@ mod tests {
         assert_eq!(rep.bib_fields_removed, 1);
         assert!(!unformatted.contains("ADDIN EN.CITE"));
         assert!(!unformatted.contains("ADDIN EN.REFLIST"));
-        assert!(unformatted.contains("{see\\Chemke, 2020 #41@12-15, Fig. 2; Smith, 2023 #72}"));
+        assert!(unformatted.contains("{see\\Smith, 2020 #41@12-15, Fig. 2; Taylor, 2023 #72}"));
 
         let idx2 = DocumentIndex::parse(&unformatted).unwrap();
         assert!(validate_citations(&unformatted, &idx2).is_ok());

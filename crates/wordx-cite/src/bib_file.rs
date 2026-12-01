@@ -1060,7 +1060,7 @@ ER  -
         let path = dir.join("wordx_test_bib_phase3.bib");
         fs::write(
             &path,
-            "@article{Kim2026,\n author={Kim, H.},\n title={Hadley shift},\n journal={Science},\n year={2026}\n}\n",
+            "@article{Kim2026,\n author={Kim, H.},\n title={Adaptive shift},\n journal={Science},\n year={2026}\n}\n",
         )
         .unwrap();
 
@@ -1069,7 +1069,7 @@ ER  -
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].key, "Kim2026");
         let exact = backend.get_by_keys(&["Kim2026"]).unwrap();
-        assert_eq!(exact[0].title, "Hadley shift");
+        assert_eq!(exact[0].title, "Adaptive shift");
         let _ = fs::remove_file(&path);
     }
 
@@ -1131,10 +1131,10 @@ ER  -
         let arr_json = r#"[
           {
             "id": "http://zotero.org/users/99/items/ABCD1234",
-            "citation-key": "Chemke2024",
+            "citation-key": "Smith2024",
             "type": "article-journal",
-            "title": "Hadley Cell Contraction",
-            "author": [{ "family": "Chemke", "given": "Rei" }],
+            "title": "Adaptive Mesh Contraction",
+            "author": [{ "family": "Smith", "given": "Alice" }],
             "container-title": "Nature Climate Change",
             "volume": "14",
             "issue": "2",
@@ -1153,12 +1153,12 @@ ER  -
         ]"#;
         let parsed = parse_csl_json(arr_json).unwrap();
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].key, "Chemke2024");
+        assert_eq!(parsed[0].key, "Smith2024");
         assert_eq!(
             parsed[0].uri,
             "http://zotero.org/users/99/items/ABCD1234"
         );
-        assert_eq!(parsed[0].first_author, "Chemke");
+        assert_eq!(parsed[0].first_author, "Smith");
         assert_eq!(parsed[0].year, "2024");
         assert_eq!(parsed[1].key, "Zhang2023");
         assert_eq!(parsed[1].year, "2023");
@@ -1169,11 +1169,11 @@ ER  -
         fs::write(&json_path, format!(r#"{{ "items": {arr_json} }}"#)).unwrap();
         let backend = BibFileBackend::open(&json_path).unwrap();
         assert_eq!(backend.entries().len(), 2);
-        let hits = backend.search_entries("Chemke 10.1038", 5);
+        let hits = backend.search_entries("Smith 10.1038", 5);
         assert_eq!(hits.len(), 1);
-        let resolved = backend.get_by_keys(&["@Chemke2024", "Zhang2023"]).unwrap();
+        let resolved = backend.get_by_keys(&["@Smith2024", "Zhang2023"]).unwrap();
         assert_eq!(resolved.len(), 2);
-        assert_eq!(resolved[0].title, "Hadley Cell Contraction");
+        assert_eq!(resolved[0].title, "Adaptive Mesh Contraction");
         let _ = fs::remove_file(&json_path);
     }
 }

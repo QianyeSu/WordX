@@ -1774,7 +1774,7 @@ mod tests {
 
     #[test]
     fn decodes_utf8_bom_and_utf16_le_be_xml_parts_cleanly() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>哈德莱环流 α±1℃</w:t></w:r></w:p></w:body></w:document>"#;
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>实验样本 α±1℃</w:t></w:r></w:p></w:body></w:document>"#;
 
         // 1. Plain UTF-8 fast path.
         assert_eq!(

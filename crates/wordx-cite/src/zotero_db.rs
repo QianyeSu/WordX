@@ -2087,7 +2087,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
                     .execute(params![2001, 1, "2026-03-01T00:00:00Z", "WILD0001"])
                     .unwrap();
                 ins_val
-                    .execute(params![30001, r"Hadley 50%_growth in a\b basin"])
+                    .execute(params![30001, r"Solver 50%_growth in a\b basin"])
                     .unwrap();
                 ins_val.execute(params![30002, "2024"]).unwrap();
                 ins_data.execute(params![2001, 1, 30001]).unwrap();
@@ -2100,7 +2100,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
                     .execute(params![2002, 1, "2026-03-02T00:00:00Z", "DECOY002"])
                     .unwrap();
                 ins_val
-                    .execute(params![30003, "Hadley 500Xgrowth in axb basin"])
+                    .execute(params![30003, "Solver 500Xgrowth in axb basin"])
                     .unwrap();
                 ins_val.execute(params![30004, "2024"]).unwrap();
                 ins_data.execute(params![2002, 1, 30003]).unwrap();
@@ -2189,7 +2189,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
                 INSERT INTO itemData VALUES (13, 1, 90), (13, 2, 91);
 
                 INSERT INTO collections VALUES
-                    (1, 'Hadley Paper', NULL, 'COLROOT1'),
+                    (1, 'Adaptive Paper', NULL, 'COLROOT1'),
                     (2, 'Subfigures', 1, 'COLSUB02'),
                     (3, 'Trashed Col', NULL, 'COLDEL03');
                 INSERT INTO deletedCollections VALUES (3);
@@ -2206,7 +2206,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         // 10 (ABCD1234), 13 (SUBCOL13) — excludes 12 (ATTACH01) and 11 (DELETED1)
         assert_eq!(all_keys, vec!["SUBCOL13", "ABCD1234"]);
 
-        let by_name = backend.collection_entries("hadley paper").unwrap();
+        let by_name = backend.collection_entries("adaptive paper").unwrap();
         let col_keys: Vec<&str> = by_name.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(col_keys, vec!["SUBCOL13", "ABCD1234"]);
 
@@ -2228,7 +2228,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             "PMID: 38123456\n",
             "PMCID: PMC10987654\n",
             "arXiv: 2401.12345\n",
-            "Citation Key: Chemke2020Hadley\n",
+            "Citation Key: Smith2020Adaptive\n",
             "Status: in press\n",
             "Original Date: 1995-03-01\n",
             "See https://example.org/note for details\n",
@@ -2237,7 +2237,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
         assert_eq!(parsed.pmid.as_deref(), Some("38123456"));
         assert_eq!(parsed.pmcid.as_deref(), Some("PMC10987654"));
         assert_eq!(parsed.arxiv.as_deref(), Some("2401.12345"));
-        assert_eq!(parsed.citation_key.as_deref(), Some("Chemke2020Hadley"));
+        assert_eq!(parsed.citation_key.as_deref(), Some("Smith2020Adaptive"));
         assert_eq!(
             parsed.csl_vars.get("status").map(String::as_str),
             Some("in press")
@@ -2305,7 +2305,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
                     (2, 'Subtropics', 1, 'COLSUBT2');
                 INSERT INTO collectionItems VALUES (1, 15), (2, 14);
 
-                INSERT INTO tags VALUES (1, 'hadley'), (2, 'review'), (3, '气候');
+                INSERT INTO tags VALUES (1, 'adaptive'), (2, 'review'), (3, '气候');
                 INSERT INTO itemTags VALUES (14, 1, 0), (14, 2, 0), (14, 3, 0), (15, 1, 0);
                 ",
             )
@@ -2482,7 +2482,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             for i in 1..=650i64 {
                 let key = format!("ITEM{i:04}");
                 let title = if i == 42 {
-                    "Hadley Cell Shift Study 中文".to_string()
+                    "Adaptive Mesh Shift Study 中文".to_string()
                 } else {
                     format!("Paper Number {i}")
                 };

@@ -1624,7 +1624,7 @@ mod tests {
 
     #[test]
     fn audit_clean_document_with_matching_library_and_prefs() {
-        let e1 = make_entry("KEY00001", "Hadley Cell Dynamics", "2020", 1);
+        let e1 = make_entry("KEY00001", "Adaptive Mesh Dynamics", "2020", 1);
         let f1 = ZoteroLiveBuilder::build_field_xml("citA1111", &[e1.clone()], "(1)", false).unwrap();
         let bib = crate::backend::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
         let doc = wrap_doc(&format!("<w:body><w:p>{f1}</w:p><w:p>{bib}</w:p></w:body>"));
@@ -1825,9 +1825,9 @@ mod tests {
 
     #[test]
     fn audit_detects_duplicate_bibliography_works_by_doi_and_title_year() {
-        let mut doi_a = make_entry("DOIKEY11", "Hadley Cell Weakening", "2024", 10);
+        let mut doi_a = make_entry("DOIKEY11", "Adaptive Mesh Weakening", "2024", 10);
         doi_a.csl_json["DOI"] = json!("10.1038/s41558-024-0001-x");
-        let mut doi_b = make_entry("DOIKEY22", "Hadley Cell Weakening (Preprint)", "2024", 11);
+        let mut doi_b = make_entry("DOIKEY22", "Adaptive Mesh Weakening (Preprint)", "2024", 11);
         doi_b.csl_json["DOI"] = json!("https://doi.org/10.1038/S41558-024-0001-X");
 
         let ty_a = make_entry("TTLKEY11", "Arctic Amplification Dynamics.", "2023", 12);

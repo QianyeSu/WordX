@@ -1062,7 +1062,7 @@ mod tests {
 
             CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value);
             INSERT INTO itemDataValues VALUES
-                (101, 'Tropical Hadley Cell Contraction Under Aerosols'),
+                (101, 'Tropical Adaptive Mesh Contraction Under Aerosols'),
                 (102, '2020'),
                 (103, '10.1038/ngeo1924'),
                 (201, 'Monsoon Shifts: Past and Future'),
@@ -1153,9 +1153,9 @@ mod tests {
     #[test]
     fn maps_bib_ris_and_csl_json_entries_to_zotero_connector_items() {
         let bib = r#"
-@article{Chemke2020Hadley,
-  author = {Chemke, Rei and Polvani, Lorenzo M.},
-  title = {Human-induced weakening of the Northern Hemisphere Hadley cell},
+@article{Smith2020Adaptive,
+  author = {Smith, Alice and Polvani, Lorenzo M.},
+  title = {Human-induced weakening of the Northern Hemisphere adaptive mesh},
   journal = {Nature Climate Change},
   shortjournal = {Nat. Clim. Chang.},
   year = {2020},
@@ -1163,20 +1163,20 @@ mod tests {
   number = {4},
   pages = {310-315},
   doi = {https://doi.org/10.1038/s41558-020-0001-x},
-  url = {https://example.org/chemke2020}
+  url = {https://example.org/smith2020}
 }
 "#;
         let bib_entries = parse_bibtex(bib).unwrap();
         assert_eq!(bib_entries.len(), 1);
         let mapped_bib =
-            bib_entry_to_connector_item(&bib_entries[0], &["hadley-cell".to_string()]);
+            bib_entry_to_connector_item(&bib_entries[0], &["adaptive-mesh".to_string()]);
         assert_eq!(mapped_bib["itemType"], "journalArticle");
         assert_eq!(
             mapped_bib["title"],
-            "Human-induced weakening of the Northern Hemisphere Hadley cell"
+            "Human-induced weakening of the Northern Hemisphere adaptive mesh"
         );
-        assert_eq!(mapped_bib["creators"][0]["firstName"], "Rei");
-        assert_eq!(mapped_bib["creators"][0]["lastName"], "Chemke");
+        assert_eq!(mapped_bib["creators"][0]["firstName"], "Alice");
+        assert_eq!(mapped_bib["creators"][0]["lastName"], "Smith");
         assert_eq!(mapped_bib["publicationTitle"], "Nature Climate Change");
         assert_eq!(mapped_bib["journalAbbreviation"], "Nat. Clim. Chang.");
         assert_eq!(mapped_bib["volume"], "10");
@@ -1184,13 +1184,13 @@ mod tests {
         assert_eq!(mapped_bib["pages"], "310-315");
         assert_eq!(mapped_bib["date"], "2020");
         assert_eq!(mapped_bib["DOI"], "10.1038/s41558-020-0001-x");
-        assert_eq!(mapped_bib["url"], "https://example.org/chemke2020");
-        assert_eq!(mapped_bib["tags"][0]["tag"], "hadley-cell");
+        assert_eq!(mapped_bib["url"], "https://example.org/smith2020");
+        assert_eq!(mapped_bib["tags"][0]["tag"], "adaptive-mesh");
         assert!(
             mapped_bib["extra"]
                 .as_str()
                 .unwrap()
-                .contains("Citation Key: Chemke2020Hadley")
+                .contains("Citation Key: Smith2020Adaptive")
         );
 
         let ris = "TY  - BOOK\nTI  - Atmospheric Dynamics\nAU  - Held, Isaac M.\nPY  - 2019\nPB  - Princeton Press\nER  -\n";
@@ -1262,13 +1262,13 @@ mod tests {
 }
 @article{BrandNewOne,
   author = {Chen, Wei},
-  title = {Novel ITCZ Feedback},
+  title = {Novel Solver Feedback},
   year = {2024},
   doi = {10.1175/JCLI-D-24-0001.1}
 }
 @article{IntraBatchDup,
   author = {Chen, Wei},
-  title = {Novel ITCZ Feedback Duplicate Copy},
+  title = {Novel Solver Feedback Duplicate Copy},
   year = {2024},
   doi = {https://doi.org/10.1175/jcli-d-24-0001.1}
 }
@@ -1287,7 +1287,7 @@ mod tests {
         assert_eq!(report.skipped_count, 3);
         assert_eq!(report.imported_titles, vec![
             "Deleted Item That Can Be Reimported",
-            "Novel ITCZ Feedback"
+            "Novel Solver Feedback"
         ]);
         assert_eq!(report.skipped_items[0].key, "DupDoi");
         assert_eq!(report.skipped_items[0].reason, "duplicate_doi");
@@ -1350,11 +1350,11 @@ mod tests {
                         json!({
                             "id": 7,
                             "key": "COLROOT1",
-                            "name": "Hadley Paper",
+                            "name": "Adaptive Paper",
                             "libraryID": 1,
                             "libraryName": "My Library",
                             "targets": [
-                                { "id": "C7", "name": "Hadley Paper", "children": [] },
+                                { "id": "C7", "name": "Adaptive Paper", "children": [] },
                                 { "id": "C8", "name": "Other", "children": [] }
                             ]
                         })
@@ -1388,8 +1388,8 @@ mod tests {
         });
 
         let opts = ZoteroImportOptions {
-            collection: Some("Hadley Paper".to_string()),
-            tags: vec!["cmip6".to_string(), "hadley".to_string()],
+            collection: Some("Adaptive Paper".to_string()),
+            tags: vec!["dataset-a".to_string(), "adaptive".to_string()],
             db: Some(db_path),
             port: Some(port),
             skip_duplicates: true,
@@ -1406,7 +1406,7 @@ mod tests {
         assert_eq!(report.session_ids.len(), 2);
         assert_eq!(
             report.active_collection.as_ref().and_then(|c| c.name.as_deref()),
-            Some("Hadley Paper")
+            Some("Adaptive Paper")
         );
 
         let reqs = recorded.lock().unwrap();
@@ -1435,7 +1435,7 @@ mod tests {
         assert_eq!(update_reqs.len(), 2);
         let upd1: Value = serde_json::from_str(&update_reqs[0].body).unwrap();
         assert_eq!(upd1["target"], "C7");
-        assert_eq!(upd1["tags"], json!(["cmip6", "hadley"]));
+        assert_eq!(upd1["tags"], json!(["dataset-a", "adaptive"]));
 
         let _ = fs::remove_dir_all(&dir);
     }

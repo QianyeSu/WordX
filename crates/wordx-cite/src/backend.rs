@@ -442,7 +442,7 @@ mod tests {
             key: "K1".to_string(),
             uri: "http://zotero.org/users/99/items/K1".to_string(),
             title: "Paper One".to_string(),
-            first_author: "Chemke".to_string(),
+            first_author: "Smith".to_string(),
             year: "2024".to_string(),
             csl_json: json!({ "id": 10, "type": "article-journal", "title": "Paper One" }),
         };
