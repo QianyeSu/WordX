@@ -4866,7 +4866,11 @@ fn build_tool_definitions() -> Vec<Value> {
                     "margin_top": { "type": "string" },
                     "margin_bottom": { "type": "string" },
                     "margin_left": { "type": "string" },
-                    "margin_right": { "type": "string" },
+                    "margin_right": { "type": "string" }
+                }) {
+                    m.extend(extra);
+                }
+                if let Value::Object(extra) = json!({
                     "line_numbers": { "type": "string" },
                     "doc_grid": { "type": "string" },
                     "lines_per_page": { "type": "integer", "minimum": 1 },
