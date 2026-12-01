@@ -884,7 +884,9 @@ impl DocxPackage {
             if self.removed_parts.contains(&norm) {
                 continue;
             }
-            written_names.insert(norm.clone());
+            if !written_names.insert(norm.clone()) {
+                continue;
+            }
 
             if let Some(new_bytes) = self.modified_parts.get(&norm) {
                 drop(raw_file);
@@ -1375,6 +1377,64 @@ mod tests {
         assert_eq!(
             pkg.duplicate_zip_entries(),
             vec![("word/media/slash.png".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn save_deduplicates_duplicate_zip_entries() {
+        let mut raw_bytes = build_sample_docx_bytes(&[
+            (
+                "word/media/unique.png",
+                b"1234567",
+                CompressionMethod::Stored,
+            ),
+            ("word/media/dup.png", b"first", CompressionMethod::Stored),
+            ("word/media/duq.png", b"second", CompressionMethod::Stored),
+            (
+                "word/media/slash.png",
+                b"12345",
+                CompressionMethod::Deflated,
+            ),
+            (
+                "word\\media\\slash.png",
+                b"67890",
+                CompressionMethod::Deflated,
+            ),
+        ]);
+
+        let needle = b"word/media/duq.png";
+        let repl = b"word/media/dup.png";
+        for i in 0..=raw_bytes.len() - needle.len() {
+            if &raw_bytes[i..i + needle.len()] == needle {
+                raw_bytes[i..i + needle.len()].copy_from_slice(repl);
+            }
+        }
+
+        let pkg = DocxPackage::from_bytes(raw_bytes).unwrap();
+        assert!(!pkg.duplicate_zip_entries().is_empty());
+        assert_eq!(
+            pkg.read_part_bytes("word/media/dup.png").unwrap(),
+            b"second"
+        );
+
+        let (saved_bytes, _, _) = pkg.save_to_bytes().unwrap();
+        let reopened = DocxPackage::from_bytes(saved_bytes).unwrap();
+        assert!(
+            reopened.duplicate_zip_entries().is_empty(),
+            "expected zero duplicate zip entries after save, got: {:?}",
+            reopened.duplicate_zip_entries()
+        );
+        assert_eq!(
+            reopened.read_part_bytes("word/media/unique.png").unwrap(),
+            b"1234567"
+        );
+        assert_eq!(
+            reopened.read_part_bytes("word/media/dup.png").unwrap(),
+            b"second"
+        );
+        assert_eq!(
+            reopened.read_part_bytes("word/media/slash.png").unwrap(),
+            b"12345"
         );
     }
 

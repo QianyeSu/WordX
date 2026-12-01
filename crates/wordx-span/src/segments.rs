@@ -145,9 +145,12 @@ pub fn extract_editable_clusters_with_opts(
                     "w:pPr" if p_depth == 1 => {
                         ppr_depth += 1;
                     }
-                    "w:del" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:del" | "w:moveFrom" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         del_depth += 1;
+                    }
+                    "w:hyperlink" if p_depth == 1 && ppr_depth == 0 => {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                     }
                     "m:oMath" | "m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
                         flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
@@ -252,6 +255,9 @@ pub fn extract_editable_clusters_with_opts(
                     | "w:tab"
                     | "w:br"
                     | "w:cr"
+                    | "w:noBreakHyphen"
+                    | "w:softHyphen"
+                    | "w:sym"
                     | "w:commentReference"
                     | "w:footnoteReference"
                     | "w:endnoteReference" => {
@@ -322,6 +328,9 @@ pub fn extract_editable_clusters_with_opts(
                         "w:tab"
                         | "w:br"
                         | "w:cr"
+                        | "w:noBreakHyphen"
+                        | "w:softHyphen"
+                        | "w:sym"
                         | "w:commentReference"
                         | "w:commentRangeStart"
                         | "w:commentRangeEnd"
@@ -333,7 +342,8 @@ pub fn extract_editable_clusters_with_opts(
                                 flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                             }
                         }
-                        "w:fldSimple" | "w:drawing" | "w:del" | "m:oMath" => {
+                        "w:fldSimple" | "w:drawing" | "w:del" | "w:moveFrom" | "w:hyperlink"
+                        | "m:oMath" => {
                             flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                         }
                         _ => {}
@@ -371,8 +381,11 @@ pub fn extract_editable_clusters_with_opts(
                     "w:pPr" if p_depth == 1 => {
                         ppr_depth = ppr_depth.saturating_sub(1);
                     }
-                    "w:del" if p_depth == 1 && ppr_depth == 0 => {
+                    "w:del" | "w:moveFrom" if p_depth == 1 && ppr_depth == 0 => {
                         del_depth = del_depth.saturating_sub(1);
+                    }
+                    "w:hyperlink" if p_depth == 1 && ppr_depth == 0 => {
+                        flush_cluster(&mut clusters, &mut cur_runs, &mut cur_ins);
                     }
                     "m:oMath" | "m:oMathPara" if p_depth == 1 && ppr_depth == 0 => {
                         math_depth = math_depth.saturating_sub(1);
@@ -544,5 +557,29 @@ mod tests {
 
         let default_c0 = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
         assert_eq!(default_c0.len(), 3);
+    }
+
+    #[test]
+    fn guards_inline_symbol_hyphens_hyperlinks_and_move_from_in_clusters() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Alpha </w:t></w:r><w:r><w:t>x</w:t><w:noBreakHyphen/><w:t>y</w:t></w:r><w:r><w:sym w:font="Symbol" w:char="F061"/></w:r><w:r><w:t>a</w:t><w:softHyphen/><w:t>b</w:t></w:r><w:r><w:t xml:space="preserve"> Beta</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r><w:hyperlink><w:r><w:t>portal</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> details</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Before</w:t></w:r><w:moveFrom w:id="9" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>MovedOld</w:t></w:r></w:moveFrom><w:r><w:t>After</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        let c0 = extract_editable_clusters(doc, idx.paragraphs[0].span).unwrap();
+        let t0: Vec<&str> = c0.iter().map(|c| c.combined_text.as_str()).collect();
+        assert_eq!(t0, vec!["Alpha ", " Beta"]);
+
+        let c1 = extract_editable_clusters(doc, idx.paragraphs[1].span).unwrap();
+        let t1: Vec<&str> = c1.iter().map(|c| c.combined_text.as_str()).collect();
+        assert_eq!(t1, vec!["See ", "portal", " details"]);
+
+        let c2 = extract_editable_clusters(doc, idx.paragraphs[2].span).unwrap();
+        let t2: Vec<&str> = c2.iter().map(|c| c.combined_text.as_str()).collect();
+        assert_eq!(t2, vec!["Before", "After"]);
     }
 }
