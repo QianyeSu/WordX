@@ -26,11 +26,40 @@ fn is_nor_attr_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
         })
 }
 
-fn mark_parent_run_attr(stack: &mut [(String, Vec<(String, String)>, Vec<Node>)], key: &str) {
+fn mark_parent_run_attr_val(
+    stack: &mut [(String, Vec<(String, String)>, Vec<Node>)],
+    key: &str,
+    val: String,
+) {
     if let Some(parent) = stack.last_mut() {
         if parent.0 == "m:r" && !parent.1.iter().any(|(k, _)| k == key) {
-            parent.1.push((key.to_string(), "1".to_string()));
+            parent.1.push((key.to_string(), val));
         }
+    }
+}
+
+fn mark_parent_run_attr(stack: &mut [(String, Vec<(String, String)>, Vec<Node>)], key: &str) {
+    mark_parent_run_attr_val(stack, key, "1".to_string());
+}
+
+fn inspect_rpr_child(
+    e: &quick_xml::events::BytesStart<'_>,
+    stack: &mut [(String, Vec<(String, String)>, Vec<Node>)],
+) {
+    match e.name().as_ref() {
+        "m:nor" if is_nor_attr_enabled(e) => mark_parent_run_attr(stack, "m:nor"),
+        "m:aln" if is_nor_attr_enabled(e) => mark_parent_run_attr(stack, "m:aln"),
+        "m:scr" => {
+            if let Some(val) = e
+                .attributes()
+                .flatten()
+                .find(|a| a.key.as_ref() == "m:val")
+                .map(|a| a.value.to_string())
+            {
+                mark_parent_run_attr_val(stack, "m:scr", val);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -58,12 +87,8 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                     if stack.len() + skip_depth + mrpr_depth > MAX_OMML_DEPTH {
                         return Err(OmmlError::NestingLimitExceeded);
                     }
-                    if mrpr_depth == 2 && is_nor_attr_enabled(&e) {
-                        match e.name().as_ref() {
-                            "m:nor" => mark_parent_run_attr(&mut stack, "m:nor"),
-                            "m:aln" => mark_parent_run_attr(&mut stack, "m:aln"),
-                            _ => {}
-                        }
+                    if mrpr_depth == 2 {
+                        inspect_rpr_child(&e, &mut stack);
                     }
                     continue;
                 }
@@ -98,12 +123,8 @@ fn parse_nodes(xml: &str) -> Result<Vec<Node>, OmmlError> {
                     continue;
                 }
                 if mrpr_depth > 0 {
-                    if mrpr_depth == 1 && is_nor_attr_enabled(&e) {
-                        match e.name().as_ref() {
-                            "m:nor" => mark_parent_run_attr(&mut stack, "m:nor"),
-                            "m:aln" => mark_parent_run_attr(&mut stack, "m:aln"),
-                            _ => {}
-                        }
+                    if mrpr_depth == 1 {
+                        inspect_rpr_child(&e, &mut stack);
                     }
                     continue;
                 }
@@ -247,6 +268,20 @@ fn render_matrix_rows_into(matrix_node: &Node, out: &mut String) {
     }
 }
 
+fn normalize_func_name(raw: &str) -> String {
+    let t = raw.trim();
+    match t {
+        "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan" | "sinh"
+        | "cosh" | "tanh" | "log" | "ln" | "exp" | "det" | "dim" | "ker" | "tr" | "lim" | "max"
+        | "min" | "sup" | "inf" => format!(r"\{t}"),
+        "lim sup" => r"\limsup".to_string(),
+        "lim inf" => r"\liminf".to_string(),
+        "arg max" => r"\argmax".to_string(),
+        "arg min" => r"\argmin".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn push_limit_base(base: &str, out: &mut String) {
     let mapped = match base.trim() {
         "lim" => r"\lim",
@@ -322,6 +357,10 @@ fn render_delim(node: &Node, children: &[Node], out: &mut String) {
         .and_then(|p| find_child(p, "m:begChr"))
         .and_then(|c| attr_val(c, "m:val"))
         .unwrap_or("(");
+    let sep = dpr
+        .and_then(|p| find_child(p, "m:sepChr"))
+        .and_then(|c| attr_val(c, "m:val"))
+        .unwrap_or(",");
     let end = dpr
         .and_then(|p| find_child(p, "m:endChr"))
         .and_then(|c| attr_val(c, "m:val"))
@@ -384,7 +423,7 @@ fn render_delim(node: &Node, children: &[Node], out: &mut String) {
     out.push_str(beg_disp);
     for (i, ec) in e_children.into_iter().enumerate() {
         if i > 0 {
-            out.push(',');
+            out.push_str(sep);
         }
         render_into(ec, out);
     }
@@ -513,7 +552,7 @@ fn render_into(node: &Node, out: &mut String) {
         Node::Text(t) => out.push_str(t),
         Node::Elem { name, children, .. } => match name.as_str() {
             "m:oMathPara" | "m:oMath" | "m:e" | "m:num" | "m:den" | "m:sub" | "m:sup" | "m:deg"
-            | "m:lim" => {
+            | "m:lim" | "m:fName" => {
                 for c in children {
                     render_into(c, out);
                 }
@@ -523,8 +562,22 @@ fn render_into(node: &Node, out: &mut String) {
                     out.push('&');
                 }
                 let is_nor = attr_val(node, "m:nor") == Some("1");
+                let scr_cmd = if is_nor {
+                    None
+                } else {
+                    match attr_val(node, "m:scr") {
+                        Some("sans-serif") => Some(r"\mathsf{"),
+                        Some("fraktur") => Some(r"\mathfrak{"),
+                        Some("monospace") => Some(r"\mathtt{"),
+                        Some("double-struck") => Some(r"\mathbb{"),
+                        Some("script") => Some(r"\mathcal{"),
+                        _ => None,
+                    }
+                };
                 if is_nor {
                     out.push_str(r"\text{");
+                } else if let Some(cmd) = scr_cmd {
+                    out.push_str(cmd);
                 }
                 for c in children {
                     if let Node::Elem { name: cn, .. } = c {
@@ -533,22 +586,34 @@ fn render_into(node: &Node, out: &mut String) {
                         }
                     }
                 }
-                if is_nor {
+                if is_nor || scr_cmd.is_some() {
                     out.push('}');
                 }
             }
             "m:aln" => out.push('&'),
             "m:t" => render_children_into(node, out),
             "m:f" => {
-                out.push_str(r"\frac{");
-                if let Some(num) = find_child(node, "m:num") {
-                    render_into(num, out);
+                if is_nobar_frac(node) {
+                    out.push_str(r"\substack{");
+                    if let Some(num) = find_child(node, "m:num") {
+                        render_into(num, out);
+                    }
+                    out.push_str(r" \\ ");
+                    if let Some(den) = find_child(node, "m:den") {
+                        render_into(den, out);
+                    }
+                    out.push('}');
+                } else {
+                    out.push_str(r"\frac{");
+                    if let Some(num) = find_child(node, "m:num") {
+                        render_into(num, out);
+                    }
+                    out.push_str("}{");
+                    if let Some(den) = find_child(node, "m:den") {
+                        render_into(den, out);
+                    }
+                    out.push('}');
                 }
-                out.push_str("}{");
-                if let Some(den) = find_child(node, "m:den") {
-                    render_into(den, out);
-                }
-                out.push('}');
             }
             "m:sSup" => {
                 if let Some(base) = find_child(node, "m:e") {
@@ -588,6 +653,52 @@ fn render_into(node: &Node, out: &mut String) {
                 push_wrapped(&sub, out);
                 out.push('^');
                 push_wrapped(&sup, out);
+            }
+            "m:sPre" => {
+                let sup = find_child(node, "m:sup")
+                    .map(render_node)
+                    .unwrap_or_default();
+                let sub = find_child(node, "m:sub")
+                    .map(render_node)
+                    .unwrap_or_default();
+                let base = find_child(node, "m:e").map(render_node).unwrap_or_default();
+                out.push_str(r"\prescript{");
+                out.push_str(&sup);
+                out.push_str("}{");
+                out.push_str(&sub);
+                out.push_str("}{");
+                out.push_str(&base);
+                out.push('}');
+            }
+            "m:func" => {
+                let fname_raw = find_child(node, "m:fName")
+                    .map(render_node)
+                    .unwrap_or_default();
+                let arg = find_child(node, "m:e").map(render_node).unwrap_or_default();
+                let fname = normalize_func_name(&fname_raw);
+                out.push_str(&fname);
+                if !arg.is_empty() {
+                    if fname.starts_with('\\')
+                        && fname
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphabetic())
+                        && arg
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric())
+                    {
+                        out.push(' ');
+                    }
+                    out.push_str(&arg);
+                }
+            }
+            "m:borderBox" => {
+                out.push_str(r"\boxed{");
+                if let Some(base) = find_child(node, "m:e") {
+                    render_into(base, out);
+                }
+                out.push('}');
             }
             "m:d" => render_delim(node, children, out),
             "m:m" => {
@@ -671,9 +782,10 @@ fn render_into(node: &Node, out: &mut String) {
                 out.push('}');
             }
             "m:eqArr" => render_eq_arr(children, out),
-            "m:rPr" | "m:sSupPr" | "m:sSubPr" | "m:sSubSupPr" | "m:fPr" | "m:dPr" | "m:eqArrPr"
-            | "m:ctrlPr" | "w:rPr" | "m:oMathParaPr" | "m:naryPr" | "m:limLowPr" | "m:limUppPr"
-            | "m:mPr" | "m:accPr" | "m:barPr" | "m:radPr" | "m:groupChrPr" => {}
+            "m:rPr" | "m:sSupPr" | "m:sSubPr" | "m:sSubSupPr" | "m:sPrePr" | "m:fPr" | "m:dPr"
+            | "m:eqArrPr" | "m:ctrlPr" | "w:rPr" | "m:oMathParaPr" | "m:naryPr" | "m:limLowPr"
+            | "m:limUppPr" | "m:mPr" | "m:accPr" | "m:barPr" | "m:radPr" | "m:groupChrPr"
+            | "m:funcPr" | "m:borderBoxPr" => {}
             _ => {
                 for c in children {
                     render_into(c, out);
@@ -834,5 +946,54 @@ mod tests {
             Err(OmmlError::NestingLimitExceeded)
         ));
         assert_eq!(extract_readable_math(&xml), "");
+    }
+
+    #[test]
+    fn extracts_sep_chr_spre_func_border_box_scr_and_standalone_nobar_frac() {
+        let braket = r#"<m:oMath><m:d><m:dPr><m:begChr m:val="⟨"/><m:sepChr m:val="|"/><m:endChr m:val="⟩"/></m:dPr><m:e><m:r><m:t>ψ</m:t></m:r></m:e><m:e><m:r><m:t>φ</m:t></m:r></m:e></m:d></m:oMath>"#;
+        assert_eq!(extract_readable_math(braket), r"\left⟨ψ|φ\right⟩");
+
+        let cond = r#"<m:oMath><m:r><m:t>P</m:t></m:r><m:d><m:dPr><m:begChr m:val="("/><m:sepChr m:val="|"/><m:endChr m:val=")"/></m:dPr><m:e><m:r><m:t>A</m:t></m:r></m:e><m:e><m:r><m:t>B</m:t></m:r></m:e></m:d></m:oMath>"#;
+        assert_eq!(extract_readable_math(cond), r"P\left(A|B\right)");
+
+        let spre = r#"<m:oMath><m:sPre><m:sPrePr><m:ctrlPr/></m:sPrePr><m:sub><m:r><m:t>92</m:t></m:r></m:sub><m:sup><m:r><m:t>238</m:t></m:r></m:sup><m:e><m:r><m:t>U</m:t></m:r></m:e></m:sPre></m:oMath>"#;
+        assert_eq!(extract_readable_math(spre), r"\prescript{238}{92}{U}");
+
+        let func = r#"<m:oMath><m:func><m:funcPr><m:ctrlPr/></m:funcPr><m:fName><m:r><m:t>sin</m:t></m:r></m:fName><m:e><m:r><m:t>x</m:t></m:r></m:e></m:func></m:oMath>"#;
+        assert_eq!(extract_readable_math(func), r"\sin x");
+
+        let custom_func = r#"<m:oMath><m:func><m:funcPr/><m:fName><m:r><m:t>f</m:t></m:r></m:fName><m:e><m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d></m:e></m:func></m:oMath>"#;
+        assert_eq!(extract_readable_math(custom_func), r"f\left(x\right)");
+
+        let bbox = r#"<m:oMath><m:borderBox><m:borderBoxPr><m:ctrlPr/></m:borderBoxPr><m:e><m:r><m:t>E=m</m:t></m:r><m:sSup><m:e><m:r><m:t>c</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:e></m:borderBox></m:oMath>"#;
+        assert_eq!(extract_readable_math(bbox), r"\boxed{E=mc^2}");
+
+        let nobar = r#"<m:oMath><m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num><m:r><m:t>i=1</m:t></m:r></m:num><m:den><m:r><m:t>i≠j</m:t></m:r></m:den></m:f></m:oMath>"#;
+        assert_eq!(extract_readable_math(nobar), r"\substack{i=1 \\ i≠j}");
+
+        // Round-trip newly compiled expressions back through extract_readable_math
+        let compiled_braket =
+            compile_latex_to_omml(r"\left\langle \psi \middle| \phi \right\rangle", false).unwrap();
+        assert_eq!(extract_readable_math(&compiled_braket), r"\left⟨ψ|φ\right⟩");
+
+        let compiled_box = compile_latex_to_omml(r"\boxed{x^2 + y^2}", false).unwrap();
+        assert_eq!(extract_readable_math(&compiled_box), r"\boxed{x^2+y^2}");
+
+        let compiled_pre = compile_latex_to_omml(r"\prescript{n}{k}{C}", false).unwrap();
+        assert_eq!(extract_readable_math(&compiled_pre), r"\prescript{n}{k}{C}");
+
+        let compiled_sub =
+            compile_latex_to_omml(r"\sum_{\substack{i=1 \\ j=2}} a_{ij}", false).unwrap();
+        assert_eq!(
+            extract_readable_math(&compiled_sub),
+            r"\sum_{\substack{i=1 \\ j=2}} a_{ij}"
+        );
+
+        let compiled_scr =
+            compile_latex_to_omml(r"\mathsf{T} + \mathfrak{g} + \mathtt{id}", false).unwrap();
+        assert_eq!(
+            extract_readable_math(&compiled_scr),
+            r"\mathsf{T}+\mathfrak{g}+\mathtt{id}"
+        );
     }
 }
