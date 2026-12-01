@@ -1236,7 +1236,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                             .and_then(|c| c.points.first().map(|(_, v)| v.clone()));
                         let name_formula = tx_cache.as_ref().and_then(|c| c.formula.clone());
 
-                        let cat_cache = if let Some((cat_sp, _)) = cur_ser_cat_span {
+                        let cat_cache = if let Some((cat_sp, _)) = cur_ser_cat_span.as_ref() {
                             parse_cache_container(
                                 &chart_xml[cat_sp.start..cat_sp.end],
                                 cat_sp.start,
@@ -1251,7 +1251,7 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                         let categories_formula =
                             cat_cache.as_ref().and_then(|c| c.formula.clone());
 
-                        let val_cache = if let Some((val_sp, _)) = cur_ser_val_span {
+                        let val_cache = if let Some((val_sp, _)) = cur_ser_val_span.as_ref() {
                             parse_cache_container(
                                 &chart_xml[val_sp.start..val_sp.end],
                                 val_sp.start,
@@ -1269,6 +1269,10 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                             })
                             .unwrap_or_default();
                         let values_formula = val_cache.as_ref().and_then(|c| c.formula.clone());
+                        let cat_span = cur_ser_cat_span.as_ref().map(|(sp, _)| *sp);
+                        let cat_tag_name = cur_ser_cat_span.take().map(|(_, t)| t);
+                        let val_span = cur_ser_val_span.as_ref().map(|(sp, _)| *sp);
+                        let val_tag_name = cur_ser_val_span.take().map(|(_, t)| t);
 
                         series_list.push(ParsedSeriesBlock {
                             series_index,
@@ -1280,11 +1284,11 @@ fn parse_chart_doc(chart_xml: &str) -> Result<ParsedChartDoc, ReviewError> {
                             tx_span: cur_ser_tx_span,
                             tx_cache,
                             tx_direct_v_span,
-                            cat_span: cur_ser_cat_span.as_ref().map(|(sp, _)| *sp),
-                            cat_tag_name: cur_ser_cat_span.map(|(_, t)| t),
+                            cat_span,
+                            cat_tag_name,
                             cat_cache,
-                            val_span: cur_ser_val_span.as_ref().map(|(sp, _)| *sp),
-                            val_tag_name: cur_ser_val_span.map(|(_, t)| t),
+                            val_span,
+                            val_tag_name,
                             val_cache,
                             name,
                             name_formula,
@@ -1972,7 +1976,7 @@ pub fn update_xlsx_worksheet_cells(
                 let cur_depth = elem_stack.len();
 
                 if cur_depth == sheet_data_depth + 2 && ln == b"c" {
-                    if let (Some((col, open_tag, c_start)), Some((_, _, ref mut cells, _))) =
+                    if let (Some((col, open_tag, c_start)), Some((_, _, cells, _))) =
                         (cur_cell.take(), cur_row.as_mut())
                     {
                         cells.insert(
@@ -2556,7 +2560,7 @@ where
     Ok(ChartUpdateReport {
         chart_index: target.chart_index,
         part_path: target.part_path,
-        series_index,
+        series_index: series_idx,
         title_updated,
         series_name_updated,
         values_count,
