@@ -3436,6 +3436,8 @@ mod tests {
                 r#"{bib}"#,
                 r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr></w:body></w:document>"#
             ),
+            f1 = f1,
+            f2 = f2,
             bib = multi_bibl,
         );
 

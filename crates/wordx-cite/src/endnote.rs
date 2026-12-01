@@ -957,14 +957,9 @@ mod tests {
             assert_eq!(parsed.cites[0].author.as_deref(), Some("Smith"));
             assert_eq!(parsed.cites[0].year.as_deref(), Some("2024"));
             assert_eq!(parsed.cites[0].rec_num.as_deref(), Some("41"));
-            assert_eq!(
-                parsed.cites[0].record.title.as_deref(),
-                Some("Adaptive Solver Study")
-            );
-            assert_eq!(
-                parsed.cites[0].record.doi.as_deref(),
-                Some("10.1000/adaptive.2024")
-            );
+            let rec = parsed.cites[0].record.as_ref().unwrap();
+            assert_eq!(rec.title.as_deref(), Some("Adaptive Solver Study"));
+            assert_eq!(rec.doi.as_deref(), Some("10.1000/adaptive.2024"));
         }
 
         let doc = format!(

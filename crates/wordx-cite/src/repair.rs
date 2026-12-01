@@ -1059,8 +1059,8 @@ fn synthesize_endnote_display_text(parsed: &EndNoteFieldData) -> Option<String> 
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 cite.record
-                    .authors
-                    .first()
+                    .as_ref()
+                    .and_then(|r| r.authors.first())
                     .map(|a| a.split(',').next().unwrap_or(a).trim())
                     .filter(|s| !s.is_empty())
             });
@@ -1071,8 +1071,8 @@ fn synthesize_endnote_display_text(parsed: &EndNoteFieldData) -> Option<String> 
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 cite.record
-                    .year
-                    .as_deref()
+                    .as_ref()
+                    .and_then(|r| r.year.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             });
