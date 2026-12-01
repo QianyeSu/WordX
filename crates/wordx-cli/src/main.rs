@@ -58,8 +58,8 @@ use review_cmds::{
 };
 use table_cmds::{
     cmd_eq_link, cmd_eq_sync, cmd_table_delete_row, cmd_table_insert_row, cmd_table_link,
-    cmd_table_merge, cmd_table_props, cmd_table_reorder, cmd_table_split, cmd_table_style,
-    cmd_table_sync, cmd_table_widths,
+    cmd_table_merge, cmd_table_props, cmd_table_reorder, cmd_table_set_formula, cmd_table_split,
+    cmd_table_style, cmd_table_sync, cmd_table_widths,
 };
 
 use crate::batch::cmd_batch;
@@ -718,7 +718,7 @@ enum TableCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Apply a table formatting preset (e.g. three-line academic borders)
+    /// Apply a table formatting preset (three-line, apa, ieee, grid)
     Style {
         file: PathBuf,
         #[arg(long, default_value_t = 0)]
@@ -852,7 +852,7 @@ enum TableCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Set row/cell/table properties (tblHeader, cantSplit, shading, vAlign, tblCellMar)
+    /// Set row/cell/table properties (tblHeader, cantSplit, shading, vAlign, hAlign, preset, tblCellMar)
     Props {
         file: PathBuf,
         #[arg(long, default_value_t = 0)]
@@ -870,6 +870,10 @@ enum TableCmd {
         #[arg(long)]
         v_align: Option<String>,
         #[arg(long)]
+        h_align: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long)]
         margin: Option<u32>,
         #[arg(long)]
         margin_top: Option<u32>,
@@ -879,6 +883,28 @@ enum TableCmd {
         margin_left: Option<u32>,
         #[arg(long)]
         margin_right: Option<u32>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Insert and evaluate a Word formula field (=SUM/AVERAGE/COUNT/MIN/MAX(...)) in a table cell
+    SetFormula {
+        file: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        table: usize,
+        #[arg(long)]
+        row: usize,
+        #[arg(long)]
+        col: usize,
+        #[arg(long)]
+        expr: String,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3265,6 +3291,8 @@ fn main() -> ExitCode {
                 cant_split,
                 shading,
                 v_align,
+                h_align,
+                preset,
                 margin,
                 margin_top,
                 margin_bottom,
@@ -3285,11 +3313,34 @@ fn main() -> ExitCode {
                 cant_split,
                 shading.as_deref(),
                 v_align.as_deref(),
+                h_align.as_deref(),
+                preset.as_deref(),
                 margin,
                 margin_top,
                 margin_bottom,
                 margin_left,
                 margin_right,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            TableCmd::SetFormula {
+                file,
+                table,
+                row,
+                col,
+                expr,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_table_set_formula(
+                &file,
+                output.as_deref(),
+                table,
+                row,
+                col,
+                &expr,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
