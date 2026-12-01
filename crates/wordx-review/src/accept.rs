@@ -177,7 +177,11 @@ pub fn summarize_revisions_in_parts(
 ) -> Result<RevisionSummaryReport, ReviewError> {
     let entries = list_revisions_in_parts(parts)?;
     let scanned: Vec<String> = parts.iter().map(|(name, _)| (*name).to_string()).collect();
-    Ok(summarize_revision_entries(&entries, author_filter, Some(scanned)))
+    Ok(summarize_revision_entries(
+        &entries,
+        author_filter,
+        Some(scanned),
+    ))
 }
 
 fn summarize_revision_entries(
@@ -262,9 +266,7 @@ fn summarize_revision_entries(
         ab.deleted_words += del_w;
 
         if let Some(p_idx) = e.para_idx {
-            let pb = para_buckets
-                .entry((e.part.clone(), p_idx))
-                .or_default();
+            let pb = para_buckets.entry((e.part.clone(), p_idx)).or_default();
             pb.insertions += ins;
             pb.deletions += del;
             pb.moves_from += mf;
@@ -578,6 +580,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                         para_idx: p_stack.last().copied(),
                         text: String::new(),
                         parent_id,
+                        part: None,
                     }));
                     rev_stack.push(ListFrame {
                         slot,
@@ -612,6 +615,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             para_idx: p_stack.last().copied(),
                             text: String::new(),
                             parent_id,
+                            part: None,
                         }));
                         rev_stack.push(ListFrame {
                             slot,
@@ -637,6 +641,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             para_idx: p_stack.last().copied(),
                             text: String::new(),
                             parent_id,
+                            part: None,
                         }));
                     }
                     "w:t" => in_wt = true,
@@ -662,6 +667,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                         para_idx: p_stack.last().copied(),
                         text: String::new(),
                         parent_id,
+                        part: None,
                     }));
                     continue;
                 }
@@ -695,6 +701,7 @@ pub fn list_revisions(doc_xml: &str, _index: &DocumentIndex) -> Vec<RevisionEntr
                             para_idx: p_stack.last().copied(),
                             text: String::new(),
                             parent_id,
+                            part: None,
                         }));
                     }
                     _ => {}
@@ -1046,7 +1053,11 @@ fn merge_deleted_para_breaks_for_accept(
                     }
 
                     if let Some(ref mut ap) = frame.active_para {
-                        if ap.ppr_depth.is_none() && ap.ppr_span.is_none() && depth == ap.para_depth + 1 && tag == "w:pPr" {
+                        if ap.ppr_depth.is_none()
+                            && ap.ppr_span.is_none()
+                            && depth == ap.para_depth + 1
+                            && tag == "w:pPr"
+                        {
                             ap.ppr_depth = Some(depth);
                             ap.ppr_start = Some(ev_start);
                         } else if let Some(ppr_d) = ap.ppr_depth {
@@ -1061,7 +1072,10 @@ fn merge_deleted_para_breaks_for_accept(
                                 }
                             } else if let Some(rpr_d) = ap.rpr_depth {
                                 if depth == rpr_d + 1 {
-                                    if tag == "w:del" && ap.matched_del.is_none() && ap.unmatched_del_xml.is_none() {
+                                    if tag == "w:del"
+                                        && ap.matched_del.is_none()
+                                        && ap.unmatched_del_xml.is_none()
+                                    {
                                         ap.del_depth = Some(depth);
                                         ap.del_start = Some(ev_start);
                                         ap.del_matched = matches_filter(e);
@@ -1113,7 +1127,11 @@ fn merge_deleted_para_breaks_for_accept(
                         continue;
                     }
                     if let Some(ref mut ap) = frame.active_para {
-                        if ap.ppr_depth.is_none() && ap.ppr_span.is_none() && empty_depth == ap.para_depth + 1 && tag == "w:pPr" {
+                        if ap.ppr_depth.is_none()
+                            && ap.ppr_span.is_none()
+                            && empty_depth == ap.para_depth + 1
+                            && tag == "w:pPr"
+                        {
                             ap.ppr_span = Some(ByteSpan {
                                 start: ev_start,
                                 end: ev_end,
@@ -1124,7 +1142,10 @@ fn merge_deleted_para_breaks_for_accept(
                                 ap.ppr_sect_pr_xml = Some(xml[ev_start..ev_end].to_string());
                             } else if let Some(rpr_d) = ap.rpr_depth {
                                 if empty_depth == rpr_d + 1 {
-                                    if tag == "w:del" && ap.matched_del.is_none() && ap.unmatched_del_xml.is_none() {
+                                    if tag == "w:del"
+                                        && ap.matched_del.is_none()
+                                        && ap.unmatched_del_xml.is_none()
+                                    {
                                         if matches_filter(e) {
                                             ap.matched_del = Some(ByteSpan {
                                                 start: ev_start,
@@ -1132,7 +1153,8 @@ fn merge_deleted_para_breaks_for_accept(
                                             });
                                         } else {
                                             ap.rpr_other_children = true;
-                                            ap.unmatched_del_xml = Some(xml[ev_start..ev_end].to_string());
+                                            ap.unmatched_del_xml =
+                                                Some(xml[ev_start..ev_end].to_string());
                                         }
                                     } else {
                                         ap.rpr_other_children = true;
@@ -1409,7 +1431,8 @@ fn accept_revisions_impl(
     index: &DocumentIndex,
     filter: Option<&RevisionFilter>,
 ) -> Result<(String, AcceptReport), ReviewError> {
-    let (merged_doc_cow, para_breaks_merged) = merge_deleted_para_breaks_for_accept(doc_xml, filter)?;
+    let (merged_doc_cow, para_breaks_merged) =
+        merge_deleted_para_breaks_for_accept(doc_xml, filter)?;
     let working_xml = merged_doc_cow.as_str();
 
     let mut reader = Reader::from_str(working_xml);
@@ -2654,9 +2677,21 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
                     run_has_other_content = false;
                     comment_ref_spans.clear();
                 }
-                "w:t" | "w:delText" | "w:instrText" | "w:fldChar" | "w:drawing" | "w:sym"
-                | "w:tab" | "w:br" | "w:cr" | "w:noBreakHyphen" | "w:softHyphen"
-                | "w:footnoteReference" | "w:endnoteReference" | "w:pict" | "w:object"
+                "w:t"
+                | "w:delText"
+                | "w:instrText"
+                | "w:fldChar"
+                | "w:drawing"
+                | "w:sym"
+                | "w:tab"
+                | "w:br"
+                | "w:cr"
+                | "w:noBreakHyphen"
+                | "w:softHyphen"
+                | "w:footnoteReference"
+                | "w:endnoteReference"
+                | "w:pict"
+                | "w:object"
                     if in_run =>
                 {
                     run_has_other_content = true;
@@ -2685,9 +2720,21 @@ pub fn strip_comments_from_document_xml(doc_xml: &str) -> Result<(String, usize)
                     }
                     stripped += 1;
                 }
-                "w:t" | "w:delText" | "w:instrText" | "w:fldChar" | "w:drawing" | "w:sym"
-                | "w:tab" | "w:br" | "w:cr" | "w:noBreakHyphen" | "w:softHyphen"
-                | "w:footnoteReference" | "w:endnoteReference" | "w:pict" | "w:object"
+                "w:t"
+                | "w:delText"
+                | "w:instrText"
+                | "w:fldChar"
+                | "w:drawing"
+                | "w:sym"
+                | "w:tab"
+                | "w:br"
+                | "w:cr"
+                | "w:noBreakHyphen"
+                | "w:softHyphen"
+                | "w:footnoteReference"
+                | "w:endnoteReference"
+                | "w:pict"
+                | "w:object"
                     if in_run =>
                 {
                     run_has_other_content = true;
@@ -3600,7 +3647,12 @@ mod tests {
         assert_eq!(summary.insertions, 3);
         assert_eq!(summary.deletions, 2);
         assert_eq!(summary.parts_scanned.len(), 5);
-        assert!(summary.hotspots.iter().any(|h| h.location == "word/header1.xml:p0"));
+        assert!(
+            summary
+                .hotspots
+                .iter()
+                .any(|h| h.location == "word/header1.xml:p0")
+        );
 
         // 2. Accept Bob across parts updates ONLY footnotes.xml & header1.xml.
         let (acc_bob_parts, acc_bob_rep) = accept_revisions_in_parts(

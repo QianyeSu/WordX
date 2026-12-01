@@ -115,7 +115,10 @@ fn cli_review_multipart_and_deleted_para_break_and_clean_comments() {
         "word/header1.xml",
         "word/footer1.xml",
     ] {
-        assert!(parts_seen.contains(&expected), "missing {expected} in {parts_seen:?}");
+        assert!(
+            parts_seen.contains(&expected),
+            "missing {expected} in {parts_seen:?}"
+        );
     }
 
     // 2. review summary --format json aggregates across all 5 parts.
@@ -149,10 +152,25 @@ fn cli_review_multipart_and_deleted_para_break_and_clean_comments() {
     let acc_doc = acc_pkg.read_part_string("word/document.xml").unwrap();
     assert_eq!(DocumentIndex::parse(&acc_doc).unwrap().paragraphs.len(), 1);
     assert!(acc_doc.contains("<w:sectPr><w:pgSz"));
-    assert!(!acc_pkg.read_part_string("word/header1.xml").unwrap().contains("<w:ins"));
-    assert!(!acc_pkg.read_part_string("word/endnotes.xml").unwrap().contains("<w:ins"));
+    assert!(
+        !acc_pkg
+            .read_part_string("word/header1.xml")
+            .unwrap()
+            .contains("<w:ins")
+    );
+    assert!(
+        !acc_pkg
+            .read_part_string("word/endnotes.xml")
+            .unwrap()
+            .contains("<w:ins")
+    );
     // Bob's footnote revision remains untouched.
-    assert!(acc_pkg.read_part_string("word/footnotes.xml").unwrap().contains("<w:del"));
+    assert!(
+        acc_pkg
+            .read_part_string("word/footnotes.xml")
+            .unwrap()
+            .contains("<w:del")
+    );
 
     // 4. review reject --all strips deleted paragraph break WITHOUT merging + rejects all 5 parts.
     fs::copy(&src, &rejected).unwrap();
@@ -172,13 +190,24 @@ fn cli_review_multipart_and_deleted_para_break_and_clean_comments() {
     assert_eq!(DocumentIndex::parse(&rej_doc).unwrap().paragraphs.len(), 2);
     assert!(!rej_doc.contains("<w:del"));
     assert!(!rej_doc.contains("<w:ins"));
-    assert!(rej_pkg.read_part_string("word/footnotes.xml").unwrap().contains("Old footnote"));
-    assert!(!rej_pkg.read_part_string("word/endnotes.xml").unwrap().contains("New endnote"));
+    assert!(
+        rej_pkg
+            .read_part_string("word/footnotes.xml")
+            .unwrap()
+            .contains("Old footnote")
+    );
+    assert!(
+        !rej_pkg
+            .read_part_string("word/endnotes.xml")
+            .unwrap()
+            .contains("New endnote")
+    );
 
     // 5. export-clean strips BOTH commentReference tags from mixed run while keeping run text.
     let exp_out = Command::new(bin)
         .args(["review", "export-clean"])
         .arg(&src)
+        .arg("-o")
         .arg(&cleaned)
         .output()
         .unwrap();
