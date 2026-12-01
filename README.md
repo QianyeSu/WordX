@@ -74,18 +74,15 @@ Controlled 4-task bilingual `.docx` benchmark (`d87f81f`, `gemini-4-hydrogen-hig
 
 ## Architecture & Citation Flow
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/architecture-pipeline.svg" alt="4-stage surgical OOXML byte-span pipeline" width="100%" /><br />
-      <sub><strong>Byte-span pipeline:</strong> 7-crate workspace isolating ZIP passthrough, XML span surgery, OMML, citations, and atomic commit. (<a href="ARCHITECTURE.md">ARCHITECTURE.md</a>)</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/assets/zotero-offline-flow.svg" alt="4-stage offline Zotero SQLite to Word field flow" width="100%" /><br />
-      <sub><strong>Offline Zotero flow:</strong> 6-level read-only SQLite discovery (<code>mode=ro</code>) to <code>ADDIN ZOTERO_ITEM</code> / <code>BIBL</code> and lossless submission <code>unlink</code>.</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/assets/architecture-pipeline.svg" alt="4-stage surgical OOXML byte-span pipeline" width="100%" /><br />
+  <sub><strong>Byte-span pipeline:</strong> 7-crate workspace isolating ZIP passthrough, XML span surgery, OMML, citations, and atomic commit. (<a href="ARCHITECTURE.md">ARCHITECTURE.md</a>)</sub>
+</p>
+
+<p align="center">
+  <img src="docs/assets/zotero-offline-flow.svg" alt="4-stage offline Zotero SQLite to Word field flow" width="100%" /><br />
+  <sub><strong>Offline Zotero flow:</strong> 6-level read-only SQLite discovery (<code>mode=ro</code>) to <code>ADDIN ZOTERO_ITEM</code> / <code>BIBL</code> and lossless submission <code>unlink</code>.</sub>
+</p>
 
 ---
 
