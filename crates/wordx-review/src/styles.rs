@@ -1,11 +1,16 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
-use wordx_span::{ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text};
+use wordx_span::{
+    ByteSpan, DocumentIndex, PatchSet, escape_xml_attr, escape_xml_text, verify_well_formed_xml,
+};
 
 use crate::ReviewError;
 use crate::edit::{ParaSelector, resolve_paragraph};
 use crate::format::{AlignKind, LineSpacingSpec, normalize_color, pt_to_half_pt};
+use crate::meta::{ensure_override_in_ct, ensure_rel_in_rels};
 
 /// Style definition parsed from `word/styles.xml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -981,6 +986,353 @@ pub fn insert_toc_field(
     Ok(patches.apply(doc_xml)?)
 }
 
+const DEFAULT_STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:styles>"#;
+const STYLES_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
+const STYLES_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+const THEME_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
+const THEME_REL_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+
+/// Options controlling [`import_styles_xml`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleImportOptions {
+    pub style_ids: Vec<String>,
+    pub overwrite: bool,
+}
+
+/// Summary of style and theme import across `word/styles.xml` and `word/theme/theme1.xml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StyleImportReport {
+    pub imported_styles: Vec<String>,
+    pub overwritten_styles: Vec<String>,
+    pub skipped_styles: Vec<String>,
+    pub transitive_dependencies: Vec<String>,
+    pub theme_imported: bool,
+}
+
+struct ParsedStyleItem {
+    style_id: String,
+    deps: Vec<String>,
+    raw_xml: String,
+}
+
+struct ParsedStylesContainer {
+    open_tag: String,
+    doc_defaults: Option<String>,
+    latent_styles: Option<String>,
+    styles: Vec<ParsedStyleItem>,
+}
+
+fn parse_styles_container(styles_xml: &str) -> Result<ParsedStylesContainer, ReviewError> {
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut open_tag = String::new();
+    let mut doc_defaults: Option<String> = None;
+    let mut latent_styles: Option<String> = None;
+    let mut styles = Vec::new();
+
+    let mut depth = 0usize;
+    let mut active_kind: Option<&'static str> = None;
+    let mut active_start = 0usize;
+    let mut active_style_id = String::new();
+    let mut active_deps: Vec<String> = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if depth == 0 && qn.as_ref() == b"w:styles" {
+                    open_tag = styles_xml[ev_start..ev_end].to_string();
+                } else if depth == 1 {
+                    match qn.as_ref() {
+                        b"w:docDefaults" => {
+                            active_kind = Some("docDefaults");
+                            active_start = ev_start;
+                        }
+                        b"w:latentStyles" => {
+                            active_kind = Some("latentStyles");
+                            active_start = ev_start;
+                        }
+                        b"w:style" => {
+                            active_kind = Some("style");
+                            active_start = ev_start;
+                            active_style_id = read_attr(e, b"w:styleId").unwrap_or_default();
+                            active_deps.clear();
+                        }
+                        _ => {}
+                    }
+                } else if depth == 2
+                    && active_kind == Some("style")
+                    && matches!(qn.as_ref(), b"w:basedOn" | b"w:link" | b"w:next")
+                {
+                    if let Some(dep) = read_attr(e, b"w:val") {
+                        if !dep.is_empty() && !active_deps.contains(&dep) {
+                            active_deps.push(dep);
+                        }
+                    }
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                if depth == 0 && qn.as_ref() == b"w:styles" {
+                    open_tag = format!(
+                        "{}>",
+                        styles_xml[ev_start..ev_end]
+                            .trim_end_matches("/>")
+                            .trim_end()
+                    );
+                    break;
+                } else if depth == 1 {
+                    let raw = styles_xml[ev_start..ev_end].to_string();
+                    match qn.as_ref() {
+                        b"w:docDefaults" => doc_defaults = Some(raw),
+                        b"w:latentStyles" => latent_styles = Some(raw),
+                        b"w:style" => {
+                            let id = read_attr(e, b"w:styleId").unwrap_or_default();
+                            if !id.is_empty() {
+                                styles.push(ParsedStyleItem {
+                                    style_id: id,
+                                    deps: Vec::new(),
+                                    raw_xml: raw,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if depth == 2
+                    && active_kind == Some("style")
+                    && matches!(qn.as_ref(), b"w:basedOn" | b"w:link" | b"w:next")
+                {
+                    if let Some(dep) = read_attr(e, b"w:val") {
+                        if !dep.is_empty() && !active_deps.contains(&dep) {
+                            active_deps.push(dep);
+                        }
+                    }
+                }
+            }
+            Event::End(_) => {
+                if depth == 2 {
+                    if let Some(kind) = active_kind.take() {
+                        let raw = styles_xml[active_start..ev_end].to_string();
+                        match kind {
+                            "docDefaults" => doc_defaults = Some(raw),
+                            "latentStyles" => latent_styles = Some(raw),
+                            "style" => {
+                                let id = std::mem::take(&mut active_style_id);
+                                let deps = std::mem::take(&mut active_deps);
+                                if !id.is_empty() {
+                                    styles.push(ParsedStyleItem {
+                                        style_id: id,
+                                        deps,
+                                        raw_xml: raw,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    if open_tag.is_empty() {
+        return Err(ReviewError::Xml("missing <w:styles> root element".to_string()));
+    }
+
+    Ok(ParsedStylesContainer {
+        open_tag,
+        doc_defaults,
+        latent_styles,
+        styles,
+    })
+}
+
+fn merge_styles_open_tag_xmlns(target_open_tag: &str, ref_open_tag: &str) -> String {
+    let mut reader = Reader::from_str(ref_open_tag);
+    let mut extra_attrs = String::new();
+    if let Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) = reader.read_event() {
+        for attr in e.attributes().flatten() {
+            let key = crate::bytes_to_cow_str(attr.key.as_ref());
+            if key == "xmlns" || key.starts_with("xmlns:") {
+                let needle_eq = format!("{key}=");
+                if !target_open_tag.contains(&needle_eq) {
+                    let val = crate::bytes_to_cow_str(&attr.value);
+                    extra_attrs.push_str(&format!(r#" {key}="{}""#, escape_xml_attr(val.as_ref())));
+                }
+            }
+        }
+    }
+    if extra_attrs.is_empty() {
+        return target_open_tag.to_string();
+    }
+    let trimmed = target_open_tag.trim_end();
+    if let Some(prefix) = trimmed.strip_suffix('>') {
+        format!("{prefix}{extra_attrs}>")
+    } else {
+        target_open_tag.to_string()
+    }
+}
+
+/// Imports missing or overwritten `<w:style>` definitions (including transitive `basedOn`,
+/// `link`, and `next` dependencies) from `ref_styles_xml` into `target_styles_xml` in strict
+/// ECMA-376 `CT_Styles` element order (`docDefaults`, `latentStyles`, `style`).
+pub fn import_styles_xml(
+    target_styles_xml: Option<&str>,
+    ref_styles_xml: &str,
+    opts: &StyleImportOptions,
+) -> Result<(String, StyleImportReport), ReviewError> {
+    let ref_parsed = parse_styles_container(ref_styles_xml)?;
+    let mut ref_by_id: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, st) in ref_parsed.styles.iter().enumerate() {
+        ref_by_id.insert(st.style_id.clone(), idx);
+    }
+
+    let mut initial_ids = Vec::new();
+    if opts.style_ids.is_empty() {
+        for st in &ref_parsed.styles {
+            initial_ids.push(st.style_id.clone());
+        }
+    } else {
+        for req in &opts.style_ids {
+            let trimmed = req.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resolved = if ref_by_id.contains_key(trimmed) {
+                Some(trimmed.to_string())
+            } else if let Some(ci) = ref_parsed
+                .styles
+                .iter()
+                .find(|s| s.style_id.eq_ignore_ascii_case(trimmed))
+            {
+                Some(ci.style_id.clone())
+            } else {
+                resolve_style_id(ref_styles_xml, trimmed)
+            };
+            let Some(id) = resolved else {
+                return Err(ReviewError::Edit(format!(
+                    "requested style '{trimmed}' not found in reference styles.xml"
+                )));
+            };
+            if !initial_ids.contains(&id) {
+                initial_ids.push(id);
+            }
+        }
+    }
+
+    // Transitive BFS over basedOn / link / next dependencies with cycle protection.
+    let initial_set: BTreeSet<String> = initial_ids.iter().cloned().collect();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for id in &initial_ids {
+        if visited.insert(id.clone()) {
+            queue.push_back(id.clone());
+        }
+    }
+    let mut closure_ids: Vec<String> = Vec::new();
+    let mut transitive_deps: Vec<String> = Vec::new();
+    while let Some(cur_id) = queue.pop_front() {
+        closure_ids.push(cur_id.clone());
+        if !initial_set.contains(&cur_id) {
+            transitive_deps.push(cur_id.clone());
+        }
+        if let Some(&idx) = ref_by_id.get(&cur_id) {
+            for dep in &ref_parsed.styles[idx].deps {
+                if ref_by_id.contains_key(dep) && visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+
+    let mut target_parsed = parse_styles_container(target_styles_xml.unwrap_or(DEFAULT_STYLES_XML))?;
+    let merged_open = merge_styles_open_tag_xmlns(&target_parsed.open_tag, &ref_parsed.open_tag);
+    if opts.style_ids.is_empty() {
+        if target_parsed.doc_defaults.is_none() {
+            target_parsed.doc_defaults = ref_parsed.doc_defaults.clone();
+        }
+        if target_parsed.latent_styles.is_none() {
+            target_parsed.latent_styles = ref_parsed.latent_styles.clone();
+        }
+    }
+
+    let mut report = StyleImportReport {
+        transitive_dependencies: transitive_deps,
+        ..Default::default()
+    };
+
+    for id in closure_ids {
+        let Some(&ref_idx) = ref_by_id.get(&id) else {
+            continue;
+        };
+        let ref_raw = ref_parsed.styles[ref_idx].raw_xml.clone();
+        if let Some(pos) = target_parsed.styles.iter().position(|s| s.style_id == id) {
+            if opts.overwrite {
+                target_parsed.styles[pos].raw_xml = ref_raw;
+                report.overwritten_styles.push(id);
+            } else {
+                report.skipped_styles.push(id);
+            }
+        } else {
+            target_parsed.styles.push(ParsedStyleItem {
+                style_id: id.clone(),
+                deps: Vec::new(),
+                raw_xml: ref_raw,
+            });
+            report.imported_styles.push(id);
+        }
+    }
+
+    let mut out = String::from(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
+    out.push_str(&merged_open);
+    if let Some(ref dd) = target_parsed.doc_defaults {
+        out.push_str(dd);
+    }
+    if let Some(ref ls) = target_parsed.latent_styles {
+        out.push_str(ls);
+    }
+    for st in target_parsed.styles {
+        out.push_str(&st.raw_xml);
+    }
+    out.push_str("</w:styles>");
+    verify_well_formed_xml(&out)?;
+    Ok((out, report))
+}
+
+/// Ensures `[Content_Types].xml` registers `word/styles.xml`.
+pub fn ensure_styles_in_content_types(ct_xml: &str) -> Result<(String, bool), ReviewError> {
+    ensure_override_in_ct(ct_xml, "/word/styles.xml", STYLES_CONTENT_TYPE)
+}
+
+/// Ensures `word/_rels/document.xml.rels` links `styles.xml`.
+pub fn ensure_styles_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewError> {
+    ensure_rel_in_rels(rels_xml, STYLES_REL_TYPE, "styles.xml")
+}
+
+/// Ensures `[Content_Types].xml` registers `word/theme/theme1.xml`.
+pub fn ensure_theme_in_content_types(ct_xml: &str) -> Result<(String, bool), ReviewError> {
+    ensure_override_in_ct(ct_xml, "/word/theme/theme1.xml", THEME_CONTENT_TYPE)
+}
+
+/// Ensures `word/_rels/document.xml.rels` links `theme/theme1.xml`.
+pub fn ensure_theme_in_rels(rels_xml: &str) -> Result<(String, bool), ReviewError> {
+    ensure_rel_in_rels(rels_xml, THEME_REL_TYPE, "theme/theme1.xml")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1076,5 +1428,50 @@ mod tests {
         assert!(d5.contains(r#"TOC \h \z \c "Figure""#));
         assert!(d5.contains(r#"TOC \h \z \c "Table""#));
         assert!(d5.contains(r#"w:dirty="true""#));
+    }
+
+    #[test]
+    fn imports_styles_with_transitive_dependencies_and_cycle_guard_in_ct_styles_order() {
+        let target = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="NatureBody"><w:name w:val="NatureBody"/><w:rPr><w:sz w:val="20"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let reference = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+            r#"<w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>"#,
+            r#"<w:latentStyles w:count="1"/>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="character" w:styleId="Heading1Char"><w:name w:val="Heading 1 Char"/><w:link w:val="Heading1"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="NatureBody"><w:name w:val="NatureBody"/><w:basedOn w:val="Normal"/><w:rPr><w:sz w:val="22"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="NatureBody"/><w:next w:val="NatureBody"/><w:link w:val="Heading1Char"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+
+        let opts_no_overwrite = StyleImportOptions {
+            style_ids: vec!["Heading1".to_string()],
+            overwrite: false,
+        };
+        let (merged1, rep1) = import_styles_xml(Some(target), reference, &opts_no_overwrite).unwrap();
+        assert_eq!(rep1.imported_styles, vec!["Heading1", "Heading1Char"]);
+        assert_eq!(rep1.skipped_styles, vec!["NatureBody", "Normal"]);
+        assert!(rep1.transitive_dependencies.contains(&"Heading1Char".to_string()));
+        assert!(merged1.contains(r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#));
+        assert!(merged1.contains(r#"<w:sz w:val="20"/>"#));
+        // Strict CT_Styles order: docDefaults precedes all <w:style> elements
+        assert!(merged1.find("<w:docDefaults>").unwrap() < merged1.find("<w:style ").unwrap());
+
+        let opts_overwrite = StyleImportOptions {
+            style_ids: vec!["Heading1".to_string()],
+            overwrite: true,
+        };
+        let (merged2, rep2) = import_styles_xml(Some(target), reference, &opts_overwrite).unwrap();
+        assert_eq!(rep2.imported_styles, vec!["Heading1", "Heading1Char"]);
+        assert_eq!(rep2.overwritten_styles, vec!["NatureBody", "Normal"]);
+        assert!(merged2.contains(r#"<w:sz w:val="22"/>"#));
     }
 }

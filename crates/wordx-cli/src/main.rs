@@ -31,8 +31,8 @@ use doc_cmds::{
     cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_export_md, cmd_export_pages,
     cmd_export_pdf, cmd_footnote_add, cmd_footnote_convert, cmd_footnote_delete,
     cmd_footnote_list, cmd_footnote_props, cmd_link_add, cmd_link_check, cmd_link_list,
-    cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_sanitize, cmd_sdt_get, cmd_sdt_list,
-    cmd_sdt_set,
+    cmd_list_add, cmd_list_ls, cmd_list_restart, cmd_meta_get, cmd_meta_set, cmd_sanitize,
+    cmd_sdt_get, cmd_sdt_list, cmd_sdt_set, cmd_style_import, parse_custom_kv_args,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md,
@@ -405,6 +405,16 @@ enum Commands {
     Template {
         #[command(subcommand)]
         action: TemplateCmd,
+    },
+    /// Read or update core.xml, app.xml, and non-Zotero custom.xml document metadata
+    Meta {
+        #[command(subcommand)]
+        action: MetaCmd,
+    },
+    /// Import style definitions (and optional theme) from a reference .docx
+    Style {
+        #[command(subcommand)]
+        action: StyleCmd,
     },
     /// Start sandboxed Model Context Protocol (MCP) server over stdio
     Mcp {
@@ -2509,6 +2519,76 @@ enum TemplateCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum MetaCmd {
+    /// Read core.xml, app.xml, and non-Zotero custom.xml properties
+    Get {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update core.xml, app.xml, and non-Zotero custom.xml properties (preserving ZOTERO_PREF_*)
+    Set {
+        file: PathBuf,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        creator: Option<String>,
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        keywords: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long = "last-modified-by")]
+        last_modified_by: Option<String>,
+        #[arg(long)]
+        company: Option<String>,
+        #[arg(long)]
+        manager: Option<String>,
+        #[arg(long = "custom")]
+        custom: Vec<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum StyleCmd {
+    /// Import styles (plus transitive basedOn/link/next dependencies) and optional theme from a reference .docx
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        styles: Vec<String>,
+        #[arg(long)]
+        include_theme: bool,
+        #[arg(long)]
+        overwrite: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn make_commit(
     dry_run: bool,
     word_sync: bool,
@@ -4574,6 +4654,73 @@ fn main() -> ExitCode {
                 track,
                 author.as_deref().unwrap_or(&cfg.author),
                 include_sdt,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+        },
+        Commands::Meta { action } => match action {
+            MetaCmd::Get { file, json } => cmd_meta_get(&file, json),
+            MetaCmd::Set {
+                file,
+                title,
+                creator,
+                subject,
+                description,
+                keywords,
+                category,
+                last_modified_by,
+                company,
+                manager,
+                custom,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => {
+                let parsed_custom = parse_custom_kv_args(&custom);
+                match parsed_custom {
+                    Ok(pairs) => cmd_meta_set(
+                        &file,
+                        output.as_deref(),
+                        wordx_review::MetaSetSpec {
+                            title,
+                            creator,
+                            subject,
+                            description,
+                            keywords,
+                            category,
+                            last_modified_by,
+                            company,
+                            manager,
+                            custom: pairs,
+                        },
+                        make_commit(dry_run, word_sync, &cfg, if_match),
+                        json,
+                    ),
+                    Err(e) => Err(e),
+                }
+            }
+        },
+        Commands::Style { action } => match action {
+            StyleCmd::Import {
+                file,
+                from,
+                styles,
+                include_theme,
+                overwrite,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_style_import(
+                &file,
+                output.as_deref(),
+                &from,
+                &styles,
+                include_theme,
+                overwrite,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
