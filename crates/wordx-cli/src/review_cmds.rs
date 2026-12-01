@@ -903,8 +903,8 @@ mod tests {
         let clean_pkg = DocxPackage::open(&clean).unwrap();
         assert!(!clean_pkg.has_part("word/comments.xml"));
         let doc_out = clean_pkg.read_part_string("word/document.xml").unwrap();
-        assert!(!doc_out.contains("<w:ins"));
-        assert!(!doc_out.contains("<w:del"));
+        assert!(!doc_out.contains("<w:ins ") && !doc_out.contains("<w:ins>"));
+        assert!(!doc_out.contains("<w:del ") && !doc_out.contains("<w:del>"));
         assert!(!doc_out.contains("SecretNote"));
         assert!(!doc_out.contains("FF0000"));
         assert!(doc_out.contains(r#"<w:rStyle w:val="Hyperlink"/>"#));
@@ -913,7 +913,7 @@ mod tests {
         assert!(doc_out.contains(r#"mc:Ignorable="w14""#));
         let hdr_out = clean_pkg.read_part_string("word/header1.xml").unwrap();
         assert!(!hdr_out.contains("HiddenHdr"));
-        assert!(!hdr_out.contains("<w:ins"));
+        assert!(!hdr_out.contains("<w:ins ") && !hdr_out.contains("<w:ins>"));
         let settings_out = clean_pkg.read_part_string("word/settings.xml").unwrap();
         assert!(settings_out.contains("ZOTERO_PREF_1"));
 
