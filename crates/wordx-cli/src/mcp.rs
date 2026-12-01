@@ -634,17 +634,24 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         "wordx_math_render" => opt_str(args, "file").is_some(),
         "wordx_cite_list" => opt_str(args, "output").is_some(),
         "wordx_stats" => opt_bool(args, "sync_app_xml", false),
-        "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" => {
+        "wordx_footnote" | "wordx_header_footer" | "wordx_bookmark" | "wordx_xref_sync" => {
             opt_str(args, "action") != Some("list")
         }
         "wordx_list" => opt_str(args, "action") != Some("ls"),
         "wordx_sdt" => !matches!(opt_str(args, "action"), Some("list" | "get")),
         "wordx_link" => !matches!(opt_str(args, "action"), Some("list" | "check")),
-        "wordx_cite_sync_preview" => !matches!(
-            opt_str(args, "action"),
-            Some("prefs_get" | "styles_list" | "styles_search" | "styles_info")
-        ),
-        "wordx_sanitize" => opt_bool(args, "inspect_only", false),
+        "wordx_cite_sync_preview" => {
+            !(matches!(
+                opt_str(args, "action"),
+                Some("prefs_get" | "styles_list" | "styles_search" | "styles_info")
+            ) || (opt_str(args, "action") == Some("import") && opt_bool(args, "dry_run", false)))
+        }
+        "wordx_sanitize" => !opt_bool(args, "inspect_only", false),
+        "wordx_export" => {
+            !(opt_str(args, "action") == Some("md")
+                && opt_str(args, "output").is_none()
+                && opt_str(args, "extract_media").is_none())
+        }
         "wordx_edit_replace_text" => opt_str(args, "template_action") != Some("inspect"),
         "wordx_meta" => opt_str(args, "action") != Some("get"),
         "wordx_chart" => !matches!(opt_str(args, "action"), Some("list" | "inspect")),
@@ -815,6 +822,10 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                 let res = if !allowed {
                     Err(format!(
                         "tool '{name}' is disabled by active --toolset filter"
+                    ))
+                } else if sandbox.is_read_only() && tool_is_mutating(name, &args) {
+                    Err(format!(
+                        "MCP server is running in --read-only mode; mutating call to '{name}' is denied"
                     ))
                 } else {
                     let out = dispatch_tool(name, &args, sandbox, cfg, &mut doc_cache);
@@ -13824,6 +13835,185 @@ mod tests {
             .unwrap();
         assert!(!converted_xml.contains("<w:tbl"));
         assert!(converted_xml.contains("Alpha") && converted_xml.contains("Beta"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_sanitize_and_xref_sync_readonly_guard_and_cache_invalidation() {
+        assert_eq!(tool_definitions().len(), 50);
+
+        assert!(!tool_is_mutating(
+            "wordx_sanitize",
+            &json!({ "inspect_only": true })
+        ));
+        assert!(tool_is_mutating(
+            "wordx_sanitize",
+            &json!({ "inspect_only": false })
+        ));
+        assert!(tool_is_mutating(
+            "wordx_sanitize",
+            &json!({ "strip_rsids": true })
+        ));
+        assert!(!tool_is_mutating(
+            "wordx_xref_sync",
+            &json!({ "action": "list" })
+        ));
+        assert!(tool_is_mutating(
+            "wordx_xref_sync",
+            &json!({ "action": "sync" })
+        ));
+        assert!(tool_is_mutating("wordx_xref_sync", &json!({})));
+        assert!(!tool_is_mutating(
+            "wordx_export",
+            &json!({ "action": "md" })
+        ));
+        assert!(tool_is_mutating(
+            "wordx_export",
+            &json!({ "action": "md", "output": "out.md" })
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_ro_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = dir.join("guard.docx");
+        apply_new(&doc, "blank", "a4", Some("Draft"), Some("Tester"), false).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&doc).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Visible text. </w:t></w:r><w:r><w:rPr><w:vanish/></w:rPr><w:t>Hidden note</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+                ),
+            );
+            commit_package(&mut pkg, &doc, &doc, false, CommitOptions::default()).unwrap();
+        }
+
+        let p = doc.display().to_string();
+        let missing = dir.join("missing.docx").display().to_string();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        // Read-only mode allows inspect_only=true and xref list, rejects mutating tools up-front.
+        let ro_sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let ro_reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_sanitize", "arguments": { "file": &p, "inspect_only": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_sanitize", "arguments": { "file": &missing, "strip_hidden_text": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_xref_sync", "arguments": { "file": &p, "action": "list" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_xref_sync", "arguments": { "file": &p, "action": "sync" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_new", "arguments": { "file": &missing } }
+            }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(ro_reqs.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let ro_resps: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ro_resps.len(), 5);
+        assert_eq!(ro_resps[0]["result"]["isError"], false, "{}", ro_resps[0]);
+        for idx in [1usize, 3usize, 4usize] {
+            assert_eq!(
+                ro_resps[idx]["result"]["isError"], true,
+                "{}",
+                ro_resps[idx]
+            );
+            assert_eq!(
+                ro_resps[idx]["result"]["structuredContent"]["code"], "PATH_DENIED",
+                "{}",
+                ro_resps[idx]
+            );
+            assert!(
+                ro_resps[idx]["result"]["structuredContent"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--read-only"),
+                "{}",
+                ro_resps[idx]
+            );
+        }
+        assert_eq!(ro_resps[2]["result"]["isError"], false, "{}", ro_resps[2]);
+
+        // Mutating wordx_sanitize invalidates doc_cache in read-write mode.
+        let rw_sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let rw_reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &p } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_sanitize", "arguments": { "file": &p, "strip_hidden_text": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &p } }
+            }),
+        );
+        let mut rw_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(rw_reqs.as_bytes()),
+            &mut rw_out,
+            &rw_sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let rw_resps: Vec<Value> = String::from_utf8(rw_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rw_resps.len(), 3);
+        assert_eq!(rw_resps[0]["result"]["isError"], false);
+        assert_eq!(rw_resps[1]["result"]["isError"], false);
+        assert_eq!(rw_resps[2]["result"]["isError"], false);
+        assert!(
+            rw_resps[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Hidden note")
+        );
+        assert!(
+            !rw_resps[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Hidden note")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

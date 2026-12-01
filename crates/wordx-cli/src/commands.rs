@@ -15,7 +15,8 @@ use wordx_cite::{
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{
     DocxPackage, DotxInstantiateOpts, NewDocOptions, NewDocPreset, PaperPreset, SaveOptions,
-    SaveReport, create_new_docx, instantiate_from_dotx, resolve_rel_target_checked,
+    SaveReport, create_new_docx, decode_xml_bytes_to_string, instantiate_from_dotx,
+    resolve_rel_target_checked,
 };
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
@@ -1828,18 +1829,18 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
     let doc_bytes = raw_parts
         .remove("word/document.xml")
         .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
-    let doc_xml = String::from_utf8(doc_bytes)
-        .map_err(|e| format!("UTF-8 decode error in part 'word/document.xml': {e}"))?;
+    let doc_xml =
+        decode_xml_bytes_to_string("word/document.xml", doc_bytes).map_err(|e| e.to_string())?;
 
     let mut decoded_parts: BTreeMap<String, String> = BTreeMap::new();
-    let mut utf8_errors: BTreeMap<String, String> = BTreeMap::new();
+    let mut decode_errors: BTreeMap<String, String> = BTreeMap::new();
     for (part, bytes) in raw_parts {
-        match String::from_utf8(bytes) {
+        match decode_xml_bytes_to_string(&part, bytes) {
             Ok(text) => {
                 decoded_parts.insert(part, text);
             }
             Err(err) => {
-                utf8_errors.insert(part, err.to_string());
+                decode_errors.insert(part, err.to_string());
             }
         }
     }
@@ -1854,18 +1855,18 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         part_errors.push("missing [Content_Types].xml".to_string());
     } else if let Some(ct_xml) = decoded_parts.get("[Content_Types].xml") {
         validate_content_types(ct_xml, &pkg, &mut part_errors);
-    } else if let Some(err) = utf8_errors.get("[Content_Types].xml") {
+    } else if let Some(err) = decode_errors.get("[Content_Types].xml") {
         part_errors.push(format!(
-            "[Content_Types].xml: unreadable UTF-8/ZIP part: {err}"
+            "[Content_Types].xml: unreadable XML/ZIP part: {err}"
         ));
     }
 
     let doc_rels_xml = if let Some(s) = decoded_parts.get("word/_rels/document.xml.rels") {
         Some(s.as_str())
     } else {
-        if let Some(err) = utf8_errors.get("word/_rels/document.xml.rels") {
+        if let Some(err) = decode_errors.get("word/_rels/document.xml.rels") {
             part_errors.push(format!(
-                "word/_rels/document.xml.rels: unreadable UTF-8/ZIP part: {err}"
+                "word/_rels/document.xml.rels: unreadable XML/ZIP part: {err}"
             ));
         }
         None
@@ -1964,8 +1965,8 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                     }
                     Err(e) => part_errors.push(format!("{part_name}: XML/index error: {e}")),
                 }
-            } else if let Some(err) = utf8_errors.get(part_name) {
-                part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {err}"));
+            } else if let Some(err) = decode_errors.get(part_name) {
+                part_errors.push(format!("{part_name}: unreadable XML/ZIP part: {err}"));
             }
         } else if is_other_xml || is_extra_rels {
             if let Some(xml) = decoded_parts.get(part_name) {
@@ -1974,8 +1975,13 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                 } else if is_extra_rels {
                     validate_rels_targets(part_name, xml, &mut part_errors);
                 }
-            } else if let Some(err) = utf8_errors.get(part_name) {
-                part_errors.push(format!("{part_name}: unreadable UTF-8/ZIP part: {err}"));
+            } else if let Some(err) = decode_errors.get(part_name) {
+                part_errors.push(format!("{part_name}: unreadable XML/ZIP part: {err}"));
+            }
+        } else if part_name != "[Content_Types].xml" && part_name != "word/_rels/document.xml.rels"
+        {
+            if let Some(err) = decode_errors.get(part_name) {
+                part_errors.push(format!("{part_name}: unreadable XML/ZIP part: {err}"));
             }
         }
     }
@@ -4838,6 +4844,162 @@ mod tests {
                 }
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_decodes_utf8_bom_and_utf16_le_be_parts_and_flags_truncated_utf16() {
+        fn encode_utf8_bom(s: &str) -> Vec<u8> {
+            let mut out = vec![0xEF, 0xBB, 0xBF];
+            out.extend_from_slice(s.as_bytes());
+            out
+        }
+        fn encode_utf16_le(s: &str) -> Vec<u8> {
+            let mut out = vec![0xFF, 0xFE];
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+        fn encode_utf16_be(s: &str) -> Vec<u8> {
+            let mut out = vec![0xFE, 0xFF];
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            out
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_validate_bom_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let valid_path = dir.join("bom_valid.docx");
+        apply_new(
+            &valid_path,
+            "blank",
+            "a4",
+            Some("Sample Document"),
+            Some("Author One"),
+            false,
+        )
+        .unwrap();
+        {
+            let mut pkg = DocxPackage::open(&valid_path).unwrap();
+            let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+            let rels = pkg
+                .read_part_string("word/_rels/document.xml.rels")
+                .unwrap();
+            let doc = pkg.read_part_string("word/document.xml").unwrap();
+            let styles = pkg.read_part_string("word/styles.xml").unwrap();
+            pkg.try_set_part_bytes("[Content_Types].xml", encode_utf8_bom(&ct))
+                .unwrap();
+            pkg.try_set_part_bytes("word/_rels/document.xml.rels", encode_utf16_le(&rels))
+                .unwrap();
+            pkg.try_set_part_bytes("word/document.xml", encode_utf16_le(&doc))
+                .unwrap();
+            pkg.try_set_part_bytes("word/styles.xml", encode_utf16_be(&styles))
+                .unwrap();
+            pkg.try_set_part_bytes(
+                "word/settings.xml",
+                encode_utf8_bom(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#,
+                ),
+            )
+            .unwrap();
+            pkg.save_atomic(
+                &valid_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        let valid_rep = build_validate_report(&valid_path).unwrap();
+        assert!(
+            valid_rep.ok,
+            "expected valid BOM/UTF-16 docx to pass validate: {:?}",
+            valid_rep.part_errors
+        );
+
+        let bad_styles_path = dir.join("bad_styles_utf16.docx");
+        std::fs::copy(&valid_path, &bad_styles_path).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&bad_styles_path).unwrap();
+            pkg.try_set_part_bytes("word/styles.xml", vec![0xFF, 0xFE, b'<', 0x00, b'w'])
+                .unwrap();
+            pkg.save_atomic(
+                &bad_styles_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        let bad_styles_rep = build_validate_report(&bad_styles_path).unwrap();
+        assert!(!bad_styles_rep.ok);
+        let joined_styles = bad_styles_rep.part_errors.join("\n");
+        assert!(
+            joined_styles.contains("word/styles.xml") && joined_styles.contains("truncated UTF-16"),
+            "unexpected part_errors: {joined_styles}"
+        );
+
+        let bad_num_path = dir.join("bad_numbering_utf16.docx");
+        std::fs::copy(&valid_path, &bad_num_path).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&bad_num_path).unwrap();
+            pkg.try_set_part_bytes("word/numbering.xml", vec![0xFE, 0xFF, 0x00, b'<', 0x00])
+                .unwrap();
+            pkg.save_atomic(
+                &bad_num_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        let bad_num_rep = build_validate_report(&bad_num_path).unwrap();
+        assert!(!bad_num_rep.ok);
+        let joined_num = bad_num_rep.part_errors.join("\n");
+        assert!(
+            joined_num.contains("word/numbering.xml") && joined_num.contains("truncated UTF-16"),
+            "unexpected part_errors: {joined_num}"
+        );
+
+        let bad_doc_path = dir.join("bad_doc_utf16.docx");
+        std::fs::copy(&valid_path, &bad_doc_path).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&bad_doc_path).unwrap();
+            pkg.try_set_part_bytes("word/document.xml", vec![0xFF, 0xFE, b'<', 0x00, b'w'])
+                .unwrap();
+            pkg.save_atomic(
+                &bad_doc_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        let bad_doc_err = build_validate_report(&bad_doc_path).unwrap_err();
+        assert!(
+            bad_doc_err.contains("truncated UTF-16"),
+            "unexpected doc error: {bad_doc_err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
