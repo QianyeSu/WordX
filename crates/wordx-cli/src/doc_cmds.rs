@@ -1667,7 +1667,8 @@ pub fn cmd_export_md(
             rep.media_files_written
         );
     } else {
-        print!("{md_text}");
+        crate::output::write_stdout_str(&md_text)
+            .map_err(|e| format!("stdout write error: {e}"))?;
     }
     Ok(())
 }

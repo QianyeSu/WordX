@@ -2356,7 +2356,8 @@ pub fn cmd_cite_export_bib(
             println!("  [WARNING] {w}");
         }
     } else {
-        print!("{}", rep.content);
+        crate::output::write_stdout_str(&rep.content)
+            .map_err(|e| format!("stdout write error: {e}"))?;
     }
     Ok(())
 }

@@ -1191,15 +1191,13 @@ pub fn cmd_read(
                     next_range,
                     items: out_items,
                 };
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
-                );
+                let json = serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?;
+                crate::output::write_stdout_line(&json)
+                    .map_err(|e| format!("stdout write error: {e}"))?;
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out_items).map_err(|e| e.to_string())?
-                );
+                let json = serde_json::to_string_pretty(&out_items).map_err(|e| e.to_string())?;
+                crate::output::write_stdout_line(&json)
+                    .map_err(|e| format!("stdout write error: {e}"))?;
             }
         }
         ReadFormat::Md => {
@@ -1213,15 +1211,22 @@ pub fn cmd_read(
                     .map(|s| format!(" ({s})"))
                     .unwrap_or_default();
                 let tbl_tag = if item.in_table { " [tbl]" } else { "" };
-                println!("[p{}{}{}] {}", item.index, style_tag, tbl_tag, item.text);
+                let line = format!("[p{}{}{}] {}", item.index, style_tag, tbl_tag, item.text);
+                if !crate::output::write_stdout_line(&line)
+                    .map_err(|e| format!("stdout write error: {e}"))?
+                {
+                    return Ok(());
+                }
             }
             if has_more {
-                println!(
+                let line = format!(
                     "... truncated ({} of {} shown; next --offset {})",
                     out_items.len(),
                     slice_total,
                     eff_offset + out_items.len()
                 );
+                crate::output::write_stdout_line(&line)
+                    .map_err(|e| format!("stdout write error: {e}"))?;
             }
         }
     }
@@ -2876,27 +2881,45 @@ pub fn cmd_lint(
     let issues = build_lint_issues(&pkg, profile)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&issues).map_err(|e| e.to_string())?
-        );
+        let json = serde_json::to_string_pretty(&issues).map_err(|e| e.to_string())?;
+        if !crate::output::write_stdout_line(&json)
+            .map_err(|e| format!("stdout write error: {e}"))?
+        {
+            return Ok(());
+        }
     } else if issues.is_empty() {
-        println!("[OK] No lint issues found under {:?} profile.", profile);
+        if !crate::output::write_stdout_line(&format!(
+            "[OK] No lint issues found under {:?} profile.",
+            profile
+        ))
+        .map_err(|e| format!("stdout write error: {e}"))?
+        {
+            return Ok(());
+        }
     } else {
-        println!(
+        if !crate::output::write_stdout_line(&format!(
             "Found {} lint issue(s) under {:?} profile:",
             issues.len(),
             profile
-        );
+        ))
+        .map_err(|e| format!("stdout write error: {e}"))?
+        {
+            return Ok(());
+        }
         for issue in &issues {
             let loc = issue
                 .para_idx
                 .map(|p| format!("p{p}"))
                 .unwrap_or_else(|| "doc".to_string());
-            println!(
+            let line = format!(
                 "  [{:?}] {} ({loc}): {} | {}",
                 issue.severity, issue.code, issue.message, issue.snippet
             );
+            if !crate::output::write_stdout_line(&line)
+                .map_err(|e| format!("stdout write error: {e}"))?
+            {
+                return Ok(());
+            }
         }
     }
 

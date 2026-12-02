@@ -197,6 +197,13 @@ fn handle_wt_text(
     }
 }
 
+struct PendingRunScan {
+    para_idx: Option<usize>,
+    has_east_asia: bool,
+    has_visible_content: bool,
+    rfonts_entries: Vec<Vec<(&'static str, String)>>,
+}
+
 fn scan_xml_spacing_and_rfonts(
     xml: &str,
     is_doc: bool,
@@ -214,11 +221,12 @@ fn scan_xml_spacing_and_rfonts(
     let mut ppr_depth = 0usize;
     let mut math_depth = 0usize;
     let mut del_depth = 0usize;
-    let mut in_run = false;
-    let mut run_has_east_asia = false;
+    let mut run_stack: Vec<PendingRunScan> = Vec::new();
     let mut in_wt = false;
     let mut has_preserve = false;
     let mut wt_buf = String::new();
+    let mut in_del_text = false;
+    let mut del_text_buf = String::new();
 
     loop {
         match reader.read_event() {
@@ -240,9 +248,13 @@ fn scan_xml_spacing_and_rfonts(
                     "w:pPr" if !p_stack.is_empty() => ppr_depth += 1,
                     "m:oMath" | "m:oMathPara" => math_depth += 1,
                     "w:del" if ppr_depth == 0 => del_depth += 1,
-                    "w:r" if is_doc && ppr_depth == 0 && math_depth == 0 && del_depth == 0 => {
-                        in_run = true;
-                        run_has_east_asia = false;
+                    "w:r" if is_doc && ppr_depth == 0 && math_depth == 0 => {
+                        run_stack.push(PendingRunScan {
+                            para_idx: p_stack.last().copied(),
+                            has_east_asia: false,
+                            has_visible_content: false,
+                            rfonts_entries: Vec::new(),
+                        });
                     }
                     "w:docGrid" => {
                         if let Some(st) = cjk.as_deref_mut() {
@@ -250,32 +262,39 @@ fn scan_xml_spacing_and_rfonts(
                         }
                     }
                     "w:rFonts" => {
-                        if is_doc
-                            && in_run
-                            && e.attributes().flatten().any(|a| {
-                                a.key.as_ref() == "w:eastAsia"
-                                    && a.value.bytes().any(|b| !b.is_ascii_whitespace())
-                            })
-                        {
-                            run_has_east_asia = true;
-                        }
-                        record_rfonts_attrs(
+                        handle_rfonts_event(
                             e,
-                            if is_doc {
-                                p_stack.last().copied()
-                            } else {
-                                None
-                            },
+                            is_doc,
+                            ppr_depth == 0 && math_depth == 0,
+                            &p_stack,
+                            &mut run_stack,
                             acc,
                         );
                     }
-                    "w:t" if check_spacing || (is_doc && cjk.is_some()) => {
+                    "w:t" if check_spacing || is_doc => {
                         in_wt = true;
                         wt_buf.clear();
                         has_preserve = check_spacing
                             && e.attributes().flatten().any(|a| {
                                 a.key.as_ref() == "xml:space" && a.value.as_ref() == "preserve"
                             });
+                    }
+                    "w:delText" if is_doc && !run_stack.is_empty() => {
+                        in_del_text = true;
+                        del_text_buf.clear();
+                    }
+                    "w:sym"
+                    | "w:noBreakHyphen"
+                    | "w:footnoteReference"
+                    | "w:endnoteReference"
+                    | "w:pgNum"
+                        if is_doc =>
+                    {
+                        if let Some(cur_run) =
+                            active_run_mut(&mut run_stack, &p_stack, ppr_depth, math_depth)
+                        {
+                            cur_run.has_visible_content = true;
+                        }
                     }
                     _ => {}
                 }
@@ -292,32 +311,47 @@ fn scan_xml_spacing_and_rfonts(
                         st.has_doc_grid = true;
                     }
                 } else if qn.as_ref() == "w:rFonts" {
-                    if is_doc
-                        && in_run
-                        && e.attributes().flatten().any(|a| {
-                            a.key.as_ref() == "w:eastAsia"
-                                && a.value.bytes().any(|b| !b.is_ascii_whitespace())
-                        })
-                    {
-                        run_has_east_asia = true;
-                    }
-                    record_rfonts_attrs(
+                    handle_rfonts_event(
                         e,
-                        if is_doc {
-                            p_stack.last().copied()
-                        } else {
-                            None
-                        },
+                        is_doc,
+                        ppr_depth == 0 && math_depth == 0,
+                        &p_stack,
+                        &mut run_stack,
                         acc,
                     );
+                } else if is_doc
+                    && matches!(
+                        qn.as_ref(),
+                        "w:sym"
+                            | "w:noBreakHyphen"
+                            | "w:footnoteReference"
+                            | "w:endnoteReference"
+                            | "w:pgNum"
+                    )
+                {
+                    if let Some(cur_run) =
+                        active_run_mut(&mut run_stack, &p_stack, ppr_depth, math_depth)
+                    {
+                        cur_run.has_visible_content = true;
+                    }
                 }
             }
-            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 => {
-                wt_buf.push_str(&e.xml10_content());
+            Ok(Event::Text(ref e)) if fallback_depth == 0 => {
+                if in_wt {
+                    wt_buf.push_str(&e.xml10_content());
+                } else if in_del_text {
+                    del_text_buf.push_str(&e.xml10_content());
+                }
             }
-            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 => {
-                if let Ok(t) = wordx_span::decode_general_ref(e) {
-                    wt_buf.push_str(&t);
+            Ok(Event::GeneralRef(ref e)) if fallback_depth == 0 => {
+                if in_wt {
+                    if let Ok(t) = wordx_span::decode_general_ref(e) {
+                        wt_buf.push_str(&t);
+                    }
+                } else if in_del_text {
+                    if let Ok(t) = wordx_span::decode_general_ref(e) {
+                        del_text_buf.push_str(&t);
+                    }
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -326,30 +360,66 @@ fn scan_xml_spacing_and_rfonts(
                     fallback_depth = fallback_depth.saturating_sub(1);
                 } else if fallback_depth == 0 {
                     match qn.as_ref() {
-                        "w:t" if check_spacing || (is_doc && cjk.is_some()) => {
+                        "w:t" if check_spacing || is_doc => {
                             if in_wt && !wt_buf.is_empty() {
-                                handle_wt_text(
-                                    &wt_buf,
-                                    check_spacing,
-                                    has_preserve,
-                                    is_doc,
-                                    ppr_depth,
-                                    math_depth,
-                                    del_depth,
-                                    in_run,
-                                    run_has_east_asia,
-                                    &p_stack,
-                                    issues,
-                                    cjk.as_deref_mut(),
-                                );
+                                if is_doc && !wt_buf.trim().is_empty() {
+                                    if let Some(cur_run) = active_run_mut(
+                                        &mut run_stack,
+                                        &p_stack,
+                                        ppr_depth,
+                                        math_depth,
+                                    ) {
+                                        cur_run.has_visible_content = true;
+                                    }
+                                }
+                                if check_spacing || (is_doc && cjk.is_some()) {
+                                    let active = active_run_mut(
+                                        &mut run_stack,
+                                        &p_stack,
+                                        ppr_depth,
+                                        math_depth,
+                                    );
+                                    let in_active_run = active.is_some() && del_depth == 0;
+                                    let run_has_east_asia = active.is_some_and(|r| r.has_east_asia);
+                                    handle_wt_text(
+                                        &wt_buf,
+                                        check_spacing,
+                                        has_preserve,
+                                        is_doc,
+                                        ppr_depth,
+                                        math_depth,
+                                        del_depth,
+                                        in_active_run,
+                                        run_has_east_asia,
+                                        &p_stack,
+                                        issues,
+                                        cjk.as_deref_mut(),
+                                    );
+                                }
                             }
                             in_wt = false;
                             wt_buf.clear();
                             has_preserve = false;
                         }
-                        "w:r" if is_doc => {
-                            in_run = false;
-                            run_has_east_asia = false;
+                        "w:delText" if is_doc => {
+                            if in_del_text && !del_text_buf.trim().is_empty() {
+                                if let Some(cur_run) =
+                                    active_run_mut(&mut run_stack, &p_stack, ppr_depth, math_depth)
+                                {
+                                    cur_run.has_visible_content = true;
+                                }
+                            }
+                            in_del_text = false;
+                            del_text_buf.clear();
+                        }
+                        "w:r" if is_doc && ppr_depth == 0 && math_depth == 0 => {
+                            if let Some(finished) = run_stack.pop() {
+                                if finished.has_visible_content {
+                                    for slots in finished.rfonts_entries {
+                                        commit_rfonts_slots(slots, finished.para_idx, acc);
+                                    }
+                                }
+                            }
                         }
                         "w:pPr" if !p_stack.is_empty() => ppr_depth = ppr_depth.saturating_sub(1),
                         "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
@@ -366,11 +436,20 @@ fn scan_xml_spacing_and_rfonts(
     }
 }
 
-fn record_rfonts_attrs(
-    e: &quick_xml::events::BytesStart<'_>,
-    para_idx: Option<usize>,
-    acc: &mut BTreeMap<String, FontAccum>,
-) {
+fn active_run_mut<'a>(
+    run_stack: &'a mut [PendingRunScan],
+    p_stack: &[usize],
+    ppr_depth: usize,
+    math_depth: usize,
+) -> Option<&'a mut PendingRunScan> {
+    if ppr_depth != 0 || math_depth != 0 {
+        return None;
+    }
+    let cur_para = p_stack.last().copied();
+    run_stack.last_mut().filter(|r| r.para_idx == cur_para)
+}
+
+fn extract_rfonts_slots(e: &quick_xml::events::BytesStart<'_>) -> Vec<(&'static str, String)> {
     let mut slot_values: Vec<(&'static str, String)> = Vec::new();
     for attr in e.attributes().flatten() {
         let slot = match attr.key.as_ref() {
@@ -387,7 +466,47 @@ fn record_rfonts_attrs(
             }
         }
     }
+    slot_values
+}
 
+fn handle_rfonts_event(
+    e: &quick_xml::events::BytesStart<'_>,
+    is_doc: bool,
+    in_body_run_scope: bool,
+    p_stack: &[usize],
+    run_stack: &mut [PendingRunScan],
+    acc: &mut BTreeMap<String, FontAccum>,
+) {
+    let slots = extract_rfonts_slots(e);
+    if slots.is_empty() {
+        return;
+    }
+    if is_doc && in_body_run_scope {
+        let cur_para = p_stack.last().copied();
+        if let Some(cur_run) = run_stack.last_mut().filter(|r| r.para_idx == cur_para) {
+            if slots.iter().any(|(slot, _)| *slot == "eastAsia") {
+                cur_run.has_east_asia = true;
+            }
+            cur_run.rfonts_entries.push(slots);
+            return;
+        }
+    }
+    commit_rfonts_slots(
+        slots,
+        if is_doc {
+            p_stack.last().copied()
+        } else {
+            None
+        },
+        acc,
+    );
+}
+
+fn commit_rfonts_slots(
+    slot_values: Vec<(&'static str, String)>,
+    para_idx: Option<usize>,
+    acc: &mut BTreeMap<String, FontAccum>,
+) {
     // If a portable Latin font (Times New Roman / Arial / DejaVu / Liberation / Noto) is paired
     // in the same w:rFonts element for Latin slots, do not flag a secondary slot unless that slot
     // itself carries an OS-specific font.
@@ -507,7 +626,7 @@ fn caption_prefix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*\d+|^(?:附?[图表])\s*\d+",
+            r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)|^(?:附?[图表])\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)",
         )
         .unwrap()
     })
@@ -516,6 +635,91 @@ fn caption_prefix_regex() -> &'static Regex {
 fn section_num_prefix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.)\s+\S+").unwrap())
+}
+
+fn leading_section_number_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:\d+(?:\.\d+)*\.?|[IVX]+\.|[A-Z]\.|第[一二三四五六七八九十\d]+[章节部分])\s+",
+        )
+        .unwrap()
+    })
+}
+
+fn appendix_or_supp_section_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:appendix|appendices|supplementary\s+(?:note|section|method|discussion|text|information|material)s?|supporting\s+information|extended\s+data)\b(?:\s+[a-z0-9]+)?(?:\s*[:.–—-].*)?$|^附录\s*[a-z0-9一二三四五六七八九十]+(?:\s*[:：.–—-].*)?$",
+        )
+        .unwrap()
+    })
+}
+
+fn bracketed_ref_prefix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[\d{1,4}\]\s*").unwrap())
+}
+
+fn numbered_ref_prefix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\d{1,4}[.)]\s+").unwrap())
+}
+
+fn comma_initial_author_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:(?i:van|von|de|del|della|da|di|le|la|du|den|der|ter|ten|st\.?)\s+)*\p{Lu}[\p{L}'’–-]{1,30},\s+(?:\p{Lu}\.|\p{Lu}{1,3}[,;:]|\p{Lu}\s+\p{Lu}\b|\p{Lu}[-–]\p{Lu}\b)",
+        )
+        .unwrap()
+    })
+}
+
+fn any_comma_initial_author_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\p{Lu}[\p{L}'’–-]{1,30},\s+\p{Lu}\.").unwrap())
+}
+
+fn ref_amp_author_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?:,\s*(?:&|and)\s+|\s+&\s+)\p{Lu}[\p{L}'’–-]{1,30}").unwrap())
+}
+
+fn vancouver_author_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:(?i:van|von|de|del|della|da|di|le|la|du|den|der|ter|ten)\s+)*\p{Lu}[\p{L}'’–-]{1,30}\s+\p{Lu}{1,3},",
+        )
+        .unwrap()
+    })
+}
+
+fn ref_pub_year_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\((?:18|19|20)\d{2}[a-z]?\)|(?:[.,;]\s*(?:18|19|20)\d{2}[a-z]?(?:[.,;:]|\s|$))",
+        )
+        .unwrap()
+    })
+}
+
+fn ref_strong_bib_marker_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\bdoi\s*:|https?://(?:dx\.)?doi\.org/|\b10\.\d{4,9}/\S+|\barxiv:\s*\d{4}\.\d+)|\[(?:J|M|C|D|R|S|P|N|EB/OL|J/OL|M/OL|DB/OL)\]|\b(?:18|19|20)\d{2}[a-z]?;\s*\d+|\b\d{1,4}\s*(?:\(\d{1,4}\))?\s*[,:]\s*(?:pp?\.\s*)?\d{1,6}\s*[–-]\s*\d{1,6}\b|\bpp\.\s*\d{1,6}\s*[–-]\s*\d{1,6}\b",
+        )
+        .unwrap()
+    })
+}
+
+fn ref_et_al_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bet\s+al\.").unwrap())
 }
 
 /// Runs deterministic structural, citation, math, spacing, cross-platform font drift
@@ -1426,6 +1630,50 @@ fn scan_inline_para_pagination(para_xml: &str) -> InlineParaPagination {
 }
 
 impl StylesPaginationInfo {
+    fn resolve_heading_level(
+        &self,
+        style_id: Option<&str>,
+        inline: &InlineParaPagination,
+    ) -> Option<u8> {
+        if let Some(lvl) = inline.outline_lvl {
+            return (lvl <= 8).then_some(lvl + 1);
+        }
+        let mut chain_outline_lvl: Option<u8> = None;
+        let mut chain_name_lvl: Option<u8> = None;
+        if let Some(mut cur) = style_id {
+            let mut visited: BTreeSet<&str> = BTreeSet::new();
+            for _ in 0..32 {
+                if !visited.insert(cur) {
+                    break;
+                }
+                if chain_name_lvl.is_none() {
+                    chain_name_lvl = crate::stats::infer_heading_level_from_name(cur);
+                }
+                let Some(node) = self.styles.get(cur) else {
+                    break;
+                };
+                if chain_name_lvl.is_none() {
+                    chain_name_lvl = node
+                        .name
+                        .as_deref()
+                        .and_then(crate::stats::infer_heading_level_from_name);
+                }
+                if chain_outline_lvl.is_none() {
+                    chain_outline_lvl = node.outline_lvl;
+                }
+                match node.based_on.as_deref() {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+        }
+        if let Some(lvl) = chain_outline_lvl {
+            (lvl <= 8).then_some(lvl + 1)
+        } else {
+            chain_name_lvl
+        }
+    }
+
     fn resolve_para_pagination(
         &self,
         style_id: Option<&str>,
@@ -1554,13 +1802,64 @@ fn check_academic_nomenclature_rules(
     let styles_info = styles_xml
         .map(parse_styles_pagination_info)
         .unwrap_or_default();
+    let bib_field_paras = collect_bibliography_field_para_indices(index);
 
     let mut declared_acronyms: Vec<DeclaredAcronym> = Vec::new();
     let mut seen_acrs: BTreeSet<String> = BTreeSet::new();
     let mut acr_by_first_word: HashMap<String, Vec<usize>> = HashMap::new();
     let mut declared_symbols: HashMap<(String, String), usize> = HashMap::new();
+    let mut in_references_section = false;
+    let mut references_heading_level: Option<u8> = None;
 
     for p in &index.paragraphs {
+        let p_xml = p.span.slice(xml);
+        let text_cow: Cow<'_, str> = if p.has_math {
+            Cow::Owned(extract_para_text_with_math(p_xml))
+        } else {
+            Cow::Borrowed(p.final_text.as_str())
+        };
+        let text = text_cow.trim();
+        if text.is_empty() {
+            continue;
+        }
+
+        let inline = if p_xml.contains("<w:pPr") {
+            scan_inline_para_pagination(p_xml)
+        } else {
+            InlineParaPagination::default()
+        };
+        let heading_level = styles_info.resolve_heading_level(p.style.as_deref(), &inline);
+        let is_heading_style =
+            heading_level.is_some() || has_heading_style_name(p.style.as_deref(), &styles_info);
+
+        if !p.in_table && !p.in_textbox {
+            if is_references_heading_para(text, is_heading_style) {
+                in_references_section = true;
+                references_heading_level = heading_level;
+                continue;
+            }
+            if in_references_section
+                && is_non_reference_section_reset_para(
+                    text,
+                    is_heading_style,
+                    heading_level,
+                    references_heading_level,
+                )
+            {
+                in_references_section = false;
+                references_heading_level = None;
+                continue;
+            }
+        }
+
+        if in_references_section
+            || bib_field_paras.contains(&p.index)
+            || is_reference_or_bibliography_style_para(p, &styles_info)
+            || is_standalone_reference_entry(text, p_xml)
+        {
+            continue;
+        }
+
         // ACR002: bureaucratic parenthetical plurals `(s)` / `(es)` in prose (math excluded via final_text).
         let raw_prose = p.final_text.trim();
         if !raw_prose.is_empty() {
@@ -1587,14 +1886,7 @@ fn check_academic_nomenclature_rules(
             }
         }
 
-        let p_xml = p.span.slice(xml);
-        let text_cow: Cow<'_, str> = if p.has_math {
-            Cow::Owned(extract_para_text_with_math(p_xml))
-        } else {
-            Cow::Borrowed(p.final_text.as_str())
-        };
-        let text = text_cow.trim();
-        if text.is_empty() || is_heading_or_caption_para(p, p_xml, text, &styles_info) {
+        if is_heading_or_caption_para(p, p_xml, text, &styles_info) {
             continue;
         }
 
@@ -1827,23 +2119,467 @@ fn is_heading_or_caption_para(
         }
     }
 
-    caption_prefix_regex().is_match(trimmed_text) || is_standalone_section_header(trimmed_text)
+    is_standalone_caption_text(trimmed_text) || is_standalone_section_header(trimmed_text)
 }
 
-fn is_heading_or_caption_style_name(raw: &str) -> bool {
+fn is_heading_style_name_only(raw: &str) -> bool {
     if crate::stats::infer_heading_level_from_name(raw).is_some() {
         return true;
     }
     let lower = raw.trim().to_ascii_lowercase();
     lower.contains("heading")
-        || lower.contains("caption")
         || lower == "title"
         || lower == "subtitle"
-        || lower == "abstract"
         || lower.starts_with("title ")
         || lower.starts_with("标题")
+}
+
+fn has_heading_style_name(style_id: Option<&str>, styles_info: &StylesPaginationInfo) -> bool {
+    let Some(mut cur) = style_id else {
+        return false;
+    };
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    for _ in 0..32 {
+        if !visited.insert(cur) {
+            break;
+        }
+        if is_heading_style_name_only(cur) {
+            return true;
+        }
+        let Some(node) = styles_info.styles.get(cur) else {
+            break;
+        };
+        if node.name.as_deref().is_some_and(is_heading_style_name_only) {
+            return true;
+        }
+        match node.based_on.as_deref() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    false
+}
+
+fn is_heading_or_caption_style_name(raw: &str) -> bool {
+    if is_heading_style_name_only(raw) {
+        return true;
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("caption")
+        || lower == "abstract"
         || lower.contains("图题")
         || lower.contains("表题")
+}
+
+fn is_bibliography_field_instr(instr: &str) -> bool {
+    let trimmed = instr.trim();
+    matches!(
+        wordx_cite::classify_instr(trimmed),
+        wordx_cite::CitationKind::ZoteroBibl
+            | wordx_cite::CitationKind::EndNoteReflist
+            | wordx_cite::CitationKind::NoteExpressBib
+    ) || trimmed.contains("ZOTERO_BIBL")
+        || trimmed.contains("EN.REFLIST")
+        || trimmed.contains("NE.Bib")
+        || trimmed.contains("NoteExpressBib")
+        || trimmed == "BIBLIOGRAPHY"
+        || trimmed.starts_with("BIBLIOGRAPHY ")
+}
+
+fn collect_bibliography_field_para_indices(index: &DocumentIndex) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for field in &index.fields {
+        if !is_bibliography_field_instr(&field.instr_text) {
+            continue;
+        }
+        match (field.para_idx, field.end_para_idx) {
+            (Some(start), Some(end)) if start <= end => {
+                for idx in start..=end {
+                    out.insert(idx);
+                }
+            }
+            (Some(start), _) => {
+                out.insert(start);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_reference_or_bibliography_style_name(raw: &str) -> bool {
+    if is_bibliography_style_name(raw) {
+        return true;
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '_' && *c != '-')
+        .collect();
+    matches!(
+        compact.as_str(),
+        "reference"
+            | "references"
+            | "referencelist"
+            | "referenceitem"
+            | "referenceentry"
+            | "reflist"
+            | "refentry"
+            | "bibentry"
+            | "bibitem"
+            | "bibtext"
+            | "workscited"
+            | "literaturecited"
+            | "endnotebibliography"
+            | "mendeleybibliography"
+            | "noteexpressbibliography"
+    ) || compact.contains("bibliography")
+        || raw.contains("参考文献")
+}
+
+fn is_reference_or_bibliography_style_para(
+    p: &wordx_span::ParagraphSpan,
+    styles_info: &StylesPaginationInfo,
+) -> bool {
+    let Some(mut cur) = p.style.as_deref() else {
+        return false;
+    };
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    for _ in 0..32 {
+        if !visited.insert(cur) {
+            break;
+        }
+        if is_reference_or_bibliography_style_name(cur) {
+            return true;
+        }
+        let Some(node) = styles_info.styles.get(cur) else {
+            break;
+        };
+        if node
+            .name
+            .as_deref()
+            .is_some_and(is_reference_or_bibliography_style_name)
+        {
+            return true;
+        }
+        match node.based_on.as_deref() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    false
+}
+
+fn normalize_section_heading_title(trimmed: &str, allow_trailing_period: bool) -> String {
+    let without_num = if let Some(m) = leading_section_number_regex().find(trimmed) {
+        let rest = trimmed[m.end()..].trim();
+        if rest.is_empty() { trimmed } else { rest }
+    } else {
+        trimmed
+    };
+    let mut s = without_num.trim().trim_end_matches([':', '：']);
+    if allow_trailing_period {
+        s = s.trim_end_matches(['.', '。']);
+    }
+    s.trim().to_ascii_lowercase()
+}
+
+fn is_references_heading_title(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "references"
+            | "reference"
+            | "bibliography"
+            | "works cited"
+            | "literature cited"
+            | "references cited"
+            | "reference list"
+            | "references and notes"
+            | "method references"
+            | "methods references"
+            | "additional references"
+            | "extended data references"
+            | "supplementary references"
+            | "参考文献"
+    )
+}
+
+fn is_references_heading_para(trimmed: &str, is_heading_style: bool) -> bool {
+    if trimmed.is_empty() || trimmed.split_whitespace().count() > 8 || trimmed.chars().count() > 80
+    {
+        return false;
+    }
+    if !is_heading_style
+        && (trimmed.contains('(')
+            || trimmed.contains('（')
+            || trimmed.ends_with(['.', '!', '?', ';', ',', '。', '！', '？', '；', '，']))
+    {
+        return false;
+    }
+    let normalized = normalize_section_heading_title(trimmed, is_heading_style);
+    is_references_heading_title(&normalized)
+}
+
+fn is_known_non_reference_section_title(normalized: &str) -> bool {
+    if matches!(
+        normalized,
+        "abstract"
+            | "introduction"
+            | "background"
+            | "methods"
+            | "online methods"
+            | "materials and methods"
+            | "data"
+            | "data and methods"
+            | "results"
+            | "discussion"
+            | "results and discussion"
+            | "conclusion"
+            | "conclusions"
+            | "acknowledgements"
+            | "acknowledgments"
+            | "data availability"
+            | "code availability"
+            | "author contributions"
+            | "competing interests"
+            | "ethics declarations"
+            | "additional information"
+            | "funding"
+            | "extended data"
+            | "extended data figures"
+            | "extended data tables"
+            | "supplementary information"
+            | "supplementary material"
+            | "supplementary materials"
+            | "supporting information"
+            | "supplementary methods"
+            | "supplementary notes"
+            | "supplementary text"
+            | "supplementary data"
+            | "supplementary figures"
+            | "supplementary tables"
+            | "figure legends"
+            | "figure captions"
+            | "table captions"
+            | "appendix"
+            | "appendices"
+            | "摘要"
+            | "引言"
+            | "方法"
+            | "数据与方法"
+            | "结果"
+            | "讨论"
+            | "结果与讨论"
+            | "结论"
+            | "致谢"
+            | "附录"
+            | "补充材料"
+            | "附件"
+    ) {
+        return true;
+    }
+    appendix_or_supp_section_regex().is_match(normalized)
+}
+
+fn is_non_reference_section_reset_para(
+    trimmed: &str,
+    is_heading_style: bool,
+    heading_level: Option<u8>,
+    references_heading_level: Option<u8>,
+) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = normalize_section_heading_title(trimmed, is_heading_style);
+    if is_references_heading_title(&normalized) {
+        return false;
+    }
+    if is_heading_style {
+        if is_known_non_reference_section_title(&normalized) {
+            return true;
+        }
+        return match heading_level {
+            Some(lvl) => lvl <= references_heading_level.unwrap_or(1),
+            None => true,
+        };
+    }
+    if trimmed.split_whitespace().count() > 12
+        || trimmed.contains('(')
+        || trimmed.contains('（')
+        || trimmed.ends_with(['.', '!', '?', ';', ',', '。', '！', '？', '；', '，'])
+    {
+        return false;
+    }
+    is_known_non_reference_section_title(&normalized)
+}
+
+fn has_ref_pub_signal(rest: &str) -> bool {
+    ref_pub_year_regex().is_match(rest) || ref_strong_bib_marker_regex().is_match(rest)
+}
+
+fn has_ref_second_author(rest: &str) -> bool {
+    let prefix_end = rest
+        .char_indices()
+        .nth(160)
+        .map_or(rest.len(), |(idx, _)| idx);
+    let prefix = &rest[..prefix_end];
+    ref_amp_author_regex().is_match(prefix)
+        || any_comma_initial_author_regex().find_iter(prefix).count() >= 2
+}
+
+fn is_standalone_reference_entry(trimmed: &str, p_xml: &str) -> bool {
+    if let Some(m) = bracketed_ref_prefix_regex().find(trimmed) {
+        let rest = trimmed[m.end()..].trim_start();
+        if rest.is_empty() {
+            return false;
+        }
+        return comma_initial_author_regex().is_match(rest)
+            || vancouver_author_regex().is_match(rest)
+            || ref_et_al_regex().is_match(rest)
+            || has_ref_pub_signal(rest);
+    }
+
+    if let Some(m) = numbered_ref_prefix_regex().find(trimmed) {
+        let rest = trimmed[m.end()..].trim_start();
+        if rest.is_empty() {
+            return false;
+        }
+        if ref_strong_bib_marker_regex().is_match(rest) {
+            return true;
+        }
+        if comma_initial_author_regex().is_match(rest) {
+            return has_ref_pub_signal(rest)
+                || ref_et_al_regex().is_match(rest)
+                || has_ref_second_author(rest);
+        }
+        if vancouver_author_regex().is_match(rest) && has_ref_pub_signal(rest) {
+            return true;
+        }
+        return false;
+    }
+
+    // Word auto-numbered (<w:numPr>) reference entry without literal `1. ` prefix in text.
+    if p_xml.contains("<w:numPr")
+        && comma_initial_author_regex().is_match(trimmed)
+        && has_ref_pub_signal(trimmed)
+    {
+        return true;
+    }
+
+    false
+}
+
+fn is_caption_prose_starter(word: &str) -> bool {
+    matches!(
+        word,
+        "shows"
+            | "show"
+            | "illustrates"
+            | "illustrate"
+            | "presents"
+            | "present"
+            | "displays"
+            | "display"
+            | "demonstrates"
+            | "demonstrate"
+            | "compares"
+            | "compare"
+            | "summarizes"
+            | "summarize"
+            | "summarises"
+            | "summarise"
+            | "reveals"
+            | "reveal"
+            | "confirms"
+            | "confirm"
+            | "indicates"
+            | "indicate"
+            | "depicts"
+            | "depict"
+            | "plots"
+            | "plot"
+            | "maps"
+            | "map"
+            | "highlights"
+            | "highlight"
+            | "provides"
+            | "provide"
+            | "lists"
+            | "list"
+            | "reports"
+            | "report"
+            | "suggests"
+            | "suggest"
+            | "gives"
+            | "give"
+            | "contains"
+            | "contain"
+            | "describes"
+            | "describe"
+            | "examines"
+            | "examine"
+            | "evaluates"
+            | "evaluate"
+            | "quantifies"
+            | "quantify"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "has"
+            | "have"
+            | "can"
+            | "may"
+            | "will"
+            | "would"
+            | "also"
+            | "further"
+            | "clearly"
+            | "directly"
+            | "and"
+            | "or"
+    )
+}
+
+fn is_standalone_caption_text(trimmed: &str) -> bool {
+    let clean = trimmed
+        .trim_start_matches(['\u{FEFF}', '\u{200B}'])
+        .trim_start();
+    let Some(m) = caption_prefix_regex().find(clean) else {
+        return false;
+    };
+    let rest = &clean[m.end()..];
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(first_ch) = rest.chars().next() else {
+        return true;
+    };
+    if matches!(first_ch, '.' | ':' | '：' | '．' | '|' | '—' | '、') {
+        return true;
+    }
+    if matches!(first_ch, '-' | '–') {
+        let after_dash = &rest[first_ch.len_utf8()..];
+        return !after_dash.starts_with(|c: char| c.is_ascii_digit());
+    }
+    if first_ch.is_whitespace() {
+        let after_ws = rest.trim_start();
+        if after_ws.is_empty() {
+            return true;
+        }
+        if after_ws.starts_with(['.', ':', '：', '．', '|', '-', '–', '—', '、']) {
+            return true;
+        }
+        let first_word_end = after_ws
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after_ws.len());
+        let first_word = &after_ws[..first_word_end];
+        if !first_word.is_empty() && is_caption_prose_starter(first_word) {
+            return false;
+        }
+        return true;
+    }
+    false
 }
 
 fn is_standalone_section_header(trimmed: &str) -> bool {
@@ -1863,39 +2599,7 @@ fn is_standalone_section_header(trimmed: &str) -> bool {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "abstract"
-            | "introduction"
-            | "background"
-            | "methods"
-            | "materials and methods"
-            | "data"
-            | "data and methods"
-            | "results"
-            | "discussion"
-            | "results and discussion"
-            | "conclusion"
-            | "conclusions"
-            | "acknowledgements"
-            | "acknowledgments"
-            | "references"
-            | "data availability"
-            | "code availability"
-            | "author contributions"
-            | "competing interests"
-            | "extended data"
-            | "supplementary information"
-            | "摘要"
-            | "引言"
-            | "方法"
-            | "数据与方法"
-            | "结果"
-            | "讨论"
-            | "结果与讨论"
-            | "结论"
-            | "参考文献"
-    )
+    is_references_heading_title(&lower) || is_known_non_reference_section_title(&lower)
 }
 
 fn tokenize_alpha_words(text: &str) -> Vec<String> {
@@ -4095,5 +4799,234 @@ mod tests {
             true,
         );
         assert!(clean_not_final.is_empty(), "{clean_not_final:?}");
+    }
+
+    #[test]
+    fn issue_230_acr001_skips_references_headings_and_resets_at_appendix_or_supplementary() {
+        for (ref_heading, reset_heading) in [
+            ("References", "Appendix"),
+            ("Reference", "Appendix A"),
+            ("Bibliography", "Supplementary Information"),
+            ("Works Cited", "Extended Data"),
+            ("Literature Cited", "Methods"),
+            ("参考文献", "附录"),
+        ] {
+            let doc = format!(
+                concat!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Global Circulation (GC) responds to thermal forcing.</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/></w:pPr><w:r><w:t>{ref_heading}</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Smith, A. et al. Global Circulation changes in Synthetic Benchmark Models (SBM). Journal of Examples 12, 34–45 (2020).</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>1. Jones, B. Global Circulation diagnostics without period</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>2. Lee, C. More Global Circulation notes in Journal of Examples (2021).</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/></w:pPr><w:r><w:t>{reset_heading}</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>In this section, Synthetic Benchmark Models and Global Circulation are compared.</w:t></w:r></w:p>"#,
+                    r#"</w:body></w:document>"#,
+                ),
+                ref_heading = ref_heading,
+                reset_heading = reset_heading,
+            );
+            let idx = DocumentIndex::parse(&doc).unwrap();
+            let issues = lint_document(&doc, &idx, LintProfile::Nature);
+            let acr001: Vec<_> = issues.iter().filter(|i| i.code == "ACR001").collect();
+            assert_eq!(
+                acr001.len(),
+                1,
+                "heading pair ({ref_heading} -> {reset_heading}) should flag only post-reset body GC bounce-back (not refs or spurious SBM decl): {acr001:?}"
+            );
+            assert_eq!(acr001[0].para_idx, Some(6));
+            assert!(acr001[0].message.contains("GC"));
+        }
+
+        // Plain Normal-style References heading followed by plain Normal-style Supplementary Information reset.
+        let plain_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Global Circulation (GC) is evaluated across runs.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>References</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Smith, A. Global Circulation dynamics in Reference Test Suite (RTS). Journal of Examples (2020).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Supplementary Information</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Here Reference Test Suite and Global Circulation are analyzed.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let plain_idx = DocumentIndex::parse(plain_doc).unwrap();
+        let plain_acr: Vec<_> = lint_document(plain_doc, &plain_idx, LintProfile::Academic)
+            .into_iter()
+            .filter(|i| i.code == "ACR001")
+            .collect();
+        assert_eq!(plain_acr.len(), 1, "{plain_acr:?}");
+        assert_eq!(plain_acr[0].para_idx, Some(4));
+        assert!(plain_acr[0].message.contains("GC"));
+
+        // A table header cell labeled "References" must not poison later body paragraphs.
+        let table_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Global Circulation (GC) is compared across datasets.</w:t></w:r></w:p>"#,
+            r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Dataset</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>References</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t>After the table, Global Circulation weakens steadily.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let table_idx = DocumentIndex::parse(table_doc).unwrap();
+        let table_acr: Vec<_> = lint_document(table_doc, &table_idx, LintProfile::Nature)
+            .into_iter()
+            .filter(|i| i.code == "ACR001")
+            .collect();
+        assert_eq!(table_acr.len(), 1, "{table_acr:?}");
+        assert_eq!(table_acr[0].para_idx, Some(3));
+    }
+
+    #[test]
+    fn issue_230_acr001_skips_bib_fields_bib_styles_and_standalone_numbered_entries() {
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="CustomRef"><w:name w:val="Zotero Bibliography"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="RefChild"><w:name w:val="Custom Entry"/><w:basedOn w:val="CustomRef"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Global Circulation (GC) drives regional transport.</w:t></w:r></w:p>"#,
+            // Multi-paragraph ZOTERO_BIBL field (p1..=p2)
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL {"uncited":[]} CSL_BIBLIOGRAPHY </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Smith, A. Global Circulation variability in Coupled Model Grid (CMG). Journal of Examples 10, 1–8 (2020).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Jones, B. Global Circulation trends. Journal of Examples 11, 9–14 (2021).</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // EndNote EN.REFLIST field (p3)
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN EN.REFLIST </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Lee, C. Global Circulation response (2022).</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // NoteExpress bibliography fields (p4, p5)
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN NE.Bib </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Chen, D. Global Circulation diagnostics (2023).</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:fldSimple w:instr=" ADDIN NoteExpressBib "><w:r><w:t>Wang, F. Global Circulation synthesis (2024).</w:t></w:r></w:fldSimple></w:p>"#,
+            // Bibliography-styled paragraph via basedOn inheritance (p6)
+            r#"<w:p><w:pPr><w:pStyle w:val="RefChild"/></w:pPr><w:r><w:t>Brown, E. Global Circulation atlas. Journal of Examples (2019).</w:t></w:r></w:p>"#,
+            // Standalone numbered and bracketed reference entries without heading/style/field (p7, p8)
+            r#"<w:p><w:r><w:t>1. Smith, A. et al. Global Circulation sensitivity in Boundary Layer Scheme (BLS). Journal of Examples 14, 22–35 (2020).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>[1] Smith, A. Global Circulation benchmarks in Journal of Examples.</w:t></w:r></w:p>"#,
+            // Ordinary numbered prose item MUST still be checked (p9)
+            r#"<w:p><w:r><w:t>1. Global Circulation weakens while Coupled Model Grid and Boundary Layer Scheme remain steady.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::Nature);
+        let acr001: Vec<_> = issues.iter().filter(|i| i.code == "ACR001").collect();
+        assert_eq!(
+            acr001.len(),
+            1,
+            "only ordinary numbered body para p9 should emit ACR001 for GC (and neither CMG nor BLS should leak): {acr001:?}"
+        );
+        assert_eq!(acr001[0].para_idx, Some(9));
+        assert!(acr001[0].message.contains("GC"));
+    }
+
+    #[test]
+    fn issue_230_acr001_skips_standalone_captions_in_normal_style_and_flags_body_after_captions() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Global Circulation (GC) is tracked across experiments.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>Fig. 1</w:t></w:r><w:r><w:t xml:space="preserve"> | Global Circulation trends in Synthetic Case Study (SCS).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Fig. 2. Global Circulation profiles across seasons.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Figure 3: Global Circulation sensitivity across latitudes.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Extended Data Fig. 2 | Global Circulation anomalies.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Extended Data Figure 3 – Global Circulation diagnostics.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Supplementary Fig. 1 | Global Circulation variance.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Supplementary Figure S2: Global Circulation robustness.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Table 1 | Summary of Global Circulation simulations.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Extended Data Table 1. Global Circulation parameters.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Supplementary Table 2 — Global Circulation list.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>图1 Global Circulation 模拟变化。</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>表1 Global Circulation 参数表。</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>附图1：Global Circulation 补充图。</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>附表1 - Global Circulation 补充表。</w:t></w:r></w:p>"#,
+            // Real body bounce-back after captions (p15) and body prose starting with `Fig. 1 shows...` (p16)
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>After the captions, Global Circulation and Synthetic Case Study appear in body text.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Fig. 1 shows that Global Circulation weakens under forcing.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let issues = lint_document(doc, &idx, LintProfile::Nature);
+        let acr001: Vec<_> = issues.iter().filter(|i| i.code == "ACR001").collect();
+        assert_eq!(
+            acr001.len(),
+            2,
+            "expected ACR001 only in body paragraphs p15 and p16 (and no spurious SCS decl from Fig. 1): {acr001:?}"
+        );
+        let paras: Vec<Option<usize>> = acr001.iter().map(|i| i.para_idx).collect();
+        assert_eq!(paras, vec![Some(15), Some(16)]);
+        assert!(acr001.iter().all(|i| i.message.contains("GC")));
+    }
+
+    #[test]
+    fn issue_230_font_platform_drift_skips_whitespace_only_runs_and_keeps_visible_drift() {
+        let ws_only_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><w:t>Portable prose</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Aptos" w:eastAsia="微软雅黑"/></w:rPr><w:t xml:space="preserve">   </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr><w:tab/></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><w:t>continues cleanly.</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let rep_ws = audit_document_fonts(ws_only_doc, None);
+        assert!(
+            rep_ws.portable_only && rep_ws.drift_warnings.is_empty(),
+            "whitespace-only runs should not trigger FONT_PLATFORM_DRIFT: {rep_ws:?}"
+        );
+        let idx_ws = DocumentIndex::parse(ws_only_doc).unwrap();
+        let lint_ws = lint_document(ws_only_doc, &idx_ws, LintProfile::Nature);
+        assert!(
+            lint_ws.iter().all(|i| i.code != "FONT_PLATFORM_DRIFT"),
+            "unexpected FONT_PLATFORM_DRIFT on whitespace-only runs: {lint_ws:?}"
+        );
+
+        // Visible text run carrying an OS-specific font alongside leading space still triggers drift.
+        let visible_drift_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Aptos"/></w:rPr><w:t xml:space="preserve"> visible</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let rep_vis = audit_document_fonts(visible_drift_doc, None);
+        assert!(!rep_vis.portable_only);
+        assert_eq!(rep_vis.drift_warnings.len(), 1, "{rep_vis:?}");
+        assert!(rep_vis.drift_warnings[0].message.contains("Aptos"));
+        assert!(!rep_vis.drift_warnings[0].message.contains("Calibri"));
+
+        // Textbox <w:pPr> and <m:oMath> font drift inside an outer drawing <w:r> must still be caught,
+        // while whitespace-only runs inside the textbox stay ignored.
+        let textbox_drift_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman"/></w:rPr><w:drawing><wps:txbx><w:txbxContent>"#,
+            r#"<w:p>"#,
+            r#"<w:pPr><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr></w:pPr>"#,
+            r#"<m:oMath><m:r><w:rPr><w:rFonts w:ascii="Aptos"/></w:rPr><m:t>x</m:t></m:r></m:oMath>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="Segoe UI"/></w:rPr><w:t xml:space="preserve"> </w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"</w:txbxContent></wps:txbx></w:drawing></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let rep_tb = audit_document_fonts(textbox_drift_doc, None);
+        assert!(!rep_tb.portable_only, "{rep_tb:?}");
+        assert!(
+            rep_tb
+                .drift_warnings
+                .iter()
+                .any(|w| w.message.contains("Calibri") && w.para_idx == Some(1)),
+            "expected textbox pPr Calibri drift at p1: {rep_tb:?}"
+        );
+        assert!(
+            rep_tb
+                .drift_warnings
+                .iter()
+                .any(|w| w.message.contains("Aptos") && w.para_idx == Some(1)),
+            "expected textbox oMath Aptos drift at p1: {rep_tb:?}"
+        );
+        assert!(
+            rep_tb
+                .drift_warnings
+                .iter()
+                .all(|w| !w.message.contains("Segoe UI")),
+            "whitespace-only textbox run should stay ignored: {rep_tb:?}"
+        );
     }
 }

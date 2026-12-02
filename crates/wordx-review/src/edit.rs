@@ -220,18 +220,192 @@ fn emit_cluster_slice(
     out
 }
 
+fn find_rpr_at_cluster_offset<'a>(
+    cluster: &'a EditableCluster,
+    run_offsets: &[(usize, usize)],
+    abs_offset: usize,
+) -> Option<Option<&'a str>> {
+    for (idx, r) in cluster.runs.iter().enumerate() {
+        let (rs, re) = run_offsets[idx];
+        if abs_offset >= rs && abs_offset < re {
+            return Some(r.rpr_xml.as_deref());
+        }
+    }
+    None
+}
+
 fn rpr_at_cluster_offset<'a>(
     cluster: &'a EditableCluster,
     run_offsets: &[(usize, usize)],
     abs_offset: usize,
 ) -> Option<&'a str> {
-    for (idx, r) in cluster.runs.iter().enumerate() {
-        let (rs, re) = run_offsets[idx];
-        if abs_offset >= rs && abs_offset < re {
-            return r.rpr_xml.as_deref();
+    find_rpr_at_cluster_offset(cluster, run_offsets, abs_offset).flatten()
+}
+
+/// Overlays font, size, and color attributes from a verbatim `<w:rPr>` onto `default_style`
+/// so explicit inline markup (`**bold**`, `*italic*`, `^sup^`, `~sub~`) inherits the matched
+/// run's typography instead of reverting to the paragraph's first-run style.
+fn overlay_run_style(default_style: &RunStyle, base_rpr: Option<&str>) -> RunStyle {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut style = default_style.clone();
+    let Some(rpr_xml) = base_rpr else {
+        return style;
+    };
+
+    let mut reader = Reader::from_str(rpr_xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "w:rFonts" => {
+                    for a in e.attributes().flatten() {
+                        let val = wordx_span::decode_attr_value(&a)
+                            .map(|v| v.into_owned())
+                            .unwrap_or_else(|_| a.value.to_string());
+                        if val.is_empty() {
+                            continue;
+                        }
+                        match a.key.as_ref() {
+                            "w:ascii" | "w:hAnsi" => style.font = val,
+                            "w:eastAsia" => style.east_asia_font = Some(val),
+                            _ => {}
+                        }
+                    }
+                }
+                "w:sz" => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "w:val" {
+                            if let Ok(v) = a.value.parse::<u16>() {
+                                style.size_half_pt = v;
+                            }
+                        }
+                    }
+                }
+                "w:color" => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "w:val" {
+                            let val = wordx_span::decode_attr_value(&a)
+                                .map(|v| v.into_owned())
+                                .unwrap_or_else(|_| a.value.to_string());
+                            if val.eq_ignore_ascii_case("auto") || val.is_empty() {
+                                style.color = None;
+                            } else {
+                                style.color = Some(val);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(_) => {}
         }
     }
-    None
+    style
+}
+
+fn replacement_contains_math(text: &str, mode: RichMode) -> Result<bool, ReviewError> {
+    if mode == RichMode::Plain {
+        return Ok(false);
+    }
+    let pieces = parse_inline_markup(text)?;
+    Ok(pieces
+        .iter()
+        .any(|p| matches!(p, InlinePiece::Math(_) | InlinePiece::DisplayMath(_))))
+}
+
+/// Compiles replacement inline text into WordprocessingML `<w:r>` + `<m:oMath>` nodes,
+/// preserving the matched run's verbatim `<w:rPr>` (`base_rpr`) on plain text runs.
+///
+/// - In [`RichMode::Plain`], emits literal text with `base_rpr` verbatim (wrapped in `<w:ins>`
+///   when `track` is `Some`).
+/// - In [`RichMode::Markup`], unstyled plain runs preserve `base_rpr` verbatim, explicit inline
+///   markdown (`**bold**`, `*italic*`, `^sup^`, `~sub~`) applies styling over `base_rpr` +
+///   `default_style`, and `<m:oMath>` / `<m:oMathPara>` nodes are always flushed outside `<w:ins>`.
+fn compile_inline_with_rpr(
+    text: &str,
+    base_rpr: Option<&str>,
+    default_style: &RunStyle,
+    mode: RichMode,
+    mut track: Option<&mut TrackChangeBuilder>,
+) -> Result<String, ReviewError> {
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+
+    if mode == RichMode::Plain {
+        let run_xml = build_run_with_rpr(base_rpr, text, false);
+        return match track {
+            Some(tb) => tb.wrap_insertion(&run_xml),
+            None => Ok(run_xml),
+        };
+    }
+
+    let pieces = parse_inline_markup(text)?;
+    let styled_base = overlay_run_style(default_style, base_rpr);
+    let mut out = String::new();
+    let mut buffered_runs = String::new();
+
+    let flush_runs = |buf: &mut String,
+                      out: &mut String,
+                      track: &mut Option<&mut TrackChangeBuilder>|
+     -> Result<(), ReviewError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        match track.as_deref_mut() {
+            Some(tb) => out.push_str(&tb.wrap_insertion(buf)?),
+            None => out.push_str(buf),
+        }
+        buf.clear();
+        Ok(())
+    };
+
+    for piece in pieces {
+        match piece {
+            InlinePiece::Run {
+                text,
+                bold: false,
+                italic: false,
+                sup: false,
+                sub: false,
+            } => {
+                if !text.is_empty() {
+                    buffered_runs.push_str(&build_run_with_rpr(base_rpr, &text, false));
+                }
+            }
+            InlinePiece::Run {
+                text,
+                bold,
+                italic,
+                sup,
+                sub,
+            } => {
+                if text.is_empty() {
+                    continue;
+                }
+                let rb = RunBuilder::from_style(text, &styled_base)
+                    .bold(bold)
+                    .italic(italic)
+                    .superscript(sup)
+                    .subscript(sub);
+                buffered_runs.push_str(&rb.build_xml());
+            }
+            InlinePiece::Math(latex) => {
+                flush_runs(&mut buffered_runs, &mut out, &mut track)?;
+                out.push_str(&compile_omml_piece(&latex, false)?);
+            }
+            InlinePiece::DisplayMath(latex) => {
+                flush_runs(&mut buffered_runs, &mut out, &mut track)?;
+                out.push_str(&compile_omml_piece(&latex, true)?);
+            }
+        }
+    }
+
+    flush_runs(&mut buffered_runs, &mut out, &mut track)?;
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -307,7 +481,7 @@ fn emit_word_diff_tracked_rich<'a, F, G>(
 ) -> Result<String, ReviewError>
 where
     F: Fn(usize, usize, bool) -> String,
-    G: Fn(usize) -> Option<&'a str>,
+    G: Fn(usize) -> Option<Option<&'a str>>,
 {
     let old_toks = tokenize_for_diff(old_slice);
     let old_offs = token_offsets(old_slice, &old_toks);
@@ -344,7 +518,8 @@ where
             }
             DiffSpan::Insert { new_start, new_end } => {
                 let probe = last_old_pos.saturating_sub(1);
-                let plain_rpr = rpr_at_old_offset(probe).or(default_rpr_fallback);
+                let plain_rpr = rpr_at_old_offset(probe).unwrap_or(default_rpr_fallback);
+                let styled_base = overlay_run_style(default_style, plain_rpr);
                 let mut buffered_runs = String::new();
                 let mut plain_buf = String::new();
 
@@ -376,7 +551,7 @@ where
                             sub,
                         } => {
                             flush_plain(&mut plain_buf, &mut buffered_runs);
-                            let rb = RunBuilder::from_style(text, default_style)
+                            let rb = RunBuilder::from_style(text, &styled_base)
                                 .bold(*bold)
                                 .italic(*italic)
                                 .superscript(*sup)
@@ -627,50 +802,74 @@ pub(crate) fn replace_in_para_span(
 
             if let Some(ins) = &cluster.ins_wrapper {
                 // Close outer <w:ins> only if we need tracked <w:del> or <m:oMath> splitting.
-                if let Some(tb_ref) = tb.as_deref_mut() {
-                    for (m_start, m_end) in &match_ranges {
-                        let seg_before =
-                            emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
-                        if !seg_before.is_empty() {
-                            rebuilt.push_str(&seg_before);
-                        }
-                        if !rebuilt.is_empty()
-                            || first_run.run_span.start > ins.ins_span.start + ins.open_tag.len()
-                        {
-                            rebuilt.push_str("</w:ins>");
-                        }
-                        let del_inner =
-                            emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
-                        rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
-                        rebuilt.push_str(&compile_inline_xml(
-                            new_text,
-                            &tpl.run_style,
-                            mode,
-                            Some(tb_ref),
-                        )?);
-                        rebuilt.push_str(&ins.open_tag);
-                        cursor = *m_end;
-                    }
-                    let tail = emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
-                    if !tail.is_empty() {
-                        rebuilt.push_str(&tail);
-                    } else if last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end {
-                        // Trim dangling open tag if at exact end of <w:ins>.
-                        let trim_pos = rebuilt.len() - ins.open_tag.len();
-                        rebuilt.truncate(trim_pos);
-                    }
-                    let patch_start =
-                        if first_run.run_span.start == ins.ins_span.start + ins.open_tag.len() {
-                            ins.ins_span.start
-                        } else {
-                            first_run.run_span.start
-                        };
-                    let patch_end = if last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end
-                    {
+                let needs_ins_split = tb.is_some() || replacement_contains_math(new_text, mode)?;
+                if needs_ins_split {
+                    let at_ins_start = match_ranges[0].0 == 0
+                        && first_run.run_span.start == ins.ins_span.start + ins.open_tag.len();
+                    let at_ins_end = match_ranges.last().unwrap().1 == hay.len()
+                        && last_run.run_span.end + "</w:ins>".len() == ins.ins_span.end;
+                    let patch_start = if at_ins_start {
+                        ins.ins_span.start
+                    } else {
+                        first_run.run_span.start
+                    };
+                    let patch_end = if at_ins_end {
                         ins.ins_span.end
                     } else {
                         last_run.run_span.end
                     };
+                    let mut ins_open = !at_ins_start;
+
+                    for (m_start, m_end) in &match_ranges {
+                        let seg_before =
+                            emit_cluster_slice(cluster, &run_offsets, cursor, *m_start, false);
+                        if !seg_before.is_empty() {
+                            if !ins_open {
+                                rebuilt.push_str(&ins.open_tag);
+                                ins_open = true;
+                            }
+                            rebuilt.push_str(&seg_before);
+                        }
+                        if ins_open {
+                            rebuilt.push_str("</w:ins>");
+                            ins_open = false;
+                        }
+                        let match_rpr = rpr_at_cluster_offset(cluster, &run_offsets, *m_start);
+                        if let Some(tb_ref) = tb.as_deref_mut() {
+                            let del_inner =
+                                emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
+                            rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
+                            rebuilt.push_str(&compile_inline_with_rpr(
+                                new_text,
+                                match_rpr,
+                                &tpl.run_style,
+                                mode,
+                                Some(tb_ref),
+                            )?);
+                        } else {
+                            rebuilt.push_str(&compile_inline_with_rpr(
+                                new_text,
+                                match_rpr,
+                                &tpl.run_style,
+                                mode,
+                                None,
+                            )?);
+                        }
+                        cursor = *m_end;
+                    }
+                    let tail = emit_cluster_slice(cluster, &run_offsets, cursor, hay.len(), false);
+                    if !tail.is_empty() {
+                        if !ins_open {
+                            rebuilt.push_str(&ins.open_tag);
+                            ins_open = true;
+                        }
+                        rebuilt.push_str(&tail);
+                    }
+                    if !at_ins_end && !ins_open {
+                        rebuilt.push_str(&ins.open_tag);
+                    } else if at_ins_end && ins_open {
+                        rebuilt.push_str("</w:ins>");
+                    }
                     patches.replace(
                         ByteSpan {
                             start: patch_start,
@@ -688,20 +887,16 @@ pub(crate) fn replace_in_para_span(
                 if !seg_before.is_empty() {
                     rebuilt.push_str(&seg_before);
                 }
+                let match_rpr = rpr_at_cluster_offset(cluster, &run_offsets, *m_start);
                 if let Some(tb_ref) = tb.as_deref_mut() {
                     if word_diff {
                         let old_slice = &hay[*m_start..*m_end];
-                        let fallback_rpr = run_offsets
-                            .iter()
-                            .enumerate()
-                            .find(|(_, (s, e))| *e > *m_start && *s < *m_end)
-                            .and_then(|(idx, _)| cluster.runs[idx].rpr_xml.as_deref());
                         let tracked_diff = emit_word_diff_tracked_rich(
                             old_slice,
                             new_text,
                             mode,
                             &tpl.run_style,
-                            fallback_rpr,
+                            match_rpr,
                             |os, oe, is_del| {
                                 emit_cluster_slice(
                                     cluster,
@@ -712,7 +907,11 @@ pub(crate) fn replace_in_para_span(
                                 )
                             },
                             |local_off| {
-                                rpr_at_cluster_offset(cluster, &run_offsets, *m_start + local_off)
+                                find_rpr_at_cluster_offset(
+                                    cluster,
+                                    &run_offsets,
+                                    *m_start + local_off,
+                                )
                             },
                             tb_ref,
                         )?;
@@ -721,15 +920,22 @@ pub(crate) fn replace_in_para_span(
                         let del_inner =
                             emit_cluster_slice(cluster, &run_offsets, *m_start, *m_end, true);
                         rebuilt.push_str(&tb_ref.wrap_deletion(&del_inner)?);
-                        rebuilt.push_str(&compile_inline_xml(
+                        rebuilt.push_str(&compile_inline_with_rpr(
                             new_text,
+                            match_rpr,
                             &tpl.run_style,
                             mode,
                             Some(tb_ref),
                         )?);
                     }
                 } else {
-                    rebuilt.push_str(&compile_inline_xml(new_text, &tpl.run_style, mode, None)?);
+                    rebuilt.push_str(&compile_inline_with_rpr(
+                        new_text,
+                        match_rpr,
+                        &tpl.run_style,
+                        mode,
+                        None,
+                    )?);
                 }
                 cursor = *m_end;
             }
@@ -821,7 +1027,7 @@ fn build_single_cluster_replacement(
                 |os, oe, is_del| {
                     emit_cluster_slice(cluster, run_offsets, m_start + os, m_start + oe, is_del)
                 },
-                |local_off| rpr_at_cluster_offset(cluster, run_offsets, m_start + local_off),
+                |local_off| find_rpr_at_cluster_offset(cluster, run_offsets, m_start + local_off),
                 tb,
             )?;
             let mut out = String::new();
@@ -849,7 +1055,13 @@ fn build_single_cluster_replacement(
             }
         }
         let del_xml = tb.wrap_deletion(&del_runs)?;
-        let ins_xml = compile_inline_xml(new_text, default_style, mode, Some(tb))?;
+        let ins_xml = compile_inline_with_rpr(
+            new_text,
+            first_run.rpr_xml.as_deref(),
+            default_style,
+            mode,
+            Some(tb),
+        )?;
 
         if let Some(ins) = &cluster.ins_wrapper {
             let at_ins_start = prefix.is_empty()
@@ -904,7 +1116,13 @@ fn build_single_cluster_replacement(
 
     // Non-tracked replacement (still safe if inside an <w:ins> when no <m:oMath> is emitted;
     // if <m:oMath> is emitted inside <w:ins>, split <w:ins> cleanly!).
-    let mid_xml = compile_inline_xml(new_text, default_style, mode, None)?;
+    let mid_xml = compile_inline_with_rpr(
+        new_text,
+        first_run.rpr_xml.as_deref(),
+        default_style,
+        mode,
+        None,
+    )?;
     if let Some(ins) = &cluster.ins_wrapper {
         if mid_xml.contains("<m:oMath") {
             let at_ins_start = prefix.is_empty()
@@ -1082,8 +1300,12 @@ fn apply_cross_cluster_replace(
                 out.push_str("</w:ins>");
                 open_ins = None;
             }
+            let slice_runs = &flat_runs[first_idx..=last_idx];
+            let match_rpr = slice_runs
+                .iter()
+                .find(|(_, _, rs, re)| *ms >= *rs && *ms < *re)
+                .and_then(|(r, _, _, _)| r.rpr_xml.as_deref());
             if let Some(tb_ref) = track.as_deref_mut() {
-                let slice_runs = &flat_runs[first_idx..=last_idx];
                 let can_word_diff = word_diff
                     && slice_runs
                         .iter()
@@ -1091,16 +1313,12 @@ fn apply_cross_cluster_replace(
                         .all(|(_, r_ins, _, _)| r_ins.is_none());
                 if can_word_diff {
                     let old_slice = &combined[*ms..*me];
-                    let fallback_rpr = slice_runs
-                        .iter()
-                        .find(|(_, _, rs, re)| *re > *ms && *rs < *me)
-                        .and_then(|(r, _, _, _)| r.rpr_xml.as_deref());
                     let tracked_diff = emit_word_diff_tracked_rich(
                         old_slice,
                         new_text,
                         mode,
                         default_style,
-                        fallback_rpr,
+                        match_rpr,
                         |os, oe, is_del| {
                             let s = *ms + os;
                             let e = *ms + oe;
@@ -1126,7 +1344,7 @@ fn apply_cross_cluster_replace(
                             slice_runs
                                 .iter()
                                 .find(|(_, _, rs, re)| target >= *rs && target < *re)
-                                .and_then(|(r, _, _, _)| r.rpr_xml.as_deref())
+                                .map(|(r, _, _, _)| r.rpr_xml.as_deref())
                         },
                         tb_ref,
                     )?;
@@ -1148,15 +1366,22 @@ fn apply_cross_cluster_replace(
                         }
                     }
                     out.push_str(&tb_ref.wrap_deletion(&del_runs)?);
-                    out.push_str(&compile_inline_xml(
+                    out.push_str(&compile_inline_with_rpr(
                         new_text,
+                        match_rpr,
                         default_style,
                         mode,
                         Some(tb_ref),
                     )?);
                 }
             } else {
-                out.push_str(&compile_inline_xml(new_text, default_style, mode, None)?);
+                out.push_str(&compile_inline_with_rpr(
+                    new_text,
+                    match_rpr,
+                    default_style,
+                    mode,
+                    None,
+                )?);
             }
             cursor = *me;
         }
@@ -1939,5 +2164,481 @@ mod tests {
                 || msg.contains("span"),
             "unexpected straddle error: {msg}"
         );
+    }
+
+    #[test]
+    fn plain_and_markup_replace_preserve_run_rpr_untracked_and_tracked() {
+        let base_rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#;
+        let italic_rpr = r#"<w:rPr><w:rFonts w:ascii="Georgia" w:hAnsi="Georgia"/><w:i/><w:iCs/><w:color w:val="1F4E79"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>"#;
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r>{base_rpr}<w:t xml:space="preserve">Published in </w:t></w:r>"#,
+                r#"<w:r>{italic_rpr}<w:t>Journal of Examples</w:t></w:r>"#,
+                r#"<w:r><w:t>.</w:t></w:r>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            base_rpr = base_rpr,
+            italic_rpr = italic_rpr,
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+
+        // 1. Untracked RichMode::Plain preserves verbatim <w:rPr>.
+        let opts_plain_untracked = EditOptions {
+            track_changes: false,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-02T00:00:00Z".to_string()),
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+        };
+        let (u_plain, rep) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Journal of Examples",
+            "New Journal",
+            false,
+            &opts_plain_untracked,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements, 1);
+        assert!(u_plain.contains(&format!("<w:r>{italic_rpr}<w:t>New Journal</w:t></w:r>")));
+        assert_eq!(
+            DocumentIndex::parse(&u_plain).unwrap().paragraphs[0].final_text,
+            "Published in New Journal."
+        );
+
+        // 2. Tracked RichMode::Plain with word_diff = false preserves verbatim <w:rPr> on both <w:del> and <w:ins>.
+        let opts_plain_tracked_whole = EditOptions {
+            track_changes: true,
+            word_diff: false,
+            ..opts_plain_untracked.clone()
+        };
+        let (u_whole, rep_w) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Journal of Examples",
+            "New Journal",
+            false,
+            &opts_plain_tracked_whole,
+        )
+        .unwrap();
+        assert_eq!(rep_w.replacements, 1);
+        assert!(u_whole.contains(&format!(
+            "<w:r>{italic_rpr}<w:delText>Journal of Examples</w:delText></w:r></w:del>"
+        )));
+        assert!(u_whole.contains(&format!(
+            "<w:r>{italic_rpr}<w:t>New Journal</w:t></w:r></w:ins>"
+        )));
+        let idx_whole = DocumentIndex::parse(&u_whole).unwrap();
+        assert_eq!(
+            idx_whole.paragraphs[0].original_text,
+            "Published in Journal of Examples."
+        );
+        assert_eq!(
+            idx_whole.paragraphs[0].final_text,
+            "Published in New Journal."
+        );
+
+        // 3. Tracked RichMode::Plain with word_diff = true preserves verbatim <w:rPr>.
+        let opts_plain_tracked_wd = EditOptions {
+            track_changes: true,
+            word_diff: true,
+            ..opts_plain_untracked.clone()
+        };
+        let (u_wd, _) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Journal of Examples",
+            "New Journal",
+            false,
+            &opts_plain_tracked_wd,
+        )
+        .unwrap();
+        assert!(u_wd.contains(&format!(
+            r#"<w:r>{italic_rpr}<w:t xml:space="preserve">New </w:t></w:r></w:ins>"#
+        )));
+        assert!(u_wd.contains(&format!("<w:r>{italic_rpr}<w:t>Journal</w:t></w:r>")));
+        assert_eq!(
+            DocumentIndex::parse(&u_wd).unwrap().paragraphs[0].final_text,
+            "Published in New Journal."
+        );
+
+        // 4. RichMode::Markup preserves base <w:rPr> on plain segments and applies explicit inline markdown.
+        let opts_markup_untracked = EditOptions {
+            track_changes: false,
+            mode: RichMode::Markup,
+            ..opts_plain_untracked
+        };
+        let (u_markup_plain, _) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Journal of Examples",
+            "New Journal",
+            false,
+            &opts_markup_untracked,
+        )
+        .unwrap();
+        assert!(u_markup_plain.contains(&format!("<w:r>{italic_rpr}<w:t>New Journal</w:t></w:r>")));
+
+        let (u_markup_styled, _) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Journal of Examples",
+            "New **Bold** Journal",
+            false,
+            &opts_markup_untracked,
+        )
+        .unwrap();
+        assert!(u_markup_styled.contains(&format!(
+            r#"<w:r>{italic_rpr}<w:t xml:space="preserve">New </w:t></w:r>"#
+        )));
+        assert!(u_markup_styled.contains(&format!(
+            r#"<w:r>{italic_rpr}<w:t xml:space="preserve"> Journal</w:t></w:r>"#
+        )));
+        assert!(u_markup_styled.contains("<w:b/><w:bCs/>"));
+        assert!(u_markup_styled.contains(r#"<w:color w:val="1F4E79"/>"#));
+        assert!(u_markup_styled.contains(r#"<w:sz w:val="22"/>"#));
+        assert!(u_markup_styled.contains("<w:t>Bold</w:t>"));
+        assert_eq!(
+            DocumentIndex::parse(&u_markup_styled).unwrap().paragraphs[0].final_text,
+            "Published in New Bold Journal."
+        );
+    }
+
+    #[test]
+    fn replace_all_preserves_distinct_rpr_across_formatted_and_cross_cluster_runs() {
+        let italic_rpr = r#"<w:rPr><w:i/><w:iCs/><w:sz w:val="22"/></w:rPr>"#;
+        let bold_rpr = r#"<w:rPr><w:b/><w:bCs/><w:color w:val="0055AA"/></w:rPr>"#;
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r>{italic_rpr}<w:t xml:space="preserve">Example one, </w:t></w:r>"#,
+                r#"<w:r>{bold_rpr}<w:t xml:space="preserve">Example two, </w:t></w:r>"#,
+                r#"<w:r><w:t>Example three.</w:t></w:r>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            italic_rpr = italic_rpr,
+            bold_rpr = bold_rpr,
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+
+        // Untracked replace_all in RichMode::Plain preserves each run's distinct rPr (including None).
+        let opts_untracked = EditOptions {
+            track_changes: false,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-02T00:00:00Z".to_string()),
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+        };
+        let (u_untracked, rep) = edit_replace_text(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            "Example",
+            "Sample",
+            true,
+            &opts_untracked,
+        )
+        .unwrap();
+        assert_eq!(rep.replacements, 3);
+        assert!(u_untracked.contains(&format!("<w:r>{italic_rpr}<w:t>Sample</w:t></w:r>")));
+        assert!(u_untracked.contains(&format!("<w:r>{bold_rpr}<w:t>Sample</w:t></w:r>")));
+        assert!(u_untracked.contains("<w:r><w:t>Sample</w:t></w:r>"));
+        assert_eq!(
+            DocumentIndex::parse(&u_untracked).unwrap().paragraphs[0].final_text,
+            "Sample one, Sample two, Sample three."
+        );
+
+        // Tracked replace_all with both word_diff=false and word_diff=true preserves each run's rPr.
+        for wd in [false, true] {
+            let opts_tracked = EditOptions {
+                track_changes: true,
+                word_diff: wd,
+                ..opts_untracked.clone()
+            };
+            let (u_tracked, rep_t) = edit_replace_text(
+                &doc,
+                &idx,
+                &ParaSelector::Index(0),
+                "Example",
+                "Sample",
+                true,
+                &opts_tracked,
+            )
+            .unwrap();
+            assert_eq!(rep_t.replacements, 3);
+            assert!(
+                u_tracked.contains(&format!("<w:r>{italic_rpr}<w:t>Sample</w:t></w:r></w:ins>"))
+            );
+            assert!(u_tracked.contains(&format!("<w:r>{bold_rpr}<w:t>Sample</w:t></w:r></w:ins>")));
+            assert!(u_tracked.contains("<w:r><w:t>Sample</w:t></w:r></w:ins>"));
+            let idx_t = DocumentIndex::parse(&u_tracked).unwrap();
+            let (acc, _) = crate::accept::accept_all_revisions(&u_tracked, &idx_t).unwrap();
+            assert_eq!(
+                DocumentIndex::parse(&acc).unwrap().paragraphs[0].final_text,
+                "Sample one, Sample two, Sample three."
+            );
+            let (rej, _) = crate::accept::reject_all_revisions(&u_tracked, &idx_t).unwrap();
+            assert_eq!(
+                DocumentIndex::parse(&rej).unwrap().paragraphs[0].final_text,
+                "Example one, Example two, Example three."
+            );
+        }
+
+        // Cross-cluster replace_all across <w:ins> boundaries preserves each match's starting run rPr.
+        let doc_cross = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r>{italic_rpr}<w:t xml:space="preserve">Old </w:t></w:r>"#,
+                r#"<w:ins w:id="1" w:author="AuthorA" w:date="2026-11-01T00:00:00Z"><w:r>{italic_rpr}<w:t>Title</w:t></w:r></w:ins>"#,
+                r#"<w:r><w:t xml:space="preserve"> and </w:t></w:r>"#,
+                r#"<w:r>{bold_rpr}<w:t xml:space="preserve">Old </w:t></w:r>"#,
+                r#"<w:ins w:id="2" w:author="AuthorA" w:date="2026-11-01T00:00:00Z"><w:r>{bold_rpr}<w:t>Title</w:t></w:r></w:ins>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            italic_rpr = italic_rpr,
+            bold_rpr = bold_rpr,
+        );
+        let idx_c = DocumentIndex::parse(&doc_cross).unwrap();
+        let (u_cross, rep_c) = edit_replace_text(
+            &doc_cross,
+            &idx_c,
+            &ParaSelector::Index(0),
+            "Old Title",
+            "New Title",
+            true,
+            &opts_untracked,
+        )
+        .unwrap();
+        assert_eq!(rep_c.replacements, 2);
+        assert!(u_cross.contains(&format!("<w:r>{italic_rpr}<w:t>New Title</w:t></w:r>")));
+        assert!(u_cross.contains(&format!("<w:r>{bold_rpr}<w:t>New Title</w:t></w:r>")));
+        assert_eq!(
+            DocumentIndex::parse(&u_cross).unwrap().paragraphs[0].final_text,
+            "New Title and New Title"
+        );
+
+        let opts_cross_tracked = EditOptions {
+            track_changes: true,
+            word_diff: false,
+            ..opts_untracked
+        };
+        let (u_cross_t, rep_ct) = edit_replace_text(
+            &doc_cross,
+            &idx_c,
+            &ParaSelector::Index(0),
+            "Old Title",
+            "New Title",
+            true,
+            &opts_cross_tracked,
+        )
+        .unwrap();
+        assert_eq!(rep_ct.replacements, 2);
+        assert!(u_cross_t.contains(&format!(
+            "<w:r>{italic_rpr}<w:t>New Title</w:t></w:r></w:ins>"
+        )));
+        assert!(u_cross_t.contains(&format!(
+            "<w:r>{bold_rpr}<w:t>New Title</w:t></w:r></w:ins>"
+        )));
+        assert_eq!(
+            DocumentIndex::parse(&u_cross_t).unwrap().paragraphs[0].final_text,
+            "New Title and New Title"
+        );
+    }
+
+    #[test]
+    fn replace_inside_existing_ins_cluster_preserves_rpr_and_plain_after_styled() {
+        let lead_rpr = r#"<w:rPr><w:rFonts w:ascii="Times New Roman"/><w:sz w:val="24"/></w:rPr>"#;
+        let italic_rpr = r#"<w:rPr><w:i/><w:iCs/><w:sz w:val="22"/></w:rPr>"#;
+        let bold_rpr = r#"<w:rPr><w:b/><w:bCs/><w:color w:val="0055AA"/></w:rPr>"#;
+
+        // 1. Single-match replacement inside an existing <w:ins> (untracked and tracked).
+        let doc_single = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r>{lead_rpr}<w:t xml:space="preserve">Lead </w:t></w:r>"#,
+                r#"<w:ins w:id="5" w:author="AuthorA" w:date="2026-11-01T00:00:00Z">"#,
+                r#"<w:r>{italic_rpr}<w:t>prefix Journal of Examples suffix</w:t></w:r>"#,
+                r#"</w:ins>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            lead_rpr = lead_rpr,
+            italic_rpr = italic_rpr,
+        );
+        let idx_s = DocumentIndex::parse(&doc_single).unwrap();
+
+        let opts_untracked = EditOptions {
+            track_changes: false,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-02T00:00:00Z".to_string()),
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+        };
+        let (u_s_plain, rep_sp) = edit_replace_text(
+            &doc_single,
+            &idx_s,
+            &ParaSelector::Index(0),
+            "Journal of Examples",
+            "New Journal",
+            false,
+            &opts_untracked,
+        )
+        .unwrap();
+        assert_eq!(rep_sp.replacements, 1);
+        assert!(u_s_plain.contains(&format!("<w:r>{italic_rpr}<w:t>New Journal</w:t></w:r>")));
+        assert_eq!(
+            DocumentIndex::parse(&u_s_plain).unwrap().paragraphs[0].final_text,
+            "Lead prefix New Journal suffix"
+        );
+
+        let opts_tracked = EditOptions {
+            track_changes: true,
+            ..opts_untracked.clone()
+        };
+        let (u_s_tracked, rep_st) = edit_replace_text(
+            &doc_single,
+            &idx_s,
+            &ParaSelector::Index(0),
+            "Journal of Examples",
+            "New Journal",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_eq!(rep_st.replacements, 1);
+        assert!(u_s_tracked.contains(&format!(
+            "<w:r>{italic_rpr}<w:delText>Journal of Examples</w:delText></w:r></w:del>"
+        )));
+        assert!(u_s_tracked.contains(&format!(
+            "<w:r>{italic_rpr}<w:t>New Journal</w:t></w:r></w:ins>"
+        )));
+        let idx_st = DocumentIndex::parse(&u_s_tracked).unwrap();
+        assert_eq!(
+            idx_st.paragraphs[0].final_text,
+            "Lead prefix New Journal suffix"
+        );
+
+        // 2. Multi-match replace_all inside an existing <w:ins> with prefix, suffix, and mixed rPr.
+        let doc_multi_ins = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body><w:p>"#,
+                r#"<w:r>{lead_rpr}<w:t xml:space="preserve">Lead </w:t></w:r>"#,
+                r#"<w:ins w:id="5" w:author="AuthorA" w:date="2026-11-01T00:00:00Z">"#,
+                r#"<w:r>{italic_rpr}<w:t xml:space="preserve">pre foo mid </w:t></w:r>"#,
+                r#"<w:r>{bold_rpr}<w:t>foo post</w:t></w:r>"#,
+                r#"</w:ins>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            lead_rpr = lead_rpr,
+            italic_rpr = italic_rpr,
+            bold_rpr = bold_rpr,
+        );
+        let idx_mi = DocumentIndex::parse(&doc_multi_ins).unwrap();
+
+        let (u_mi_tracked, rep_mit) = edit_replace_text(
+            &doc_multi_ins,
+            &idx_mi,
+            &ParaSelector::Index(0),
+            "foo",
+            "bar",
+            true,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert_eq!(rep_mit.replacements, 2);
+        assert!(u_mi_tracked.contains(&format!("<w:r>{italic_rpr}<w:t>bar</w:t></w:r></w:ins>")));
+        assert!(u_mi_tracked.contains(&format!("<w:r>{bold_rpr}<w:t>bar</w:t></w:r></w:ins>")));
+        let idx_mit = DocumentIndex::parse(&u_mi_tracked).unwrap();
+        assert_eq!(
+            idx_mit.paragraphs[0].final_text,
+            "Lead pre bar mid bar post"
+        );
+        let (acc_mi, _) = crate::accept::accept_all_revisions(&u_mi_tracked, &idx_mit).unwrap();
+        assert_eq!(
+            DocumentIndex::parse(&acc_mi).unwrap().paragraphs[0].final_text,
+            "Lead pre bar mid bar post"
+        );
+
+        let (u_mi_untracked, rep_miu) = edit_replace_text(
+            &doc_multi_ins,
+            &idx_mi,
+            &ParaSelector::Index(0),
+            "foo",
+            "bar",
+            true,
+            &opts_untracked,
+        )
+        .unwrap();
+        assert_eq!(rep_miu.replacements, 2);
+        assert!(u_mi_untracked.contains(&format!("<w:r>{italic_rpr}<w:t>bar</w:t></w:r>")));
+        assert!(u_mi_untracked.contains(&format!("<w:r>{bold_rpr}<w:t>bar</w:t></w:r>")));
+        assert_eq!(
+            DocumentIndex::parse(&u_mi_untracked).unwrap().paragraphs[0].final_text,
+            "Lead pre bar mid bar post"
+        );
+
+        // Untracked multi-match with math inside <w:ins> splits <w:ins> so <m:oMath> stays outside.
+        let opts_markup_untracked = EditOptions {
+            mode: RichMode::Markup,
+            ..opts_untracked
+        };
+        let (u_mi_math, rep_mim) = edit_replace_text(
+            &doc_multi_ins,
+            &idx_mi,
+            &ParaSelector::Index(0),
+            "foo",
+            "val $x$",
+            true,
+            &opts_markup_untracked,
+        )
+        .unwrap();
+        assert_eq!(rep_mim.replacements, 2);
+        assert!(u_mi_math.contains(&format!(
+            r#"<w:r>{italic_rpr}<w:t xml:space="preserve">val </w:t></w:r>"#
+        )));
+        assert!(u_mi_math.contains(&format!(
+            r#"<w:r>{bold_rpr}<w:t xml:space="preserve">val </w:t></w:r>"#
+        )));
+        let idx_mim = DocumentIndex::parse(&u_mi_math).unwrap();
+        assert_eq!(idx_mim.math_spans.len(), 2);
+        assert!(idx_mim.math_spans.iter().all(|m| !m.wrapped_in_revision));
+
+        // 3. Word-diff replacement across italic run followed by plain run must not leak italic onto plain run.
+        let doc_mixed = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r>{italic_rpr}<w:t xml:space="preserve">Journal </w:t></w:r>"#,
+                r#"<w:r><w:t>old</w:t></w:r>"#,
+                r#"</w:p></w:body></w:document>"#,
+            ),
+            italic_rpr = italic_rpr,
+        );
+        let idx_mix = DocumentIndex::parse(&doc_mixed).unwrap();
+        let (u_mix, _) = edit_replace_text(
+            &doc_mixed,
+            &idx_mix,
+            &ParaSelector::Index(0),
+            "Journal old",
+            "Journal new",
+            false,
+            &opts_tracked,
+        )
+        .unwrap();
+        assert!(u_mix.contains("<w:r><w:t>new</w:t></w:r></w:ins>"));
+        assert!(!u_mix.contains(&format!("<w:r>{italic_rpr}<w:t>new</w:t></w:r>")));
     }
 }
