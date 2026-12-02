@@ -13,18 +13,18 @@ use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_hex};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
-    CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions, FigureScope,
-    FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec,
-    LineSpacingSpec, LintProfile, MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec,
-    PaperKind, ParaFormatSpec, ParaSelector, RichMode, SdtSelector, TableScope,
-    TemplateFillOptions, TemplateValue, TextFormatSpec, TextboxSelector, edit_delete_paragraph,
-    edit_insert_paragraph, edit_replace_text_with_opts, format_para, format_preset,
-    format_revision_summary_markdown, format_text, inspect_formatting, list_bookmarks,
-    list_figures, list_hyperlinks, list_notes, list_numbered_paragraphs, list_sections,
-    list_styles, list_textboxes, list_xrefs, normalize_color, parse_comment_export_format,
-    parse_comments_full, parse_csv_f64_values, parse_csv_strings, parse_font_size_pt,
-    parse_length_twips, read_textbox, sdt_get, sdt_list, table_append_row, table_export,
-    table_set_cell, toggle_checkbox,
+    CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions,
+    FigureAuditExtendedOptions, FigurePropsUpdate, FigureScope, FigureSelector, FormatPreset,
+    HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec,
+    LintProfile, MetaSetSpec, NoteKind, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
+    ParaSelector, RichMode, SdtSelector, StatsFilterOptions, TableScope, TemplateFillOptions,
+    TemplateValue, TextFormatSpec, TextboxSelector, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text_with_opts, format_para, format_preset, format_revision_summary_markdown,
+    format_text, inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
+    list_numbered_paragraphs, list_sections, list_styles, list_textboxes, list_xrefs,
+    normalize_color, parse_comment_export_format, parse_comments_full, parse_csv_f64_values,
+    parse_csv_strings, parse_font_size_pt, parse_length_twips, read_textbox, sdt_get, sdt_list,
+    table_append_row, table_export, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -42,31 +42,35 @@ use crate::cite_cmds::{
     search_citations_data_with_bbt_and_library,
 };
 use crate::commands::{
-    CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_cite_unlink,
-    apply_merge, apply_new, apply_new_from_dotx, apply_stats_sync_app_xml, apply_template_fill,
-    apply_template_inspect, apply_textbox_replace, build_inspect_report_fast,
-    build_inspect_report_from_cached, build_lint_issues, build_outline_report, build_stats_report,
-    build_validate_report_from_cached, commit_package, detect_package_citations, open_docx_counted,
-    paginate_items, parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
-    render_paragraph_compact, resolve_part_path, search_docx_parts,
+    CommitOptions, ReadSliceOptions, ReadView, StatsCliReport, apply_cite_unlink, apply_merge,
+    apply_new, apply_new_from_dotx, apply_new_from_md, apply_stats_sync_app_xml,
+    apply_template_fill, apply_template_inspect, apply_textbox_replace, build_inspect_report_fast,
+    build_inspect_report_from_cached, build_lint_issues, build_outline_report, build_read_page,
+    build_stats_report_with_filter, build_validate_report_from_cached, commit_package,
+    detect_package_citations, open_docx_counted, paginate_items, parse_doc_index_counted,
+    parse_range, parse_unlink_scope, rels_part_for_source, resolve_part_path,
+    search_docx_parts_with_section,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
     SanitizeSecurityOptions, SyncFieldsOptions, apply_bookmark_add, apply_bookmark_delete,
-    apply_chart_inspect, apply_chart_list, apply_chart_update, apply_export_md, apply_export_pages,
-    apply_export_pdf, apply_footnote_add, apply_footnote_convert, apply_footnote_delete_with_opts,
-    apply_footnote_props, apply_link_add, apply_link_update, apply_list_add_with_opts,
-    apply_list_restart, apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg,
-    apply_sanitize_with_security, apply_sdt_set, apply_split_and_write, apply_style_import_pkg,
-    apply_sync_fields_full, apply_sync_frontmatter, build_link_check_report_for_part,
-    inspect_package_security_and_metadata, parse_custom_json_value, parse_list_items_input,
+    apply_chart_inspect, apply_chart_list, apply_chart_update, apply_export_md_with_opts,
+    apply_export_pages, apply_export_pdf, apply_footnote_add, apply_footnote_convert,
+    apply_footnote_delete_with_opts, apply_footnote_props, apply_link_add, apply_link_update,
+    apply_list_add_with_opts, apply_list_restart, apply_math_insert_numbered, apply_meta_get,
+    apply_meta_set_pkg, apply_sanitize_with_security, apply_sdt_set, apply_split_and_write,
+    apply_style_import_pkg, apply_sync_fields_full, apply_sync_frontmatter,
+    build_link_check_report_for_part, inspect_package_security_and_metadata,
+    parse_custom_json_value, parse_list_items_input,
 };
 use crate::edit_cmds::{
-    apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
+    AppendMdReportJson, apply_comments_add_with_range, apply_comments_delete,
+    apply_edit_append_md_ext,
 };
 use crate::figure_cmds::{
-    apply_cross_docs_renumber, apply_figure_audit, apply_figure_insert_with_opts,
-    apply_figure_link, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
+    FigurePropsCliReport, apply_cross_docs_renumber, apply_figure_audit_with_opts,
+    apply_figure_fix_overflow, apply_figure_insert_with_opts, apply_figure_link,
+    apply_figure_props, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
     apply_figure_sync, apply_xref_sync_with_opts, build_xref_opts, parse_renumber_rule,
     rule_to_old_new_pairs,
 };
@@ -1676,12 +1680,38 @@ fn dispatch_tool(
     match name {
         "wordx_new" => {
             let dest = sandbox.check_write_path(Path::new(req_str(args, "file")?))?;
-            let rep = if let Some(dotx_raw) = opt_str(args, "from_dotx") {
+            let from_dotx = opt_str(args, "from_dotx");
+            let from_md = opt_str(args, "from_md");
+            let inline_md = opt_str(args, "md");
+            if from_dotx.is_some() && (from_md.is_some() || inline_md.is_some()) {
+                return Err("cannot specify both 'from_dotx' and 'from_md'/'md'".to_string());
+            }
+            if from_md.is_some() && inline_md.is_some() {
+                return Err("specify only one of 'from_md' or 'md'".to_string());
+            }
+            let rep = if let Some(dotx_raw) = from_dotx {
                 let dotx_path = sandbox.check_read_path(Path::new(dotx_raw))?;
                 apply_new_from_dotx(
                     &dest,
                     &dotx_path,
                     opt_bool(args, "clear_body", false),
+                    opt_str(args, "title"),
+                    opt_str(args, "author"),
+                    opt_bool(args, "force", false),
+                )?
+            } else if from_md.is_some() || inline_md.is_some() {
+                let md_path = match from_md {
+                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                    None => None,
+                };
+                let preset = opt_str(args, "preset").unwrap_or("blank");
+                let paper = opt_str(args, "paper").unwrap_or("a4");
+                apply_new_from_md(
+                    &dest,
+                    md_path.as_deref(),
+                    inline_md,
+                    preset,
+                    paper,
                     opt_str(args, "title"),
                     opt_str(args, "author"),
                     opt_bool(args, "force", false),
@@ -1736,10 +1766,22 @@ fn dispatch_tool(
                 exclude_tables: opt_bool(args, "exclude_tables", false),
                 include_footnotes: opt_bool(args, "include_footnotes", false),
             };
+            let filter = StatsFilterOptions {
+                body_only: opt_bool(args, "body_only", false),
+                exclude_refs: opt_bool(args, "exclude_refs", false),
+                exclude_captions: opt_bool(args, "exclude_captions", false),
+                exclude_sections: parse_str_list_arg(args, "exclude_sections"),
+                section: opt_str(args, "section")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                view,
+            };
             let sync_app_xml = opt_bool(args, "sync_app_xml", false);
-            let (stats, dry_run, destination) = if sync_app_xml {
+            let (stats, filtered_meta, dry_run, destination) = if sync_app_xml {
                 let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                let stats = build_stats_report(&pkg, &opts)?;
+                let (stats, filtered_meta) =
+                    build_stats_report_with_filter(&pkg, &opts, Some(&filter))?;
                 let dest_raw = opt_str(args, "output")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| input.clone());
@@ -1755,20 +1797,38 @@ fn dispatch_tool(
                 )?;
                 (
                     stats,
+                    filtered_meta,
                     Some(dry_run),
                     sr.map(|r| r.destination.display().to_string()),
                 )
             } else {
                 let cached = doc_cache.get_or_load(&input)?;
-                let stats = build_stats_report(&cached.pkg, &opts)?;
-                (stats, None, None)
+                let (stats, filtered_meta) =
+                    build_stats_report_with_filter(&cached.pkg, &opts, Some(&filter))?;
+                (stats, filtered_meta, None, None)
             };
+
+            let (excluded_paragraphs, excluded_words, excluded_sections_matched, active_section) =
+                if let Some(fm) = filtered_meta {
+                    (
+                        Some(fm.excluded_paragraphs),
+                        Some(fm.excluded_words),
+                        fm.excluded_sections_matched,
+                        fm.active_section,
+                    )
+                } else {
+                    (None, None, Vec::new(), None)
+                };
 
             let rep = StatsCliReport {
                 stats,
                 app_xml_synced: sync_app_xml,
                 dry_run,
                 destination,
+                excluded_paragraphs,
+                excluded_words,
+                excluded_sections_matched,
+                active_section,
             };
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
@@ -1841,65 +1901,24 @@ fn dispatch_tool(
                 let detail = read_textbox(idx, &selector).map_err(|e| e.to_string())?;
                 return serde_json::to_value(detail).map_err(|e| e.to_string());
             }
-            let (start_p, end_p) = parse_range(opt_str(args, "range"), idx.paragraphs.len())?;
-
-            let total = end_p.saturating_sub(start_p);
-            let mut items = Vec::new();
-            let mut bytes_used = 0usize;
-            let mut has_more = false;
-            for p in idx
-                .paragraphs
-                .iter()
-                .skip(start_p + offset)
-                .take(total.saturating_sub(offset))
-            {
-                let item = ParaView {
-                    index: p.index,
-                    style: p.style.clone(),
-                    in_table: p.in_table,
-                    text: render_paragraph_compact(p.span.slice(doc_xml), view),
-                };
-                let item_bytes = serde_json::to_string(&item)
-                    .map(|s| s.len() + 1)
-                    .unwrap_or(0);
-                if !items.is_empty()
-                    && (items.len() >= limit || bytes_used + item_bytes > max_bytes)
-                {
-                    has_more = true;
-                    break;
-                }
-                bytes_used += item_bytes;
-                items.push(item);
-            }
-            if !has_more && offset + items.len() < total {
-                has_more = true;
-            }
-            let next_offset = if has_more {
-                Some(offset + items.len())
-            } else {
-                None
+            let slice_opts = ReadSliceOptions {
+                range: opt_str(args, "range"),
+                section: opt_str(args, "section"),
+                inline_tables: opt_bool(args, "inline_tables", false),
+                include_notes: opt_bool(args, "include_notes", false),
+                include_comments: opt_bool(args, "include_comments", false),
             };
-            let next_range = next_offset.and_then(|no| {
-                let abs_start = start_p + no;
-                let abs_last = end_p.saturating_sub(1);
-                if abs_start <= abs_last {
-                    Some(format!("p{abs_start}..p{abs_last}"))
-                } else {
-                    None
-                }
-            });
-            let out = PaginatedResult {
-                total,
-                returned: items.len(),
-                offset,
-                limit,
-                max_bytes,
-                truncated: has_more,
-                has_more,
-                next_offset,
-                next_range,
-                items,
-            };
+            let (out, _, _) = build_read_page(
+                &cached.pkg,
+                doc_xml,
+                idx,
+                view,
+                &slice_opts,
+                Some(limit),
+                Some(offset),
+                None,
+                Some(max_bytes),
+            )?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
         "wordx_search" => {
@@ -1908,19 +1927,29 @@ fn dispatch_tool(
             let use_regex = opt_bool(args, "regex", false);
             let view = parse_view(opt_str(args, "view"))?;
             let part_arg = opt_str(args, "part");
+            let section_arg = opt_str(args, "section");
             let (offset, limit, max_bytes) = parse_pagination_args(args);
             let hits = if let Some(cached) = doc_cache.get_if_fresh(&file) {
-                search_docx_parts(
+                search_docx_parts_with_section(
                     &cached.pkg,
                     Some((&cached.doc_xml, &cached.doc_index)),
                     part_arg,
+                    section_arg,
                     pattern,
                     use_regex,
                     view,
                 )?
             } else {
                 let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-                search_docx_parts(&pkg, None, part_arg, pattern, use_regex, view)?
+                search_docx_parts_with_section(
+                    &pkg,
+                    None,
+                    part_arg,
+                    section_arg,
+                    pattern,
+                    use_regex,
+                    view,
+                )?
             };
             let paged = paginate_items(hits, offset, limit, max_bytes);
             serde_json::to_value(paged).map_err(|e| e.to_string())
@@ -2263,11 +2292,15 @@ fn dispatch_tool(
                     .and_then(|v| v.as_f64())
                     .unwrap_or(300.0);
                 let require_opaque = opt_bool(args, "require_opaque", false);
-                let rep = apply_figure_audit(
+                let rep = apply_figure_audit_with_opts(
                     &cached.pkg,
                     source_dir.as_deref(),
-                    min_dpi,
-                    require_opaque,
+                    &FigureAuditExtendedOptions {
+                        min_dpi,
+                        require_opaque,
+                        require_alt_text: true,
+                        check_margin_overflow: true,
+                    },
                 )?;
                 serde_json::to_value(rep).map_err(|e| e.to_string())
             } else {
@@ -2529,7 +2562,7 @@ fn dispatch_tool(
                 let after = opt_str(args, "after")
                     .or_else(|| opt_str(args, "para"))
                     .or_else(|| opt_str(args, "anchor"));
-                let rep = apply_edit_append_md(
+                let rep = apply_edit_append_md_ext(
                     &mut pkg,
                     opt_str(args, "md"),
                     md_file.as_deref(),
@@ -2545,7 +2578,7 @@ fn dispatch_tool(
                     mcp_commit_opts(args, cfg, dry_run),
                 )?;
                 return Ok(json!({
-                    "report": rep,
+                    "report": AppendMdReportJson::from(rep),
                     "dry_run": dry_run,
                     "destination": save_rep.map(|r| r.destination.display().to_string())
                 }));
@@ -3188,19 +3221,28 @@ fn dispatch_tool(
             let dest = sandbox.check_write_path(Path::new(req_str(args, "output")?))?;
             let dry_run = opt_bool(args, "dry_run", false);
             let scope = parse_unlink_scope(opt_str(args, "kinds").unwrap_or("all"))?;
+            let has_if_match = opt_str(args, "if_match").is_some();
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
             let rep = apply_cite_unlink(&mut pkg, scope)?;
-            let save_rep = commit_package(
-                &mut pkg,
-                &input,
-                &dest,
-                false,
-                mcp_commit_opts(args, cfg, dry_run),
-            )?;
+            let total_changed =
+                rep.fields_unlinked + rep.sdt_unlinked + rep.bookmarks_unlinked + rep.prefs_removed;
+            let save_rep = if total_changed > 0 || dest != input || has_if_match {
+                commit_package(
+                    &mut pkg,
+                    &input,
+                    &dest,
+                    false,
+                    mcp_commit_opts(args, cfg, dry_run),
+                )?
+            } else {
+                None
+            };
             Ok(json!({
                 "fields_unlinked": rep.fields_unlinked,
                 "sdt_unlinked": rep.sdt_unlinked,
+                "bookmarks_unlinked": rep.bookmarks_unlinked,
+                "prefs_removed": rep.prefs_removed,
                 "dry_run": dry_run,
                 "destination": save_rep.map(|r| r.destination.display().to_string())
             }))
@@ -3445,6 +3487,74 @@ fn dispatch_tool(
                         false,
                         mcp_commit_opts(args, cfg, dry_run),
                     )?;
+                    Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "props" => {
+                    let selector = FigureSelector::from_args(
+                        opt_usize(args, "index").or_else(|| opt_usize(args, "figure")),
+                        opt_str(args, "rid"),
+                        opt_str(args, "caption"),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let wrap = opt_str(args, "wrap")
+                        .map(wordx_review::FigureWrapMode::parse)
+                        .transpose()
+                        .map_err(|e| e.to_string())?;
+                    let h_align = opt_str(args, "align")
+                        .or_else(|| opt_str(args, "h_align"))
+                        .map(wordx_review::FigureHAlign::parse)
+                        .transpose()
+                        .map_err(|e| e.to_string())?;
+                    let spec = FigurePropsUpdate {
+                        descr: opt_str(args, "descr").map(str::to_string),
+                        title: opt_str(args, "title").map(str::to_string),
+                        width_cm,
+                        width_pt: args.get("width_pt").and_then(|v| v.as_f64()),
+                        width_in: args.get("width_in").and_then(|v| v.as_f64()),
+                        height_cm,
+                        scale: args.get("scale").and_then(|v| v.as_f64()),
+                        allow_overflow: opt_bool(args, "allow_overflow", false),
+                        wrap,
+                        h_align,
+                    };
+                    let rep = apply_figure_props(&mut pkg, &selector, &spec)?;
+                    let has_if_match = opt_str(args, "if_match").is_some();
+                    let sr = if rep.modified || dest != input || has_if_match {
+                        commit_package(
+                            &mut pkg,
+                            &input,
+                            &dest,
+                            false,
+                            mcp_commit_opts(args, cfg, dry_run),
+                        )?
+                    } else {
+                        None
+                    };
+                    let out = FigurePropsCliReport {
+                        report: rep,
+                        dry_run,
+                        destination: sr.map(|r| r.destination.display().to_string()),
+                    };
+                    serde_json::to_value(out).map_err(|e| e.to_string())
+                }
+                "fix_overflow" => {
+                    let rep = apply_figure_fix_overflow(&mut pkg)?;
+                    let has_if_match = opt_str(args, "if_match").is_some();
+                    let sr = if rep.modified || dest != input || has_if_match {
+                        commit_package(
+                            &mut pkg,
+                            &input,
+                            &dest,
+                            false,
+                            mcp_commit_opts(args, cfg, dry_run),
+                        )?
+                    } else {
+                        None
+                    };
                     Ok(json!({
                         "report": rep,
                         "dry_run": dry_run,
@@ -5052,12 +5162,16 @@ fn dispatch_tool(
                     };
                     let view = opt_str(args, "view").unwrap_or("final");
                     let frontmatter = opt_bool(args, "frontmatter", false);
-                    let (rep, _) = apply_export_md(
+                    let include_comments = opt_bool(args, "include_comments", false);
+                    let section = opt_str(args, "section");
+                    let (rep, _) = apply_export_md_with_opts(
                         &input,
                         out_md.as_deref(),
                         extract_dir.as_deref(),
                         view,
                         frontmatter,
+                        include_comments,
+                        section,
                     )?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
@@ -6286,11 +6400,13 @@ fn build_tool_definitions() -> Vec<Value> {
     let mut defs = vec![
         tool_def(
             "wordx_new",
-            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter) or instantiate from a .dotx template (from_dotx).",
+            "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter), a .dotx template (from_dotx), or Markdown (from_md/md).",
             json!({
                 "file": { "type": "string" },
                 "preset": { "type": "string", "enum": ["blank", "academic-en", "academic-zh", "nature", "cover-letter"] },
                 "from_dotx": { "type": "string", "description": "Path to a macro-free .dotx Word template" },
+                "from_md": { "type": "string", "description": "Path to a Markdown file (with optional YAML frontmatter) to populate into the new .docx" },
+                "md": { "type": "string", "description": "Inline Markdown content (with optional YAML frontmatter) to populate into the new .docx" },
                 "clear_body": { "type": "boolean", "description": "Replace template body content with a single empty paragraph while preserving sectPr/styles/headers" },
                 "title": { "type": "string" },
                 "author": { "type": "string" },
@@ -6319,13 +6435,18 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_stats",
-            "Compute EN/CJK word counts, character counts, reading time, structural totals, optional per-section breakdowns, and optionally sync docProps/app.xml.",
+            "Compute EN/CJK word counts, character counts, reading time, structural totals, optional per-section/body-only filtered breakdowns, and optionally sync docProps/app.xml.",
             json!({
                 "file": { "type": "string" },
                 "view": { "type": "string", "enum": ["final", "original"] },
                 "by_section": { "type": "boolean" },
                 "exclude_tables": { "type": "boolean" },
                 "include_footnotes": { "type": "boolean" },
+                "section": { "type": "string", "description": "Optional heading query to scope word/structure counts to a single section" },
+                "body_only": { "type": "boolean", "description": "Exclude References/Bibliography, Acknowledgements, Supplementary, Figure/Table captions, and Appendices" },
+                "exclude_refs": { "type": "boolean" },
+                "exclude_captions": { "type": "boolean" },
+                "exclude_sections": { "description": "Comma-separated section heading names or array of section headings to exclude" },
                 "sync_app_xml": { "type": "boolean" },
                 "output": { "type": "string" },
                 "word_sync": { "type": "boolean" },
@@ -6336,12 +6457,16 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_read",
-            "Read .docx paragraphs, textboxes (textbox=list|read), or template placeholders (template_inspect=true) in compact JSON format with view=final|original|markup, optional part, range, and cursor/byte-budget pagination.",
+            "Read .docx paragraphs, textboxes (textbox=list|read), or template placeholders (template_inspect=true) in compact JSON format with view=final|original|markup, optional part, range, section, inline_tables, include_notes, include_comments, and cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
                 "range": { "type": "string", "description": "Optional range like p0..p40" },
+                "section": { "type": "string", "description": "Optional heading query to scope read output to a specific section" },
                 "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] },
+                "inline_tables": { "type": "boolean", "description": "Collapse table rows into compact pipe-delimited single items" },
+                "include_notes": { "type": "boolean", "description": "Attach referenced footnote and endnote snippets to matching paragraphs" },
+                "include_comments": { "type": "boolean", "description": "Attach anchored reviewer comment snippets to matching paragraphs" },
                 "textbox": { "type": "string", "enum": ["list", "read"], "description": "Optional textbox inspection mode (list all textboxes or read one selected textbox)" },
                 "textbox_idx": { "type": "integer", "minimum": 0 },
                 "textbox_id": { "type": "string" },
@@ -6358,11 +6483,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_search",
-            "Search paragraphs in a .docx part by literal substring or regex with cursor/byte-budget pagination.",
+            "Search paragraphs in a .docx part (optionally scoped by section) by literal substring or regex with cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
                 "pattern": { "type": "string" },
                 "part": { "type": "string", "description": "Optional part: body|all|header1|footer1|footnotes|endnotes|comments|word/..." },
+                "section": { "type": "string", "description": "Optional heading query to scope search to a single section" },
                 "regex": { "type": "boolean" },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] },
                 "limit": { "type": "integer", "minimum": 1 },
@@ -6722,20 +6848,28 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_figure_edit",
-            "Replace figure media, insert DrawingML figure, renumber, sync auto, physically reorder/delete, or link native SEQ/REF xrefs.",
+            "Replace figure media, insert DrawingML figure, edit properties (alt-text, title, resize/scale, wrap, align), fix margin overflows, renumber, sync auto, physically reorder/delete, or link native SEQ/REF xrefs.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["replace", "insert", "renumber", "sync", "reorder", "link"] },
+                "action": { "type": "string", "enum": ["replace", "insert", "renumber", "sync", "reorder", "link", "props", "fix_overflow"] },
                 "figure": { "type": "integer" },
+                "index": { "type": "integer", "minimum": 0 },
+                "rid": { "type": "string" },
                 "image": { "type": "string" },
                 "para": { "type": "string" },
                 "anchor": { "type": "string" },
                 "width_cm": { "type": "number" },
+                "width_pt": { "type": "number" },
+                "width_in": { "type": "number" },
                 "height_cm": { "type": "number" },
+                "scale": { "type": "number" },
+                "allow_overflow": { "type": "boolean" },
                 "caption": { "type": "string" },
                 "descr": { "type": "string" },
-                "wrap": { "type": "string", "enum": ["inline", "top-bottom", "square", "tight", "behind", "in-front"] },
+                "title": { "type": "string" },
+                "wrap": { "type": "string", "enum": ["inline", "top-bottom", "square", "tight", "through", "behind", "in-front"] },
+                "align": { "type": "string", "enum": ["left", "center", "right"] },
                 "h_align": { "type": "string", "enum": ["left", "center", "right"] },
                 "from": { "type": "integer" },
                 "delta": { "type": "integer" },
@@ -7157,7 +7291,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_export",
-            "Export .docx to PDF, GFM Markdown (with optional media extraction and YAML frontmatter), or render .docx/.pdf pages to PNG images.",
+            "Export .docx to PDF, GFM Markdown (with optional media extraction, YAML frontmatter, comments, and section scoping), or render .docx/.pdf pages to PNG images.",
             json!({
                 "file": { "type": "string" },
                 "action": { "type": "string", "enum": ["pdf", "pages", "md"] },
@@ -7166,6 +7300,8 @@ fn build_tool_definitions() -> Vec<Value> {
                 "extract_media": { "type": "string" },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] },
                 "frontmatter": { "type": "boolean" },
+                "include_comments": { "type": "boolean" },
+                "section": { "type": "string" },
                 "dpi": { "type": "integer", "minimum": 1 }
             }),
             &["file", "action"],
@@ -16899,6 +17035,265 @@ mod tests {
                     .unwrap()
                     .contains("updateFields")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_wave4_md_section_figure_table_unlink_roundtrip() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wave4_test");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("wave4.docx");
+        let doc_s = doc_path.display().to_string();
+
+        let md_src = concat!(
+            "---\n",
+            "title: Wave Four MCP Test\n",
+            "author: Tester\n",
+            "---\n\n",
+            "# Introduction\n\n",
+            "Intro baseline paragraph[^fn1].\n\n",
+            "# Methods\n\n",
+            "Methods signal paragraph.\n\n",
+            "| A | B |\n",
+            "| :--- | ---: |\n",
+            "| 1 | 2 |\n\n",
+            "# References\n\n",
+            "1. Reference entry excluded.\n\n",
+            "[^fn1]: Synthetic footnote note.\n",
+        );
+
+        let img_path = dir.join("wide.png");
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_bytes.extend_from_slice(&1200u32.to_be_bytes());
+        png_bytes.extend_from_slice(&600u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        fs::write(&img_path, &png_bytes).unwrap();
+        let img_s = img_path.display().to_string();
+
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+        let opts = McpOptions::default();
+
+        // Phase 1: tools/list + wordx_new (inline md) + wordx_read + wordx_search + wordx_stats + wordx_export + wordx_figure_edit(insert) + wordx_figure_list(audit) + wordx_figure_edit(props) + wordx_figure_edit(props noop) + wordx_figure_edit(fix_overflow) + wordx_validate
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_new", "arguments": { "file": &doc_s, "md": md_src, "force": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s, "section": "Methods", "inline_tables": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s, "section": "Introduction", "include_notes": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_search", "arguments": { "file": &doc_s, "pattern": "paragraph", "section": "Methods" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_stats", "arguments": { "file": &doc_s, "body_only": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_export", "arguments": { "file": &doc_s, "action": "md", "section": "Methods", "include_comments": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "wordx_figure_edit", "arguments": { "file": &doc_s, "action": "insert", "image": &img_s, "anchor": "Methods signal", "width_cm": 15.0 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "wordx_figure_list", "arguments": { "file": &doc_s, "audit": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_figure_edit", "arguments": { "file": &doc_s, "action": "props", "index": 0, "descr": "Synthetic diagram", "title": "Fig 1", "width_cm": 22.0, "allow_overflow": true, "wrap": "square", "align": "center" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_figure_edit", "arguments": { "file": &doc_s, "action": "props", "index": 0, "descr": "Synthetic diagram", "title": "Fig 1", "wrap": "square", "align": "center" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_figure_edit", "arguments": { "file": &doc_s, "action": "fix_overflow" } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 12);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+
+        let parse_ok = |i: usize| -> Value {
+            assert_eq!(
+                resps[i]["result"]["isError"], false,
+                "step {} failed: {}",
+                i, resps[i]
+            );
+            serde_json::from_str(resps[i]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        let new_val = parse_ok(1);
+        assert!(new_val["markdown"]["footnotes_inserted"].as_u64().unwrap() >= 1);
+
+        let read_methods = parse_ok(2);
+        let texts: Vec<&str> = read_methods["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|it| it["text"].as_str())
+            .collect();
+        assert!(texts.iter().any(|t| *t == "| A | B |"));
+        assert!(texts.iter().any(|t| *t == "| 1 | 2 |"));
+
+        let read_intro = parse_ok(3);
+        assert_eq!(
+            read_intro["items"][1]["notes"][0],
+            "[fn1] Synthetic footnote note."
+        );
+
+        let search_methods = parse_ok(4);
+        assert_eq!(search_methods["total"], 1);
+
+        let stats_body = parse_ok(5);
+        assert!(stats_body["excluded_paragraphs"].as_u64().unwrap() >= 1);
+
+        let exp_md = parse_ok(6);
+        let md_str = exp_md["markdown"].as_str().unwrap();
+        assert!(md_str.contains("# Methods"));
+        assert!(!md_str.contains("Intro baseline"));
+
+        let _ins_fig = parse_ok(7);
+        let audit1 = parse_ok(8);
+        assert_eq!(audit1["missing_alt_text_count"], 1);
+        assert!(
+            audit1["figures"][0]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == "FIGURE_MISSING_ALT_TEXT")
+        );
+
+        let props1 = parse_ok(9);
+        assert_eq!(props1["modified"], true);
+        assert_eq!(props1["descr_updated"], true);
+        assert_eq!(props1["wrap_updated"], true);
+        assert_eq!(props1["align_updated"], true);
+
+        let props_noop = parse_ok(10);
+        assert_eq!(props_noop["modified"], false);
+
+        let fix_ov = parse_ok(11);
+        assert_eq!(fix_ov["report"]["modified"], true);
+        assert_eq!(fix_ov["report"]["fixed_count"], 1);
+
+        // Phase 2: inject a Zotero BREF + PREF fixture and verify wordx_cite_unlink + wordx_validate
+        let unlink_src = dir.join("unlink_src.docx");
+        let unlink_out = dir.join("unlink_out.docx");
+        apply_new(&unlink_src, "blank", "a4", Some("U"), Some("A"), true).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&unlink_src).unwrap();
+            let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                &ct.replace(
+                    "</Types>",
+                    r#"<Override PartName="/docProps/custom.xml" ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/></Types>"#,
+                ),
+            );
+            let rr = pkg.read_part_string("_rels/.rels").unwrap();
+            pkg.set_part_string(
+                "_rels/.rels",
+                &rr.replace(
+                    "</Relationships>",
+                    r#"<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" Target="docProps/custom.xml"/></Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "docProps/custom.xml",
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ZOTERO_PREF_1"><vt:lpwstr>x</vt:lpwstr></property></Properties>"#,
+            );
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                    r#"<w:bookmarkStart w:id="1" w:name="ZOTERO_BREF_xyz"/>"#,
+                    r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                    r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[{"id":1}]} </w:instrText></w:r>"#,
+                    r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                    r#"<w:r><w:t>1</w:t></w:r>"#,
+                    r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+                    r#"<w:bookmarkEnd w:id="1"/>"#,
+                    r#"</w:p><w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            commit_package(
+                &mut pkg,
+                &unlink_src,
+                &unlink_src,
+                false,
+                CommitOptions::default(),
+            )
+            .unwrap();
+        }
+
+        let u_src_s = unlink_src.display().to_string();
+        let u_out_s = unlink_out.display().to_string();
+        let reqs2 = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                "params": { "name": "wordx_cite_unlink", "arguments": { "file": &u_src_s, "output": &u_out_s, "kinds": "zotero" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": { "name": "wordx_validate", "arguments": { "file": &u_out_s } }
+            }),
+        );
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs2.as_bytes()),
+            &mut out2,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps2: Vec<Value> = String::from_utf8(out2)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let u_val: Value =
+            serde_json::from_str(resps2[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(u_val["fields_unlinked"], 1);
+        assert_eq!(u_val["bookmarks_unlinked"], 1);
+        assert_eq!(u_val["prefs_removed"], 1);
+        let v_val: Value =
+            serde_json::from_str(resps2[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(v_val["ok"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }

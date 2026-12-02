@@ -15,9 +15,9 @@ use wordx_pkg::{DocxPackage, SaveOptions, sha256_file_hex};
 use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
     ChartInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec, ConvertNotesResult,
-    DeleteBookmarkResult, ExportMarkdownOptions, FrontMatterSyncOptions, FrontMatterSyncReport,
-    LintProfile, ListItemInput, ListKind, MarkdownView, MediaAuditReport, MergePackageRead,
-    MergePackageWrite, MetaGetReport, MetaSetResult, MetaSetSpec, MetadataReport,
+    DeleteBookmarkResult, ExportMarkdownExtOptions, ExportMarkdownOptions, FrontMatterSyncOptions,
+    FrontMatterSyncReport, LintProfile, ListItemInput, ListKind, MarkdownView, MediaAuditReport,
+    MergePackageRead, MergePackageWrite, MetaGetReport, MetaSetResult, MetaSetSpec, MetadataReport,
     NestedXlsxPackage, NoteKind, NoteNumberFormat, NotePropsSpec, NoteRestart, NumberedEqLayout,
     NumberedEqOptions, NumberedEqReport, ParaSelector, RestartListResult, ReviewError,
     SanitizeReport, SdtSelector, SdtSetReport, SecurityAuditReport, SetNotePropsResult,
@@ -27,12 +27,12 @@ use wordx_review::{
     anonymize_authors_in_xml, apply_meta_set, audit_media_references, audit_package_security,
     convert_note, delete_bookmark, delete_note_with_opts, ensure_notes_in_content_types,
     ensure_notes_in_rels, ensure_styles_in_content_types, ensure_styles_in_rels,
-    ensure_theme_in_content_types, ensure_theme_in_rels, fix_duplicate_docpr_ids_in_parts,
-    import_styles_xml, insert_numbered_equation, inspect_chart, inspect_full_metadata,
-    inspect_metadata, is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks,
-    list_notes, list_numbered_paragraphs, markdown::export_markdown_with_media_sink,
-    normalize_macro_enabled_content_types, parse_csv_f64_values, parse_csv_strings,
-    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
+    ensure_theme_in_content_types, ensure_theme_in_rels, export_markdown_with_ext_opts,
+    fix_duplicate_docpr_ids_in_parts, import_styles_xml, insert_numbered_equation, inspect_chart,
+    inspect_full_metadata, inspect_metadata, is_macro_or_activex_part, list_bookmarks, list_charts,
+    list_hyperlinks, list_notes, list_numbered_paragraphs, normalize_macro_enabled_content_types,
+    parse_csv_f64_values, parse_csv_strings, prune_content_type_overrides_for_parts,
+    prune_unused_media_rels_in_xml, resolve_section_para_range, restart_list_range,
     sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, set_note_props,
     source_part_for_rels, split_package, strip_external_template_in_settings,
     strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
@@ -1713,6 +1713,11 @@ pub fn cmd_export_pages(
     Ok(())
 }
 
+#[inline]
+fn is_false_flag(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ExportMdCliReport {
     pub source: String,
@@ -1722,6 +1727,10 @@ pub struct ExportMdCliReport {
     pub extract_media_dir: Option<String>,
     pub view: String,
     pub frontmatter: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub include_comments: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
     pub media_files_written: usize,
     pub paragraphs_exported: usize,
     pub tables_exported: usize,
@@ -1785,6 +1794,7 @@ fn safe_streamed_media_filename(rel_path: &str) -> Result<&str, String> {
     }
 }
 
+#[cfg(test)]
 pub fn apply_export_md(
     input: &Path,
     output: Option<&Path>,
@@ -1792,18 +1802,65 @@ pub fn apply_export_md(
     view_raw: &str,
     frontmatter: bool,
 ) -> Result<(ExportMdCliReport, String), String> {
+    apply_export_md_with_opts(
+        input,
+        output,
+        extract_media_dir,
+        view_raw,
+        frontmatter,
+        false,
+        None,
+    )
+}
+
+pub fn apply_export_md_with_opts(
+    input: &Path,
+    output: Option<&Path>,
+    extract_media_dir: Option<&Path>,
+    view_raw: &str,
+    frontmatter: bool,
+    include_comments: bool,
+    section: Option<&str>,
+) -> Result<(ExportMdCliReport, String), String> {
     let view = MarkdownView::parse(view_raw).map_err(|e| e.to_string())?;
     let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+
+    let (para_range, resolved_section_title) =
+        if let Some(sec) = section.map(str::trim).filter(|s| !s.is_empty()) {
+            let doc_xml = pkg
+                .read_part_string("word/document.xml")
+                .map_err(|e| e.to_string())?;
+            let styles_xml = if pkg.has_part("word/styles.xml") {
+                Some(
+                    pkg.read_part_string("word/styles.xml")
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+            let (s_start, s_end_inc, span) =
+                resolve_section_para_range(&doc_xml, styles_xml.as_deref(), &idx, sec)
+                    .map_err(|e| e.to_string())?;
+            (Some((s_start, s_end_inc)), Some(span.title))
+        } else {
+            (None, None)
+        };
+
     let extract_media_prefix = extract_media_dir.map(|d| compute_media_prefix(output, d));
 
     let mut media_files_written = 0usize;
     let mut media_dir_created = false;
-    let res = export_markdown_with_media_sink(
+    let res = export_markdown_with_ext_opts(
         &PkgReadStore(&pkg),
-        &ExportMarkdownOptions {
-            view,
-            frontmatter,
-            extract_media_prefix,
+        &ExportMarkdownExtOptions {
+            base: ExportMarkdownOptions {
+                view,
+                frontmatter,
+                extract_media_prefix,
+            },
+            include_comments,
+            para_range,
         },
         &mut |rel_path, bytes| {
             if let Some(media_dir) = extract_media_dir {
@@ -1842,6 +1899,8 @@ pub fn apply_export_md(
         extract_media_dir: extract_media_dir.map(|d| d.display().to_string()),
         view: view.as_str().to_string(),
         frontmatter,
+        include_comments,
+        section: resolved_section_title,
         media_files_written,
         paragraphs_exported: res.paragraphs_exported,
         tables_exported: res.tables_exported,
@@ -1858,6 +1917,7 @@ pub fn apply_export_md(
     Ok((rep, res.markdown))
 }
 
+#[cfg(test)]
 pub fn cmd_export_md(
     input: &Path,
     output: Option<&Path>,
@@ -1866,7 +1926,38 @@ pub fn cmd_export_md(
     frontmatter: bool,
     json_out: bool,
 ) -> Result<(), String> {
-    let (rep, md_text) = apply_export_md(input, output, extract_media_dir, view_raw, frontmatter)?;
+    cmd_export_md_with_opts(
+        input,
+        output,
+        extract_media_dir,
+        view_raw,
+        frontmatter,
+        false,
+        None,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_export_md_with_opts(
+    input: &Path,
+    output: Option<&Path>,
+    extract_media_dir: Option<&Path>,
+    view_raw: &str,
+    frontmatter: bool,
+    include_comments: bool,
+    section: Option<&str>,
+    json_out: bool,
+) -> Result<(), String> {
+    let (rep, md_text) = apply_export_md_with_opts(
+        input,
+        output,
+        extract_media_dir,
+        view_raw,
+        frontmatter,
+        include_comments,
+        section,
+    )?;
     if json_out {
         println!(
             "{}",
@@ -5633,5 +5724,90 @@ mod tests {
         assert!(pkg2.modified_part_names().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_md_with_opts_supports_section_scoping_comments_and_media_streaming() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_export_md_ext_test");
+        let dir = _dir_guard.path();
+        let docx_path = dir.join("sec_comments.docx");
+        let out_md = dir.join("methods.md");
+        let media_dir = dir.join("media");
+        crate::commands::apply_new(&docx_path, "blank", "a4", None, None, true).unwrap();
+
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x02\x00\x00\x00\x90\x91\x68\x36".to_vec();
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        pkg.set_part_bytes("word/media/chart1.png", png_bytes);
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            &ct.replace(
+                "</Types>",
+                r#"<Default Extension="png" ContentType="image/png"/><Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/></Types>"#,
+            ),
+        );
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            &rels.replace(
+                "</Relationships>",
+                r#"<Relationship Id="rId20" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/chart1.png"/><Relationship Id="rId21" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/></Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/comments.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:comment w:id="1" w:author="ReviewerA" w:date="2026-10-01T00:00:00Z" w:initials="RA"><w:p><w:r><w:t>Check Methods sample size.</w:t></w:r></w:p></w:comment>"#,
+                r#"</w:comments>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Intro background text.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Methods</w:t></w:r></w:p>"#,
+                r#"<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>Methods protocol body.</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="914400"/><wp:docPr id="1" name="Chart"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId20"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Results</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Final results excluded from Methods export.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &docx_path,
+            &docx_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let (rep, md_text) = apply_export_md_with_opts(
+            &docx_path,
+            Some(&out_md),
+            Some(&media_dir),
+            "final",
+            false,
+            true,
+            Some("Methods"),
+        )
+        .unwrap();
+        assert_eq!(rep.section.as_deref(), Some("Methods"));
+        assert!(rep.include_comments);
+        assert_eq!(rep.media_files_written, 1);
+        assert!(media_dir.join("chart1.png").exists());
+        assert!(md_text.contains("# Methods"));
+        assert!(md_text.contains("Methods protocol body."));
+        assert!(md_text.contains("Check Methods sample size."));
+        assert!(!md_text.contains("Intro background text."));
+        assert!(!md_text.contains("Final results excluded"));
     }
 }

@@ -60,15 +60,20 @@ pub use edit::{
     edit_replace_text, edit_replace_text_with_opts, resolve_paragraph,
 };
 pub use figure::{
-    ExtentSpan, FigureAuditEntry, FigureAuditIssue, FigureAuditOptions, FigureAuditReport,
-    FigureEntry, FigureHAlign, FigureSourceStatus, FigureWrapMode, ImageDimensionsMeta,
-    ImageFormat, ImageInfo, RenumberChange, RenumberReport, RenumberRule, SourceMediaCandidate,
-    append_image_relationship, audit_figures_with_sources, build_drawing_xml,
+    ExtentSpan, FigureAuditEntry, FigureAuditExtendedOptions, FigureAuditIssue, FigureAuditOptions,
+    FigureAuditReport, FigureEntry, FigureHAlign, FigureOverflowFixItem, FigureOverflowFixReport,
+    FigurePropsReport, FigurePropsSpec, FigurePropsUpdate, FigureSelector, FigureSourceStatus,
+    FigureWrapMode, ImageDimensionsMeta, ImageFormat, ImageInfo, PartFigureAuditEntry,
+    PartFigureAuditReport, PartFigureEntry, RenumberChange, RenumberReport, RenumberRule,
+    SourceMediaCandidate, append_image_relationship, audit_figures_in_parts,
+    audit_figures_with_opts, audit_figures_with_sources, build_drawing_xml,
     build_inline_drawing_xml, build_svg_drawing_xml, build_svg_drawing_xml_with_wrap,
     compute_target_emu, compute_target_emu_with_max_width, ensure_image_content_type,
-    ensure_svg_content_type, insert_figure_paragraph, inspect_image_dimensions, list_figures,
+    ensure_svg_content_type, fix_figure_margin_overflows, insert_figure_paragraph,
+    inspect_image_dimensions, list_figures, list_figures_across_parts, list_figures_in_parts,
     next_doc_pr_id, next_doc_pr_id_across_parts, next_media_paths, parse_image_rels,
-    patch_drawing_dimensions, read_image_info, renumber_figures, replace_figure_media_in_drawing,
+    patch_drawing_dimensions, patch_figure_properties, patch_figure_props, read_image_info,
+    renumber_figures, replace_figure_media_in_drawing, resolve_part_image_rels,
     section_textwidth_emu,
 };
 pub use footnotes::{
@@ -105,8 +110,12 @@ pub use lint::{
     lint_document, lint_document_with_styles, lint_font_table_parts, lint_submission_package_parts,
 };
 pub use markdown::{
-    AppendMarkdownOptions, AppendMarkdownReport, ExportMarkdownOptions, ExportMarkdownResult,
-    ExtractedMedia, MarkdownView, append_markdown_to_doc, append_markdown_to_pkg, export_markdown,
+    AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
+    ExportMarkdownExtOptions, ExportMarkdownOptions, ExportMarkdownResult, ExtractedMedia,
+    MarkdownDocxParts, MarkdownView, ParsedFrontmatter, append_markdown_to_doc,
+    append_markdown_to_doc_ext, append_markdown_to_pkg, append_markdown_to_pkg_ext,
+    export_markdown, export_markdown_ext, export_markdown_with_ext_opts,
+    export_markdown_with_media_sink, markdown_to_docx_parts, parse_yaml_frontmatter,
 };
 pub use merge::{
     MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite, MergeReport,
@@ -142,9 +151,11 @@ pub use split::{
     SplitSliceOutput, parse_para_ranges, split_package,
 };
 pub use stats::{
-    DocStatsReport, SectionStats, StatsOptions, StatsView, compute_document_stats,
+    DocStatsReport, FilteredStatsReport, ResolvedSectionSpan, SectionStats, StatsFilterOptions,
+    StatsOptions, StatsView, compute_document_stats, compute_document_stats_filtered,
     extract_inline_outline_lvl, infer_heading_level_from_name, is_cjk_ideograph,
-    parse_styles_heading_levels, sync_app_xml_stats,
+    parse_styles_heading_levels, resolve_document_section_spans, resolve_section_para_range,
+    sync_app_xml_stats,
 };
 pub use styles::{
     HardenBibliographyStyleOptions, HardenBibliographyStyleReport, HardenTocStylesOptions,

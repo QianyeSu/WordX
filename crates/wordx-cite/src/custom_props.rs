@@ -816,6 +816,86 @@ pub(crate) fn render_property_elements(chunks: &[(String, String)], start_pid: i
     out
 }
 
+/// Surgically removes every Zotero custom property element (`ZOTERO_PREF`,
+/// `ZOTERO_PREF_*`, and `ZOTERO_BREF_*`) from `docProps/custom.xml` via
+/// [`PatchSet`], returning `(custom_xml.to_string(), 0)` untouched if none exist.
+pub fn remove_zotero_prefs(custom_xml: &str) -> Result<(String, usize), CiteError> {
+    if !custom_xml.contains("ZOTERO_PREF") && !custom_xml.contains("ZOTERO_BREF_") {
+        return Ok((custom_xml.to_string(), 0));
+    }
+
+    let mut reader = Reader::from_str(custom_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut patches = PatchSet::new();
+    let mut removed = 0usize;
+    let mut prop_depth = 0usize;
+    let mut active_start: Option<usize> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| wordx_span::SpanError::XmlParse {
+                offset: ev_start,
+                detail: e.to_string(),
+            })?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if e.local_name().as_ref() == "property" => {
+                if prop_depth == 0 && has_zotero_prop_name(e) {
+                    active_start = Some(ev_start);
+                }
+                prop_depth += 1;
+            }
+            Event::Empty(ref e) if e.local_name().as_ref() == "property" => {
+                if prop_depth == 0 && has_zotero_prop_name(e) {
+                    patches.delete(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                    removed += 1;
+                }
+            }
+            Event::End(ref e) if e.local_name().as_ref() == "property" => {
+                prop_depth = prop_depth.saturating_sub(1);
+                if prop_depth == 0 {
+                    if let Some(start) = active_start.take() {
+                        patches.delete(ByteSpan { start, end: ev_end });
+                        removed += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if removed == 0 {
+        return Ok((custom_xml.to_string(), 0));
+    }
+
+    let updated = patches.apply(custom_xml)?;
+    Ok((updated, removed))
+}
+
+fn is_zotero_custom_prop_name(name: &str) -> bool {
+    name == "ZOTERO_PREF" || name.starts_with("ZOTERO_PREF_") || name.starts_with("ZOTERO_BREF_")
+}
+
+fn has_zotero_prop_name(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.local_name().as_ref() == "name" {
+            return match attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                Ok(cow) => is_zotero_custom_prop_name(cow.as_ref()),
+                Err(_) => is_zotero_custom_prop_name(attr.value.as_ref()),
+            };
+        }
+    }
+    false
+}
+
 /// Ensures `_rels/.rels` declares `docProps/custom.xml` when `custom.xml` is newly added.
 pub fn ensure_custom_props_in_root_rels(rels_xml: &str) -> Result<(String, bool), CiteError> {
     if rels_xml.contains("docProps/custom.xml") || rels_xml.contains(CUSTOM_PROPS_REL_TYPE) {
@@ -1014,5 +1094,46 @@ mod tests {
             custom_items[0].style_id.as_deref(),
             Some("http://www.zotero.org/styles/nature")
         );
+    }
+
+    #[test]
+    fn removes_zotero_prefs_multi_chunk_and_bref_preserving_other_props() {
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="ProjectCode"><vt:lpwstr>PROJ-9</vt:lpwstr></property>"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="ZOTERO_PREF"><vt:lpwstr>legacy</vt:lpwstr></property>"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="4" name="ZOTERO_PREF_1"><vt:lpwstr>chunk1</vt:lpwstr></property>"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="5" name="ZOTERO_PREF_2"><vt:lpwstr>chunk2</vt:lpwstr></property>"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="6" name="ZOTERO_PREF_3"><vt:lpwstr>chunk3</vt:lpwstr></property>"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="7" name="ZOTERO_BREF_abc123"><vt:lpwstr>ref</vt:lpwstr></property>"#,
+            r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="8" name="ReviewerStatus"><vt:lpwstr>Approved</vt:lpwstr></property>"#,
+            r#"</Properties>"#,
+        );
+
+        let (cleaned, removed) = remove_zotero_prefs(xml).unwrap();
+        assert_eq!(removed, 5);
+        verify_well_formed_xml(&cleaned).unwrap();
+        assert!(!cleaned.contains("ZOTERO_PREF"));
+        assert!(!cleaned.contains("ZOTERO_BREF_"));
+        assert!(cleaned.contains(r#"name="ProjectCode""#));
+        assert!(cleaned.contains("PROJ-9"));
+        assert!(cleaned.contains(r#"name="ReviewerStatus""#));
+        assert!(cleaned.contains("Approved"));
+        assert!(read_zotero_prefs(Some(&cleaned)).unwrap().is_none());
+    }
+
+    #[test]
+    fn remove_zotero_prefs_is_zero_touch_when_absent() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+            "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\n",
+            "  <property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"2\" name=\"ProjectCode\"><vt:lpwstr>PROJ-9</vt:lpwstr></property>\n",
+            "</Properties>\n",
+        );
+
+        let (out, removed) = remove_zotero_prefs(xml).unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(out, xml);
     }
 }

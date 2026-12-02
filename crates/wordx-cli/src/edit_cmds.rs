@@ -7,18 +7,21 @@ use wordx_review::comments::{
     add_comment_with_range_and_extensible, delete_comment_with_extensible,
 };
 use wordx_review::{
-    AppendMarkdownOptions, AppendMarkdownReport, EditOptions, ParaSelector, RichMode,
-    append_markdown_to_pkg, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text_with_opts, ensure_comments_in_content_types, ensure_comments_in_rels,
-    parse_comments, table_append_row, table_set_cell, toggle_checkbox,
+    AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
+    EditOptions, ParaSelector, ParsedFrontmatter, RichMode, append_markdown_to_pkg_ext,
+    edit_delete_paragraph, edit_insert_paragraph, edit_replace_text_with_opts,
+    ensure_comments_in_content_types, ensure_comments_in_rels, parse_comments, table_append_row,
+    table_set_cell, toggle_checkbox,
 };
-use wordx_span::{DocumentIndex, parse_table_structure};
+use wordx_span::{DocumentIndex, TableRowSpan, parse_table_structure};
 
 use crate::commands::{
     CommitOptions, PaginatedResult, PkgWriteStore, ReadFormat, ReadView, SearchHitItem,
-    commit_package, resolve_part_path, search_docx_parts, strip_comments_from_package,
+    commit_package, resolve_part_path, search_docx_parts_with_section, strip_comments_from_package,
 };
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_search(
     path: &Path,
     pattern: &str,
@@ -30,11 +33,30 @@ pub fn cmd_search(
     offset: Option<usize>,
     max_chars: Option<usize>,
 ) -> Result<(), String> {
+    cmd_search_with_section(
+        path, pattern, part, None, use_regex, view, json_out, limit, offset, max_chars,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_search_with_section(
+    path: &Path,
+    pattern: &str,
+    part: Option<&str>,
+    section: Option<&str>,
+    use_regex: bool,
+    view: ReadView,
+    json_out: bool,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let is_all_parts = part
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("all"));
-    let all_hits = search_docx_parts(&pkg, None, part, pattern, use_regex, view)?;
+    let all_hits =
+        search_docx_parts_with_section(&pkg, None, part, section, pattern, use_regex, view)?;
     let paginated = limit.is_some() || offset.is_some() || max_chars.is_some();
 
     if !paginated {
@@ -270,6 +292,29 @@ pub fn cmd_edit_insert(
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct AppendMdReportJson {
+    #[serde(flatten)]
+    pub base: AppendMarkdownReport,
+    pub footnotes_inserted: usize,
+    pub callouts_inserted: usize,
+    pub task_items_inserted: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frontmatter: Option<ParsedFrontmatter>,
+}
+
+impl From<AppendMarkdownExtReport> for AppendMdReportJson {
+    fn from(r: AppendMarkdownExtReport) -> Self {
+        Self {
+            base: r.base,
+            footnotes_inserted: r.footnotes_inserted,
+            callouts_inserted: r.callouts_inserted,
+            task_items_inserted: r.task_items_inserted,
+            frontmatter: r.frontmatter,
+        }
+    }
+}
+
 pub fn apply_edit_append_md(
     pkg: &mut DocxPackage,
     md_str: Option<&str>,
@@ -278,6 +323,17 @@ pub fn apply_edit_append_md(
     track: bool,
     author: &str,
 ) -> Result<AppendMarkdownReport, String> {
+    apply_edit_append_md_ext(pkg, md_str, md_file, after, track, author).map(|r| r.base)
+}
+
+pub fn apply_edit_append_md_ext(
+    pkg: &mut DocxPackage,
+    md_str: Option<&str>,
+    md_file: Option<&Path>,
+    after: Option<&str>,
+    track: bool,
+    author: &str,
+) -> Result<AppendMarkdownExtReport, String> {
     let md_content = match (md_str, md_file) {
         (Some(s), None) => s.to_string(),
         (None, Some(p)) => {
@@ -290,14 +346,18 @@ pub fn apply_edit_append_md(
         }
     };
     let mut store = PkgWriteStore(pkg);
-    append_markdown_to_pkg(
+    append_markdown_to_pkg_ext(
         &mut store,
         &md_content,
-        &AppendMarkdownOptions {
-            after: after.map(str::to_string),
-            track_changes: track,
-            author: author.to_string(),
-            date_iso: None,
+        &AppendMarkdownExtOptions {
+            base: AppendMarkdownOptions {
+                after: after.map(str::to_string),
+                track_changes: track,
+                author: author.to_string(),
+                date_iso: None,
+            },
+            no_trailing_empty_para: false,
+            apply_frontmatter_to_core: true,
         },
     )
     .map_err(|e| e.to_string())
@@ -318,18 +378,18 @@ pub fn cmd_edit_append_md(
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_edit_append_md(&mut pkg, md, md_file, after, track, author)?;
+    let rep = apply_edit_append_md_ext(&mut pkg, md, md_file, after, track, author)?;
     let save_rep = commit_package(&mut pkg, input, dest, track, commit)?;
 
     #[derive(Serialize)]
     struct AppendMdCliOut {
         #[serde(flatten)]
-        report: AppendMarkdownReport,
+        report: AppendMdReportJson,
         dry_run: bool,
         destination: Option<String>,
     }
     let out = AppendMdCliOut {
-        report: rep,
+        report: rep.into(),
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
@@ -346,13 +406,16 @@ pub fn cmd_edit_append_md(
             .map(|d| format!(" -> {d}"))
             .unwrap_or_default();
         println!(
-            "{prefix} Appended Markdown (paras={}, headings={}, lists={}, tables={}, math={}, track={}){tail}",
-            out.report.paragraphs_inserted,
-            out.report.headings_inserted,
-            out.report.lists_inserted,
-            out.report.tables_inserted,
-            out.report.math_blocks_inserted,
-            out.report.track_changes
+            "{prefix} Appended Markdown (paras={}, headings={}, lists={}, tables={}, math={}, footnotes={}, callouts={}, tasks={}, track={}){tail}",
+            out.report.base.paragraphs_inserted,
+            out.report.base.headings_inserted,
+            out.report.base.lists_inserted,
+            out.report.base.tables_inserted,
+            out.report.base.math_blocks_inserted,
+            out.report.footnotes_inserted,
+            out.report.callouts_inserted,
+            out.report.task_items_inserted,
+            out.report.base.track_changes
         );
     }
     Ok(())
@@ -448,6 +511,44 @@ pub fn cmd_table_list(path: &Path, json_out: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub fn format_table_read_markdown(rows: &[TableRowSpan]) -> Vec<String> {
+    rows.iter()
+        .map(|r| {
+            let cells: Vec<String> = r
+                .cells
+                .iter()
+                .map(|c| {
+                    let coord = if c.grid_span > 1 {
+                        format!(
+                            "[r{}c{}..c{} span={}]",
+                            r.row_idx,
+                            c.grid_col,
+                            c.grid_col + c.grid_span - 1,
+                            c.grid_span
+                        )
+                    } else {
+                        format!("[r{}c{}]", r.row_idx, c.grid_col)
+                    };
+                    let vmerge_tag = match c.v_merge {
+                        Some(ref vm) => format!(" [vMerge={vm}]"),
+                        None => String::new(),
+                    };
+                    let nested_tag = if c.has_nested_table {
+                        " [nested table]"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{coord} {}{vmerge_tag}{nested_tag}",
+                        c.text.replace('\n', " / ")
+                    )
+                })
+                .collect();
+            format!("| {} |", cells.join(" | "))
+        })
+        .collect()
+}
+
 pub fn cmd_table_read(path: &Path, table_idx: usize, format: ReadFormat) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let doc_xml = pkg
@@ -470,26 +571,8 @@ pub fn cmd_table_read(path: &Path, table_idx: usize, format: ReadFormat) -> Resu
             );
         }
         ReadFormat::Md => {
-            for r in &rows {
-                let cells: Vec<String> = r
-                    .cells
-                    .iter()
-                    .enumerate()
-                    .map(|(c_i, c)| {
-                        let nested_tag = if c.has_nested_table {
-                            " [nested table]"
-                        } else {
-                            ""
-                        };
-                        format!(
-                            "[r{}c{}] {}{nested_tag}",
-                            r.row_idx,
-                            c_i,
-                            c.text.replace('\n', " / ")
-                        )
-                    })
-                    .collect();
-                println!("| {} |", cells.join(" | "));
+            for line in format_table_read_markdown(&rows) {
+                println!("{line}");
             }
         }
     }
@@ -1317,6 +1400,7 @@ mod tests {
         )
         .unwrap();
 
+        use crate::commands::search_docx_parts;
         let disk_pkg = DocxPackage::open(&doc_path).unwrap();
         let hits = search_docx_parts(
             &disk_pkg,
@@ -1353,5 +1437,133 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn table_read_md_uses_logical_grid_col_matching_set_cell_on_grid_span_and_vmerge() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_table_grid_col_test");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("merged_table.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", None, None, true).unwrap();
+
+        let doc_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>SpanAB</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>ColC</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>GroupStart</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>B1</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>C1</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>B2</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>C2</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string("word/document.xml", doc_xml);
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let disk_pkg = DocxPackage::open(&doc_path).unwrap();
+        let disk_xml = disk_pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&disk_xml).unwrap();
+        let rows = parse_table_structure(&disk_xml, idx.tables[0].span).unwrap();
+        let md_lines = format_table_read_markdown(&rows);
+        assert_eq!(md_lines[0], "| [r0c0..c1 span=2] SpanAB | [r0c2] ColC |");
+        assert_eq!(
+            md_lines[1],
+            "| [r1c0] GroupStart [vMerge=restart] | [r1c1] B1 | [r1c2] C1 |"
+        );
+        assert_eq!(
+            md_lines[2],
+            "| [r2c0]  [vMerge=continue] | [r2c1] B2 | [r2c2] C2 |"
+        );
+
+        // `table set-cell --col 2` on row 0 updates logical grid_col=2 (`[r0c2]`), not ordinal 1!
+        let (updated_xml, _) = table_set_cell(
+            &disk_xml,
+            &idx,
+            0,
+            0,
+            2,
+            "ColC-Edited",
+            &EditOptions {
+                track_changes: false,
+                author: "Tester".to_string(),
+                date_iso: None,
+                mode: RichMode::Plain,
+                allow_citation_delete: false,
+                word_diff: true,
+            },
+        )
+        .unwrap();
+        let idx2 = DocumentIndex::parse(&updated_xml).unwrap();
+        let rows2 = parse_table_structure(&updated_xml, idx2.tables[0].span).unwrap();
+        let md2 = format_table_read_markdown(&rows2);
+        assert_eq!(md2[0], "| [r0c0..c1 span=2] SpanAB | [r0c2] ColC-Edited |");
+    }
+
+    #[test]
+    fn append_md_ext_supports_frontmatter_footnotes_tasks_callouts_and_table_align() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_append_md_ext_test");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("append_ext.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", None, None, true).unwrap();
+
+        let md = concat!(
+            "---\n",
+            "title: Wave Four Study\n",
+            "author: Ada Lovelace\n",
+            "---\n\n",
+            "# Methods\n\n",
+            "Observed pattern[^n1].\n\n",
+            "> [!NOTE] Calibration\n",
+            "> Verified against baseline.\n\n",
+            "- [x] Complete run\n",
+            "- [ ] Pending check\n\n",
+            "| Metric | Value | Note |\n",
+            "| :--- | :---: | ---: |\n",
+            "| Alpha | 0.95 | pass |\n\n",
+            "[^n1]: Synthetic footnote entry.\n",
+        );
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        let rep =
+            apply_edit_append_md_ext(&mut pkg, Some(md), None, None, false, "Tester").unwrap();
+        assert!(rep.footnotes_inserted >= 1);
+        assert!(rep.callouts_inserted >= 1);
+        assert!(rep.task_items_inserted >= 2);
+        assert_eq!(
+            rep.frontmatter.as_ref().and_then(|f| f.title.as_deref()),
+            Some("Wave Four Study")
+        );
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let reopened = DocxPackage::open(&doc_path).unwrap();
+        assert!(reopened.has_part("word/footnotes.xml"));
+        let core_xml = reopened.read_part_string("docProps/core.xml").unwrap();
+        assert!(core_xml.contains("Wave Four Study"));
+        assert!(core_xml.contains("Ada Lovelace"));
+        let val = crate::commands::build_validate_report(&doc_path).unwrap();
+        assert!(val.ok, "expected valid docx: {val:?}");
     }
 }

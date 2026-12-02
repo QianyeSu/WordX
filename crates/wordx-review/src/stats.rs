@@ -1,10 +1,12 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
-use wordx_cite::detect_citations;
-use wordx_span::{ByteSpan, DocumentIndex, PatchSet};
+use wordx_cite::{CitationKind, DetectedCitation, detect_citations};
+use wordx_span::{ByteSpan, DocumentIndex, ParagraphSpan, PatchSet};
 
 use crate::ReviewError;
 use crate::footnotes::{NoteKind, list_notes};
@@ -76,6 +78,37 @@ pub struct DocStatsReport {
     pub reading_time_minutes: f64,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub sections: Vec<SectionStats>,
+}
+
+/// Resolved hierarchical paragraph span for a single heading and its subsections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSectionSpan {
+    pub title: String,
+    pub level: u8,
+    pub heading_para_idx: usize,
+    pub start_para_idx: usize,
+    pub end_para_idx_inclusive: usize,
+}
+
+/// Filter options for section-aware and body-only document statistics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsFilterOptions {
+    pub body_only: bool,
+    pub exclude_refs: bool,
+    pub exclude_captions: bool,
+    pub exclude_sections: Vec<String>,
+    pub section: Option<String>,
+    pub view: StatsView,
+}
+
+/// Document statistics report paired with section/filter exclusion metadata.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FilteredStatsReport {
+    pub report: DocStatsReport,
+    pub excluded_paragraphs: usize,
+    pub excluded_words: usize,
+    pub excluded_sections_matched: Vec<String>,
+    pub active_section: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -172,15 +205,41 @@ pub fn infer_heading_level_from_name(raw: &str) -> Option<u8> {
     None
 }
 
-/// Parses `word/styles.xml` into a map of paragraph `w:styleId -> 1-based heading level`.
-pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
-    let mut map = HashMap::new();
+#[derive(Default)]
+struct RawStyleEntry {
+    name: Option<String>,
+    outline_lvl: Option<u8>,
+    based_on: Option<String>,
+}
+
+#[derive(Default)]
+struct StylesMeta {
+    heading_levels: HashMap<String, u8>,
+    caption_styles: HashSet<String>,
+    bib_styles: HashSet<String>,
+}
+
+fn is_caption_style_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("caption")
+        || trimmed.contains("题注")
+        || trimmed.contains("图题")
+        || trimmed.contains("表题")
+        || trimmed.contains("图注")
+        || trimmed.contains("表注")
+}
+
+fn parse_styles_meta(styles_xml: &str) -> StylesMeta {
+    let mut entries: HashMap<String, RawStyleEntry> = HashMap::new();
     let mut reader = Reader::from_str(styles_xml);
     reader.config_mut().trim_text(false);
 
     let mut cur_id: Option<String> = None;
-    let mut cur_level: Option<u8> = None;
-    let mut cur_name: Option<String> = None;
+    let mut cur_entry = RawStyleEntry::default();
 
     loop {
         match reader.read_event() {
@@ -200,8 +259,7 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
                     }
                     if is_para {
                         cur_id = style_id;
-                        cur_level = None;
-                        cur_name = None;
+                        cur_entry = RawStyleEntry::default();
                     } else {
                         cur_id = None;
                     }
@@ -209,7 +267,14 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
                 "w:name" if cur_id.is_some() => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "w:val" {
-                            cur_name = Some(a.value.to_string());
+                            cur_entry.name = Some(a.value.to_string());
+                        }
+                    }
+                }
+                "w:basedOn" if cur_id.is_some() => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "w:val" {
+                            cur_entry.based_on = Some(a.value.to_string());
                         }
                     }
                 }
@@ -219,7 +284,7 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
                             && let Ok(v) = a.value.trim().parse::<u8>()
                             && v <= 8
                         {
-                            cur_level = Some(v + 1);
+                            cur_entry.outline_lvl = Some(v + 1);
                         }
                     }
                 }
@@ -229,7 +294,14 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
                 "w:name" if cur_id.is_some() => {
                     for a in e.attributes().flatten() {
                         if a.key.as_ref() == "w:val" {
-                            cur_name = Some(a.value.to_string());
+                            cur_entry.name = Some(a.value.to_string());
+                        }
+                    }
+                }
+                "w:basedOn" if cur_id.is_some() => {
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == "w:val" {
+                            cur_entry.based_on = Some(a.value.to_string());
                         }
                     }
                 }
@@ -239,7 +311,7 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
                             && let Ok(v) = a.value.trim().parse::<u8>()
                             && v <= 8
                         {
-                            cur_level = Some(v + 1);
+                            cur_entry.outline_lvl = Some(v + 1);
                         }
                     }
                 }
@@ -247,21 +319,90 @@ pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
             },
             Ok(Event::End(ref e)) if e.name().as_ref() == "w:style" => {
                 if let Some(id) = cur_id.take() {
-                    let resolved = cur_level
-                        .or_else(|| cur_name.as_deref().and_then(infer_heading_level_from_name))
-                        .or_else(|| infer_heading_level_from_name(&id));
-                    if let Some(lvl) = resolved {
-                        map.insert(id, lvl);
-                    }
+                    entries.insert(id, std::mem::take(&mut cur_entry));
                 }
-                cur_level = None;
-                cur_name = None;
             }
             _ => {}
         }
     }
 
-    map
+    let mut meta = StylesMeta::default();
+    for id in entries.keys() {
+        let mut heading_lvl: Option<u8> = None;
+        let mut is_caption = false;
+        let mut is_bib = false;
+        let mut cur: &str = id;
+        let mut visited = HashSet::new();
+
+        for _ in 0..32 {
+            if !visited.insert(cur) {
+                break;
+            }
+            let Some(entry) = entries.get(cur) else {
+                if heading_lvl.is_none() {
+                    heading_lvl = infer_heading_level_from_name(cur);
+                }
+                if is_caption_style_name(cur) {
+                    is_caption = true;
+                }
+                if crate::lint::is_reference_or_bibliography_style_name(cur) {
+                    is_bib = true;
+                }
+                break;
+            };
+
+            if heading_lvl.is_none() {
+                heading_lvl = entry
+                    .outline_lvl
+                    .or_else(|| {
+                        entry
+                            .name
+                            .as_deref()
+                            .and_then(infer_heading_level_from_name)
+                    })
+                    .or_else(|| infer_heading_level_from_name(cur));
+            }
+            if !is_caption
+                && (is_caption_style_name(cur)
+                    || entry.name.as_deref().is_some_and(is_caption_style_name))
+            {
+                is_caption = true;
+            }
+            if !is_bib
+                && (crate::lint::is_reference_or_bibliography_style_name(cur)
+                    || entry
+                        .name
+                        .as_deref()
+                        .is_some_and(crate::lint::is_reference_or_bibliography_style_name))
+            {
+                is_bib = true;
+            }
+            if heading_lvl.is_some() && is_caption && is_bib {
+                break;
+            }
+            match entry.based_on.as_deref() {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+
+        if let Some(lvl) = heading_lvl {
+            meta.heading_levels.insert(id.clone(), lvl);
+        }
+        if is_caption {
+            meta.caption_styles.insert(id.clone());
+        }
+        if is_bib {
+            meta.bib_styles.insert(id.clone());
+        }
+    }
+
+    meta
+}
+
+/// Parses `word/styles.xml` into a map of paragraph `w:styleId -> 1-based heading level`.
+pub fn parse_styles_heading_levels(styles_xml: &str) -> HashMap<String, u8> {
+    parse_styles_meta(styles_xml).heading_levels
 }
 
 /// Extracts an inline `<w:outlineLvl w:val="..."/>` (converted to 1-based level) from `<w:pPr>`.
@@ -305,13 +446,499 @@ pub fn extract_inline_outline_lvl(para_xml: &str) -> Option<u8> {
     None
 }
 
-fn compute_slice_section_stats(
+fn extract_raw_headings(
+    doc_xml: &str,
+    style_levels: &HashMap<String, u8>,
+    index: &DocumentIndex,
+) -> Vec<(usize, u8, String)> {
+    let mut raw_headings = Vec::new();
+    for p in &index.paragraphs {
+        let lvl = extract_inline_outline_lvl(p.span.slice(doc_xml)).or_else(|| {
+            p.style.as_deref().and_then(|st| {
+                style_levels
+                    .get(st)
+                    .copied()
+                    .or_else(|| infer_heading_level_from_name(st))
+            })
+        });
+        let Some(level) = lvl else {
+            continue;
+        };
+        let title = p.final_text.trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        raw_headings.push((p.index, level, title));
+    }
+    raw_headings
+}
+
+fn build_resolved_section_spans(
+    raw_headings: &[(usize, u8, String)],
+    para_count: usize,
+) -> Vec<ResolvedSectionSpan> {
+    if para_count == 0 || raw_headings.is_empty() {
+        return Vec::new();
+    }
+    let last_p_idx = para_count - 1;
+    let mut out = Vec::with_capacity(raw_headings.len());
+    for (i, (h_idx, level, title)) in raw_headings.iter().enumerate() {
+        let mut end_idx = last_p_idx;
+        for (next_idx, next_level, _) in &raw_headings[i + 1..] {
+            if *next_level <= *level {
+                end_idx = next_idx.saturating_sub(1);
+                break;
+            }
+        }
+        out.push(ResolvedSectionSpan {
+            title: title.clone(),
+            level: *level,
+            heading_para_idx: *h_idx,
+            start_para_idx: *h_idx,
+            end_para_idx_inclusive: end_idx.max(*h_idx),
+        });
+    }
+    out
+}
+
+/// Resolves all headings in `index` into hierarchical [`ResolvedSectionSpan`] intervals.
+///
+/// Each heading's `end_para_idx_inclusive` extends until the paragraph immediately preceding
+/// the next heading of equal or higher importance (`next.level <= current.level`), or the end
+/// of the document.
+pub fn resolve_document_section_spans(
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    index: &DocumentIndex,
+) -> Vec<ResolvedSectionSpan> {
+    let style_levels = styles_xml
+        .map(parse_styles_heading_levels)
+        .unwrap_or_default();
+    let raw_headings = extract_raw_headings(doc_xml, &style_levels, index);
+    build_resolved_section_spans(&raw_headings, index.paragraphs.len())
+}
+
+fn format_heading_list(spans: &[&ResolvedSectionSpan]) -> String {
+    const LIMIT: usize = 6;
+    let mut items: Vec<String> = spans
+        .iter()
+        .take(LIMIT)
+        .map(|s| format!("'{}'", s.title))
+        .collect();
+    if spans.len() > LIMIT {
+        items.push(format!("... (+{} more)", spans.len() - LIMIT));
+    }
+    items.join(", ")
+}
+
+fn resolve_section_from_spans(
+    spans: &[ResolvedSectionSpan],
+    heading_query: &str,
+) -> Result<(usize, usize, ResolvedSectionSpan), ReviewError> {
+    let query = heading_query.trim();
+    if query.is_empty() {
+        return Err(ReviewError::Edit(
+            "section heading query cannot be empty".to_string(),
+        ));
+    }
+    if spans.is_empty() {
+        return Err(ReviewError::Edit(format!(
+            "section '{query}' not found: document contains no headings"
+        )));
+    }
+
+    let query_lower = query.to_lowercase();
+    let tiers: [Vec<&ResolvedSectionSpan>; 4] = [
+        spans.iter().filter(|s| s.title == query).collect(),
+        spans
+            .iter()
+            .filter(|s| s.title.to_lowercase() == query_lower)
+            .collect(),
+        spans
+            .iter()
+            .filter(|s| s.title.to_lowercase().starts_with(&query_lower))
+            .collect(),
+        spans
+            .iter()
+            .filter(|s| s.title.to_lowercase().contains(&query_lower))
+            .collect(),
+    ];
+
+    for matches in tiers {
+        if matches.len() == 1 {
+            let s = matches[0].clone();
+            return Ok((s.start_para_idx, s.end_para_idx_inclusive, s));
+        }
+        if matches.len() > 1 {
+            return Err(ReviewError::Edit(format!(
+                "ambiguous section heading '{query}': matches {} headings ({})",
+                matches.len(),
+                format_heading_list(&matches)
+            )));
+        }
+    }
+
+    let all_refs: Vec<&ResolvedSectionSpan> = spans.iter().collect();
+    Err(ReviewError::Edit(format!(
+        "section '{query}' not found; available headings: {}",
+        format_heading_list(&all_refs)
+    )))
+}
+
+/// Resolves a heading query to its `(start_para_idx, end_para_idx_inclusive, ResolvedSectionSpan)`.
+///
+/// Matching order: exact match, case-insensitive exact match, unique case-insensitive prefix,
+/// then unique case-insensitive substring. Returns a descriptive [`ReviewError`] if missing or
+/// ambiguous.
+pub fn resolve_section_para_range(
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    index: &DocumentIndex,
+    heading_query: &str,
+) -> Result<(usize, usize, ResolvedSectionSpan), ReviewError> {
+    let spans = resolve_document_section_spans(doc_xml, styles_xml, index);
+    resolve_section_from_spans(&spans, heading_query)
+}
+
+#[inline]
+fn view_text(p: &ParagraphSpan, view: StatsView) -> &str {
+    match view {
+        StatsView::Final => &p.final_text,
+        StatsView::Original => &p.original_text,
+    }
+}
+
+fn leading_section_num_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:(?:\d+(?:\.\d+)*|[IVX]+|[A-Z])\.\s+|\d+(?:\.\d+)*\s+)").unwrap()
+    })
+}
+
+fn normalize_section_heading(title: &str) -> String {
+    let trimmed = title.trim();
+    let stripped = leading_section_num_regex()
+        .replace(trimmed, "")
+        .into_owned();
+    stripped
+        .trim()
+        .trim_end_matches([':', '：', '.', '。', '-', '–', '—'])
+        .trim()
+        .to_lowercase()
+}
+
+fn is_references_section_title(title: &str) -> bool {
+    let norm = normalize_section_heading(title);
+    matches!(
+        norm.as_str(),
+        "references" | "bibliography" | "参考文献" | "works cited" | "literature cited"
+    )
+}
+
+fn is_non_main_body_section_title(title: &str) -> bool {
+    let norm = normalize_section_heading(title);
+    if matches!(
+        norm.as_str(),
+        "abstract"
+            | "摘要"
+            | "methods"
+            | "online methods"
+            | "materials and methods"
+            | "methods and materials"
+            | "acknowledgments"
+            | "acknowledgements"
+            | "acknowledgment"
+            | "acknowledgement"
+            | "致谢"
+            | "鸣谢"
+            | "references"
+            | "bibliography"
+            | "参考文献"
+            | "works cited"
+            | "literature cited"
+            | "author contributions"
+            | "author contribution"
+            | "authors' contributions"
+            | "competing interests"
+            | "competing interest"
+            | "competing financial interests"
+            | "conflict of interest"
+            | "conflicts of interest"
+            | "declaration of competing interest"
+            | "declarations of competing interest"
+            | "data availability"
+            | "data availability statement"
+            | "data and code availability"
+            | "code availability"
+            | "code availability statement"
+            | "extended data"
+            | "extended data figures"
+            | "extended data tables"
+            | "extended data figures and tables"
+            | "extended data figure legends"
+            | "supplementary information"
+            | "supplementary material"
+            | "supplementary materials"
+            | "supporting information"
+            | "supplementary text"
+            | "supplementary methods"
+            | "supplementary notes"
+            | "supplementary figures"
+            | "supplementary tables"
+            | "appendix"
+            | "appendices"
+            | "附录"
+    ) {
+        return true;
+    }
+
+    const PREFIXES: [&str; 27] = [
+        "appendix ",
+        "appendix:",
+        "appendix：",
+        "appendix-",
+        "appendix–",
+        "appendix—",
+        "appendix (",
+        "appendix（",
+        "extended data ",
+        "extended data:",
+        "supplementary information ",
+        "supplementary information:",
+        "supplementary material ",
+        "supplementary materials ",
+        "supporting information ",
+        "acknowledgments ",
+        "acknowledgments:",
+        "acknowledgements ",
+        "acknowledgements:",
+        "data availability ",
+        "code availability ",
+        "author contributions ",
+        "competing interests ",
+        "附录 ",
+        "附录:",
+        "附录：",
+        "附录-",
+    ];
+    if PREFIXES.iter().any(|p| norm.starts_with(p)) {
+        return true;
+    }
+
+    static APPENDIX_COMPACT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = APPENDIX_COMPACT_RE.get_or_init(|| {
+        Regex::new(r"^(?:appendix\s*[a-z0-9]+|附录\s*[a-z0-9一二三四五六七八九十]+)\b").unwrap()
+    });
+    re.is_match(&norm)
+}
+
+fn caption_subfig_punct_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)[a-z]\s*[|.:：—–]",
+        )
+        .unwrap()
+    })
+}
+
+fn caption_lead_prose_check_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(?:(?:extended\s+data|supplementary)\s+)?(?:fig(?:ure)?\.?|table)\s*(?:[Ss]\d+|\d+(?:[.\-–]\d+)?)\s+([a-zA-Z]+)\b",
+        )
+        .unwrap()
+    })
+}
+
+fn is_caption_paragraph(p: &ParagraphSpan, text: &str, styles_meta: &StylesMeta) -> bool {
+    if let Some(st) = p.style.as_deref()
+        && (styles_meta.caption_styles.contains(st) || is_caption_style_name(st))
+    {
+        return true;
+    }
+    let clean = text.trim_start_matches(['\u{FEFF}', '\u{200B}']).trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if caption_subfig_punct_regex().is_match(clean) {
+        return true;
+    }
+    if !crate::lint::is_standalone_caption_text(clean) {
+        return false;
+    }
+    // Guard against uppercase prose starters such as "Figure 1 Shows ...".
+    if let Some(caps) = caption_lead_prose_check_regex().captures(clean)
+        && let Some(word) = caps.get(1)
+    {
+        let lower = word.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "shows"
+                | "show"
+                | "illustrates"
+                | "illustrate"
+                | "presents"
+                | "present"
+                | "displays"
+                | "display"
+                | "demonstrates"
+                | "demonstrate"
+                | "compares"
+                | "compare"
+                | "summarizes"
+                | "summarize"
+                | "summarises"
+                | "summarise"
+                | "reveals"
+                | "reveal"
+                | "confirms"
+                | "confirm"
+                | "indicates"
+                | "indicate"
+                | "depicts"
+                | "depict"
+                | "plots"
+                | "plot"
+                | "maps"
+                | "map"
+                | "highlights"
+                | "highlight"
+                | "provides"
+                | "provide"
+                | "lists"
+                | "list"
+                | "reports"
+                | "report"
+                | "suggests"
+                | "suggest"
+                | "gives"
+                | "give"
+                | "contains"
+                | "contain"
+                | "describes"
+                | "describe"
+                | "examines"
+                | "examine"
+                | "evaluates"
+                | "evaluate"
+                | "quantifies"
+                | "quantify"
+                | "is"
+                | "are"
+                | "was"
+                | "were"
+                | "has"
+                | "have"
+                | "can"
+                | "may"
+                | "will"
+                | "would"
+                | "also"
+                | "further"
+                | "clearly"
+                | "directly"
+                | "and"
+                | "or"
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mark_bib_field_paras(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    citations: &[DetectedCitation],
+    excluded_mask: &mut [bool],
+    scope_start: usize,
+    scope_end: usize,
+) {
+    let mark_para = |pi: usize, mask: &mut [bool]| {
+        if pi >= scope_start && pi <= scope_end && pi < mask.len() {
+            mask[pi] = true;
+        }
+    };
+
+    for c in citations {
+        let is_bib = matches!(
+            c.kind,
+            CitationKind::ZoteroBibl | CitationKind::EndNoteReflist | CitationKind::NoteExpressBib
+        ) || (c.kind == CitationKind::WordBuiltIn
+            && c.field_index
+                .and_then(|fi| index.fields.get(fi))
+                .is_some_and(|f| {
+                    let instr = f.instr_text.trim();
+                    instr == "BIBLIOGRAPHY" || instr.starts_with("BIBLIOGRAPHY ")
+                }));
+        if !is_bib {
+            continue;
+        }
+        if let Some(fi) = c.field_index
+            && let Some(field) = index.fields.get(fi)
+        {
+            match (field.para_idx, field.end_para_idx) {
+                (Some(s), Some(e)) if s <= e => {
+                    for pi in s..=e {
+                        mark_para(pi, excluded_mask);
+                    }
+                    continue;
+                }
+                (Some(s), _) => {
+                    mark_para(s, excluded_mask);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(pi) = c.para_idx {
+            mark_para(pi, excluded_mask);
+        } else {
+            for p in &index.paragraphs[scope_start..=scope_end] {
+                if p.span.start < c.span.end && c.span.start < p.span.end {
+                    mark_para(p.index, excluded_mask);
+                }
+            }
+        }
+    }
+
+    for pi in crate::lint::collect_bibliography_field_para_indices(index) {
+        mark_para(pi, excluded_mask);
+    }
+
+    for p in &index.paragraphs[scope_start..=scope_end] {
+        if !excluded_mask[p.index] && p.span.slice(doc_xml).contains("ADDIN ZOTERO_BIBL") {
+            excluded_mask[p.index] = true;
+        }
+    }
+}
+
+fn citation_in_included_paras(
+    c: &DetectedCitation,
+    index: &DocumentIndex,
+    included_mask: &[bool],
+) -> bool {
+    if let Some(pi) = c.para_idx {
+        return included_mask.get(pi).copied().unwrap_or(false);
+    }
+    index.paragraphs.iter().any(|p| {
+        included_mask.get(p.index).copied().unwrap_or(false)
+            && p.span.start < c.span.end
+            && c.span.start < p.span.end
+    })
+}
+
+fn compute_slice_section_stats_filtered(
     heading: String,
     level: u8,
     start_p_idx: usize,
     end_p_idx: usize,
     idx: &DocumentIndex,
-    opts: &StatsOptions,
+    view: StatsView,
+    exclude_tables: bool,
+    excluded_mask: &[bool],
 ) -> SectionStats {
     let slice = if idx.paragraphs.is_empty() || start_p_idx > end_p_idx {
         &[][..]
@@ -326,20 +953,20 @@ fn compute_slice_section_stats(
     let mut figures = 0usize;
 
     for p in slice {
+        if excluded_mask.get(p.index).copied().unwrap_or(false) {
+            continue;
+        }
         if let Some(ti) = p.table_idx {
             seen_tables.insert(ti);
         }
         if p.has_drawings {
             figures += 1;
         }
-        if opts.exclude_tables && p.in_table {
+        if exclude_tables && p.in_table {
             continue;
         }
         paragraphs += 1;
-        let text = match opts.view {
-            StatsView::Final => &p.final_text,
-            StatsView::Original => &p.original_text,
-        };
+        let text = view_text(p, view);
         if !text.trim().is_empty() {
             non_empty_paragraphs += 1;
         }
@@ -363,35 +990,32 @@ fn compute_slice_section_stats(
     }
 }
 
-/// Computes EN/CJK word counts, character counts, reading time, structural counts, and
-/// optional per-section breakdowns in a single pass over `DocumentIndex`.
-pub fn compute_document_stats(
+fn compute_stats_internal(
     doc_xml: &str,
     styles_xml: Option<&str>,
     footnotes_xml: Option<&str>,
     endnotes_xml: Option<&str>,
     opts: &StatsOptions,
-) -> Result<DocStatsReport, ReviewError> {
+    filter: &StatsFilterOptions,
+) -> Result<FilteredStatsReport, ReviewError> {
     let idx = DocumentIndex::parse(doc_xml)?;
-    let mut m = TextMetrics::default();
-    let mut paragraphs = 0usize;
-    let mut non_empty_paragraphs = 0usize;
+    let styles_meta = styles_xml.map(parse_styles_meta).unwrap_or_default();
+    let effective_view = if filter.view != StatsView::Final {
+        filter.view
+    } else {
+        opts.view
+    };
 
-    for p in &idx.paragraphs {
-        if opts.exclude_tables && p.in_table {
-            continue;
-        }
-        paragraphs += 1;
-        let text = match opts.view {
-            StatsView::Final => &p.final_text,
-            StatsView::Original => &p.original_text,
-        };
-        if !text.trim().is_empty() {
-            non_empty_paragraphs += 1;
-        }
-        m.add_assign(count_text_metrics(text));
-    }
+    let raw_headings = extract_raw_headings(doc_xml, &styles_meta.heading_levels, &idx);
+    let section_spans = build_resolved_section_spans(&raw_headings, idx.paragraphs.len());
 
+    let active_span = match filter.section.as_deref() {
+        Some(query) => Some(resolve_section_from_spans(&section_spans, query)?),
+        None => None,
+    };
+    let active_section = active_span.as_ref().map(|(_, _, s)| s.title.clone());
+
+    let citations = detect_citations(doc_xml, &idx);
     let fn_items = match footnotes_xml {
         Some(xml) => list_notes(xml, doc_xml, NoteKind::Footnote)?,
         None => Vec::new(),
@@ -401,57 +1025,212 @@ pub fn compute_document_stats(
         None => Vec::new(),
     };
 
-    if opts.include_footnotes {
-        for item in fn_items.iter().chain(en_items.iter()) {
-            m.add_assign(count_text_metrics(&item.text));
+    if idx.paragraphs.is_empty() {
+        let mut m = TextMetrics::default();
+        if opts.include_footnotes && active_span.is_none() {
+            for item in fn_items.iter().chain(en_items.iter()) {
+                m.add_assign(count_text_metrics(&item.text));
+            }
+        }
+        let total_words_equivalent = m.en_words + m.cjk_chars;
+        let raw_minutes = m.en_words as f64 / 200.0 + m.cjk_chars as f64 / 300.0;
+        return Ok(FilteredStatsReport {
+            report: DocStatsReport {
+                en_words: m.en_words,
+                cjk_chars: m.cjk_chars,
+                total_words_equivalent,
+                chars_no_spaces: m.chars_no_spaces,
+                chars_with_spaces: m.chars_with_spaces,
+                paragraphs: 0,
+                non_empty_paragraphs: 0,
+                tables: 0,
+                figures: 0,
+                equations: 0,
+                citations: 0,
+                footnotes: fn_items.len(),
+                endnotes: en_items.len(),
+                reading_time_minutes: (raw_minutes * 100.0).round() / 100.0,
+                sections: Vec::new(),
+            },
+            excluded_paragraphs: 0,
+            excluded_words: 0,
+            excluded_sections_matched: Vec::new(),
+            active_section,
+        });
+    }
+
+    let (scope_start, scope_end) = match &active_span {
+        Some((s, e, _)) => (*s, (*e).min(idx.paragraphs.len() - 1)),
+        None => (0, idx.paragraphs.len() - 1),
+    };
+
+    let exclude_refs_eff = filter.body_only || filter.exclude_refs;
+    let exclude_captions_eff = filter.body_only || filter.exclude_captions;
+    let custom_excludes: Vec<String> = filter
+        .exclude_sections
+        .iter()
+        .flat_map(|entry| entry.split(','))
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut excluded_mask = vec![false; idx.paragraphs.len()];
+    let mut excluded_sections_matched = Vec::new();
+    let mut seen_matched_headings = HashSet::new();
+
+    for span in &section_spans {
+        if span.end_para_idx_inclusive < scope_start || span.start_para_idx > scope_end {
+            continue;
+        }
+        let is_active_root = active_span
+            .as_ref()
+            .is_some_and(|(_, _, act)| act.heading_para_idx == span.heading_para_idx);
+        let title_lower = span.title.to_lowercase();
+        let matched_custom = !custom_excludes.is_empty()
+            && custom_excludes
+                .iter()
+                .any(|pat| title_lower.contains(pat.as_str()));
+        let matched_refs = exclude_refs_eff && is_references_section_title(&span.title);
+        let matched_body =
+            filter.body_only && !is_active_root && is_non_main_body_section_title(&span.title);
+
+        if matched_custom || matched_refs || matched_body {
+            let s = span.start_para_idx.max(scope_start);
+            let e = span.end_para_idx_inclusive.min(scope_end);
+            for slot in &mut excluded_mask[s..=e] {
+                *slot = true;
+            }
+            if seen_matched_headings.insert(span.heading_para_idx) {
+                excluded_sections_matched.push(span.title.clone());
+            }
         }
     }
 
-    let sections = if opts.by_section && !idx.paragraphs.is_empty() {
-        let style_levels = styles_xml
-            .map(parse_styles_heading_levels)
-            .unwrap_or_default();
-        let mut raw_headings: Vec<(usize, u8, String)> = Vec::new();
-        for p in &idx.paragraphs {
-            let lvl = extract_inline_outline_lvl(p.span.slice(doc_xml)).or_else(|| {
-                p.style.as_deref().and_then(|st| {
-                    style_levels
-                        .get(st)
-                        .copied()
-                        .or_else(|| infer_heading_level_from_name(st))
-                })
-            });
-            let Some(level) = lvl else {
-                continue;
-            };
-            let title = p.final_text.trim().to_string();
-            if title.is_empty() {
-                continue;
+    if exclude_refs_eff {
+        mark_bib_field_paras(
+            doc_xml,
+            &idx,
+            &citations,
+            &mut excluded_mask,
+            scope_start,
+            scope_end,
+        );
+        for p in &idx.paragraphs[scope_start..=scope_end] {
+            if !excluded_mask[p.index]
+                && let Some(st) = p.style.as_deref()
+                && (styles_meta.bib_styles.contains(st)
+                    || crate::lint::is_reference_or_bibliography_style_name(st))
+            {
+                excluded_mask[p.index] = true;
             }
-            raw_headings.push((p.index, level, title));
         }
+    }
 
+    if exclude_captions_eff {
+        for p in &idx.paragraphs[scope_start..=scope_end] {
+            if !excluded_mask[p.index] {
+                let text = view_text(p, effective_view);
+                if is_caption_paragraph(p, text, &styles_meta) {
+                    excluded_mask[p.index] = true;
+                }
+            }
+        }
+    }
+
+    let mut m = TextMetrics::default();
+    let mut paragraphs = 0usize;
+    let mut non_empty_paragraphs = 0usize;
+    let mut excluded_paragraphs = 0usize;
+    let mut excluded_words = 0usize;
+    let mut seen_tables = BTreeSet::new();
+    let mut figures_in_scope = 0usize;
+    let mut included_mask = vec![false; idx.paragraphs.len()];
+
+    for p in &idx.paragraphs[scope_start..=scope_end] {
+        let is_excluded = excluded_mask[p.index];
+        if !is_excluded {
+            if let Some(ti) = p.table_idx {
+                seen_tables.insert(ti);
+            }
+            if p.has_drawings {
+                figures_in_scope += 1;
+            }
+        }
+        if opts.exclude_tables && p.in_table {
+            continue;
+        }
+        let text = view_text(p, effective_view);
+        if is_excluded {
+            excluded_paragraphs += 1;
+            let pm = count_text_metrics(text);
+            excluded_words += pm.en_words + pm.cjk_chars;
+            continue;
+        }
+        included_mask[p.index] = true;
+        paragraphs += 1;
+        if !text.trim().is_empty() {
+            non_empty_paragraphs += 1;
+        }
+        m.add_assign(count_text_metrics(text));
+    }
+
+    let is_scoped_or_filtered = active_span.is_some() || excluded_paragraphs > 0;
+
+    let mut footnotes_count = 0usize;
+    let mut endnotes_count = 0usize;
+    for item in &fn_items {
+        let in_scope = match item.para_idx {
+            Some(pi) => included_mask.get(pi).copied().unwrap_or(false),
+            None => !is_scoped_or_filtered,
+        };
+        if in_scope {
+            footnotes_count += 1;
+            if opts.include_footnotes {
+                m.add_assign(count_text_metrics(&item.text));
+            }
+        }
+    }
+    for item in &en_items {
+        let in_scope = match item.para_idx {
+            Some(pi) => included_mask.get(pi).copied().unwrap_or(false),
+            None => !is_scoped_or_filtered,
+        };
+        if in_scope {
+            endnotes_count += 1;
+            if opts.include_footnotes {
+                m.add_assign(count_text_metrics(&item.text));
+            }
+        }
+    }
+
+    let sections = if opts.by_section {
         let last_p_idx = idx.paragraphs.len() - 1;
         let mut out = Vec::new();
         if raw_headings.is_empty() {
-            out.push(compute_slice_section_stats(
-                "(Document)".to_string(),
-                0,
-                0,
-                last_p_idx,
-                &idx,
-                opts,
-            ));
+            if excluded_mask[scope_start..=scope_end].iter().any(|&ex| !ex) {
+                out.push(compute_slice_section_stats_filtered(
+                    "(Document)".to_string(),
+                    0,
+                    scope_start,
+                    scope_end,
+                    &idx,
+                    effective_view,
+                    opts.exclude_tables,
+                    &excluded_mask,
+                ));
+            }
         } else {
             let first_h = raw_headings[0].0;
-            if first_h > 0 {
-                let pre = compute_slice_section_stats(
+            if active_span.is_none() && first_h > 0 {
+                let pre = compute_slice_section_stats_filtered(
                     "(Preamble)".to_string(),
                     0,
                     0,
                     first_h - 1,
                     &idx,
-                    opts,
+                    effective_view,
+                    opts.exclude_tables,
+                    &excluded_mask,
                 );
                 if pre.total_words_equivalent > 0 || pre.tables > 0 || pre.figures > 0 {
                     out.push(pre);
@@ -463,13 +1242,23 @@ pub fn compute_document_stats(
                     .map(|(next_start, _, _)| next_start.saturating_sub(1))
                     .unwrap_or(last_p_idx)
                     .max(*start);
-                out.push(compute_slice_section_stats(
+                if end < scope_start || *start > scope_end {
+                    continue;
+                }
+                let cs = (*start).max(scope_start);
+                let ce = end.min(scope_end);
+                if excluded_mask[cs..=ce].iter().all(|&ex| ex) {
+                    continue;
+                }
+                out.push(compute_slice_section_stats_filtered(
                     title.clone(),
                     *level,
-                    *start,
-                    end,
+                    cs,
+                    ce,
                     &idx,
-                    opts,
+                    effective_view,
+                    opts.exclude_tables,
+                    &excluded_mask,
                 ));
             }
         }
@@ -478,27 +1267,99 @@ pub fn compute_document_stats(
         Vec::new()
     };
 
+    let (tables, figures, equations, citations_count) = if !is_scoped_or_filtered {
+        (
+            idx.tables.len(),
+            idx.drawing_count,
+            idx.math_spans.len(),
+            citations.len(),
+        )
+    } else {
+        let eq_count = idx
+            .math_spans
+            .iter()
+            .filter(|ms| {
+                ms.para_idx
+                    .is_some_and(|pi| pi >= scope_start && pi <= scope_end && !excluded_mask[pi])
+            })
+            .count();
+        let cit_count = citations
+            .iter()
+            .filter(|c| citation_in_included_paras(c, &idx, &included_mask))
+            .count();
+        (seen_tables.len(), figures_in_scope, eq_count, cit_count)
+    };
+
     let total_words_equivalent = m.en_words + m.cjk_chars;
     let raw_minutes = m.en_words as f64 / 200.0 + m.cjk_chars as f64 / 300.0;
     let reading_time_minutes = (raw_minutes * 100.0).round() / 100.0;
 
-    Ok(DocStatsReport {
-        en_words: m.en_words,
-        cjk_chars: m.cjk_chars,
-        total_words_equivalent,
-        chars_no_spaces: m.chars_no_spaces,
-        chars_with_spaces: m.chars_with_spaces,
-        paragraphs,
-        non_empty_paragraphs,
-        tables: idx.tables.len(),
-        figures: idx.drawing_count,
-        equations: idx.math_spans.len(),
-        citations: detect_citations(doc_xml, &idx).len(),
-        footnotes: fn_items.len(),
-        endnotes: en_items.len(),
-        reading_time_minutes,
-        sections,
+    Ok(FilteredStatsReport {
+        report: DocStatsReport {
+            en_words: m.en_words,
+            cjk_chars: m.cjk_chars,
+            total_words_equivalent,
+            chars_no_spaces: m.chars_no_spaces,
+            chars_with_spaces: m.chars_with_spaces,
+            paragraphs,
+            non_empty_paragraphs,
+            tables,
+            figures,
+            equations,
+            citations: citations_count,
+            footnotes: footnotes_count,
+            endnotes: endnotes_count,
+            reading_time_minutes,
+            sections,
+        },
+        excluded_paragraphs,
+        excluded_words,
+        excluded_sections_matched,
+        active_section,
     })
+}
+
+/// Computes EN/CJK word counts, character counts, reading time, structural counts, and
+/// optional per-section breakdowns in a single pass over `DocumentIndex`.
+pub fn compute_document_stats(
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    footnotes_xml: Option<&str>,
+    endnotes_xml: Option<&str>,
+    opts: &StatsOptions,
+) -> Result<DocStatsReport, ReviewError> {
+    let filter = StatsFilterOptions {
+        view: opts.view,
+        ..StatsFilterOptions::default()
+    };
+    Ok(compute_stats_internal(
+        doc_xml,
+        styles_xml,
+        footnotes_xml,
+        endnotes_xml,
+        opts,
+        &filter,
+    )?
+    .report)
+}
+
+/// Computes section-aware and body-only filtered document statistics alongside exclusion counts.
+pub fn compute_document_stats_filtered(
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    footnotes_xml: Option<&str>,
+    endnotes_xml: Option<&str>,
+    opts: &StatsOptions,
+    filter: &StatsFilterOptions,
+) -> Result<FilteredStatsReport, ReviewError> {
+    compute_stats_internal(
+        doc_xml,
+        styles_xml,
+        footnotes_xml,
+        endnotes_xml,
+        opts,
+        filter,
+    )
 }
 
 /// Updates `<Words>`, `<Characters>`, `<CharactersWithSpaces>`, and `<Paragraphs>` inside
@@ -743,5 +1604,285 @@ mod tests {
         assert!(created.contains("<Characters>420</Characters>"));
         assert!(created.contains("<CharactersWithSpaces>510</CharactersWithSpaces>"));
         assert!(created.contains("<Paragraphs>12</Paragraphs>"));
+    }
+
+    #[test]
+    fn resolves_hierarchical_section_spans_and_para_ranges() {
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="H2"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="CustomH1"><w:name w:val="Custom Heading"/><w:basedOn w:val="H1"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Intro paragraph.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="CustomH1"/></w:pPr><w:r><w:t>Methods</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="H2"/></w:pPr><w:r><w:t>Data Collection</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Sample details.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="H2"/></w:pPr><w:r><w:t>Statistical Analysis</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Regression steps.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Results and Discussion</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Key findings.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let spans = resolve_document_section_spans(doc, Some(styles), &idx);
+        assert_eq!(spans.len(), 5);
+
+        // Introduction (P0..=P1)
+        assert_eq!(spans[0].title, "Introduction");
+        assert_eq!(spans[0].level, 1);
+        assert_eq!(
+            (spans[0].start_para_idx, spans[0].end_para_idx_inclusive),
+            (0, 1)
+        );
+
+        // Methods (P2..=P6, includes both H2 subsections)
+        assert_eq!(spans[1].title, "Methods");
+        assert_eq!(spans[1].level, 1);
+        assert_eq!(
+            (spans[1].start_para_idx, spans[1].end_para_idx_inclusive),
+            (2, 6)
+        );
+
+        // Data Collection (P3..=P4)
+        assert_eq!(spans[2].title, "Data Collection");
+        assert_eq!(spans[2].level, 2);
+        assert_eq!(
+            (spans[2].start_para_idx, spans[2].end_para_idx_inclusive),
+            (3, 4)
+        );
+
+        // Exact, case-insensitive exact, prefix, and substring resolution
+        assert_eq!(
+            resolve_section_para_range(doc, Some(styles), &idx, "Methods")
+                .unwrap()
+                .0,
+            2
+        );
+        assert_eq!(
+            resolve_section_para_range(doc, Some(styles), &idx, "methods")
+                .unwrap()
+                .1,
+            6
+        );
+        assert_eq!(
+            resolve_section_para_range(doc, Some(styles), &idx, "Data")
+                .unwrap()
+                .2
+                .title,
+            "Data Collection"
+        );
+        assert_eq!(
+            resolve_section_para_range(doc, Some(styles), &idx, "Discussion")
+                .unwrap()
+                .2
+                .title,
+            "Results and Discussion"
+        );
+
+        // Missing & ambiguous queries
+        assert!(resolve_section_para_range(doc, Some(styles), &idx, "   ").is_err());
+        assert!(resolve_section_para_range(doc, Some(styles), &idx, "Nonexistent").is_err());
+        assert!(resolve_section_para_range(doc, Some(styles), &idx, "a").is_err());
+    }
+
+    #[test]
+    fn filtered_stats_body_only_excludes_non_body_sections_refs_and_captions() {
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="H2"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="CapStyle"><w:name w:val="caption"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // P0..=P1: Abstract (2 + 1 = 3 words)
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Abstract</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Summary text.</w:t></w:r></w:p>"#,
+            // P2..=P5: Introduction (1 + 6 + 0(cap) + 0(cap) = 7 main body words)
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Figure 1 shows the core metric.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="CapStyle"/></w:pPr><w:r><w:t>Unlabeled styled caption.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Fig. 1 | Observed trend panel.</w:t></w:r></w:p>"#,
+            // P6..=P9: Methods + nested H2 (excluded by body_only)
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Methods</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Solver config.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="H2"/></w:pPr><w:r><w:t>Grid Setup</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Uniform grid.</w:t></w:r></w:p>"#,
+            // P10..=P11: Data Availability
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Data Availability</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Public archive.</w:t></w:r></w:p>"#,
+            // P12..=P13: Extended Data
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Extended Data</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Extended Data Fig. 1 | Extra panel.</w:t></w:r></w:p>"#,
+            // P14..=P15: References
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>References</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Doe 2024 Journal.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+
+        let full = compute_document_stats(doc, Some(styles), None, None, &StatsOptions::default())
+            .unwrap();
+        let filtered = compute_document_stats_filtered(
+            doc,
+            Some(styles),
+            None,
+            None,
+            &StatsOptions {
+                by_section: true,
+                ..StatsOptions::default()
+            },
+            &StatsFilterOptions {
+                body_only: true,
+                ..StatsFilterOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Main body only: "Introduction"(1) + "Figure 1 shows the core metric."(6) = 7
+        assert_eq!(filtered.report.en_words, 7);
+        assert_eq!(filtered.report.paragraphs, 2);
+        assert_eq!(filtered.excluded_paragraphs, 14);
+        assert_eq!(
+            filtered.report.total_words_equivalent + filtered.excluded_words,
+            full.total_words_equivalent
+        );
+        assert_eq!(
+            filtered.excluded_sections_matched,
+            vec![
+                "Abstract",
+                "Methods",
+                "Data Availability",
+                "Extended Data",
+                "References"
+            ]
+        );
+        assert_eq!(filtered.report.sections.len(), 1);
+        assert_eq!(filtered.report.sections[0].heading, "Introduction");
+        assert_eq!(filtered.active_section, None);
+
+        // Explicitly scoping to --section Methods with --body-only preserves Methods itself.
+        let methods_scoped = compute_document_stats_filtered(
+            doc,
+            Some(styles),
+            None,
+            None,
+            &StatsOptions::default(),
+            &StatsFilterOptions {
+                body_only: true,
+                section: Some("Methods".to_string()),
+                ..StatsFilterOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(methods_scoped.active_section.as_deref(), Some("Methods"));
+        // "Methods"(1) + "Solver config."(2) + "Grid Setup"(2) + "Uniform grid."(2) = 7
+        assert_eq!(methods_scoped.report.en_words, 7);
+    }
+
+    #[test]
+    fn filtered_stats_exclude_refs_handles_zotero_bib_fields_and_styles() {
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="RefEntry"><w:name w:val="Bibliography"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Results</w:t></w:r></w:p>"#,
+            // Body para with inline ZOTERO_ITEM citation (kept!)
+            r#"<w:p><w:r><w:t xml:space="preserve">Observed pattern </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"c1","citationItems":[]} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>(1)</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve"> holds.</w:t></w:r></w:p>"#,
+            // Multi-paragraph ZOTERO_BIBL field (P2..=P3)
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL {} CSL_BIBLIOGRAPHY </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>First bib item.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Second bib item.</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // Bibliography style paragraph (P4)
+            r#"<w:p><w:pPr><w:pStyle w:val="RefEntry"/></w:pPr><w:r><w:t>Third styled ref.</w:t></w:r></w:p>"#,
+            // References section (P5..=P6)
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>参考文献</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>中文文献条目。</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+
+        let res = compute_document_stats_filtered(
+            doc,
+            Some(styles),
+            None,
+            None,
+            &StatsOptions::default(),
+            &StatsFilterOptions {
+                exclude_refs: true,
+                ..StatsFilterOptions::default()
+            },
+        )
+        .unwrap();
+
+        // "Results"(1) + "Observed pattern (1) holds."(4) = 5 EN words
+        assert_eq!(res.report.en_words, 5);
+        assert_eq!(res.report.cjk_chars, 0);
+        assert_eq!(res.report.citations, 1);
+        assert_eq!(res.excluded_paragraphs, 5);
+        assert_eq!(res.excluded_sections_matched, vec!["参考文献"]);
+    }
+
+    #[test]
+    fn filtered_stats_exclude_captions_and_custom_sections() {
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="H1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="FigStyle"><w:name w:val="图题"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Analysis</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Table 1 summarizes key parameters.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Figure 2 | Main spatial pattern.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Table 1. Model constants.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Extended Data Table 1: Extra values.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="FigStyle"/></w:pPr><w:r><w:t>图 1 模型结构图</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>附图 2 补充实验</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>附表 1 参数表</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="H1"/></w:pPr><w:r><w:t>Appendix A: Derivations</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Proof steps here.</w:t></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+
+        let res = compute_document_stats_filtered(
+            doc,
+            Some(styles),
+            None,
+            None,
+            &StatsOptions::default(),
+            &StatsFilterOptions {
+                exclude_captions: true,
+                exclude_sections: vec!["appendix, nonmatching".to_string()],
+                ..StatsFilterOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Only "Analysis"(1) + "Table 1 summarizes key parameters."(5) = 6 EN words
+        assert_eq!(res.report.en_words, 6);
+        assert_eq!(res.report.cjk_chars, 0);
+        assert_eq!(res.report.paragraphs, 2);
+        assert_eq!(res.excluded_paragraphs, 8);
+        assert_eq!(
+            res.excluded_sections_matched,
+            vec!["Appendix A: Derivations"]
+        );
     }
 }

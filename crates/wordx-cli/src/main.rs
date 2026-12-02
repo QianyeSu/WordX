@@ -28,31 +28,33 @@ use cite_cmds::{
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use commands::{
-    CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadView,
+    CommitOptions, EXIT_OK, EXIT_RUNTIME_ERROR, FailOn, ReadFormat, ReadSliceOptions, ReadView,
     classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
-    cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new_with_opts,
-    cmd_outline, cmd_read, cmd_stats, cmd_template_fill, cmd_template_inspect, cmd_textbox_list,
-    cmd_textbox_read, cmd_textbox_replace_text, cmd_undo, cmd_validate, cmd_validate_with_opts,
+    cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new_full,
+    cmd_outline, cmd_read_with_opts, cmd_stats_with_opts, cmd_template_fill, cmd_template_inspect,
+    cmd_textbox_list, cmd_textbox_read, cmd_textbox_replace_text, cmd_undo, cmd_validate,
+    cmd_validate_with_opts,
 };
 use config::WordxConfig;
 use doc_cmds::{
     cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_chart_inspect, cmd_chart_list,
-    cmd_chart_update_data, cmd_export_md, cmd_export_pages, cmd_export_pdf, cmd_footnote_add,
-    cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list, cmd_footnote_props, cmd_link_add,
-    cmd_link_check, cmd_link_list, cmd_link_update, cmd_list_add, cmd_list_ls, cmd_list_restart,
-    cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set, cmd_sanitize, cmd_sdt_get, cmd_sdt_list,
-    cmd_sdt_set, cmd_split, cmd_style_import, cmd_sync_fields, cmd_sync_frontmatter,
-    parse_custom_kv_args,
+    cmd_chart_update_data, cmd_export_md_with_opts, cmd_export_pages, cmd_export_pdf,
+    cmd_footnote_add, cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list,
+    cmd_footnote_props, cmd_link_add, cmd_link_check, cmd_link_list, cmd_link_update, cmd_list_add,
+    cmd_list_ls, cmd_list_restart, cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set,
+    cmd_sanitize, cmd_sdt_get, cmd_sdt_list, cmd_sdt_set, cmd_split, cmd_style_import,
+    cmd_sync_fields, cmd_sync_frontmatter, parse_custom_kv_args,
 };
 use edit_cmds::{
     cmd_comments_add, cmd_comments_delete, cmd_comments_strip, cmd_edit_append_md, cmd_edit_delete,
     cmd_edit_insert, cmd_edit_replace, cmd_review_accept_all, cmd_review_accept_all_with_part,
-    cmd_review_stats, cmd_search, cmd_table_append_row, cmd_table_checkbox, cmd_table_list,
-    cmd_table_read, cmd_table_set_cell,
+    cmd_review_stats, cmd_search_with_section, cmd_table_append_row, cmd_table_checkbox,
+    cmd_table_list, cmd_table_read, cmd_table_set_cell,
 };
 use figure_cmds::{
-    cmd_figure_audit, cmd_figure_insert, cmd_figure_link, cmd_figure_list, cmd_figure_renumber,
-    cmd_figure_reorder, cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
+    cmd_figure_audit_with_opts, cmd_figure_insert, cmd_figure_link, cmd_figure_list,
+    cmd_figure_props, cmd_figure_renumber, cmd_figure_reorder, cmd_figure_replace, cmd_figure_sync,
+    cmd_xref_list, cmd_xref_sync,
 };
 use format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, cmd_format_bib_style, cmd_format_break,
@@ -76,7 +78,7 @@ use table_cmds::{
     cmd_table_sync, cmd_table_widths,
 };
 use wordx_cite::ZoteroSearchFilter;
-use wordx_review::HeaderFooterSlot;
+use wordx_review::{HeaderFooterSlot, StatsFilterOptions};
 
 use crate::batch::cmd_batch;
 use crate::commands::ProfileArg;
@@ -116,13 +118,15 @@ impl From<CompletionShell> for Shell {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Create a new minimal valid .docx file from embedded OOXML presets or a .dotx template
+    /// Create a new minimal valid .docx file from embedded OOXML presets, a .dotx template, or Markdown (--from-md)
     New {
         file: PathBuf,
         #[arg(long, default_value = "blank")]
         preset: String,
         #[arg(long)]
         from_dotx: Option<PathBuf>,
+        #[arg(long)]
+        from_md: Option<PathBuf>,
         #[arg(long)]
         clear_body: bool,
         #[arg(long)]
@@ -164,6 +168,16 @@ enum Commands {
         #[arg(long)]
         include_footnotes: bool,
         #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        body_only: bool,
+        #[arg(long)]
+        exclude_refs: bool,
+        #[arg(long)]
+        exclude_captions: bool,
+        #[arg(long, value_delimiter = ',')]
+        exclude_sections: Vec<String>,
+        #[arg(long)]
         sync_app_xml: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -182,11 +196,19 @@ enum Commands {
         #[arg(long)]
         range: Option<String>,
         #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
         part: Option<String>,
         #[arg(long, value_enum, default_value_t = ReadFormat::Md)]
         format: ReadFormat,
         #[arg(long, value_enum, default_value_t = ReadView::Final)]
         view: ReadView,
+        #[arg(long)]
+        inline_tables: bool,
+        #[arg(long)]
+        include_notes: bool,
+        #[arg(long)]
+        include_comments: bool,
         #[arg(long)]
         limit: Option<usize>,
         #[arg(long)]
@@ -201,6 +223,8 @@ enum Commands {
         /// Target part (`body`, `all`, `header1`, `footer1`, `footnotes`, `endnotes`, `comments`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
+        #[arg(long)]
+        section: Option<String>,
         #[arg(long)]
         regex: bool,
         #[arg(long, value_enum, default_value_t = ReadView::Final)]
@@ -2045,7 +2069,47 @@ enum FigureCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Audit embedded figures for DPI, PNG alpha transparency, aspect distortion, and --source-dir SHA-256 staleness
+    /// Edit DrawingML figure properties (alt-text, title, width/height/scale, wrap, alignment)
+    Props {
+        file: PathBuf,
+        #[arg(long, alias = "figure")]
+        index: Option<usize>,
+        #[arg(long)]
+        rid: Option<String>,
+        #[arg(long)]
+        caption: Option<String>,
+        #[arg(long)]
+        descr: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        width_cm: Option<f64>,
+        #[arg(long)]
+        width_pt: Option<f64>,
+        #[arg(long)]
+        width_in: Option<f64>,
+        #[arg(long)]
+        height_cm: Option<f64>,
+        #[arg(long)]
+        scale: Option<f64>,
+        #[arg(long)]
+        allow_overflow: bool,
+        #[arg(long)]
+        wrap: Option<String>,
+        #[arg(long, alias = "h-align")]
+        align: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit embedded figures for DPI, PNG alpha transparency, aspect distortion, missing alt-text, margin overflow, and --source-dir SHA-256 staleness
     Audit {
         file: PathBuf,
         #[arg(long)]
@@ -2054,6 +2118,16 @@ enum FigureCmd {
         min_dpi: f64,
         #[arg(long)]
         require_opaque: bool,
+        #[arg(long)]
+        fix_overflow: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -2315,7 +2389,7 @@ enum ExportCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Export .docx to clean GFM Markdown (headings, lists, tables, OMML math, footnotes, media)
+    /// Export .docx to clean GFM Markdown (headings, lists, tables, OMML math, footnotes, comments, media)
     Md {
         file: PathBuf,
         #[arg(short, long)]
@@ -2326,6 +2400,10 @@ enum ExportCmd {
         view: String,
         #[arg(long)]
         frontmatter: bool,
+        #[arg(long)]
+        include_comments: bool,
+        #[arg(long)]
+        section: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -3382,16 +3460,18 @@ fn run_main() -> u8 {
             file,
             preset,
             from_dotx,
+            from_md,
             clear_body,
             title,
             author,
             paper,
             force,
             json,
-        } => cmd_new_with_opts(
+        } => cmd_new_full(
             &file,
             &preset,
             from_dotx.as_deref(),
+            from_md.as_deref(),
             clear_body,
             &paper,
             title.as_deref(),
@@ -3407,6 +3487,11 @@ fn run_main() -> u8 {
             by_section,
             exclude_tables,
             include_footnotes,
+            section,
+            body_only,
+            exclude_refs,
+            exclude_captions,
+            exclude_sections,
             sync_app_xml,
             output,
             dry_run,
@@ -3416,13 +3501,23 @@ fn run_main() -> u8 {
         } => wordx_review::StatsView::parse(&view)
             .map_err(|e| e.to_string())
             .and_then(|parsed_view| {
-                cmd_stats(
+                let filter = StatsFilterOptions {
+                    body_only,
+                    exclude_refs,
+                    exclude_captions,
+                    exclude_sections,
+                    section: section.clone(),
+                    view: parsed_view,
+                };
+                cmd_stats_with_opts(
                     &file,
                     output.as_deref(),
                     parsed_view,
                     by_section,
                     exclude_tables,
                     include_footnotes,
+                    section.as_deref(),
+                    &filter,
                     sync_app_xml,
                     make_commit(dry_run, word_sync, &cfg, if_match),
                     json,
@@ -3431,15 +3526,25 @@ fn run_main() -> u8 {
         Commands::Read {
             file,
             range,
+            section,
             part,
             format,
             view,
+            inline_tables,
+            include_notes,
+            include_comments,
             limit,
             offset,
             max_chars,
-        } => cmd_read(
+        } => cmd_read_with_opts(
             &file,
-            range.as_deref(),
+            &ReadSliceOptions {
+                range: range.as_deref(),
+                section: section.as_deref(),
+                inline_tables,
+                include_notes,
+                include_comments,
+            },
             part.as_deref(),
             format,
             view,
@@ -3451,16 +3556,18 @@ fn run_main() -> u8 {
             file,
             pattern,
             part,
+            section,
             regex,
             view,
             json,
             limit,
             offset,
             max_chars,
-        } => cmd_search(
+        } => cmd_search_with_section(
             &file,
             &pattern,
             part.as_deref(),
+            section.as_deref(),
             regex,
             view,
             json,
@@ -5457,13 +5564,66 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
+            FigureCmd::Props {
+                file,
+                index,
+                rid,
+                caption,
+                descr,
+                title,
+                width_cm,
+                width_pt,
+                width_in,
+                height_cm,
+                scale,
+                allow_overflow,
+                wrap,
+                align,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_figure_props(
+                &file,
+                output.as_deref(),
+                index,
+                rid.as_deref(),
+                caption.as_deref(),
+                descr.as_deref(),
+                title.as_deref(),
+                width_cm,
+                width_pt,
+                width_in,
+                height_cm,
+                scale,
+                allow_overflow,
+                wrap.as_deref(),
+                align.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
             FigureCmd::Audit {
                 file,
                 source_dir,
                 min_dpi,
                 require_opaque,
+                fix_overflow,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
                 json,
-            } => cmd_figure_audit(&file, source_dir.as_deref(), min_dpi, require_opaque, json),
+            } => cmd_figure_audit_with_opts(
+                &file,
+                output.as_deref(),
+                source_dir.as_deref(),
+                min_dpi,
+                require_opaque,
+                fix_overflow,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
         },
         Commands::Xref { action } => match action {
             XrefCmd::List { file, json } => cmd_xref_list(&file, json),
@@ -5772,13 +5932,17 @@ fn run_main() -> u8 {
                 extract_media,
                 view,
                 frontmatter,
+                include_comments,
+                section,
                 json,
-            } => cmd_export_md(
+            } => cmd_export_md_with_opts(
                 &file,
                 output.as_deref(),
                 extract_media.as_deref(),
                 &view,
                 frontmatter,
+                include_comments,
+                section.as_deref(),
                 json,
             ),
         },
