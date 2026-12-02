@@ -18,3 +18,12 @@
   3. Citation integrity validation (`wordx_cite::validate_citations`)
 - Media entries in `.docx` packages MUST use ZIP raw-copy (`raw_copy_file`) when unmodified.
 - Keep user config (`~/.config/wordx/config.toml`) and personal author names out of tracked source code.
+
+## 3. Open-Source PR & AI-Assisted Contribution Guardrails
+- Keep every PR narrowly scoped to a single reproducible issue or cohesive feature; never submit bulk, speculative, or unverified AI-generated PRs or issue reports (see `CONTRIBUTING.md`).
+- A human contributor must inspect, understand, and locally verify all changes before opening a PR:
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness`
+  - `cargo test --workspace`
+- Update regression tests and documentation (`README.md`, `skills/wordx/SKILL.md`, `docs/index.html`) whenever CLI options or MCP tool contracts change.
+- Enforce strict privacy hygiene: never commit confidential `.docx` fixtures, local filesystem paths (such as user home-directory or local volume paths beyond existing synthetic test fixtures), or personal email addresses.
