@@ -646,9 +646,11 @@ pub fn cmd_comments_export(
             serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
         );
     } else {
-        print!("{}", rep.rendered);
-        if !rep.rendered.ends_with('\n') {
-            println!();
+        if crate::output::write_stdout_str(&rep.rendered)
+            .map_err(|e| format!("stdout write error: {e}"))?
+            && !rep.rendered.ends_with('\n')
+        {
+            crate::output::write_stdout_line("").map_err(|e| format!("stdout write error: {e}"))?;
         }
     }
     Ok(())
@@ -712,7 +714,8 @@ pub fn cmd_review_summary_with_part(
             serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
         );
     } else {
-        print!("{}", format_revision_summary_markdown(&rep));
+        let md = format_revision_summary_markdown(&rep);
+        crate::output::write_stdout_str(&md).map_err(|e| format!("stdout write error: {e}"))?;
     }
     Ok(())
 }

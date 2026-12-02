@@ -21,25 +21,29 @@ use wordx_review::{
     NoteNumberFormat, NotePropsSpec, NoteRestart, NumberedEqLayout, NumberedEqOptions,
     NumberedEqReport, ParaSelector, RestartListResult, ReviewError, SanitizeReport, SdtSelector,
     SdtSetReport, SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions,
-    SplitPackageWrite, SplitReport, StyleImportOptions, StyleImportReport, XrefSyncReport,
-    add_bookmark, add_hyperlink, add_list_items_with_opts, add_note, anonymize_authors_in_xml,
-    apply_meta_set, audit_media_references, audit_package_security, convert_note, delete_bookmark,
-    delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
-    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
-    ensure_theme_in_rels, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
-    insert_numbered_equation, inspect_chart, inspect_full_metadata, inspect_metadata,
-    is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks, list_notes,
-    list_numbered_paragraphs, markdown::export_markdown_with_media_sink,
-    normalize_macro_enabled_content_types, parse_csv_f64_values, parse_csv_strings,
-    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
-    sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, set_note_props,
-    source_part_for_rels, split_package, strip_external_template_in_settings,
-    strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
-    strip_security_rels_in_xml, sync_front_matter_paragraphs, sync_native_xrefs, update_chart_data,
+    SplitPackageWrite, SplitReport, StyleImportOptions, StyleImportReport, UpdateHyperlinkOptions,
+    UpdateHyperlinkResult, XrefSyncReport, add_bookmark, add_hyperlink, add_list_items_with_opts,
+    add_note, anonymize_authors_in_xml, apply_meta_set, audit_media_references,
+    audit_package_security, convert_note, delete_bookmark, delete_note_with_opts,
+    ensure_notes_in_content_types, ensure_notes_in_rels, ensure_styles_in_content_types,
+    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels,
+    fix_duplicate_docpr_ids_in_parts, import_styles_xml, insert_numbered_equation, inspect_chart,
+    inspect_full_metadata, inspect_metadata, is_macro_or_activex_part, list_bookmarks, list_charts,
+    list_hyperlinks, list_notes, list_numbered_paragraphs,
+    markdown::export_markdown_with_media_sink, normalize_macro_enabled_content_types,
+    parse_csv_f64_values, parse_csv_strings, prune_content_type_overrides_for_parts,
+    prune_unused_media_rels_in_xml, restart_list_range, sanitize_app_xml, sanitize_core_xml,
+    sdt_get, sdt_list, sdt_set, set_note_props, source_part_for_rels, split_package,
+    strip_external_template_in_settings, strip_hidden_text_in_xml, strip_rsids_in_xml,
+    strip_security_refs_in_xml, strip_security_rels_in_xml, sync_front_matter_paragraphs,
+    sync_native_xrefs, update_chart_data, update_hyperlink,
 };
 use wordx_span::{DocumentIndex, PatchSet, ensure_update_fields};
 
-use crate::commands::{CommitOptions, PkgReadStore, PkgWriteStore, commit_package, parse_range};
+use crate::commands::{
+    CommitOptions, PkgReadStore, PkgWriteStore, commit_package, parse_range, rels_part_for_source,
+    resolve_part_path,
+};
 use crate::figure_cmds::enable_update_fields_in_settings;
 
 pub fn cmd_footnote_list(path: &Path, endnote: bool, json_out: bool) -> Result<(), String> {
@@ -587,13 +591,15 @@ pub fn cmd_footnote_props(
     Ok(())
 }
 
-pub fn cmd_link_list(path: &Path, json_out: bool) -> Result<(), String> {
+pub fn cmd_link_list(path: &Path, part: Option<&str>, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let part_path = resolve_part_path(part);
+    let rels_path = rels_part_for_source(&part_path);
     let doc_xml = pkg
-        .read_part_string("word/document.xml")
+        .read_part_string(&part_path)
         .map_err(|e| e.to_string())?;
-    let rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
-        pkg.read_part_string("word/_rels/document.xml.rels")
+    let rels_xml = if pkg.has_part(&rels_path) {
+        pkg.read_part_string(&rels_path)
             .map_err(|e| e.to_string())?
     } else {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
@@ -718,6 +724,144 @@ pub fn cmd_link_add(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct LinkUpdateApplyResult {
+    pub part: String,
+    pub rels_part: String,
+    pub result: UpdateHyperlinkResult,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_link_update(
+    pkg: &mut DocxPackage,
+    old_url: Option<&str>,
+    r_id: Option<&str>,
+    new_url: &str,
+    update_text: bool,
+    new_text: Option<&str>,
+    part: Option<&str>,
+) -> Result<LinkUpdateApplyResult, String> {
+    let part_path = resolve_part_path(part);
+    let rels_path = rels_part_for_source(&part_path);
+    let doc_xml = pkg
+        .read_part_string(&part_path)
+        .map_err(|e| e.to_string())?;
+    let rels_xml = if pkg.has_part(&rels_path) {
+        pkg.read_part_string(&rels_path)
+            .map_err(|e| e.to_string())?
+    } else {
+        return Err(format!(
+            "relationship part '{rels_path}' not found for '{part_path}'"
+        ));
+    };
+
+    let res = update_hyperlink(
+        &doc_xml,
+        &rels_xml,
+        &UpdateHyperlinkOptions {
+            old_url,
+            r_id,
+            new_url,
+            update_text,
+            new_text,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    if res.updated_doc_xml != doc_xml {
+        pkg.set_part_string(&part_path, &res.updated_doc_xml);
+    }
+    if res.updated_rels_xml != rels_xml {
+        pkg.set_part_string(&rels_path, &res.updated_rels_xml);
+    }
+
+    Ok(LinkUpdateApplyResult {
+        part: part_path,
+        rels_part: rels_path,
+        result: res,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct LinkUpdateCliReport {
+    pub part: String,
+    pub rels_part: String,
+    pub matched_r_ids: Vec<String>,
+    pub old_urls: Vec<String>,
+    pub new_url: String,
+    pub rels_updated: usize,
+    pub hyperlinks_matched: usize,
+    pub text_updated: usize,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_link_update(
+    input: &Path,
+    output: Option<&Path>,
+    old_url: Option<&str>,
+    r_id: Option<&str>,
+    new_url: &str,
+    update_text: bool,
+    new_text: Option<&str>,
+    part: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let applied = apply_link_update(
+        &mut pkg,
+        old_url,
+        r_id,
+        new_url,
+        update_text,
+        new_text,
+        part,
+    )?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    let out_rep = LinkUpdateCliReport {
+        part: applied.part,
+        rels_part: applied.rels_part,
+        matched_r_ids: applied.result.matched_r_ids,
+        old_urls: applied.result.old_urls,
+        new_url: applied.result.new_url,
+        rels_updated: applied.result.rels_updated,
+        hyperlinks_matched: applied.result.hyperlinks_matched,
+        text_updated: applied.result.text_updated,
+        dry_run: save_rep.is_none(),
+        destination: save_rep
+            .as_ref()
+            .map(|s| s.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Updated {} relationship(s) [{}] -> {} in {} ({} hyperlink(s) matched, {} display text(s) updated){}",
+            out_rep.rels_updated,
+            out_rep.matched_r_ids.join(", "),
+            out_rep.new_url,
+            out_rep.part,
+            out_rep.hyperlinks_matched,
+            out_rep.text_updated,
+            out_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Serialize)]
 pub struct LinkCheckReport {
     pub ok: bool,
@@ -726,13 +870,18 @@ pub struct LinkCheckReport {
     pub broken: Vec<wordx_review::BrokenHyperlink>,
 }
 
-pub fn build_link_check_report(path: &Path) -> Result<LinkCheckReport, String> {
+pub fn build_link_check_report_for_part(
+    path: &Path,
+    part: Option<&str>,
+) -> Result<LinkCheckReport, String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let part_path = resolve_part_path(part);
+    let rels_path = rels_part_for_source(&part_path);
     let doc_xml = pkg
-        .read_part_string("word/document.xml")
+        .read_part_string(&part_path)
         .map_err(|e| e.to_string())?;
-    let rels_xml = if pkg.has_part("word/_rels/document.xml.rels") {
-        pkg.read_part_string("word/_rels/document.xml.rels")
+    let rels_xml = if pkg.has_part(&rels_path) {
+        pkg.read_part_string(&rels_path)
             .map_err(|e| e.to_string())?
     } else {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
@@ -748,7 +897,7 @@ pub fn build_link_check_report(path: &Path) -> Result<LinkCheckReport, String> {
             } else if item.url.is_some() {
                 format!("relationship '{rid}' has an empty Target")
             } else {
-                format!("relationship '{rid}' missing from word/_rels/document.xml.rels")
+                format!("relationship '{rid}' missing from {rels_path}")
             };
             Some(BrokenHyperlink {
                 index: item.index,
@@ -767,8 +916,8 @@ pub fn build_link_check_report(path: &Path) -> Result<LinkCheckReport, String> {
     })
 }
 
-pub fn cmd_link_check(path: &Path, json_out: bool) -> Result<(), String> {
-    let rep = build_link_check_report(path)?;
+pub fn cmd_link_check(path: &Path, part: Option<&str>, json_out: bool) -> Result<(), String> {
+    let rep = build_link_check_report_for_part(path, part)?;
     if json_out {
         println!(
             "{}",
@@ -1667,7 +1816,8 @@ pub fn cmd_export_md(
             rep.media_files_written
         );
     } else {
-        print!("{md_text}");
+        crate::output::write_stdout_str(&md_text)
+            .map_err(|e| format!("stdout write error: {e}"))?;
     }
     Ok(())
 }
@@ -4976,6 +5126,194 @@ mod tests {
             assert_eq!(fs::read(media_dir.join(fname)).unwrap(), item.bytes);
         }
         assert!(!media_dir.join("unused.png").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_link_update_commits_atomically_across_body_and_footnotes_with_if_match() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_link_update_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let docx_path = dir.join("manuscript.docx");
+        let empty_zip =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+                r#"<w:p><w:hyperlink r:id="rId10"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>https://example.org/old-repo</w:t></w:r></w:hyperlink><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/old-repo" TargetMode="External"/>"#,
+                r#"<Relationship Id="rId11" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:footnote w:id="1"><w:p><w:hyperlink r:id="rId1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>https://example.org/old-note</w:t></w:r></w:hyperlink></w:p></w:footnote>"#,
+                r#"</w:footnotes>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/footnotes.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/old-note" TargetMode="External"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &docx_path,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let sha = sha256_file_hex(&docx_path).unwrap();
+        // Wrong if_match must fail before overwriting.
+        let err = cmd_link_update(
+            &docx_path,
+            None,
+            Some("https://example.org/old-repo"),
+            None,
+            "https://example.org/new-repo",
+            false,
+            None,
+            None,
+            CommitOptions {
+                dry_run: false,
+                word_sync: false,
+                session_backup: false,
+                expected_sha256: Some("0000deadbeef".to_string()),
+                diff: false,
+            },
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("CONFLICT_SHA256") || err.contains("concurrent"));
+
+        // Matching if_match updates body hyperlink cleanly.
+        cmd_link_update(
+            &docx_path,
+            None,
+            Some("https://example.org/old-repo"),
+            None,
+            "https://example.org/new-repo",
+            false,
+            None,
+            Some("body"),
+            CommitOptions {
+                dry_run: false,
+                word_sync: false,
+                session_backup: false,
+                expected_sha256: Some(sha),
+                diff: false,
+            },
+            true,
+        )
+        .unwrap();
+
+        // Update footnotes part hyperlink too.
+        cmd_link_update(
+            &docx_path,
+            None,
+            Some("https://example.org/old-note"),
+            None,
+            "https://example.org/new-note",
+            false,
+            None,
+            Some("footnotes"),
+            CommitOptions {
+                dry_run: false,
+                word_sync: false,
+                session_backup: false,
+                expected_sha256: None,
+                diff: false,
+            },
+            true,
+        )
+        .unwrap();
+
+        let body_rep = build_link_check_report_for_part(&docx_path, Some("document")).unwrap();
+        assert!(body_rep.ok);
+        assert_eq!(body_rep.total, 1);
+        let fn_rep = build_link_check_report_for_part(&docx_path, Some("footnotes")).unwrap();
+        assert!(fn_rep.ok);
+        assert_eq!(fn_rep.total, 1);
+
+        let reopened = DocxPackage::open(&docx_path).unwrap();
+        let body_items = list_hyperlinks(
+            &reopened.read_part_string("word/document.xml").unwrap(),
+            &reopened
+                .read_part_string("word/_rels/document.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body_items[0].url.as_deref(),
+            Some("https://example.org/new-repo")
+        );
+        assert_eq!(body_items[0].text, "https://example.org/new-repo");
+
+        let fn_items = list_hyperlinks(
+            &reopened.read_part_string("word/footnotes.xml").unwrap(),
+            &reopened
+                .read_part_string("word/_rels/footnotes.xml.rels")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            fn_items[0].url.as_deref(),
+            Some("https://example.org/new-note")
+        );
+        assert_eq!(fn_items[0].text, "https://example.org/new-note");
 
         let _ = fs::remove_dir_all(&dir);
     }

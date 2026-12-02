@@ -7,6 +7,7 @@ mod edit_cmds;
 mod figure_cmds;
 mod format_cmds;
 mod mcp;
+mod output;
 mod review_cmds;
 mod table_cmds;
 
@@ -36,7 +37,7 @@ use doc_cmds::{
     cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_chart_inspect, cmd_chart_list,
     cmd_chart_update_data, cmd_export_md, cmd_export_pages, cmd_export_pdf, cmd_footnote_add,
     cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list, cmd_footnote_props, cmd_link_add,
-    cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart,
+    cmd_link_check, cmd_link_list, cmd_link_update, cmd_list_add, cmd_list_ls, cmd_list_restart,
     cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set, cmd_sanitize, cmd_sdt_get, cmd_sdt_list,
     cmd_sdt_set, cmd_split, cmd_style_import, cmd_sync_fields, cmd_sync_frontmatter,
     parse_custom_kv_args,
@@ -2157,6 +2158,8 @@ enum LinkCmd {
     List {
         file: PathBuf,
         #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Wrap target text in a paragraph as an external hyperlink
@@ -2181,9 +2184,39 @@ enum LinkCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Validate all hyperlinks against word/_rels/document.xml.rels
+    /// Atomically update an external hyperlink target URL in part .rels and optional display text
+    Update {
+        file: PathBuf,
+        #[arg(long)]
+        new_url: String,
+        #[arg(long)]
+        old_url: Option<String>,
+        #[arg(long)]
+        r_id: Option<String>,
+        #[arg(long)]
+        update_text: bool,
+        #[arg(long)]
+        new_text: Option<String>,
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        no_backup: bool,
+    },
+    /// Validate all hyperlinks against part .rels
     Check {
         file: PathBuf,
+        #[arg(long)]
+        part: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -3153,22 +3186,33 @@ pub(crate) fn render_completions(shell: Shell) -> Vec<u8> {
 
 #[cfg(target_os = "windows")]
 fn main() -> ExitCode {
+    output::install_broken_pipe_panic_hook();
     match std::thread::Builder::new()
         .name("wordx-main".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(run_main)
+        .spawn(|| output::run_with_broken_pipe_guard_code(run_main))
     {
-        Ok(handle) => handle.join().unwrap_or(ExitCode::from(EXIT_RUNTIME_ERROR)),
-        Err(_) => run_main(),
+        Ok(handle) => match handle.join() {
+            Ok(code) => ExitCode::from(code),
+            Err(payload) => {
+                if output::is_broken_pipe_panic_payload(payload.as_ref()) {
+                    ExitCode::from(EXIT_OK)
+                } else {
+                    ExitCode::from(output::EXIT_PANIC)
+                }
+            }
+        },
+        Err(_) => output::run_with_broken_pipe_guard(run_main),
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> ExitCode {
-    run_main()
+    output::install_broken_pipe_panic_hook();
+    output::run_with_broken_pipe_guard(run_main)
 }
 
-fn run_main() -> ExitCode {
+fn run_main() -> u8 {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
@@ -3178,7 +3222,7 @@ fn run_main() -> ExitCode {
                 EXIT_OK
             };
             let _ = err.print();
-            return ExitCode::from(code);
+            return code;
         }
     };
     CLI_DIFF_PREVIEW.store(cli.diff, Ordering::Relaxed);
@@ -5359,7 +5403,7 @@ fn run_main() -> ExitCode {
             json,
         ),
         Commands::Link { action } => match action {
-            LinkCmd::List { file, json } => cmd_link_list(&file, json),
+            LinkCmd::List { file, part, json } => cmd_link_list(&file, part.as_deref(), json),
             LinkCmd::Add {
                 file,
                 para,
@@ -5381,7 +5425,39 @@ fn run_main() -> ExitCode {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            LinkCmd::Check { file, json } => cmd_link_check(&file, json),
+            LinkCmd::Update {
+                file,
+                new_url,
+                old_url,
+                r_id,
+                update_text,
+                new_text,
+                part,
+                output,
+                if_match,
+                dry_run,
+                json,
+                word_sync,
+                no_backup,
+            } => {
+                let mut commit = make_commit(dry_run, word_sync, &cfg, if_match);
+                if no_backup {
+                    commit.session_backup = false;
+                }
+                cmd_link_update(
+                    &file,
+                    output.as_deref(),
+                    old_url.as_deref(),
+                    r_id.as_deref(),
+                    &new_url,
+                    update_text,
+                    new_text.as_deref(),
+                    part.as_deref(),
+                    commit,
+                    json,
+                )
+            }
+            LinkCmd::Check { file, part, json } => cmd_link_check(&file, part.as_deref(), json),
         },
         Commands::Export { action } => match action {
             ExportCmd::Pdf { file, output, json } => cmd_export_pdf(&file, &output, json),
@@ -5768,10 +5844,9 @@ fn run_main() -> ExitCode {
         ),
         Commands::Doctor { json } => cmd_doctor(json),
         Commands::Completions { shell } => {
-            use std::io::Write;
             let bytes = render_completions(shell.into());
-            std::io::stdout()
-                .write_all(&bytes)
+            output::write_stdout_bytes(&bytes)
+                .map(|_| ())
                 .map_err(|e| format!("failed writing completions: {e}"))
         }
         Commands::Mcp {
@@ -5791,11 +5866,19 @@ fn run_main() -> ExitCode {
     };
 
     match result {
-        Ok(()) => ExitCode::from(EXIT_OK),
+        Ok(()) => {
+            if let Err(err) = output::flush_stdout_ignoring_broken_pipe() {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "error: failed flushing stdout: {err}");
+                return EXIT_RUNTIME_ERROR;
+            }
+            EXIT_OK
+        }
         Err(err) => {
+            use std::io::Write;
             let code = classify_error_exit_code(&err);
-            eprintln!("error: {err}");
-            ExitCode::from(code)
+            let _ = writeln!(std::io::stderr(), "error: {err}");
+            code
         }
     }
 }
