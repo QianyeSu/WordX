@@ -667,6 +667,31 @@ fn canonical_same_existing_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+fn archive_parts_differ_from_modified<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    from_archive: &[(String, usize)],
+    modified_parts: &BTreeMap<String, Vec<u8>>,
+    max_part_bytes: u64,
+) -> Result<bool, PkgError> {
+    // Pass 1: O(1) Central Directory uncompressed-size check with zero decompression/RAM.
+    for (name, idx) in from_archive {
+        let raw_file = archive.by_index_raw(*idx)?;
+        if raw_file.size() != modified_parts[name].len() as u64 {
+            return Ok(true);
+        }
+    }
+
+    // Pass 2: only decompress & compare bytes when all modified part lengths match originals.
+    let mut originals = BTreeMap::new();
+    read_batch_from_archive(archive, from_archive, max_part_bytes, &mut originals)?;
+    for (name, new_bytes) in modified_parts {
+        if originals.get(name) != Some(new_bytes) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl DocxPackage {
     /// Opens a `.docx` file from disk using default [`PackageLimits`], indexing its
     /// Central Directory without decompressing media entries into memory.
@@ -1087,34 +1112,26 @@ impl DocxPackage {
         }
         from_archive.sort_unstable_by_key(|(_, idx)| *idx);
 
-        let mut originals = BTreeMap::new();
         match &self.source {
             PackageSource::File(path) => {
                 let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
-                read_batch_from_archive(
+                archive_parts_differ_from_modified(
                     &mut archive,
                     &from_archive,
+                    &self.modified_parts,
                     self.limits.max_part_bytes,
-                    &mut originals,
-                )?;
+                )
             }
             PackageSource::Bytes(bytes) => {
                 let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
-                read_batch_from_archive(
+                archive_parts_differ_from_modified(
                     &mut archive,
                     &from_archive,
+                    &self.modified_parts,
                     self.limits.max_part_bytes,
-                    &mut originals,
-                )?;
+                )
             }
         }
-
-        for (name, new_bytes) in &self.modified_parts {
-            if originals.get(name) != Some(new_bytes) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Saves the package atomically by streaming directly to a same-directory temp file
@@ -1160,11 +1177,15 @@ impl DocxPackage {
             }
         }
 
-        let backup_path = if opts.session_backup && dest.exists() {
+        let wants_backup = opts.session_backup && dest.exists();
+        #[cfg(not(windows))]
+        let backup_path = if wants_backup {
             Some(refresh_session_backup(dest)?)
         } else {
             None
         };
+        #[cfg(windows)]
+        let windows_backup_target = wants_backup.then(|| session_backup_path(dest));
 
         let parent = dest
             .parent()
@@ -1190,7 +1211,14 @@ impl DocxPackage {
             tmp_file.sync_all()?;
             drop(tmp_file);
             // Any read File handle inside `write_to_zip` is already dropped before replacing `dest`.
+            #[cfg(not(windows))]
             atomic::replace_file_cross_platform(&tmp_path, dest)?;
+            #[cfg(windows)]
+            atomic::replace_file_with_optional_backup(
+                &tmp_path,
+                dest,
+                windows_backup_target.as_deref(),
+            )?;
             Ok((bytes_written, raw_copied_entries, rewritten_entries))
         })();
 
@@ -1198,6 +1226,8 @@ impl DocxPackage {
             let _ = fs::remove_file(&tmp_path);
         }
         let (bytes_written, raw_copied_entries, rewritten_entries) = write_res?;
+        #[cfg(windows)]
+        let backup_path = windows_backup_target;
 
         if opts.strip_quarantine {
             strip_quarantine(dest);
@@ -2387,6 +2417,14 @@ mod tests {
         assert_eq!(rep_same.bytes_written, 0);
         assert!(rep_same.backup_path.is_none());
         assert!(!session_backup_path(&target).exists());
+
+        // 2b. Same-length different bytes and different-length bytes both detect effective changes.
+        pkg.set_part_bytes("word/tag.txt", b"v2".to_vec());
+        assert!(pkg.has_effective_changes().unwrap());
+        pkg.set_part_bytes("word/tag.txt", b"v2-longer".to_vec());
+        assert!(pkg.has_effective_changes().unwrap());
+        pkg.set_part_bytes("word/tag.txt", b"v1".to_vec());
+        assert!(!pkg.has_effective_changes().unwrap());
 
         // 3. Saving an unmodified package to a DIFFERENT path writes the new file normally.
         let other_out = dir.join("copy.docx");
