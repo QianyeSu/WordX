@@ -13,12 +13,11 @@ use wordx_review::{
     table_delete_row_tracked, table_export, table_from_csv, table_insert_row, table_merge_cells,
     table_set_col_widths, table_set_formula, table_set_props, table_split_cell, table_style_preset,
 };
-use wordx_span::{DocumentIndex, PatchSet};
+use wordx_span::DocumentIndex;
 
 use crate::commands::{CommitOptions, commit_package};
 use crate::figure_cmds::{
-    CrossDocUpdateOutcome, apply_cross_docs_renumber, build_xref_opts,
-    enable_update_fields_in_settings, parse_label_list,
+    CrossDocUpdateOutcome, apply_cross_docs_renumber, build_xref_opts, parse_label_list,
 };
 
 #[derive(Debug, Serialize)]
@@ -53,9 +52,8 @@ pub fn apply_table_sync(
     };
     let (updated, rep) = sync_tables_auto_with_opts(&doc_xml, parsed_scope, &opts, &xref_opts)
         .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    if rep.native_xrefs_updated > 0 {
-        enable_update_fields_in_settings(pkg)?;
+    if updated != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated);
     }
     Ok(rep)
 }
@@ -207,9 +205,8 @@ pub fn apply_table_reorder(
         &xref_opts,
     )
     .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    if rep.sync.native_xrefs_updated > 0 {
-        enable_update_fields_in_settings(pkg)?;
+    if updated != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated);
     }
     Ok(rep)
 }
@@ -321,8 +318,9 @@ pub fn apply_table_link(
         .map_err(|e| e.to_string())?;
     let (updated, rep) = link_table_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts)
         .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    enable_update_fields_in_settings(pkg)?;
+    if updated != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated);
+    }
     Ok(rep)
 }
 
@@ -349,7 +347,7 @@ pub fn cmd_table_link(
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Linked {} table caption SEQ field(s) and {} prose REF field(s) (updateFields=true)",
+            "{prefix} Linked {} table caption SEQ field(s) and {} prose REF field(s) (quiet-open)",
             rep.captions_linked, rep.prose_refs_linked
         );
     }
@@ -677,9 +675,8 @@ pub fn apply_eq_sync(
     };
     let (updated, rep) =
         sync_equations_auto_with_opts(&doc_xml, &opts, &xref_opts).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    if rep.native_xrefs_updated > 0 {
-        enable_update_fields_in_settings(pkg)?;
+    if updated != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated);
     }
     Ok(rep)
 }
@@ -744,8 +741,9 @@ pub fn apply_eq_link(
         .map_err(|e| e.to_string())?;
     let (updated, rep) =
         link_equation_xrefs_with_opts(&doc_xml, &xref_opts).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    enable_update_fields_in_settings(pkg)?;
+    if updated != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated);
+    }
     Ok(rep)
 }
 
@@ -769,7 +767,7 @@ pub fn cmd_eq_link(
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Linked {} equation(s) and {} prose REF field(s) (updateFields=true)",
+            "{prefix} Linked {} equation(s) and {} prose REF field(s) (quiet-open)",
             rep.equations_linked, rep.prose_refs_linked
         );
     }
@@ -1173,81 +1171,6 @@ pub fn cmd_table_props(
     Ok(())
 }
 
-fn ensure_settings_update_fields_complete(pkg: &mut DocxPackage) -> Result<(), String> {
-    if pkg.has_part("word/settings.xml") {
-        return enable_update_fields_in_settings(pkg);
-    }
-
-    pkg.set_part_string(
-        "word/settings.xml",
-        concat!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
-            r#"<w:updateFields w:val="true"/>"#,
-            r#"</w:settings>"#,
-        ),
-    );
-
-    if pkg.has_part("[Content_Types].xml") {
-        let ct_xml = pkg
-            .read_part_string("[Content_Types].xml")
-            .map_err(|e| e.to_string())?;
-        if !ct_xml.contains("/word/settings.xml") {
-            let close_pos = ct_xml
-                .rfind("</Types>")
-                .ok_or_else(|| "invalid [Content_Types].xml: missing </Types>".to_string())?;
-            let mut patches = PatchSet::new();
-            patches.insert_at(
-                close_pos,
-                r#"<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>"#,
-            );
-            let updated_ct = patches.apply(&ct_xml).map_err(|e| e.to_string())?;
-            pkg.set_part_string("[Content_Types].xml", &updated_ct);
-        }
-    }
-
-    let rels_path = "word/_rels/document.xml.rels";
-    let settings_rel_type =
-        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
-    if pkg.has_part(rels_path) {
-        let rels_xml = pkg.read_part_string(rels_path).map_err(|e| e.to_string())?;
-        if !rels_xml.contains(settings_rel_type)
-            && !rels_xml.contains(r#"Target="settings.xml""#)
-            && !rels_xml.contains(r#"Target="/word/settings.xml""#)
-        {
-            let mut n = 1usize;
-            while rels_xml.contains(&format!(r#"Id="rId{n}""#)) {
-                n += 1;
-            }
-            let close_pos = rels_xml.rfind("</Relationships>").ok_or_else(|| {
-                "invalid word/_rels/document.xml.rels: missing </Relationships>".to_string()
-            })?;
-            let mut patches = PatchSet::new();
-            patches.insert_at(
-                close_pos,
-                format!(r#"<Relationship Id="rId{n}" Type="{settings_rel_type}" Target="settings.xml"/>"#),
-            );
-            let updated_rels = patches.apply(&rels_xml).map_err(|e| e.to_string())?;
-            pkg.set_part_string(rels_path, &updated_rels);
-        }
-    } else {
-        pkg.set_part_string(
-            rels_path,
-            &format!(
-                concat!(
-                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
-                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
-                    r#"<Relationship Id="rId1" Type="{}" Target="settings.xml"/>"#,
-                    r#"</Relationships>"#,
-                ),
-                settings_rel_type
-            ),
-        );
-    }
-
-    Ok(())
-}
-
 pub fn apply_table_set_formula(
     pkg: &mut DocxPackage,
     table_idx: usize,
@@ -1261,7 +1184,6 @@ pub fn apply_table_set_formula(
     let (updated, rep) = table_set_formula(&doc_xml, table_idx, row_idx, col_idx, expr)
         .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
-    ensure_settings_update_fields_complete(pkg)?;
     Ok(rep)
 }
 
@@ -1303,7 +1225,7 @@ pub fn cmd_table_set_formula(
     } else {
         let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Set formula {} = {} (from {} cell(s), updateFields=true) at t{table_idx} r{row_idx} c{col_idx}{}",
+            "{prefix} Set formula {} = {} (from {} cell(s), quiet-open) at t{table_idx} r{row_idx} c{col_idx}{}",
             out.report.expr,
             out.report.cached_value,
             out.report.cells_evaluated,
@@ -1573,9 +1495,7 @@ mod tests {
 
         let f_rep = apply_table_set_formula(&mut pkg, 0, 3, 1, "SUM(ABOVE)").unwrap();
         assert_eq!(f_rep.cached_value, "30");
-        assert!(pkg.has_part("word/settings.xml"));
-        let settings = pkg.read_part_string("word/settings.xml").unwrap();
-        assert!(settings.contains(r#"<w:updateFields w:val="true"/>"#));
+        assert!(!pkg.has_part("word/settings.xml"));
 
         pkg.save_atomic(
             &path,

@@ -77,12 +77,13 @@ pub use footnotes::{
     ensure_notes_in_rels, list_notes,
 };
 pub use format::{
-    AlignKind, DocGridKind, EmbeddedFontRef, FontTableAuditReport, FontTableEntry,
-    FormatInspectReport, FormatPreset, FormatReport, IndentSpec, LineNumberMode,
-    LineNumberStyleSpec, LineSpacingSpec, OrientationKind, PageLayoutSpec, PaperKind,
-    ParaFormatSpec, ParaScope, TextFormatSpec, audit_font_table, format_math, format_page,
-    format_para, format_preset, format_text, inspect_formatting, is_safe_standard_font,
-    normalize_color, parse_font_size_pt, parse_length_twips,
+    AlignKind, CleanOutlineReport, CleanedOutlinePara, DocGridKind, EmbeddedFontRef,
+    FontTableAuditReport, FontTableEntry, FormatInspectReport, FormatPreset, FormatReport,
+    IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, OrientationKind,
+    PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, TextFormatSpec, audit_font_table,
+    clean_stray_outline_levels, format_math, format_page, format_para, format_preset, format_text,
+    inspect_formatting, is_safe_standard_font, normalize_color, parse_font_size_pt,
+    parse_length_twips,
 };
 pub use hyperlinks::{
     AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, UpdateHyperlinkOptions,
@@ -146,11 +147,12 @@ pub use stats::{
     parse_styles_heading_levels, sync_app_xml_stats,
 };
 pub use styles::{
-    StyleDef, StyleImportOptions, StyleImportReport, StyleSpec, TocKind, apply_paragraph_style,
-    clear_direct_formatting, create_or_update_style, default_minimal_styles_xml,
-    ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
-    ensure_theme_in_rels, import_styles_xml, insert_toc_field, list_styles, resolve_style_id,
-    sync_line_number_character_style,
+    HardenTocStylesOptions, HardenTocStylesReport, StyleDef, StyleImportOptions, StyleImportReport,
+    StyleSpec, TocInsertOptions, TocKind, apply_paragraph_style, clear_direct_formatting,
+    create_or_update_style, default_minimal_styles_xml, ensure_styles_in_content_types,
+    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels, harden_toc_styles,
+    import_styles_xml, insert_toc_field, insert_toc_field_with_opts, list_styles,
+    parse_toc_level_range, resolve_style_id, sync_line_number_character_style,
 };
 pub use table_edit::{
     CellMarginsSpec, CellVAlign, TableExportFormat, TableExportReport, TableFormulaReport,
@@ -179,15 +181,16 @@ pub use xref::{
     FrontMatterSyncOptions, FrontMatterSyncReport, LabelKey, LinkEquationXrefReport,
     LinkTableXrefReport, LinkXrefReport, NumberedEqLayout, NumberedEqOptions, NumberedEqReport,
     NumberingMode, OrphanCaption, RenumberEdit, TableBlock, TableReorderReport, TableScope,
-    TableSyncReport, XrefEntry, XrefOptions, XrefSyncReport, detect_equation_blocks,
-    detect_equation_blocks_with_opts, detect_figure_blocks, detect_figure_blocks_with_opts,
-    detect_table_blocks, detect_table_blocks_with_opts, extract_front_matter, find_orphan_captions,
-    insert_numbered_equation, link_equation_xrefs, link_equation_xrefs_with_opts,
-    link_figure_xrefs, link_figure_xrefs_with_opts, link_table_xrefs, link_table_xrefs_with_opts,
-    list_xrefs, renumber_cross_doc_mentions, reorder_figures, reorder_figures_by_label,
-    reorder_tables, reorder_tables_by_label, sync_equations_auto, sync_equations_auto_with_opts,
-    sync_figures_auto, sync_figures_auto_with_opts, sync_front_matter_paragraphs,
-    sync_native_xrefs, sync_tables_auto, sync_tables_auto_with_opts,
+    TableSyncReport, TocSyncOptions, TocSyncReport, XrefEntry, XrefOptions, XrefSyncReport,
+    detect_equation_blocks, detect_equation_blocks_with_opts, detect_figure_blocks,
+    detect_figure_blocks_with_opts, detect_table_blocks, detect_table_blocks_with_opts,
+    extract_front_matter, find_orphan_captions, insert_numbered_equation, link_equation_xrefs,
+    link_equation_xrefs_with_opts, link_figure_xrefs, link_figure_xrefs_with_opts,
+    link_table_xrefs, link_table_xrefs_with_opts, list_xrefs, renumber_cross_doc_mentions,
+    reorder_figures, reorder_figures_by_label, reorder_tables, reorder_tables_by_label,
+    sync_equations_auto, sync_equations_auto_with_opts, sync_figures_auto,
+    sync_figures_auto_with_opts, sync_front_matter_paragraphs, sync_native_xrefs, sync_tables_auto,
+    sync_tables_auto_with_opts, sync_toc_fields, sync_toc_fields_with_opts,
 };
 
 #[derive(Debug, Error)]

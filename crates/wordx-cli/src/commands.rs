@@ -291,6 +291,84 @@ fn commit_package_with_bridge(
         ));
     }
 
+    let mut check_doc_hyperlinks = false;
+    for part in pkg.modified_part_names() {
+        if part == "word/document.xml" {
+            check_doc_hyperlinks = true;
+            continue;
+        }
+        if part == "word/_rels/document.xml.rels" {
+            check_doc_hyperlinks = true;
+        }
+        if part.ends_with(".xml") || part.ends_with(".rels") {
+            let xml = pkg
+                .read_part_string(part)
+                .map_err(|e| format!("pre-write gate blocked save: {part}: {e}"))?;
+            if let Err(e) = check_xml_well_formed(&xml) {
+                return Err(format!("pre-write gate blocked save: {part}: {e}"));
+            }
+            if part.ends_with(".xml") {
+                if part == "word/footnotes.xml" || part == "word/endnotes.xml" {
+                    let p_idx = DocumentIndex::parse(&xml)
+                        .map_err(|e| format!("pre-write gate blocked save: {part}: {e}"))?;
+                    if !p_idx.ignorable_ok {
+                        return Err(format!(
+                            "pre-write gate blocked save: {part}: missing mc:Ignorable namespaces {:?}",
+                            p_idx.missing_ignorable_prefixes
+                        ));
+                    }
+                    let note_cite_rep = validate_citations(&xml, &p_idx);
+                    if !note_cite_rep.is_ok() {
+                        return Err(format!(
+                            "pre-write gate blocked save: {part}: {} corrupted citation field(s) (first: {})",
+                            note_cite_rep.errors.len(),
+                            note_cite_rep.errors[0].message
+                        ));
+                    }
+                } else if part.starts_with("word/header")
+                    || part.starts_with("word/footer")
+                    || part == "word/comments.xml"
+                {
+                    let p_idx = DocumentIndex::parse(&xml)
+                        .map_err(|e| format!("pre-write gate blocked save: {part}: {e}"))?;
+                    if !p_idx.ignorable_ok {
+                        return Err(format!(
+                            "pre-write gate blocked save: {part}: missing mc:Ignorable namespaces {:?}",
+                            p_idx.missing_ignorable_prefixes
+                        ));
+                    }
+                } else if let Err(e) = check_root_mc_ignorable(&xml) {
+                    return Err(format!("pre-write gate blocked save: {part}: {e}"));
+                }
+            } else {
+                let mut rel_errors = Vec::new();
+                validate_rels_targets(part, &xml, &mut rel_errors);
+                if !rel_errors.is_empty() {
+                    return Err(format!(
+                        "pre-write gate blocked save: {part}: {}",
+                        rel_errors.join("; ")
+                    ));
+                }
+            }
+        }
+    }
+
+    if check_doc_hyperlinks && pkg.has_part("word/_rels/document.xml.rels") {
+        let rels_xml = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| {
+                format!("pre-write gate blocked save: word/_rels/document.xml.rels: {e}")
+            })?;
+        for broken in validate_hyperlinks(&doc_xml, &rels_xml) {
+            if broken.reason.contains("non-hyperlink Type") {
+                return Err(format!(
+                    "pre-write gate blocked save: word/document.xml: {}",
+                    broken.reason
+                ));
+            }
+        }
+    }
+
     if opts.diff {
         let diff_preview = build_package_diff_preview(input, pkg)?;
         if !diff_preview.is_empty() {
@@ -1913,8 +1991,72 @@ pub struct ValidateOut {
 
 fn check_xml_well_formed(xml: &str) -> Result<(), String> {
     let mut reader = Reader::from_str(xml);
+    let mut open_tags: Vec<String> = Vec::new();
+    let mut saw_root = false;
     loop {
         match reader.read_event() {
+            Ok(Event::Eof) => {
+                if !saw_root {
+                    return Err("empty XML document".to_string());
+                }
+                if !open_tags.is_empty() {
+                    return Err(format!("unclosed XML tag(s): {}", open_tags.join(", ")));
+                }
+                return Ok(());
+            }
+            Ok(Event::Start(ref e)) => {
+                saw_root = true;
+                open_tags.push(e.name().as_ref().to_string());
+            }
+            Ok(Event::Empty(_)) => {
+                saw_root = true;
+            }
+            Ok(Event::End(ref e)) => {
+                let qname = e.name();
+                let got = qname.as_ref();
+                match open_tags.pop() {
+                    Some(ref expected) if expected == got => {}
+                    Some(expected) => {
+                        return Err(format!(
+                            "mismatched closing tag </{got}> (expected </{expected}>)"
+                        ));
+                    }
+                    None => {
+                        return Err(format!("unexpected closing tag </{got}>"));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn check_root_mc_ignorable(xml: &str) -> Result<(), String> {
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                let mut namespaces: Vec<String> = Vec::new();
+                let mut mc_ignorable: Vec<String> = Vec::new();
+                for attr in e.attributes().flatten() {
+                    let k = attr.key.as_ref();
+                    if let Some(prefix) = k.strip_prefix("xmlns:") {
+                        namespaces.push(prefix.to_string());
+                    } else if k == "mc:Ignorable" {
+                        mc_ignorable = attr.value.split_whitespace().map(str::to_string).collect();
+                    }
+                }
+                let missing: Vec<&str> = mc_ignorable
+                    .iter()
+                    .filter(|p| !namespaces.iter().any(|ns| ns == *p))
+                    .map(String::as_str)
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(format!("missing mc:Ignorable namespaces {:?}", missing));
+                }
+                return Ok(());
+            }
             Ok(Event::Eof) => return Ok(()),
             Ok(_) => {}
             Err(e) => return Err(e.to_string()),
@@ -2814,10 +2956,11 @@ fn collect_lint_issues_from_parts(
     comments_ext_xml: Option<&str>,
     profile: LintProfile,
 ) -> Vec<LintIssue> {
-    let mut issues = wordx_review::lint::lint_document_with_numbering(
+    let mut issues = wordx_review::lint::lint_document_with_settings(
         doc_xml,
         styles_xml,
         numbering_xml,
+        settings_xml,
         idx,
         profile,
     );
@@ -5069,6 +5212,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             CommitOptions::default(),
             false,
         )
@@ -6084,6 +6228,107 @@ mod tests {
         let disk_xml = disk_after.read_part_string("word/document.xml").unwrap();
         assert!(disk_xml.contains("Flushed Word Edit"), "{disk_xml}");
         assert!(!disk_xml.contains("CLI Stale Overwrite"), "{disk_xml}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_write_gate_blocks_malformed_styles_bad_hyperlink_rel_and_broken_footnote_zotero() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_prewrite_gate");
+        let dir = _dir_guard.path().to_path_buf();
+        let doc_path = dir.join("gate.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Gate"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let baseline_bytes = std::fs::read(&doc_path).unwrap();
+
+        // (a) Malformed modified word/styles.xml
+        {
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            pkg.set_part_string("word/styles.xml", "<w:styles><w:unclosed>");
+            let err = commit_package(
+                &mut pkg,
+                &doc_path,
+                &doc_path,
+                false,
+                CommitOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("pre-write gate blocked save") && err.contains("word/styles.xml"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(std::fs::read(&doc_path).unwrap(), baseline_bytes);
+        }
+
+        // (b) <w:hyperlink> bound to an image relationship Type
+        {
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+            let with_link = doc_xml.replace(
+                "</w:body>",
+                r#"<w:p><w:hyperlink r:id="rId99"><w:r><w:t>Bad Link</w:t></w:r></w:hyperlink></w:p></w:body>"#,
+            );
+            pkg.set_part_string("word/document.xml", &with_link);
+            let rels_xml = pkg
+                .read_part_string("word/_rels/document.xml.rels")
+                .unwrap();
+            let with_img_rel = rels_xml.replace(
+                "</Relationships>",
+                r#"<Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#,
+            );
+            pkg.set_part_string("word/_rels/document.xml.rels", &with_img_rel);
+            let err = commit_package(
+                &mut pkg,
+                &doc_path,
+                &doc_path,
+                false,
+                CommitOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("pre-write gate blocked save") && err.contains("non-hyperlink Type"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(std::fs::read(&doc_path).unwrap(), baseline_bytes);
+        }
+
+        // (c) Broken Zotero JSON in modified word/footnotes.xml
+        {
+            let mut pkg = DocxPackage::open(&doc_path).unwrap();
+            let broken_fn = concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:footnote w:id="1"><w:p>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"citationID":"broken" </w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>[1]</w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+                r#"</w:p></w:footnote></w:footnotes>"#,
+            );
+            pkg.set_part_string("word/footnotes.xml", broken_fn);
+            let err = commit_package(
+                &mut pkg,
+                &doc_path,
+                &doc_path,
+                false,
+                CommitOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("pre-write gate blocked save") && err.contains("word/footnotes.xml"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(std::fs::read(&doc_path).unwrap(), baseline_bytes);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

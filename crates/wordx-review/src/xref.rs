@@ -4421,6 +4421,1103 @@ pub fn sync_native_xrefs(doc_xml: &str) -> Result<(String, XrefSyncReport), Revi
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Pure-Rust TOC / TOF / LOT cached population & SDT TOC refresh (#242, #244)
+// ---------------------------------------------------------------------------
+
+/// Options controlling [`sync_toc_fields_with_opts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocSyncOptions {
+    /// Optional outline level range override (e.g. `"1-2"`, `"1-3"`, `"1-4"`).
+    /// When `None`, each TOC field's own `\o "min-max"` switch is used (default `"1-3"`).
+    #[serde(default)]
+    pub levels: Option<String>,
+    /// Optional caption label override for TOF/LOT fields (e.g. `"Figure"`, `"Extended Data Fig."`, `"图"`, `"表"`).
+    /// When `None`, each TOF/LOT field's own `\c "<label>"` switch is used.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// When `true`, compute the sync report without mutating `doc_xml`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Summary returned by [`sync_toc_fields`] and [`sync_toc_fields_with_opts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocSyncReport {
+    pub toc_fields_found: usize,
+    pub toc_fields_updated: usize,
+    pub sdt_toc_fields_updated: usize,
+    pub entries_populated: usize,
+    pub bookmarks_created: Vec<String>,
+    pub dry_run: bool,
+}
+
+enum TocTargetKind {
+    Outline { min_level: u8, max_level: u8 },
+    Caption { label: String },
+}
+
+struct ParsedTocInstruction {
+    target: TocTargetKind,
+}
+
+struct TocEntryItem {
+    text: String,
+    style_id: String,
+    bookmark: String,
+    page: usize,
+}
+
+fn tokenize_field_instruction(instr: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = instr.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+                tokens.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn parse_toc_field_instruction(instr: &str) -> Option<ParsedTocInstruction> {
+    let tokens = tokenize_field_instruction(instr);
+    let kw = tokens.first()?.to_ascii_uppercase();
+    if !matches!(kw.as_str(), "TOC" | "TOF" | "LOT") {
+        return None;
+    }
+
+    let mut levels: Option<(u8, u8)> = None;
+    let mut caption_label: Option<String> = None;
+
+    let mut i = 1usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok.eq_ignore_ascii_case("\\o") {
+            if let Some(next) = tokens.get(i + 1) {
+                if let Ok(parsed) = crate::styles::parse_toc_level_range(next) {
+                    levels = Some(parsed);
+                }
+                i += 2;
+                continue;
+            }
+        } else if tok.eq_ignore_ascii_case("\\c") {
+            if let Some(next) = tokens.get(i + 1) {
+                let trimmed = next.trim();
+                if !trimmed.is_empty() {
+                    caption_label = Some(trimmed.to_string());
+                }
+                i += 2;
+                continue;
+            }
+        } else if matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "\\t" | "\\p" | "\\s" | "\\d" | "\\f" | "\\a" | "\\l" | "\\b"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let target = if let Some(lbl) = caption_label {
+        TocTargetKind::Caption { label: lbl }
+    } else if kw == "TOF" {
+        TocTargetKind::Caption {
+            label: "Figure".to_string(),
+        }
+    } else if kw == "LOT" {
+        TocTargetKind::Caption {
+            label: "Table".to_string(),
+        }
+    } else {
+        let (min_level, max_level) = levels.unwrap_or((1, 3));
+        TocTargetKind::Outline {
+            min_level,
+            max_level,
+        }
+    };
+
+    Some(ParsedTocInstruction { target })
+}
+
+fn find_sdt_content_spans(doc_xml: &str) -> Result<Vec<(ByteSpan, bool)>, ReviewError> {
+    struct SdtFrame {
+        in_pr: bool,
+        is_toc_gallery: bool,
+        content_start: Option<usize>,
+    }
+
+    let mut reader = Reader::from_str(doc_xml);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<SdtFrame> = Vec::new();
+    let mut out = Vec::new();
+    let mut fallback_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:sdt" => stack.push(SdtFrame {
+                        in_pr: false,
+                        is_toc_gallery: false,
+                        content_start: None,
+                    }),
+                    "w:sdtPr" => {
+                        if let Some(top) = stack.last_mut() {
+                            top.in_pr = true;
+                        }
+                    }
+                    "w:sdtContent" => {
+                        if let Some(top) = stack.last_mut() {
+                            top.content_start = Some(ev_end);
+                        }
+                    }
+                    "w:docPartGallery" => {
+                        if let Some(top) = stack.last_mut() {
+                            if top.in_pr {
+                                if let Some(val) = attr_str_val(e, &["w:val", "val"]) {
+                                    let low = val.trim().to_ascii_lowercase();
+                                    if low.contains("table of contents")
+                                        || low.contains("table of figures")
+                                        || low.contains("table of tables")
+                                    {
+                                        top.is_toc_gallery = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if e.name().as_ref() == "w:docPartGallery" {
+                    if let Some(top) = stack.last_mut() {
+                        if top.in_pr {
+                            if let Some(val) = attr_str_val(e, &["w:val", "val"]) {
+                                let low = val.trim().to_ascii_lowercase();
+                                if low.contains("table of contents")
+                                    || low.contains("table of figures")
+                                    || low.contains("table of tables")
+                                {
+                                    top.is_toc_gallery = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:sdtPr" => {
+                        if let Some(top) = stack.last_mut() {
+                            top.in_pr = false;
+                        }
+                    }
+                    "w:sdtContent" => {
+                        if let Some(top) = stack.last_mut() {
+                            if let Some(start) = top.content_start.take() {
+                                out.push((
+                                    ByteSpan {
+                                        start,
+                                        end: ev_start,
+                                    },
+                                    top.is_toc_gallery,
+                                ));
+                            }
+                        }
+                    }
+                    "w:sdt" => {
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
+}
+
+fn infer_toc_heading_level_from_style(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("heading") {
+        if let Ok(lvl) = rest.trim().parse::<u8>() {
+            if (1..=9).contains(&lvl) {
+                return Some(lvl);
+            }
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("标题") {
+        if let Ok(lvl) = rest.trim().parse::<u8>() {
+            if (1..=9).contains(&lvl) {
+                return Some(lvl);
+            }
+        }
+    }
+    None
+}
+
+/// Returns `Some(Some(1..=9))` if `<w:outlineLvl w:val="0..=8"/>` is set on `<w:pPr>`,
+/// `Some(None)` if explicitly suppressed (`w:val="9"`), or `None` if absent.
+fn extract_inline_outline_override(para_xml: &str) -> Option<Option<u8>> {
+    if !para_xml.contains("outlineLvl") {
+        return None;
+    }
+    let mut reader = Reader::from_str(para_xml);
+    let mut in_ppr = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "w:pPr" => in_ppr = true,
+                "w:outlineLvl" if in_ppr => {
+                    if let Some(v) =
+                        attr_str_val(e, &["w:val", "val"]).and_then(|s| s.trim().parse::<u8>().ok())
+                    {
+                        return Some(if v <= 8 { Some(v + 1) } else { None });
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) if in_ppr && e.name().as_ref() == "w:outlineLvl" => {
+                if let Some(v) =
+                    attr_str_val(e, &["w:val", "val"]).and_then(|s| s.trim().parse::<u8>().ok())
+                {
+                    return Some(if v <= 8 { Some(v + 1) } else { None });
+                }
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == "w:pPr" => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn resolve_para_toc_outline_level(
+    doc_xml: &str,
+    para: &wordx_span::ParagraphSpan,
+    styles_cat: Option<&crate::styles::StylesRuntimeCatalog>,
+) -> Option<u8> {
+    if let Some(explicit) = extract_inline_outline_override(para.span.slice(doc_xml)) {
+        return explicit;
+    }
+    let sid = para.style.as_deref()?;
+    if let Some(cat) = styles_cat {
+        let resolved = cat.resolve(sid);
+        if let Some(lvl) = resolved.outline_lvl {
+            return if lvl <= 8 { Some(lvl + 1) } else { None };
+        }
+        if let Some(lvl) = resolved
+            .name
+            .as_deref()
+            .and_then(infer_toc_heading_level_from_style)
+        {
+            return Some(lvl);
+        }
+    }
+    infer_toc_heading_level_from_style(sid)
+}
+
+fn is_caption_style_id(
+    style_id: Option<&str>,
+    styles_cat: Option<&crate::styles::StylesRuntimeCatalog>,
+) -> bool {
+    let Some(sid) = style_id else {
+        return false;
+    };
+    let low = sid.trim().to_ascii_lowercase();
+    if low == "caption" || sid.trim() == "题注" {
+        return true;
+    }
+    if let Some(cat) = styles_cat {
+        let res = cat.resolve(sid);
+        if let Some(name) = res.name.as_deref() {
+            let nlow = name.trim().to_ascii_lowercase();
+            if nlow == "caption" || name.trim() == "题注" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_seq_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '.' && *c != '_' && *c != '-')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn seq_matches_label(seq_id: &str, label: &str) -> bool {
+    if seq_id.eq_ignore_ascii_case(label) {
+        return true;
+    }
+    let norm_seq = normalize_seq_token(seq_id);
+    let norm_lbl = normalize_seq_token(label);
+    if !norm_seq.is_empty() && norm_seq == norm_lbl {
+        return true;
+    }
+    (norm_lbl == "extendeddatafig" && norm_seq == "extendeddatafigure")
+        || (norm_lbl == "extendeddatafigure" && norm_seq == "extendeddatafig")
+}
+
+fn build_caption_label_prefix_regex(label: &str) -> Result<Regex, ReviewError> {
+    let trimmed = label.trim();
+    let pat = if trimmed.eq_ignore_ascii_case("Figure") {
+        r"^(?i:Figures?|Figs?\.?)\s*([Ss]?(?:[A-Za-z]+[-–\.]\d+|\d+[-–\.]\d+|\d+))".to_string()
+    } else if trimmed.eq_ignore_ascii_case("Table") {
+        r"^(?i:Tables?|Tbls?\.?)\s*([Ss]?(?:[A-Za-z]+[-–\.]\d+|\d+[-–\.]\d+|\d+))".to_string()
+    } else if trimmed.eq_ignore_ascii_case("Extended Data Fig.")
+        || trimmed.eq_ignore_ascii_case("Extended Data Figure")
+    {
+        r"^(?i:Extended\s+Data\s+Fig(?:ure|\.)?|ED\s+Fig\.?)\s*([Ss]?(?:[A-Za-z]+[-–\.]\d+|\d+[-–\.]\d+|\d+))"
+            .to_string()
+    } else {
+        let words: Vec<String> = trimmed
+            .split_whitespace()
+            .map(|w| {
+                if let Some(stem) = w.strip_suffix('.') {
+                    format!(r"{}\.?", regex::escape(stem))
+                } else {
+                    regex::escape(w)
+                }
+            })
+            .collect();
+        let core = words.join(r"\s+");
+        format!(r"^({core})\s*([Ss]?(?:[A-Za-z]+[-–\.]\d+|\d+[-–\.]\d+|\d+))")
+    };
+    Regex::new(&pat).map_err(|e| ReviewError::Edit(e.to_string()))
+}
+
+fn starts_en_prose_verb_tail(tail: &str) -> bool {
+    let lower = tail.trim_start().to_ascii_lowercase();
+    [
+        "shows ",
+        "illustrates ",
+        "presents ",
+        "displays ",
+        "summarizes ",
+        "compares ",
+        "gives ",
+        "indicates ",
+        "demonstrates ",
+        "reveals ",
+        "depicts ",
+        "lists ",
+        "is ",
+        "are ",
+        "was ",
+        "were ",
+        "can ",
+        "may ",
+        "suggests ",
+        "highlights ",
+    ]
+    .iter()
+    .any(|v| lower.starts_with(v))
+}
+
+fn collect_caption_candidates(
+    index: &DocumentIndex,
+    styles_cat: Option<&crate::styles::StylesRuntimeCatalog>,
+    excluded_paras: &HashSet<usize>,
+    label: &str,
+) -> Result<Vec<(usize, String)>, ReviewError> {
+    let cap_re = build_caption_label_prefix_regex(label)?;
+    let label_is_cjk = is_cjk_prefix_char(label);
+    let mut out = Vec::new();
+
+    for para in &index.paragraphs {
+        if para.in_textbox || excluded_paras.contains(&para.index) {
+            continue;
+        }
+        let trimmed = para.final_text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let has_seq = index.fields.iter().any(|f| {
+            f.para_idx == Some(para.index)
+                && f.balanced
+                && parse_seq_identifier(&f.instr_text)
+                    .is_some_and(|id| seq_matches_label(&id, label))
+        });
+        let has_cap_style = is_caption_style_id(para.style.as_deref(), styles_cat);
+        if para.in_table && !has_seq && !has_cap_style {
+            continue;
+        }
+        if has_seq {
+            out.push((para.index, trimmed.to_string()));
+            continue;
+        }
+        let Some(m) = cap_re.find(trimmed) else {
+            continue;
+        };
+        let after_num = &trimmed[m.end()..];
+        let is_cn = label_is_cjk || is_cjk_prefix_char(trimmed);
+        let tail_ok = is_caption_tail_valid(after_num, is_cn, false, has_cap_style);
+        let is_prose_verb = if is_cn {
+            starts_with_cjk_body_verb(after_num)
+        } else {
+            starts_en_prose_verb_tail(after_num)
+        };
+        if (tail_ok || has_cap_style) && !is_prose_verb {
+            out.push((para.index, trimmed.to_string()));
+        }
+    }
+
+    Ok(out)
+}
+
+fn find_existing_para_bookmark<'a>(
+    index: &'a DocumentIndex,
+    para: &wordx_span::ParagraphSpan,
+) -> Option<&'a str> {
+    let mut best: Option<(u8, &'a str)> = None;
+    for bm in &index.bookmarks {
+        if bm.name == "_GoBack" || bm.name.is_empty() {
+            continue;
+        }
+        let in_para = bm.para_idx == Some(para.index)
+            || (bm.start_span.start >= para.span.start && bm.start_span.end <= para.span.end);
+        if !in_para {
+            continue;
+        }
+        let prio = if bm.name.starts_with("_Toc") {
+            0
+        } else if bm.name.starts_with("_Ref") {
+            1
+        } else if bm.name.starts_with("_Bm") {
+            2
+        } else {
+            3
+        };
+        if best.is_none_or(|(bp, _)| prio < bp) {
+            best = Some((prio, bm.name.as_str()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn para_bookmark_insert_offsets(para_xml: &str, base: usize) -> Option<(usize, usize)> {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut p_open_end: Option<usize> = None;
+    let mut ppr_end: Option<usize> = None;
+    let mut ppr_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let Ok(ev) = reader.read_event() else {
+            return None;
+        };
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                if depth == 0 && e.name().as_ref() == "w:p" {
+                    p_open_end = Some(base + ev_end);
+                } else if depth == 1 && e.name().as_ref() == "w:pPr" && ppr_end.is_none() {
+                    ppr_depth = 1;
+                } else if ppr_depth > 0 {
+                    ppr_depth += 1;
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 0 && e.name().as_ref() == "w:p" {
+                    return None;
+                } else if depth == 1 && e.name().as_ref() == "w:pPr" && ppr_end.is_none() {
+                    ppr_end = Some(base + ev_end);
+                }
+            }
+            Event::End(ref e) => {
+                depth = depth.saturating_sub(1);
+                if ppr_depth > 0 {
+                    if ppr_depth == 1 && e.name().as_ref() == "w:pPr" && ppr_end.is_none() {
+                        ppr_end = Some(base + ev_end);
+                    }
+                    ppr_depth -= 1;
+                } else if depth == 0 && e.name().as_ref() == "w:p" {
+                    let start_off = ppr_end.or(p_open_end)?;
+                    let end_off = base + ev_start;
+                    if start_off <= end_off {
+                        return Some((start_off, end_off));
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn slice_has_non_ppr_content(prefix_xml: &str) -> bool {
+    let mut reader = Reader::from_str(prefix_xml);
+    reader.config_mut().trim_text(false);
+    let mut p_open_seen = false;
+    let mut ppr_depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if !p_open_seen && qn.as_ref() == "w:p" {
+                    p_open_seen = true;
+                } else if qn.as_ref() == "w:pPr" {
+                    ppr_depth += 1;
+                } else if ppr_depth == 0 {
+                    return true;
+                } else {
+                    ppr_depth += 1;
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if ppr_depth == 0 && e.name().as_ref() != "w:pPr" {
+                    return true;
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                if ppr_depth > 0 && e.name().as_ref() == "w:pPr" {
+                    ppr_depth -= 1;
+                } else if ppr_depth > 0 {
+                    ppr_depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn slice_has_trailing_content(suffix_xml: &str) -> bool {
+    let mut reader = Reader::from_str(suffix_xml);
+    reader.config_mut().trim_text(false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(_)) | Ok(Event::Empty(_)) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn resolve_toc_entry_style(styles_xml: Option<&str>, canonical: &str) -> String {
+    if let Some(sx) = styles_xml {
+        if let Some(resolved) = crate::styles::resolve_style_id(sx, canonical) {
+            return resolved;
+        }
+    }
+    canonical.to_string()
+}
+
+fn build_toc_entries_xml(
+    begin_to_sep_xml: &str,
+    end_run_xml: &str,
+    entries: &[TocEntryItem],
+    first_para_open_tag: &str,
+) -> String {
+    if entries.is_empty() {
+        return format!(
+            "{first_para_open_tag}{begin_to_sep_xml}<w:r><w:t>No table of contents entries found.</w:t></w:r>{end_run_xml}</w:p>"
+        );
+    }
+
+    let mut out = String::new();
+    let total = entries.len();
+    for (i, entry) in entries.iter().enumerate() {
+        let open_p = if i == 0 { first_para_open_tag } else { "<w:p>" };
+        let style_attr = escape_xml_attr(&entry.style_id);
+        let anchor_attr = escape_xml_attr(&entry.bookmark);
+        let sp = space_preserve_attr(&entry.text);
+        let text_esc = escape_xml_text(&entry.text);
+        let page_str = entry.page.to_string();
+
+        out.push_str(open_p);
+        out.push_str(&format!(
+            r#"<w:pPr><w:pStyle w:val="{style_attr}"/></w:pPr>"#
+        ));
+        if i == 0 {
+            out.push_str(begin_to_sep_xml);
+        }
+        out.push_str(&format!(
+            concat!(
+                r#"<w:hyperlink w:anchor="{anchor}" w:history="1">"#,
+                r#"<w:r><w:t{sp}>{text}</w:t></w:r>"#,
+                r#"<w:r><w:tab/></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve"> PAGEREF {anchor} \h </w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>{page}</w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+                r#"</w:hyperlink>"#,
+            ),
+            anchor = anchor_attr,
+            sp = sp,
+            text = text_esc,
+            page = page_str,
+        ));
+        if i + 1 == total {
+            out.push_str(end_run_xml);
+        }
+        out.push_str("</w:p>");
+    }
+    out
+}
+
+fn extract_p_open_tag(para_xml: &str) -> &str {
+    para_xml
+        .find('>')
+        .map(|pos| &para_xml[..=pos])
+        .unwrap_or("<w:p>")
+}
+
+/// Populates or refreshes all `TOC`, `TOF`, and `LOT` complex fields across `doc_xml`
+/// (both at top-level `<w:body>` and wrapped inside `<w:sdt><w:sdtContent>`) using
+/// pure-Rust heading/caption collection, safe bookmark reuse/insertion, and page numbers.
+pub fn sync_toc_fields(
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+) -> Result<(String, TocSyncReport), ReviewError> {
+    sync_toc_fields_with_opts(doc_xml, styles_xml, &TocSyncOptions::default())
+}
+
+/// Configurable variant of [`sync_toc_fields`] supporting level/label overrides and `dry_run`.
+pub fn sync_toc_fields_with_opts(
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    opts: &TocSyncOptions,
+) -> Result<(String, TocSyncReport), ReviewError> {
+    let override_levels = opts
+        .levels
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::styles::parse_toc_level_range)
+        .transpose()?;
+    let override_label = opts
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|lbl| {
+            if lbl.contains('"') || lbl.contains('\r') || lbl.contains('\n') {
+                return Err(ReviewError::Edit(format!(
+                    "invalid TOC caption label '{lbl}': must not contain quotes or newlines"
+                )));
+            }
+            Ok(lbl.to_string())
+        })
+        .transpose()?;
+
+    let index = DocumentIndex::parse(doc_xml)?;
+    let styles_cat = styles_xml
+        .map(crate::styles::parse_styles_runtime_catalog)
+        .transpose()?;
+    let sdt_contents = find_sdt_content_spans(doc_xml)?;
+
+    // Identify all balanced TOC/TOF/LOT fields (outer fields) and track SDT containment.
+    struct TocFieldJob<'a> {
+        field: &'a FieldSpan,
+        spec: ParsedTocInstruction,
+        in_sdt: bool,
+    }
+
+    let mut jobs: Vec<TocFieldJob<'_>> = Vec::new();
+    let mut excluded_paras: HashSet<usize> = HashSet::new();
+
+    for f in &index.fields {
+        if !f.balanced {
+            continue;
+        }
+        let Some(mut spec) = parse_toc_field_instruction(&f.instr_text) else {
+            continue;
+        };
+        match (&mut spec.target, override_levels, override_label.as_ref()) {
+            (
+                TocTargetKind::Outline {
+                    min_level,
+                    max_level,
+                },
+                Some((omin, omax)),
+                _,
+            ) => {
+                *min_level = omin;
+                *max_level = omax;
+            }
+            (TocTargetKind::Caption { label }, _, Some(olbl)) => {
+                *label = olbl.clone();
+            }
+            _ => {}
+        }
+        if let (Some(sp), Some(ep)) = (f.para_idx, f.end_para_idx) {
+            for p_idx in sp..=ep {
+                excluded_paras.insert(p_idx);
+            }
+        }
+        let in_sdt = sdt_contents
+            .iter()
+            .any(|(sp, _)| sp.start <= f.full_span.start && f.full_span.end <= sp.end);
+        jobs.push(TocFieldJob {
+            field: f,
+            spec,
+            in_sdt,
+        });
+    }
+
+    // Exclude paragraphs inside TOC/TOF SDTs (e.g. TOCHeading inside sdtContent).
+    for (sp, is_toc_gallery) in &sdt_contents {
+        if *is_toc_gallery {
+            for p in &index.paragraphs {
+                if p.span.start >= sp.start && p.span.end <= sp.end {
+                    excluded_paras.insert(p.index);
+                }
+            }
+        }
+    }
+
+    let toc_fields_found = jobs.len();
+    if jobs.is_empty() {
+        return Ok((
+            doc_xml.to_string(),
+            TocSyncReport {
+                toc_fields_found: 0,
+                toc_fields_updated: 0,
+                sdt_toc_fields_updated: 0,
+                entries_populated: 0,
+                bookmarks_created: Vec::new(),
+                dry_run: opts.dry_run,
+            },
+        ));
+    }
+
+    let page_breaks = compute_page_breaks(doc_xml);
+    struct BookmarkAlloc {
+        used_names: HashSet<String>,
+        next_id: u64,
+        next_toc_seq: u64,
+        next_ref_seq: u64,
+        para_to_bm: HashMap<usize, String>,
+        created: Vec<String>,
+    }
+    let mut bm_alloc = BookmarkAlloc {
+        used_names: index.bookmarks.iter().map(|b| b.name.clone()).collect(),
+        next_id: next_bookmark_id(&index),
+        next_toc_seq: 100_001,
+        next_ref_seq: 100_001,
+        para_to_bm: HashMap::new(),
+        created: Vec::new(),
+    };
+    let mut patches = PatchSet::new();
+
+    let ensure_bookmark_for_para = |alloc: &mut BookmarkAlloc,
+                                    patches: &mut PatchSet,
+                                    p_idx: usize,
+                                    is_toc: bool|
+     -> Result<(String, usize), ReviewError> {
+        let para = &index.paragraphs[p_idx];
+        if let Some(existing) = alloc.para_to_bm.get(&p_idx) {
+            return Ok((existing.clone(), para.span.start));
+        }
+        if let Some(existing) = find_existing_para_bookmark(&index, para) {
+            let owned = existing.to_string();
+            alloc.para_to_bm.insert(p_idx, owned.clone());
+            return Ok((owned, para.span.start));
+        }
+        let bm_name = if is_toc {
+            loop {
+                let cand = format!("_Toc{}", alloc.next_toc_seq);
+                alloc.next_toc_seq += 1;
+                if alloc.used_names.insert(cand.clone()) {
+                    break cand;
+                }
+            }
+        } else {
+            loop {
+                let cand = format!("_Ref{}", alloc.next_ref_seq);
+                alloc.next_ref_seq += 1;
+                if alloc.used_names.insert(cand.clone()) {
+                    break cand;
+                }
+            }
+        };
+        let Some((bm_start, bm_end)) =
+            para_bookmark_insert_offsets(para.span.slice(doc_xml), para.span.start)
+        else {
+            return Err(ReviewError::Edit(format!(
+                "cannot insert bookmark on empty/malformed paragraph p{p_idx}"
+            )));
+        };
+        let bm_id = alloc.next_id;
+        alloc.next_id += 1;
+        patches.insert_at(
+            bm_start,
+            format!(
+                r#"<w:bookmarkStart w:id="{bm_id}" w:name="{}"/>"#,
+                escape_xml_attr(&bm_name)
+            ),
+        );
+        patches.insert_at(bm_end, format!(r#"<w:bookmarkEnd w:id="{bm_id}"/>"#));
+        alloc.para_to_bm.insert(p_idx, bm_name.clone());
+        alloc.created.push(bm_name.clone());
+        Ok((bm_name, para.span.start))
+    };
+
+    let mut heading_cache: Option<Vec<(usize, u8, String)>> = None;
+    let mut toc_fields_updated = 0usize;
+    let mut sdt_toc_fields_updated = 0usize;
+    let mut entries_populated = 0usize;
+
+    for job in jobs {
+        let f = job.field;
+        let (Some(sp_idx), Some(ep_idx), Some(end_run_span)) =
+            (f.para_idx, f.end_para_idx, f.end_run_span)
+        else {
+            continue;
+        };
+
+        let entries: Vec<TocEntryItem> = match &job.spec.target {
+            TocTargetKind::Outline {
+                min_level,
+                max_level,
+            } => {
+                let all_headings = heading_cache.get_or_insert_with(|| {
+                    index
+                        .paragraphs
+                        .iter()
+                        .filter_map(|p| {
+                            if p.in_textbox || excluded_paras.contains(&p.index) {
+                                return None;
+                            }
+                            let text = p.final_text.trim();
+                            if text.is_empty() {
+                                return None;
+                            }
+                            let lvl =
+                                resolve_para_toc_outline_level(doc_xml, p, styles_cat.as_ref())?;
+                            Some((p.index, lvl, text.to_string()))
+                        })
+                        .collect()
+                });
+                let mut list = Vec::new();
+                for (p_idx, lvl, text) in all_headings.iter() {
+                    if *lvl < *min_level || *lvl > *max_level {
+                        continue;
+                    }
+                    let (bm, off) =
+                        ensure_bookmark_for_para(&mut bm_alloc, &mut patches, *p_idx, true)?;
+                    let page = page_at_offset(&page_breaks, off);
+                    let canonical = format!("TOC{lvl}");
+                    let style_id = resolve_toc_entry_style(styles_xml, &canonical);
+                    list.push(TocEntryItem {
+                        text: text.clone(),
+                        style_id,
+                        bookmark: bm,
+                        page,
+                    });
+                }
+                list
+            }
+            TocTargetKind::Caption { label } => {
+                let caps = collect_caption_candidates(
+                    &index,
+                    styles_cat.as_ref(),
+                    &excluded_paras,
+                    label,
+                )?;
+                let style_id = resolve_toc_entry_style(styles_xml, "TableofFigures");
+                let mut list = Vec::with_capacity(caps.len());
+                for (p_idx, text) in caps {
+                    let (bm, off) =
+                        ensure_bookmark_for_para(&mut bm_alloc, &mut patches, p_idx, false)?;
+                    let page = page_at_offset(&page_breaks, off);
+                    list.push(TocEntryItem {
+                        text,
+                        style_id: style_id.clone(),
+                        bookmark: bm,
+                        page,
+                    });
+                }
+                list
+            }
+        };
+
+        entries_populated += entries.len();
+
+        let p_start = &index.paragraphs[sp_idx];
+        let p_end = &index.paragraphs[ep_idx];
+        let raw_begin_run = f.begin_run_span.slice(doc_xml);
+        let clean_begin_run = wordx_span::strip_dirty_field_attrs(raw_begin_run)?;
+        let begin_run_slice = clean_begin_run.as_deref().unwrap_or(raw_begin_run);
+        let begin_to_sep_xml = if let Some(sep) = f.separate_run_span {
+            format!(
+                "{}{}",
+                begin_run_slice,
+                &doc_xml[f.begin_run_span.end..sep.end]
+            )
+        } else {
+            format!(
+                r#"{}{}<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                begin_run_slice,
+                &doc_xml[f.begin_run_span.end..end_run_span.start]
+            )
+        };
+        let end_run_xml = &doc_xml[end_run_span.start..end_run_span.end];
+
+        let prefix_slice = &doc_xml[p_start.span.start..f.begin_run_span.start];
+        let suffix_slice = &doc_xml[end_run_span.end..p_end.span.end];
+        let has_prefix = slice_has_non_ppr_content(prefix_slice);
+        let has_suffix = slice_has_trailing_content(suffix_slice);
+
+        if !has_prefix && !has_suffix {
+            let p_open = extract_p_open_tag(p_start.span.slice(doc_xml));
+            let replacement =
+                build_toc_entries_xml(&begin_to_sep_xml, end_run_xml, &entries, p_open);
+            let span = ByteSpan {
+                start: p_start.span.start,
+                end: p_end.span.end,
+            };
+            if replacement != span.slice(doc_xml) {
+                patches.replace(span, replacement);
+                toc_fields_updated += 1;
+                if job.in_sdt {
+                    sdt_toc_fields_updated += 1;
+                }
+            }
+        } else if entries.is_empty() && sp_idx == ep_idx {
+            let mut field_updated = false;
+            if let Some(cleaned) = clean_begin_run {
+                patches.replace(f.begin_run_span, cleaned);
+                field_updated = true;
+            }
+            if let Some(sep) = f.separate_run_span {
+                let span = ByteSpan {
+                    start: sep.end,
+                    end: end_run_span.start,
+                };
+                let replacement =
+                    r#"<w:r><w:t>No table of contents entries found.</w:t></w:r>"#.to_string();
+                if replacement != span.slice(doc_xml) {
+                    patches.replace(span, replacement);
+                    field_updated = true;
+                }
+            }
+            if field_updated {
+                toc_fields_updated += 1;
+                if job.in_sdt {
+                    sdt_toc_fields_updated += 1;
+                }
+            }
+        } else {
+            let mut replacement = String::new();
+            if has_prefix {
+                replacement.push_str("</w:p>");
+            }
+            replacement.push_str(&build_toc_entries_xml(
+                &begin_to_sep_xml,
+                end_run_xml,
+                &entries,
+                "<w:p>",
+            ));
+            if has_suffix {
+                replacement.push_str("<w:p>");
+            }
+            let span = ByteSpan {
+                start: if has_prefix {
+                    f.begin_run_span.start
+                } else {
+                    p_start.span.start
+                },
+                end: if has_suffix {
+                    end_run_span.end
+                } else {
+                    p_end.span.end
+                },
+            };
+            if replacement != span.slice(doc_xml) {
+                patches.replace(span, replacement);
+                toc_fields_updated += 1;
+                if job.in_sdt {
+                    sdt_toc_fields_updated += 1;
+                }
+            }
+        }
+    }
+
+    let updated = if opts.dry_run || patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        patches.apply(doc_xml)?
+    };
+
+    Ok((
+        updated,
+        TocSyncReport {
+            toc_fields_found,
+            toc_fields_updated,
+            sdt_toc_fields_updated,
+            entries_populated,
+            bookmarks_created: bm_alloc.created,
+            dry_run: opts.dry_run,
+        },
+    ))
+}
+
 /// Detects unreferenced figure, table, and equation captions that have zero prose
 /// cross-references and zero valid `REF`/`PAGEREF` bookmark references.
 pub fn find_orphan_captions(doc_xml: &str, index: &DocumentIndex) -> Vec<OrphanCaption> {
@@ -8075,5 +9172,141 @@ mod tests {
         assert!(synced.contains("Ocean University, Qingdao"));
         assert!(synced.contains("Climate Lab, Beijing"));
         assert!(synced.contains("jane.doe@example.edu"));
+    }
+
+    #[test]
+    fn sync_toc_fields_populates_toc_tof_lot_with_levels_localized_labels_and_bookmarks() {
+        let styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="CustomH2"><w:name w:val="Custom Subhead"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC3"><w:name w:val="toc 3"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TableofFigures"><w:name w:val="table of figures"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14"><w:body>"#,
+            // TOC 1-4, TOF ("图"), LOT ("Table")
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-4" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Placeholder</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="1"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \h \z \c "图" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Placeholder</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \h \z \c "Table" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Placeholder</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#,
+            // Page 2: Heading with existing _BmIntro + CustomH2 style + suppressed outlineLvl=9 trap + Chinese & English captions + prose trap
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:bookmarkStart w:id="1" w:name="_BmIntro"/><w:r><w:t>1. Overview</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="CustomH2"/></w:pPr><w:r><w:t>1.1 Subtopic</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="3"/></w:pPr><w:r><w:t>1.1.1.1 Deep Level Four</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>Demoted Body Paragraph</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Table 1 shows prose verb and is not a caption.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>图 1 核心流程</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>附图 1 补充附图不应混入主图</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Table 1 | Synthetic summary parameters.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let (synced, rep) = sync_toc_fields(doc, Some(styles)).unwrap();
+        verify_well_formed_xml(&synced).unwrap();
+        let idx = DocumentIndex::parse(&synced).unwrap();
+        assert!(idx.ignorable_ok);
+        assert!(idx.orphan_fld_chars.is_empty());
+        assert!(idx.fields.iter().all(|f| f.balanced));
+
+        assert_eq!(rep.toc_fields_found, 3);
+        assert_eq!(rep.toc_fields_updated, 3);
+        assert_eq!(rep.sdt_toc_fields_updated, 0);
+        // 3 headings + 1 fig + 1 table = 5 entries
+        assert_eq!(rep.entries_populated, 5);
+
+        // Existing _BmIntro reused; new _Toc/_Ref bookmarks created for remaining 4
+        assert!(synced.contains(r#"<w:hyperlink w:anchor="_BmIntro" w:history="1">"#));
+        assert!(synced.contains("PAGEREF _BmIntro \\h"));
+        assert!(synced.contains("1.1 Subtopic"));
+        assert!(synced.contains("1.1.1.1 Deep Level Four"));
+        assert!(synced.contains(r#"<w:pStyle w:val="TOC4"/>"#));
+        assert!(!synced.contains("Demoted Body Paragraph</w:t></w:r><w:r><w:tab/>"));
+
+        assert!(synced.contains("图 1 核心流程"));
+        assert!(!synced.contains("附图 1 补充附图不应混入主图</w:t></w:r><w:r><w:tab/>"));
+        assert!(
+            synced.contains("Table 1 | Synthetic summary parameters.</w:t></w:r><w:r><w:tab/>")
+        );
+        assert!(
+            !synced.contains(
+                "Table 1 shows prose verb and is not a caption.</w:t></w:r><w:r><w:tab/>"
+            )
+        );
+
+        // Page numbers reflect <w:br w:type="page"/> -> page 2
+        assert!(synced.contains("<w:t>2</w:t>"));
+        // Quiet-open: w:dirty="true" / w:dirty="1" stripped from synced TOC/TOF/LOT begin tags
+        assert!(!synced.contains("w:dirty"));
+
+        // Idempotency check
+        let (synced2, rep2) = sync_toc_fields(&synced, Some(styles)).unwrap();
+        assert_eq!(synced2, synced);
+        assert_eq!(rep2.toc_fields_updated, 0);
+        assert!(rep2.bookmarks_created.is_empty());
+    }
+
+    #[test]
+    fn sync_toc_fields_and_native_xrefs_refresh_sdt_wrapped_toc_preserving_sdt_pr() {
+        let sdt_pr = concat!(
+            r#"<w:sdtPr>"#,
+            r#"<w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="SimSun"/></w:rPr>"#,
+            r#"<w:id w:val="778899"/>"#,
+            r#"<w:docPartObj><w:docPartGallery w:val="Table of Contents"/><w:docPartUnique/></w:docPartObj>"#,
+            r#"</w:sdtPr>"#,
+        );
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" mc:Ignorable="w14"><w:body>"#,
+                r#"<w:sdt>{sdt_pr}<w:sdtContent>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="TOCHeading"/></w:pPr><w:r><w:t>Table of Contents</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Stale Entry ... 99</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"</w:sdtContent></w:sdt>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. First Chapter</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Second Page Section</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            sdt_pr = sdt_pr
+        );
+
+        let (synced, rep) = sync_toc_fields(&doc, None).unwrap();
+        verify_well_formed_xml(&synced).unwrap();
+        assert_eq!(rep.toc_fields_found, 1);
+        assert_eq!(rep.toc_fields_updated, 1);
+        assert_eq!(rep.sdt_toc_fields_updated, 1);
+        assert_eq!(rep.entries_populated, 2);
+
+        // <w:sdtPr> preserved byte-for-byte, TOCHeading preserved, stale entry replaced inside <w:sdtContent>
+        assert!(synced.contains(sdt_pr));
+        assert!(synced.contains(r#"<w:pStyle w:val="TOCHeading"/>"#));
+        assert!(!synced.contains("Stale Entry ... 99"));
+        assert!(synced.contains("1. First Chapter"));
+        assert!(synced.contains("1.1 Second Page Section"));
+        assert!(synced.contains(r#"<w:pStyle w:val="TOC1"/>"#));
+        assert!(synced.contains(r#"<w:pStyle w:val="TOC2"/>"#));
+
+        // Now insert an extra page break before 1. First Chapter so pages shift from 1,2 -> 2,3,
+        // and verify sync_native_xrefs refreshes PAGEREF inside <w:sdtContent> while keeping <w:sdtPr> intact!
+        let shifted = synced.replacen(
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/>"#,
+            r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Heading1"/>"#,
+            1,
+        );
+        let (native_refreshed, xref_rep) = sync_native_xrefs(&shifted).unwrap();
+        verify_well_formed_xml(&native_refreshed).unwrap();
+        assert_eq!(xref_rep.pageref_updated, 2);
+        assert!(xref_rep.broken_refs.is_empty());
+        assert!(native_refreshed.contains(sdt_pr));
+        let idx = DocumentIndex::parse(&native_refreshed).unwrap();
+        assert!(idx.fields.iter().all(|f| f.balanced));
+        assert!(idx.orphan_fld_chars.is_empty());
     }
 }

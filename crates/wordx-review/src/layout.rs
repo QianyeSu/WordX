@@ -1318,7 +1318,7 @@ fn allocate_next_hf_part_name(
 fn build_simple_field_runs(instr: &str, placeholder: &str) -> String {
     format!(
         concat!(
-            r#"<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
             r#"<w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r>"#,
             r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
             r#"<w:r><w:t>{}</w:t></w:r>"#,
@@ -3441,6 +3441,7 @@ mod tests {
         assert_eq!(r1.part_path, "word/header1.xml");
         assert!(r1.updated_part_xml.contains(r#"STYLEREF "Heading 1""#));
         assert!(r1.updated_part_xml.contains(" PAGE "));
+        assert!(!r1.updated_part_xml.contains("w:dirty"));
         assert!(r1.updated_part_xml.contains(r#"<w:jc w:val="right"/>"#));
         let rels1 = r1.updated_rels_xml.unwrap();
         let ct1 = r1.updated_content_types_xml.unwrap();

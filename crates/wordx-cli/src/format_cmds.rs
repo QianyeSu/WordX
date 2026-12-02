@@ -6,17 +6,19 @@ use wordx_pkg::DocxPackage;
 use wordx_review::format::resolve_scope;
 use wordx_review::numbering::sync_heading_numbering_fonts;
 use wordx_review::{
-    AlignKind, DocGridKind, FontTableAuditReport, FormatPreset, FormatReport, HeaderFooterKind,
-    HeaderFooterListReport, HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec,
-    LineSpacingSpec, MathFormatOptions, MathFormatReport, OrientationKind, PageBorderResult,
-    PageBorderSpec, PageBorderStyle, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec,
-    ParaScope, ParaSelector, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec,
-    StyleDef, StyleSpec, TextFormatSpec, TocKind, UnlinkHeaderFooterResult, WatermarkResult,
-    WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
-    clear_direct_formatting, create_or_update_style, default_minimal_styles_xml,
-    ensure_styles_in_content_types, ensure_styles_in_rels, format_math, format_para, format_preset,
-    format_text, insert_section_break, insert_toc_field, inspect_formatting, list_headers_footers,
-    list_sections, list_styles, normalize_color, parse_font_size_pt, parse_length_twips,
+    AlignKind, CleanOutlineReport, DocGridKind, FontTableAuditReport, FormatPreset, FormatReport,
+    HardenTocStylesOptions, HardenTocStylesReport, HeaderFooterKind, HeaderFooterListReport,
+    HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec,
+    MathFormatOptions, MathFormatReport, OrientationKind, PageBorderResult, PageBorderSpec,
+    PageBorderStyle, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope,
+    ParaSelector, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef,
+    StyleSpec, TextFormatSpec, TocInsertOptions, TocKind, UnlinkHeaderFooterResult,
+    WatermarkResult, WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
+    clean_stray_outline_levels, clear_direct_formatting, create_or_update_style,
+    default_minimal_styles_xml, ensure_styles_in_content_types, ensure_styles_in_rels, format_math,
+    format_para, format_preset, format_text, harden_toc_styles, insert_section_break,
+    insert_toc_field_with_opts, inspect_formatting, list_headers_footers, list_sections,
+    list_styles, normalize_color, parse_font_size_pt, parse_length_twips, parse_toc_level_range,
     resolve_style_id, set_header_footer, set_page_border, set_section_page_numbers,
     sync_line_number_character_style, unlink_header_footer, update_section_layout,
     wrap_range_as_landscape_section,
@@ -545,26 +547,7 @@ pub fn apply_format_page_pkg(
             pkg.set_part_string("word/styles.xml", &updated_styles);
 
             if !styles_existed {
-                if pkg.has_part("[Content_Types].xml") {
-                    let ct = pkg
-                        .read_part_string("[Content_Types].xml")
-                        .map_err(|e| e.to_string())?;
-                    let (updated_ct, ct_changed) =
-                        ensure_styles_in_content_types(&ct).map_err(|e| e.to_string())?;
-                    if ct_changed {
-                        pkg.set_part_string("[Content_Types].xml", &updated_ct);
-                    }
-                }
-                if pkg.has_part("word/_rels/document.xml.rels") {
-                    let rels = pkg
-                        .read_part_string("word/_rels/document.xml.rels")
-                        .map_err(|e| e.to_string())?;
-                    let (updated_rels, rels_changed) =
-                        ensure_styles_in_rels(&rels).map_err(|e| e.to_string())?;
-                    if rels_changed {
-                        pkg.set_part_string("word/_rels/document.xml.rels", &updated_rels);
-                    }
-                }
+                ensure_styles_part_registered(pkg)?;
             }
         }
     }
@@ -1453,12 +1436,81 @@ pub fn cmd_format_clear(
     Ok(())
 }
 
+fn ensure_styles_part_registered(pkg: &mut DocxPackage) -> Result<(), String> {
+    if pkg.has_part("[Content_Types].xml") {
+        let ct = pkg
+            .read_part_string("[Content_Types].xml")
+            .map_err(|e| e.to_string())?;
+        let (updated_ct, ct_changed) =
+            ensure_styles_in_content_types(&ct).map_err(|e| e.to_string())?;
+        if ct_changed {
+            pkg.set_part_string("[Content_Types].xml", &updated_ct);
+        }
+    }
+    if pkg.has_part("word/_rels/document.xml.rels") {
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .map_err(|e| e.to_string())?;
+        let (updated_rels, rels_changed) =
+            ensure_styles_in_rels(&rels).map_err(|e| e.to_string())?;
+        if rels_changed {
+            pkg.set_part_string("word/_rels/document.xml.rels", &updated_rels);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct FormatTocOptions {
+    pub levels: Option<String>,
+    pub label: Option<String>,
+    pub populate: bool,
+    pub wrap_sdt: bool,
+    pub harden_styles: bool,
+    pub update_fields_on_open: bool,
+}
+
+impl Default for FormatTocOptions {
+    fn default() -> Self {
+        Self {
+            levels: None,
+            label: None,
+            populate: true,
+            wrap_sdt: false,
+            harden_styles: false,
+            update_fields_on_open: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FormatTocReport {
+    pub kind: TocKind,
+    pub populated: bool,
+    pub wrap_sdt: bool,
+    pub styles_hardened: bool,
+    pub update_fields_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toc_styles: Option<HardenTocStylesReport>,
+}
+
 pub fn apply_format_toc(
     pkg: &mut DocxPackage,
     kind_raw: &str,
     after: Option<&str>,
     title: Option<&str>,
 ) -> Result<TocKind, String> {
+    apply_format_toc_with_opts(pkg, kind_raw, after, title, &FormatTocOptions::default())
+        .map(|r| r.kind)
+}
+
+pub fn apply_format_toc_with_opts(
+    pkg: &mut DocxPackage,
+    kind_raw: &str,
+    after: Option<&str>,
+    title: Option<&str>,
+    opts: &FormatTocOptions,
+) -> Result<FormatTocReport, String> {
     let kind = TocKind::parse(kind_raw).map_err(|e| e.to_string())?;
     let sel = match after.map(str::trim).filter(|s| !s.is_empty()) {
         Some(a) => parse_flex_selector(a)?,
@@ -1467,12 +1519,58 @@ pub fn apply_format_toc(
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let updated = insert_toc_field(&doc_xml, &sel, kind, title).map_err(|e| e.to_string())?;
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let toc_opts = TocInsertOptions {
+        levels: opts.levels.clone(),
+        label: opts.label.clone(),
+        populate: opts.populate,
+        wrap_sdt: opts.wrap_sdt,
+    };
+    let updated = insert_toc_field_with_opts(
+        &doc_xml,
+        &sel,
+        kind,
+        title,
+        &toc_opts,
+        styles_xml.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     pkg.set_part_string("word/document.xml", &updated);
-    enable_update_fields_in_settings(pkg)?;
-    Ok(kind)
+
+    let toc_styles = if opts.harden_styles {
+        Some(apply_format_toc_styles(
+            pkg,
+            None,
+            None,
+            opts.levels.as_deref(),
+            false,
+        )?)
+    } else {
+        None
+    };
+
+    if opts.update_fields_on_open {
+        enable_update_fields_in_settings(pkg)?;
+    }
+
+    Ok(FormatTocReport {
+        kind,
+        populated: opts.populate,
+        wrap_sdt: opts.wrap_sdt,
+        styles_hardened: opts.harden_styles,
+        update_fields_enabled: opts.update_fields_on_open,
+        toc_styles,
+    })
 }
 
+#[allow(dead_code)]
 pub fn cmd_format_toc(
     input: &Path,
     output: Option<&Path>,
@@ -1482,20 +1580,44 @@ pub fn cmd_format_toc(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_format_toc_with_opts(
+        input,
+        output,
+        kind_raw,
+        after,
+        title,
+        &FormatTocOptions::default(),
+        commit,
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_toc_with_opts(
+    input: &Path,
+    output: Option<&Path>,
+    kind_raw: &str,
+    after: Option<&str>,
+    title: Option<&str>,
+    opts: &FormatTocOptions,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let kind = apply_format_toc(&mut pkg, kind_raw, after, title)?;
+    let toc_rep = apply_format_toc_with_opts(&mut pkg, kind_raw, after, title, opts)?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
 
     #[derive(Serialize)]
-    struct TocReport {
-        kind: TocKind,
+    struct TocCliReport {
+        #[serde(flatten)]
+        report: FormatTocReport,
         dry_run: bool,
         destination: Option<String>,
     }
-    let rep = TocReport {
-        kind,
+    let rep = TocCliReport {
+        report: toc_rep,
         dry_run,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
@@ -1506,10 +1628,182 @@ pub fn cmd_format_toc(
         );
     } else {
         let prefix = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let open_mode = if rep.report.update_fields_enabled {
+            "updateFields=true"
+        } else {
+            "quiet-open"
+        };
         println!(
-            "{prefix} Inserted {:?} field (updateFields=true){}",
-            rep.kind,
+            "{prefix} Inserted {:?} field (populated={}, wrap_sdt={}, styles_hardened={}, {open_mode}){}",
+            rep.report.kind,
+            rep.report.populated,
+            rep.report.wrap_sdt,
+            rep.report.styles_hardened,
             rep.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_format_toc_styles(
+    pkg: &mut DocxPackage,
+    latin_font: Option<&str>,
+    cjk_font: Option<&str>,
+    levels: Option<&str>,
+    dry_run: bool,
+) -> Result<HardenTocStylesReport, String> {
+    if let Some(lvl) = levels.map(str::trim).filter(|s| !s.is_empty()) {
+        parse_toc_level_range(lvl).map_err(|e| e.to_string())?;
+    }
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let styles_existed = pkg.has_part("word/styles.xml");
+    let base_styles = if styles_existed {
+        pkg.read_part_string("word/styles.xml")
+            .map_err(|e| e.to_string())?
+    } else {
+        default_minimal_styles_xml().to_string()
+    };
+    let opts = HardenTocStylesOptions {
+        font: latin_font.map(str::to_string),
+        east_asia_font: cjk_font.map(str::to_string),
+        include_table_of_figures: true,
+        dry_run,
+    };
+    let (updated_styles, rep) =
+        harden_toc_styles(&doc_xml, &base_styles, &opts).map_err(|e| e.to_string())?;
+    let styles_updated = rep.updated_styles.len() + rep.created_styles.len();
+    if !dry_run && styles_updated > 0 && updated_styles != base_styles {
+        pkg.set_part_string("word/styles.xml", &updated_styles);
+        if !styles_existed {
+            ensure_styles_part_registered(pkg)?;
+        }
+    }
+    Ok(rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_format_toc_styles(
+    input: &Path,
+    output: Option<&Path>,
+    latin_font: Option<&str>,
+    cjk_font: Option<&str>,
+    levels: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_format_toc_styles(&mut pkg, latin_font, cjk_font, levels, dry_run)?;
+    let styles_updated = rep.updated_styles.len() + rep.created_styles.len();
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct TocStylesCliReport {
+        #[serde(flatten)]
+        report: HardenTocStylesReport,
+        styles_updated: usize,
+        destination: Option<String>,
+    }
+    let out = TocStylesCliReport {
+        report: rep,
+        styles_updated,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.report.dry_run {
+            "[DRY-RUN]"
+        } else {
+            "[OK]"
+        };
+        println!(
+            "{prefix} Hardened TOC styles (updated={}, created={}, tab_pos={}tw, fonts={}/{}){}",
+            out.report.updated_styles.len(),
+            out.report.created_styles.len(),
+            out.report.tab_pos_twips,
+            out.report.latin_font,
+            out.report.east_asia_font,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_format_clean_outline(
+    pkg: &mut DocxPackage,
+    dry_run: bool,
+) -> Result<CleanOutlineReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let (updated_doc, rep) = clean_stray_outline_levels(&doc_xml, styles_xml.as_deref(), dry_run)
+        .map_err(|e| e.to_string())?;
+    if !dry_run && rep.cleaned_count > 0 && updated_doc != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated_doc);
+    }
+    Ok(rep)
+}
+
+pub fn cmd_format_clean_outline(
+    input: &Path,
+    output: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_format_clean_outline(&mut pkg, dry_run)?;
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+
+    #[derive(Serialize)]
+    struct CleanOutlineCliReport {
+        #[serde(flatten)]
+        report: CleanOutlineReport,
+        destination: Option<String>,
+    }
+    let out = CleanOutlineCliReport {
+        report: rep,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.report.dry_run {
+            "[DRY-RUN]"
+        } else {
+            "[OK]"
+        };
+        println!(
+            "{prefix} Outline cleanup (scanned={}, cleaned={}, preserved_headings={}){}",
+            out.report.scanned_with_outline_lvl,
+            out.report.cleaned_count,
+            out.report.preserved_heading_count,
+            out.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
                 .unwrap_or_default()
@@ -2166,5 +2460,108 @@ mod tests {
         assert_eq!(parse_outline_level_opt("clear"), Ok(None));
         assert!(parse_outline_level_opt("10").is_err());
         assert!(parse_outline_level_opt("abc").is_err());
+    }
+
+    #[test]
+    fn toc_with_opts_toc_styles_and_clean_outline_respect_quiet_open_and_zero_touch() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_toc_outline");
+        let dir = _dir_guard.path();
+        let path = dir.join("toc.docx");
+
+        crate::commands::apply_new(&path, "blank", "a4", Some("TOC"), Some("Author"), false)
+            .unwrap();
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Front</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Introduction</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>Stray outline prose</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#,
+                ),
+            );
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        // 1. clean-outline removes stray inline outlineLvl while preserving Heading1
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            let clean_rep = apply_format_clean_outline(&mut pkg, false).unwrap();
+            assert_eq!(clean_rep.cleaned_count, 1);
+            assert_eq!(pkg.modified_part_names(), vec!["word/document.xml"]);
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+            // Second run is zero-touch
+            let mut pkg2 = DocxPackage::open(&path).unwrap();
+            let clean_rep2 = apply_format_clean_outline(&mut pkg2, false).unwrap();
+            assert_eq!(clean_rep2.cleaned_count, 0);
+            assert!(pkg2.modified_part_names().is_empty());
+        }
+
+        // 2. format toc with populate + wrap_sdt + harden_styles defaults to quiet-open
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            let rep = apply_format_toc_with_opts(
+                &mut pkg,
+                "toc",
+                Some("p0"),
+                Some("Contents"),
+                &FormatTocOptions {
+                    levels: Some("1-3".to_string()),
+                    label: None,
+                    populate: true,
+                    wrap_sdt: true,
+                    harden_styles: true,
+                    update_fields_on_open: false,
+                },
+            )
+            .unwrap();
+            assert!(rep.populated);
+            assert!(rep.wrap_sdt);
+            assert!(rep.styles_hardened);
+            assert!(!rep.update_fields_enabled);
+            let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+            assert!(doc_xml.contains("<w:sdt>"));
+            assert!(doc_xml.contains("Introduction"));
+            assert!(
+                !pkg.has_part("word/settings.xml")
+                    || !pkg
+                        .read_part_string("word/settings.xml")
+                        .unwrap()
+                        .contains("updateFields")
+            );
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+            // Re-running toc-styles when already hardened is zero-touch
+            let mut pkg2 = DocxPackage::open(&path).unwrap();
+            let ts_rep = apply_format_toc_styles(&mut pkg2, None, None, None, false).unwrap();
+            assert_eq!(ts_rep.updated_styles.len() + ts_rep.created_styles.len(), 0);
+            assert!(pkg2.modified_part_names().is_empty());
+        }
+
+        // 3. Opt-in update_fields_on_open enables <w:updateFields w:val="true"/>
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            let rep = apply_format_toc_with_opts(
+                &mut pkg,
+                "tof",
+                Some("p0"),
+                None,
+                &FormatTocOptions {
+                    label: Some("Extended Data Fig.".to_string()),
+                    update_fields_on_open: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(rep.update_fields_enabled);
+            let settings_xml = pkg.read_part_string("word/settings.xml").unwrap();
+            assert!(settings_xml.contains(r#"<w:updateFields w:val="true"/>"#));
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

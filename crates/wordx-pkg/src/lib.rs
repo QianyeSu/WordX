@@ -775,6 +775,15 @@ impl DocxPackage {
         names
     }
 
+    /// Returns sorted active part names that have been created or modified in memory.
+    pub fn modified_part_names(&self) -> Vec<&str> {
+        self.modified_parts
+            .keys()
+            .filter(|name| !self.removed_parts.contains(*name))
+            .map(String::as_str)
+            .collect()
+    }
+
     /// Returns `true` if `name` exists in the active package (`O(1)` lookup).
     pub fn has_part(&self, name: &str) -> bool {
         let norm = normalize_part_name(name);
@@ -2445,5 +2454,26 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modified_part_names_returns_sorted_active_keys_only() {
+        let bytes = build_sample_docx_bytes(&[(
+            "word/settings.xml",
+            b"<w:settings/>",
+            CompressionMethod::Deflated,
+        )]);
+        let mut pkg = DocxPackage::from_bytes(bytes).unwrap();
+        assert!(pkg.modified_part_names().is_empty());
+
+        pkg.set_part_string("word/styles.xml", "<w:styles/>");
+        pkg.set_part_string("word/document.xml", "<w:document><w:body/></w:document>");
+        pkg.set_part_string("word/header1.xml", "<w:hdr/>");
+        pkg.remove_part("word/header1.xml");
+
+        assert_eq!(
+            pkg.modified_part_names(),
+            vec!["word/document.xml", "word/styles.xml"]
+        );
     }
 }

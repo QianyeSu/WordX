@@ -9,14 +9,14 @@ use wordx_review::{
     CrossDocRenumberOptions, CrossDocRenumberReport, EditOptions, FigureAuditOptions,
     FigureAuditReport, FigureHAlign, FigureReorderReport, FigureScope, FigureSyncReport,
     FigureWrapMode, ImageFormat, LinkXrefReport, NumberingMode, ParaSelector, RenumberReport,
-    RenumberRule, RichMode, SourceMediaCandidate, XrefOptions, XrefSyncReport,
+    RenumberRule, RichMode, SourceMediaCandidate, TocSyncReport, XrefOptions, XrefSyncReport,
     append_image_relationship, audit_figures_with_sources, build_drawing_xml,
     build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width, ensure_image_content_type,
     ensure_svg_content_type, insert_figure_paragraph, link_figure_xrefs_with_opts, list_figures,
     list_xrefs, next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions,
     read_image_info, renumber_cross_doc_mentions, renumber_figures, reorder_figures_by_label,
     replace_figure_media_in_drawing, resolve_paragraph, section_textwidth_emu,
-    sync_figures_auto_with_opts, sync_native_xrefs,
+    sync_figures_auto_with_opts, sync_native_xrefs, sync_toc_fields,
 };
 use wordx_span::{DocumentIndex, ensure_update_fields};
 
@@ -631,9 +631,6 @@ pub(crate) fn apply_cross_docs_renumber(
         let changed = rep.replacements > 0 || rep.native_xrefs_updated > 0;
         let save_rep = if changed {
             sib_pkg.set_part_string("word/document.xml", &updated);
-            if rep.native_xrefs_updated > 0 {
-                enable_update_fields_in_settings(&mut sib_pkg)?;
-            }
             commit_package(
                 &mut sib_pkg,
                 sib_path,
@@ -741,6 +738,17 @@ pub fn enable_update_fields_in_settings(pkg: &mut DocxPackage) -> Result<(), Str
         if let Some(updated) = ensure_update_fields(&settings_xml).map_err(|e| e.to_string())? {
             pkg.set_part_string("word/settings.xml", &updated);
         }
+    } else {
+        pkg.set_part_string(
+            "word/settings.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:updateFields w:val="true"/>"#,
+                r#"</w:settings>"#,
+            ),
+        );
+        crate::doc_cmds::ensure_settings_part_registered(pkg)?;
     }
     Ok(())
 }
@@ -801,9 +809,8 @@ pub fn apply_figure_sync(
     };
     let (updated, rep) = sync_figures_auto_with_opts(&doc_xml, parsed_scope, &opts, &xref_opts)
         .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    if rep.native_xrefs_updated > 0 {
-        enable_update_fields_in_settings(pkg)?;
+    if updated != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated);
     }
     Ok(rep)
 }
@@ -955,9 +962,8 @@ pub fn apply_figure_reorder(
         &xref_opts,
     )
     .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    if rep.sync.native_xrefs_updated > 0 {
-        enable_update_fields_in_settings(pkg)?;
+    if updated != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated);
     }
     Ok(rep)
 }
@@ -1069,8 +1075,9 @@ pub fn apply_figure_link(
         .map_err(|e| e.to_string())?;
     let (updated, rep) = link_figure_xrefs_with_opts(&doc_xml, parsed_scope, &xref_opts)
         .map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    enable_update_fields_in_settings(pkg)?;
+    if updated != doc_xml {
+        pkg.set_part_string("word/document.xml", &updated);
+    }
     Ok(rep)
 }
 
@@ -1097,7 +1104,7 @@ pub fn cmd_figure_link(
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Linked {} caption SEQ field(s) and {} prose REF field(s) (updateFields=true)",
+            "{prefix} Linked {} caption SEQ field(s) and {} prose REF field(s) (quiet-open)",
             rep.captions_linked, rep.prose_refs_linked
         );
     }
@@ -1136,39 +1143,80 @@ pub fn cmd_xref_list(path: &Path, json_out: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn apply_xref_sync(pkg: &mut DocxPackage) -> Result<XrefSyncReport, String> {
+    apply_xref_sync_with_opts(pkg, false).map(|(xref, _)| xref)
+}
+
+pub fn apply_xref_sync_with_opts(
+    pkg: &mut DocxPackage,
+    update_fields_on_open: bool,
+) -> Result<(XrefSyncReport, TocSyncReport), String> {
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated, rep) = sync_native_xrefs(&doc_xml).map_err(|e| e.to_string())?;
-    pkg.set_part_string("word/document.xml", &updated);
-    enable_update_fields_in_settings(pkg)?;
-    Ok(rep)
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let (after_xref, xref_rep) = sync_native_xrefs(&doc_xml).map_err(|e| e.to_string())?;
+    let (after_toc, toc_rep) =
+        sync_toc_fields(&after_xref, styles_xml.as_deref()).map_err(|e| e.to_string())?;
+    if after_toc != doc_xml {
+        pkg.set_part_string("word/document.xml", &after_toc);
+    }
+    if update_fields_on_open {
+        enable_update_fields_in_settings(pkg)?;
+    }
+    Ok((xref_rep, toc_rep))
 }
 
 pub fn cmd_xref_sync(
     input: &Path,
     output: Option<&Path>,
+    update_fields_on_open: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_xref_sync(&mut pkg)?;
+    let (rep, toc) = apply_xref_sync_with_opts(&mut pkg, update_fields_on_open)?;
     let _save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
 
     if json_out {
+        #[derive(Serialize)]
+        struct XrefSyncCliReport {
+            #[serde(flatten)]
+            xref: XrefSyncReport,
+            toc: TocSyncReport,
+            update_fields_enabled: bool,
+        }
+        let out = XrefSyncCliReport {
+            xref: rep,
+            toc,
+            update_fields_enabled: update_fields_on_open,
+        };
         println!(
             "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
         );
     } else {
         let prefix = if commit.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let open_mode = if update_fields_on_open {
+            "updateFields=true"
+        } else {
+            "quiet-open"
+        };
         println!(
-            "{prefix} Updated {} SEQ field(s), {} REF field(s), and {} PAGEREF field(s) ({} broken ref(s))",
+            "{prefix} Updated {} SEQ field(s), {} REF field(s), {} PAGEREF field(s), {} TOC field(s) ({} broken ref(s), {open_mode})",
             rep.seq_updated,
             rep.ref_updated,
             rep.pageref_updated,
+            toc.toc_fields_updated,
             rep.broken_refs.len()
         );
         for d in &rep.broken_refs {

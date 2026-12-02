@@ -71,6 +71,92 @@ impl TocKind {
             Self::Lot => r#" TOC \h \z \c "Table" "#,
         }
     }
+
+    /// Builds a Word TOC/TOF/LOT field instruction honoring optional outline level range
+    /// (`levels`, e.g. `"1-2"`, `"1-3"`, `"1-4"`) and custom/localized caption label
+    /// (`label`, e.g. `"Figure"`, `"Table"`, `"Extended Data Fig."`, `"图"`, `"表"`, `"附图"`, `"附表"`).
+    pub fn field_instruction_with_opts(
+        self,
+        levels: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<String, ReviewError> {
+        let levels_clean = levels.map(str::trim).filter(|s| !s.is_empty());
+        let label_clean = label.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(lvl) = levels_clean {
+            let (min_l, max_l) = parse_toc_level_range(lvl)?;
+            if self == Self::Toc {
+                return Ok(format!(r#" TOC \o "{min_l}-{max_l}" \h \z \u "#));
+            }
+        }
+        if let Some(lbl) = label_clean {
+            if lbl.contains('"') || lbl.contains('\r') || lbl.contains('\n') {
+                return Err(ReviewError::Edit(format!(
+                    "invalid TOC caption label '{lbl}': must not contain quotes or newlines"
+                )));
+            }
+            return Ok(format!(r#" TOC \h \z \c "{lbl}" "#));
+        }
+
+        Ok(self.field_instruction().to_string())
+    }
+}
+
+/// Parses a TOC outline level specification like `"1-3"`, `"1–4"`, or `"2"` into `(min, max)` in `1..=9`.
+pub fn parse_toc_level_range(raw: &str) -> Result<(u8, u8), ReviewError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ReviewError::Edit("TOC levels cannot be empty".to_string()));
+    }
+    let normalized = trimmed.replace('–', "-");
+    if let Some((a, b)) = normalized.split_once('-') {
+        let min_l = a.trim().parse::<u8>().map_err(|_| {
+            ReviewError::Edit(format!(
+                "invalid TOC levels '{raw}' (expected range like '1-3')"
+            ))
+        })?;
+        let max_l = b.trim().parse::<u8>().map_err(|_| {
+            ReviewError::Edit(format!(
+                "invalid TOC levels '{raw}' (expected range like '1-3')"
+            ))
+        })?;
+        if !(1..=9).contains(&min_l) || !(1..=9).contains(&max_l) || min_l > max_l {
+            return Err(ReviewError::Edit(format!(
+                "invalid TOC level bounds '{raw}' (must satisfy 1 <= min <= max <= 9)"
+            )));
+        }
+        Ok((min_l, max_l))
+    } else {
+        let max_l = normalized.parse::<u8>().map_err(|_| {
+            ReviewError::Edit(format!(
+                "invalid TOC levels '{raw}' (expected '1-3' or '1..9')"
+            ))
+        })?;
+        if !(1..=9).contains(&max_l) {
+            return Err(ReviewError::Edit(format!(
+                "invalid TOC level '{raw}' (must be in 1..=9)"
+            )));
+        }
+        Ok((1, max_l))
+    }
+}
+
+/// Options controlling [`insert_toc_field_with_opts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TocInsertOptions {
+    /// Outline level range for `TocKind::Toc` (e.g. `"1-2"`, `"1-3"`, `"1-4"`).
+    #[serde(default)]
+    pub levels: Option<String>,
+    /// Custom or localized caption label for `TocKind::Tof` / `TocKind::Lot`
+    /// (e.g. `"Figure"`, `"Table"`, `"Extended Data Fig."`, `"图"`, `"表"`, `"附图"`, `"附表"`).
+    #[serde(default)]
+    pub label: Option<String>,
+    /// When `true`, immediately populate cached TOC/TOF/LOT entries and heading/caption bookmarks.
+    #[serde(default)]
+    pub populate: bool,
+    /// When `true`, wrap the inserted TOC (and optional title) inside a standard `<w:sdt>` container.
+    #[serde(default)]
+    pub wrap_sdt: bool,
 }
 
 const STYLE_ALIAS_GROUPS: &[&[&str]] = &[
@@ -88,6 +174,7 @@ const STYLE_ALIAS_GROUPS: &[&[&str]] = &[
     &["目录 1", "toc 1", "toc1"],
     &["目录 2", "toc 2", "toc2"],
     &["目录 3", "toc 3", "toc3"],
+    &["图表目录", "table of figures", "tableoffigures"],
     &["页眉", "header"],
     &["页脚", "footer"],
     &["脚注文本", "footnote text", "footnotetext"],
@@ -970,6 +1057,30 @@ pub fn insert_toc_field(
     kind: TocKind,
     title: Option<&str>,
 ) -> Result<String, ReviewError> {
+    insert_toc_field_with_opts(
+        doc_xml,
+        after_para,
+        kind,
+        title,
+        &TocInsertOptions::default(),
+        None,
+    )
+}
+
+/// Inserts a Word `TOC`, `TOF`, or `LOT` complex field after `after_para`, supporting
+/// custom outline levels (`opts.levels`), localized/custom caption labels (`opts.label`),
+/// optional SDT wrapping (`opts.wrap_sdt`), and optional immediate pure-Rust cached
+/// entry population (`opts.populate`).
+pub fn insert_toc_field_with_opts(
+    doc_xml: &str,
+    after_para: &ParaSelector,
+    kind: TocKind,
+    title: Option<&str>,
+    opts: &TocInsertOptions,
+    styles_xml: Option<&str>,
+) -> Result<String, ReviewError> {
+    let raw_instr =
+        kind.field_instruction_with_opts(opts.levels.as_deref(), opts.label.as_deref())?;
     let index = DocumentIndex::parse(doc_xml)?;
     let para = resolve_paragraph(&index, after_para)?;
     if para.in_textbox || para.in_table {
@@ -979,34 +1090,69 @@ pub fn insert_toc_field(
         )));
     }
 
-    let mut insert_xml = String::new();
+    let mut content_xml = String::new();
     if let Some(t) = title {
         let trimmed = t.trim();
         if !trimmed.is_empty() {
-            insert_xml.push_str(&format!(
+            content_xml.push_str(&format!(
                 r#"<w:p><w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t>{}</w:t></w:r></w:p>"#,
                 escape_xml_text(trimmed)
             ));
         }
     }
 
-    let instr = escape_xml_text(kind.field_instruction());
-    insert_xml.push_str(&format!(
+    let begin_fld_char = if opts.populate {
+        r#"<w:fldChar w:fldCharType="begin"/>"#
+    } else {
+        r#"<w:fldChar w:fldCharType="begin" w:dirty="true"/>"#
+    };
+    let instr = escape_xml_text(&raw_instr);
+    content_xml.push_str(&format!(
         concat!(
             r#"<w:p>"#,
-            r#"<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>"#,
+            r#"<w:r>{}</w:r>"#,
             r#"<w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r>"#,
             r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
             r#"<w:r><w:t>Update fields in Microsoft Word to populate.</w:t></w:r>"#,
             r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
             r#"</w:p>"#,
         ),
-        instr
+        begin_fld_char, instr
     ));
+
+    let insert_xml = if opts.wrap_sdt {
+        let gallery = match kind {
+            TocKind::Toc => "Table of Contents",
+            TocKind::Tof | TocKind::Lot => "Table of Figures",
+        };
+        let sdt_id = next_sdt_id(&index);
+        format!(
+            concat!(
+                r#"<w:sdt><w:sdtPr><w:id w:val="{id}"/>"#,
+                r#"<w:docPartObj><w:docPartGallery w:val="{gallery}"/><w:docPartUnique/></w:docPartObj>"#,
+                r#"</w:sdtPr><w:sdtContent>{content}</w:sdtContent></w:sdt>"#
+            ),
+            id = sdt_id,
+            gallery = gallery,
+            content = content_xml,
+        )
+    } else {
+        content_xml
+    };
 
     let mut patches = PatchSet::new();
     patches.insert_at(para.span.end, insert_xml);
-    Ok(patches.apply(doc_xml)?)
+    let inserted = patches.apply(doc_xml)?;
+    if opts.populate {
+        let (populated, _) = crate::xref::sync_toc_fields(&inserted, styles_xml)?;
+        Ok(populated)
+    } else {
+        Ok(inserted)
+    }
+}
+
+fn next_sdt_id(index: &DocumentIndex) -> u64 {
+    1_000_000 + index.paragraphs.len() as u64 + 1
 }
 
 const DEFAULT_STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:styles>"#;
@@ -1644,6 +1790,466 @@ pub fn sync_line_number_character_style(
     Ok(out)
 }
 
+const DEFAULT_A4_WIDTH_TWIPS: u32 = 11_906;
+const DEFAULT_MARGIN_TWIPS: u32 = 1_440;
+const DEFAULT_TOC_LATIN_FONT: &str = "Times New Roman";
+const DEFAULT_TOC_CJK_FONT: &str = "SimSun";
+
+/// Options controlling [`harden_toc_styles`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardenTocStylesOptions {
+    /// Latin font family (defaults to `"Times New Roman"` when `None` or empty).
+    #[serde(default)]
+    pub font: Option<String>,
+    /// East Asian (CJK) font family (defaults to `"SimSun"` when `None` or empty).
+    #[serde(default)]
+    pub east_asia_font: Option<String>,
+    /// Also harden/create `TableofFigures` alongside `TOC1`..`TOC3` (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub include_table_of_figures: bool,
+    /// When `true`, compute report without mutating `styles_xml`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for HardenTocStylesOptions {
+    fn default() -> Self {
+        Self {
+            font: None,
+            east_asia_font: None,
+            include_table_of_figures: true,
+            dry_run: false,
+        }
+    }
+}
+
+/// Summary returned by [`harden_toc_styles`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardenTocStylesReport {
+    pub tab_pos_twips: u32,
+    pub page_width_twips: u32,
+    pub margin_left_twips: u32,
+    pub margin_right_twips: u32,
+    pub latin_font: String,
+    pub east_asia_font: String,
+    pub updated_styles: Vec<String>,
+    pub created_styles: Vec<String>,
+    pub dry_run: bool,
+}
+
+fn toc_ppr_child_rank(name: &str) -> u8 {
+    match name {
+        "w:pStyle" => 1,
+        "w:keepNext" => 2,
+        "w:keepLines" => 3,
+        "w:pageBreakBefore" => 4,
+        "w:framePr" => 5,
+        "w:widowControl" => 6,
+        "w:numPr" => 9,
+        "w:suppressLineNumbers" => 10,
+        "w:pBdr" => 11,
+        "w:shd" => 12,
+        "w:tabs" => 13,
+        "w:suppressAutoHyphens" => 14,
+        "w:kinsoku" => 15,
+        "w:wordWrap" => 16,
+        "w:overflowPunct" => 17,
+        "w:autoSpaceDE" => 18,
+        "w:autoSpaceDN" => 19,
+        "w:bidi" => 20,
+        "w:adjustRightInd" => 22,
+        "w:snapToGrid" => 23,
+        "w:spacing" => 24,
+        "w:ind" => 25,
+        "w:contextualSpacing" => 26,
+        "w:jc" => 28,
+        "w:outlineLvl" => 32,
+        "w:rPr" => 40,
+        "w:sectPr" => 45,
+        "w:pPrChange" => 48,
+        _ => 35,
+    }
+}
+
+fn toc_style_child_rank(name: &str) -> u8 {
+    match name {
+        "w:name" => 1,
+        "w:aliases" => 2,
+        "w:basedOn" => 3,
+        "w:next" => 4,
+        "w:link" => 5,
+        "w:autoRedefine" => 6,
+        "w:hidden" => 7,
+        "w:uiPriority" => 8,
+        "w:semiHidden" => 9,
+        "w:unhideWhenUsed" => 10,
+        "w:qFormat" => 11,
+        "w:rsid" => 12,
+        "w:pPr" => 20,
+        "w:rPr" => 21,
+        "w:tblPr" => 22,
+        _ => 15,
+    }
+}
+
+fn upsert_ranked_child(
+    children: &mut Vec<(String, String)>,
+    name: &str,
+    raw: String,
+    rank_fn: fn(&str) -> u8,
+) {
+    if let Some((_, existing_raw)) = children.iter_mut().find(|(n, _)| n == name) {
+        *existing_raw = raw;
+    } else {
+        let rank = rank_fn(name);
+        let pos = children
+            .iter()
+            .position(|(n, _)| rank_fn(n) > rank)
+            .unwrap_or(children.len());
+        children.insert(pos, (name.to_string(), raw));
+    }
+}
+
+fn merge_rfonts_explicit(existing: Option<&str>, latin: &str, east_asia: &str) -> String {
+    let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(raw) = existing {
+        let mut reader = Reader::from_str(raw);
+        if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+            for attr in e.attributes().flatten() {
+                let k = attr.key.as_ref();
+                if matches!(
+                    k,
+                    "w:asciiTheme" | "w:hAnsiTheme" | "w:eastAsiaTheme" | "w:cstheme"
+                ) {
+                    continue;
+                }
+                attrs.insert(k.to_string(), attr.value.to_string());
+            }
+        }
+    }
+    attrs.insert("w:ascii".to_string(), latin.to_string());
+    attrs.insert("w:hAnsi".to_string(), latin.to_string());
+    attrs.insert("w:cs".to_string(), latin.to_string());
+    attrs.insert("w:eastAsia".to_string(), east_asia.to_string());
+    let rendered: Vec<String> = attrs
+        .into_iter()
+        .map(|(k, v)| format!(r#"{k}="{}""#, escape_xml_attr(&v)))
+        .collect();
+    format!("<w:rFonts {}/>", rendered.join(" "))
+}
+
+fn build_toc_tabs_xml(existing_tabs: Option<&str>, tab_pos: u32) -> Result<String, ReviewError> {
+    let mut kept_tabs: Vec<String> = Vec::new();
+    if let Some(raw) = existing_tabs {
+        let (_, children) = parse_direct_children(raw)?;
+        for (name, child_raw) in children {
+            if name != "w:tab" {
+                continue;
+            }
+            let mut reader = Reader::from_str(&child_raw);
+            if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+                let val = read_attr(&e, "w:val").unwrap_or_default();
+                if val.eq_ignore_ascii_case("right") || val.eq_ignore_ascii_case("clear") {
+                    continue;
+                }
+                let pos_ok = read_attr(&e, "w:pos")
+                    .and_then(|p| p.trim().parse::<u32>().ok())
+                    .is_some_and(|p| p < tab_pos);
+                if pos_ok {
+                    kept_tabs.push(child_raw);
+                }
+            }
+        }
+    }
+    kept_tabs.push(format!(
+        r#"<w:tab w:val="right" w:leader="dot" w:pos="{tab_pos}"/>"#
+    ));
+    Ok(format!("<w:tabs>{}</w:tabs>", kept_tabs.join("")))
+}
+
+fn harden_existing_toc_style_xml(
+    existing_style_xml: &str,
+    tab_pos: u32,
+    latin_font: &str,
+    east_asia_font: &str,
+) -> Result<String, ReviewError> {
+    let (open_tag, mut children) = parse_direct_children(existing_style_xml)?;
+
+    let existing_ppr = children
+        .iter()
+        .find(|(n, _)| n == "w:pPr")
+        .map(|(_, r)| r.as_str());
+    let (ppr_open, mut ppr_children) = if let Some(raw) = existing_ppr {
+        parse_direct_children(raw)?
+    } else {
+        ("<w:pPr>".to_string(), Vec::new())
+    };
+    let existing_tabs = ppr_children
+        .iter()
+        .find(|(n, _)| n == "w:tabs")
+        .map(|(_, r)| r.as_str());
+    let new_tabs = build_toc_tabs_xml(existing_tabs, tab_pos)?;
+    upsert_ranked_child(&mut ppr_children, "w:tabs", new_tabs, toc_ppr_child_rank);
+    let ppr_inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
+    upsert_ranked_child(
+        &mut children,
+        "w:pPr",
+        format!("{ppr_open}{ppr_inner}</w:pPr>"),
+        toc_style_child_rank,
+    );
+
+    let existing_rpr = children
+        .iter()
+        .find(|(n, _)| n == "w:rPr")
+        .map(|(_, r)| r.as_str());
+    let (rpr_open, mut rpr_children) = if let Some(raw) = existing_rpr {
+        parse_direct_children(raw)?
+    } else {
+        ("<w:rPr>".to_string(), Vec::new())
+    };
+    let existing_rfonts = rpr_children
+        .iter()
+        .find(|(n, _)| n == "w:rFonts")
+        .map(|(_, r)| r.as_str());
+    let new_rfonts = merge_rfonts_explicit(existing_rfonts, latin_font, east_asia_font);
+    upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, ln_rpr_child_rank);
+    let rpr_inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
+    upsert_ranked_child(
+        &mut children,
+        "w:rPr",
+        format!("{rpr_open}{rpr_inner}</w:rPr>"),
+        toc_style_child_rank,
+    );
+
+    let inner: String = children.into_iter().map(|(_, r)| r).collect();
+    Ok(format!("{open_tag}{inner}</w:style>"))
+}
+
+fn build_new_toc_style_xml(
+    style_id: &str,
+    display_name: &str,
+    based_on: Option<&str>,
+    indent_left_twips: Option<u32>,
+    tab_pos: u32,
+    latin_font: &str,
+    east_asia_font: &str,
+) -> String {
+    let mut xml = format!(
+        r#"<w:style w:type="paragraph" w:styleId="{}"><w:name w:val="{}"/>"#,
+        escape_xml_attr(style_id),
+        escape_xml_attr(display_name)
+    );
+    if let Some(base) = based_on {
+        let eb = escape_xml_attr(base);
+        xml.push_str(&format!(
+            r#"<w:basedOn w:val="{eb}"/><w:next w:val="{eb}"/>"#
+        ));
+    }
+    xml.push_str(r#"<w:autoRedefine/><w:uiPriority w:val="39"/><w:unhideWhenUsed/>"#);
+    xml.push_str(&format!(
+        r#"<w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="{tab_pos}"/></w:tabs>"#
+    ));
+    if let Some(ind) = indent_left_twips {
+        xml.push_str(&format!(r#"<w:ind w:left="{ind}"/>"#));
+    }
+    xml.push_str("</w:pPr>");
+    let rfonts = merge_rfonts_explicit(None, latin_font, east_asia_font);
+    xml.push_str(&format!("<w:rPr>{rfonts}</w:rPr></w:style>"));
+    xml
+}
+
+fn resolve_paragraph_style_id(styles_xml: &str, target: &str) -> Option<String> {
+    let resolved = resolve_style_id(styles_xml, target)?;
+    let styles = list_styles(styles_xml).ok()?;
+    styles
+        .into_iter()
+        .find(|s| {
+            s.style_id == resolved && (s.style_type == "paragraph" || s.style_type.is_empty())
+        })
+        .map(|s| s.style_id)
+}
+
+fn compute_toc_tab_stop_metrics(doc_xml: &str) -> Result<(u32, u32, u32, u32), ReviewError> {
+    let sections = crate::layout::list_sections(doc_xml)?;
+    let toc_para_idx = DocumentIndex::parse(doc_xml).ok().and_then(|idx| {
+        idx.fields.iter().find_map(|f| {
+            let kw = f.instr_text.split_whitespace().next()?;
+            if kw.eq_ignore_ascii_case("TOC")
+                || kw.eq_ignore_ascii_case("TOF")
+                || kw.eq_ignore_ascii_case("LOT")
+            {
+                f.para_idx
+            } else {
+                None
+            }
+        })
+    });
+
+    let chosen = match toc_para_idx {
+        Some(p_idx) => sections
+            .iter()
+            .find(|s| s.para_idx.is_none_or(|end_p| p_idx <= end_p))
+            .or_else(|| sections.first()),
+        None => sections.first(),
+    };
+
+    let pg_w = chosen
+        .and_then(|s| s.width_twips)
+        .unwrap_or(DEFAULT_A4_WIDTH_TWIPS);
+    let mar_left = chosen
+        .and_then(|s| s.margins.left)
+        .unwrap_or(DEFAULT_MARGIN_TWIPS);
+    let mar_right = chosen
+        .and_then(|s| s.margins.right)
+        .unwrap_or(DEFAULT_MARGIN_TWIPS);
+    let total_margins = mar_left.saturating_add(mar_right);
+    if pg_w <= total_margins {
+        return Err(ReviewError::Edit(format!(
+            "invalid page geometry for TOC tab stop: pgSz w={pg_w} <= left({mar_left}) + right({mar_right})"
+        )));
+    }
+    Ok((pg_w - total_margins, pg_w, mar_left, mar_right))
+}
+
+/// Hardens `TOC1`–`TOC3` (and optionally `TableofFigures`) in `word/styles.xml` with
+/// explicit Latin + CJK `<w:rFonts>` and a right-aligned dot-leader `<w:tab>` at the
+/// active section's printable width (`pg_w - mar_left - mar_right` in twips).
+pub fn harden_toc_styles(
+    doc_xml: &str,
+    styles_xml: &str,
+    opts: &HardenTocStylesOptions,
+) -> Result<(String, HardenTocStylesReport), ReviewError> {
+    let base_styles_xml = if styles_xml.trim().is_empty() {
+        DEFAULT_STYLES_XML
+    } else {
+        styles_xml
+    };
+
+    let (tab_pos_twips, page_width_twips, margin_left_twips, margin_right_twips) =
+        compute_toc_tab_stop_metrics(doc_xml)?;
+    let latin_font = opts
+        .font
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TOC_LATIN_FONT)
+        .to_string();
+    let east_asia_font = opts
+        .east_asia_font
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TOC_CJK_FONT)
+        .to_string();
+
+    let normal_id = resolve_paragraph_style_id(base_styles_xml, "Normal");
+    let mut targets: Vec<(&str, &str, Option<u32>)> = vec![
+        ("TOC1", "toc 1", None),
+        ("TOC2", "toc 2", Some(240)),
+        ("TOC3", "toc 3", Some(480)),
+    ];
+    if opts.include_table_of_figures {
+        targets.push(("TableofFigures", "table of figures", None));
+    }
+
+    let mut patches = PatchSet::new();
+    let mut updated_styles = Vec::new();
+    let mut created_styles = Vec::new();
+    let mut new_styles_buf = String::new();
+    let mut seen_resolved: BTreeSet<String> = BTreeSet::new();
+
+    for (canonical_id, display_name, default_indent) in targets {
+        if let Some(resolved_id) = resolve_paragraph_style_id(base_styles_xml, canonical_id) {
+            if !seen_resolved.insert(resolved_id.clone()) {
+                continue;
+            }
+            if let Some(existing_span) = find_style_span(base_styles_xml, &resolved_id)? {
+                let existing = existing_span.slice(base_styles_xml);
+                let hardened = harden_existing_toc_style_xml(
+                    existing,
+                    tab_pos_twips,
+                    &latin_font,
+                    &east_asia_font,
+                )?;
+                if hardened != existing {
+                    patches.replace(existing_span, hardened);
+                    updated_styles.push(resolved_id);
+                }
+            }
+        } else {
+            seen_resolved.insert(canonical_id.to_string());
+            new_styles_buf.push_str(&build_new_toc_style_xml(
+                canonical_id,
+                display_name,
+                normal_id.as_deref(),
+                default_indent,
+                tab_pos_twips,
+                &latin_font,
+                &east_asia_font,
+            ));
+            created_styles.push(canonical_id.to_string());
+        }
+    }
+
+    let out_xml = if !new_styles_buf.is_empty() && !opts.dry_run {
+        if let Some(close_pos) = find_styles_close_offset(base_styles_xml) {
+            patches.insert_at(close_pos, new_styles_buf);
+            let applied = patches.apply(base_styles_xml)?;
+            verify_well_formed_xml(&applied)?;
+            applied
+        } else {
+            let trimmed = base_styles_xml.trim_end();
+            if let Some(prefix) = trimmed.strip_suffix("/>") {
+                if !patches.is_empty() {
+                    let mid = patches.apply(base_styles_xml)?;
+                    let mid_trimmed = mid.trim_end();
+                    let p = mid_trimmed.strip_suffix("/>").ok_or_else(|| {
+                        ReviewError::Edit(
+                            "missing </w:styles> closing tag in styles.xml".to_string(),
+                        )
+                    })?;
+                    let rebuilt = format!("{p}>{new_styles_buf}</w:styles>");
+                    verify_well_formed_xml(&rebuilt)?;
+                    rebuilt
+                } else {
+                    let rebuilt = format!("{prefix}>{new_styles_buf}</w:styles>");
+                    verify_well_formed_xml(&rebuilt)?;
+                    rebuilt
+                }
+            } else {
+                return Err(ReviewError::Edit(
+                    "missing </w:styles> closing tag in styles.xml".to_string(),
+                ));
+            }
+        }
+    } else if !opts.dry_run && !patches.is_empty() {
+        let applied = patches.apply(base_styles_xml)?;
+        verify_well_formed_xml(&applied)?;
+        applied
+    } else {
+        base_styles_xml.to_string()
+    };
+
+    Ok((
+        out_xml,
+        HardenTocStylesReport {
+            tab_pos_twips,
+            page_width_twips,
+            margin_left_twips,
+            margin_right_twips,
+            latin_font,
+            east_asia_font,
+            updated_styles,
+            created_styles,
+            dry_run: opts.dry_run,
+        },
+    ))
+}
+
 /// Resolved style metadata extracted from `<w:docDefaults>` and `<w:style>` entries in `word/styles.xml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StyleRuntimeInfo {
@@ -2236,5 +2842,232 @@ mod tests {
         let bib = cat.resolve("Bibliography");
         assert_eq!(bib.snap_to_grid, Some(false));
         assert_eq!(bib.font_ascii.as_deref(), Some("Calibri"));
+    }
+
+    #[test]
+    fn insert_toc_field_with_opts_supports_custom_levels_localized_labels_and_populate() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Preamble</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>1. Introduction</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>1.1 Context</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading3"/></w:pPr><w:r><w:t>1.1.1 Detail</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>附图 1 合成实验示意图</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Extended Data Fig. 1 | Synthetic sensitivity panel.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>附表 1 模型参数表</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        // Custom outline levels "1-2" with populate = true excludes Heading3
+        let with_toc = insert_toc_field_with_opts(
+            doc,
+            &ParaSelector::Index(0),
+            TocKind::Toc,
+            Some("Contents"),
+            &TocInsertOptions {
+                levels: Some("1-2".to_string()),
+                label: None,
+                populate: true,
+                wrap_sdt: false,
+            },
+            None,
+        )
+        .unwrap();
+        verify_well_formed_xml(&with_toc).unwrap();
+        assert!(!with_toc.contains("w:dirty"));
+        assert!(with_toc.contains(r#"TOC \o "1-2" \h \z \u"#));
+        assert!(with_toc.contains(r#"<w:pStyle w:val="TOC1"/>"#));
+        assert!(with_toc.contains(r#"<w:pStyle w:val="TOC2"/>"#));
+        assert!(!with_toc.contains(r#"<w:pStyle w:val="TOC3"/>"#));
+        assert!(with_toc.contains("1. Introduction"));
+        assert!(with_toc.contains("1.1 Context"));
+        assert!(with_toc.contains(r#"<w:hyperlink w:anchor="_Toc"#));
+        assert!(with_toc.contains("PAGEREF _Toc"));
+
+        // Localized labels: 附图, Extended Data Fig., 附表
+        let with_zh_tof = insert_toc_field_with_opts(
+            doc,
+            &ParaSelector::Index(0),
+            TocKind::Tof,
+            None,
+            &TocInsertOptions {
+                levels: None,
+                label: Some("附图".to_string()),
+                populate: true,
+                wrap_sdt: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(with_zh_tof.contains(r#"TOC \h \z \c "附图""#));
+        assert!(with_zh_tof.contains(r#"<w:pStyle w:val="TableofFigures"/>"#));
+        assert!(with_zh_tof.contains("附图 1 合成实验示意图</w:t></w:r><w:r><w:tab/>"));
+        assert!(!with_zh_tof.contains(
+            "Extended Data Fig. 1 | Synthetic sensitivity panel.</w:t></w:r><w:r><w:tab/>"
+        ));
+
+        let with_ed_tof = insert_toc_field_with_opts(
+            doc,
+            &ParaSelector::Index(0),
+            TocKind::Tof,
+            None,
+            &TocInsertOptions {
+                levels: None,
+                label: Some("Extended Data Fig.".to_string()),
+                populate: true,
+                wrap_sdt: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(with_ed_tof.contains(r#"<w:docPartGallery w:val="Table of Figures"/>"#));
+        assert!(with_ed_tof.contains(
+            "Extended Data Fig. 1 | Synthetic sensitivity panel.</w:t></w:r><w:r><w:tab/>"
+        ));
+
+        let with_zh_lot = insert_toc_field_with_opts(
+            doc,
+            &ParaSelector::Index(0),
+            TocKind::Lot,
+            None,
+            &TocInsertOptions {
+                levels: None,
+                label: Some("附表".to_string()),
+                populate: true,
+                wrap_sdt: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(with_zh_lot.contains(r#"TOC \h \z \c "附表""#));
+        assert!(with_zh_lot.contains("附表 1 模型参数表</w:t></w:r><w:r><w:tab/>"));
+
+        // Rejects invalid level ranges and quoted labels
+        assert!(
+            insert_toc_field_with_opts(
+                doc,
+                &ParaSelector::Index(0),
+                TocKind::Toc,
+                None,
+                &TocInsertOptions {
+                    levels: Some("4-2".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            insert_toc_field_with_opts(
+                doc,
+                &ParaSelector::Index(0),
+                TocKind::Tof,
+                None,
+                &TocInsertOptions {
+                    label: Some(r#"Bad"Label"#.to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn harden_toc_styles_computes_tab_pos_and_hardens_fonts_preserving_unrelated_styles() {
+        // US Letter with 1.25in (1800 twips) margins -> 12240 - 3600 = 8640 twips
+        let doc_letter = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let styles_in = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/><w:pPr><w:spacing w:after="100"/><w:tabs><w:tab w:val="right" w:pos="7000"/></w:tabs></w:pPr><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia"/><w:sz w:val="22"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+
+        let (hardened, rep) =
+            harden_toc_styles(doc_letter, styles_in, &HardenTocStylesOptions::default()).unwrap();
+        verify_well_formed_xml(&hardened).unwrap();
+        assert_eq!(rep.tab_pos_twips, 8640);
+        assert_eq!(rep.page_width_twips, 12240);
+        assert_eq!(rep.margin_left_twips, 1800);
+        assert_eq!(rep.margin_right_twips, 1800);
+        assert_eq!(rep.latin_font, "Times New Roman");
+        assert_eq!(rep.east_asia_font, "SimSun");
+        assert_eq!(rep.updated_styles, vec!["TOC1"]);
+        assert_eq!(rep.created_styles, vec!["TOC2", "TOC3", "TableofFigures"]);
+
+        // Normal style untouched
+        assert!(hardened.contains(
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr></w:style>"#
+        ));
+        // TOC1 retains w:spacing and w:sz, strips theme attrs, adds explicit fonts + right dot-leader tab at 8640
+        assert!(hardened.contains(r#"<w:spacing w:after="100"/>"#));
+        assert!(hardened.contains(r#"<w:sz w:val="22"/>"#));
+        assert!(!hardened.contains("asciiTheme"));
+        assert!(!hardened.contains("eastAsiaTheme"));
+        assert!(hardened.contains(r#"<w:tab w:val="right" w:leader="dot" w:pos="8640"/>"#));
+        assert!(hardened.contains(r#"w:ascii="Times New Roman""#));
+        assert!(hardened.contains(r#"w:eastAsia="SimSun""#));
+        assert!(hardened.contains(r#"w:styleId="TOC2""#));
+        assert!(hardened.contains(r#"w:styleId="TOC3""#));
+        assert!(hardened.contains(r#"w:styleId="TableofFigures""#));
+
+        // Idempotent second pass makes zero updates
+        let (again, rep2) =
+            harden_toc_styles(doc_letter, &hardened, &HardenTocStylesOptions::default()).unwrap();
+        assert_eq!(again, hardened);
+        assert!(rep2.updated_styles.is_empty());
+        assert!(rep2.created_styles.is_empty());
+
+        // Missing <w:sectPr> falls back to A4 portrait (11906 - 2880 = 9026) and supports custom fonts + dry_run
+        let doc_no_sect = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Test</w:t></w:r></w:p></w:body></w:document>"#;
+        let (dry_out, dry_rep) = harden_toc_styles(
+            doc_no_sect,
+            styles_in,
+            &HardenTocStylesOptions {
+                font: Some("Georgia".to_string()),
+                east_asia_font: Some("宋体".to_string()),
+                include_table_of_figures: false,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dry_out, styles_in);
+        assert!(dry_rep.dry_run);
+        assert_eq!(dry_rep.tab_pos_twips, 9026);
+        assert_eq!(dry_rep.latin_font, "Georgia");
+        assert_eq!(dry_rep.east_asia_font, "宋体");
+        assert_eq!(dry_rep.created_styles, vec!["TOC2", "TOC3"]);
+
+        // Localized template where TOC1 has styleId="a3" and name="toc 1"
+        let localized_styles = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="a3"><w:name w:val="toc 1"/><w:basedOn w:val="a"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let (loc_out, loc_rep) = harden_toc_styles(
+            doc_no_sect,
+            localized_styles,
+            &HardenTocStylesOptions::default(),
+        )
+        .unwrap();
+        verify_well_formed_xml(&loc_out).unwrap();
+        assert_eq!(loc_rep.updated_styles, vec!["a3"]);
+        assert_eq!(
+            loc_rep.created_styles,
+            vec!["TOC2", "TOC3", "TableofFigures"]
+        );
+        assert!(loc_out.contains(r#"<w:basedOn w:val="a"/>"#));
+        assert!(loc_out.contains(r#"<w:tab w:val="right" w:leader="dot" w:pos="9026"/>"#));
     }
 }

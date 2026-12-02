@@ -19,7 +19,10 @@ pub use segments::{
     EditableCluster, EditableRun, InsWrapperInfo, extract_editable_clusters,
     extract_editable_clusters_with_opts,
 };
-pub use settings::{ensure_even_and_odd_headers, ensure_track_revisions, ensure_update_fields};
+pub use settings::{
+    ensure_even_and_odd_headers, ensure_track_revisions, ensure_update_fields,
+    remove_update_fields, strip_dirty_field_attrs,
+};
 pub use streaming::{
     DocumentStats, StreamedPara, StreamingSearchHit, scan_paragraphs_streaming,
     search_paragraphs_streaming,
