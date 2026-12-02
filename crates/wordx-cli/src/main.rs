@@ -37,7 +37,7 @@ use doc_cmds::{
     cmd_bookmark_add, cmd_bookmark_delete, cmd_bookmark_list, cmd_chart_inspect, cmd_chart_list,
     cmd_chart_update_data, cmd_export_md, cmd_export_pages, cmd_export_pdf, cmd_footnote_add,
     cmd_footnote_convert, cmd_footnote_delete, cmd_footnote_list, cmd_footnote_props, cmd_link_add,
-    cmd_link_check, cmd_link_list, cmd_list_add, cmd_list_ls, cmd_list_restart,
+    cmd_link_check, cmd_link_list, cmd_link_update, cmd_list_add, cmd_list_ls, cmd_list_restart,
     cmd_math_insert_numbered, cmd_meta_get, cmd_meta_set, cmd_sanitize, cmd_sdt_get, cmd_sdt_list,
     cmd_sdt_set, cmd_split, cmd_style_import, cmd_sync_fields, cmd_sync_frontmatter,
     parse_custom_kv_args,
@@ -2158,6 +2158,8 @@ enum LinkCmd {
     List {
         file: PathBuf,
         #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Wrap target text in a paragraph as an external hyperlink
@@ -2182,9 +2184,39 @@ enum LinkCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Validate all hyperlinks against word/_rels/document.xml.rels
+    /// Atomically update an external hyperlink target URL in part .rels and optional display text
+    Update {
+        file: PathBuf,
+        #[arg(long)]
+        new_url: String,
+        #[arg(long)]
+        old_url: Option<String>,
+        #[arg(long)]
+        r_id: Option<String>,
+        #[arg(long)]
+        update_text: bool,
+        #[arg(long)]
+        new_text: Option<String>,
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        no_backup: bool,
+    },
+    /// Validate all hyperlinks against part .rels
     Check {
         file: PathBuf,
+        #[arg(long)]
+        part: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -5371,7 +5403,7 @@ fn run_main() -> u8 {
             json,
         ),
         Commands::Link { action } => match action {
-            LinkCmd::List { file, json } => cmd_link_list(&file, json),
+            LinkCmd::List { file, part, json } => cmd_link_list(&file, part.as_deref(), json),
             LinkCmd::Add {
                 file,
                 para,
@@ -5393,7 +5425,39 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            LinkCmd::Check { file, json } => cmd_link_check(&file, json),
+            LinkCmd::Update {
+                file,
+                new_url,
+                old_url,
+                r_id,
+                update_text,
+                new_text,
+                part,
+                output,
+                if_match,
+                dry_run,
+                json,
+                word_sync,
+                no_backup,
+            } => {
+                let mut commit = make_commit(dry_run, word_sync, &cfg, if_match);
+                if no_backup {
+                    commit.session_backup = false;
+                }
+                cmd_link_update(
+                    &file,
+                    output.as_deref(),
+                    old_url.as_deref(),
+                    r_id.as_deref(),
+                    &new_url,
+                    update_text,
+                    new_text.as_deref(),
+                    part.as_deref(),
+                    commit,
+                    json,
+                )
+            }
+            LinkCmd::Check { file, part, json } => cmd_link_check(&file, part.as_deref(), json),
         },
         Commands::Export { action } => match action {
             ExportCmd::Pdf { file, output, json } => cmd_export_pdf(&file, &output, json),

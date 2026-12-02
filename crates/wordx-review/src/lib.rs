@@ -84,8 +84,8 @@ pub use format::{
     normalize_color, parse_font_size_pt, parse_length_twips,
 };
 pub use hyperlinks::{
-    AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, add_hyperlink, list_hyperlinks,
-    validate_hyperlinks,
+    AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, UpdateHyperlinkOptions,
+    UpdateHyperlinkResult, add_hyperlink, list_hyperlinks, update_hyperlink, validate_hyperlinks,
 };
 pub use layout::{
     HeaderFooterKind, HeaderFooterListReport, HeaderFooterRefInfo, HeaderFooterSlot,

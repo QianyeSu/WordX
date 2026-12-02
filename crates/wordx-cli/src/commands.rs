@@ -1772,7 +1772,7 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
     }
 }
 
-fn rels_part_for_source(part_name: &str) -> String {
+pub fn rels_part_for_source(part_name: &str) -> String {
     if part_name.is_empty() {
         return "_rels/.rels".to_string();
     }

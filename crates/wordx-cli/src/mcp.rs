@@ -45,18 +45,19 @@ use crate::commands::{
     apply_template_inspect, apply_textbox_replace, build_inspect_report, build_inspect_report_fast,
     build_lint_issues, build_outline_report, build_stats_report, build_validate_report,
     commit_package, detect_package_citations, paginate_items, parse_range, parse_unlink_scope,
-    render_paragraph_compact, resolve_part_path, search_paragraphs, search_paragraphs_streaming,
+    rels_part_for_source, render_paragraph_compact, resolve_part_path, search_paragraphs,
+    search_paragraphs_streaming,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
     SanitizeSecurityOptions, SyncFieldsOptions, apply_bookmark_add, apply_bookmark_delete,
     apply_chart_inspect, apply_chart_list, apply_chart_update, apply_export_md, apply_export_pages,
     apply_export_pdf, apply_footnote_add, apply_footnote_convert, apply_footnote_delete_with_opts,
-    apply_footnote_props, apply_link_add, apply_list_add_with_opts, apply_list_restart,
-    apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg, apply_sanitize_with_security,
-    apply_sdt_set, apply_split_and_write, apply_style_import_pkg, apply_sync_fields_full,
-    apply_sync_frontmatter, build_link_check_report, inspect_package_security_and_metadata,
-    parse_custom_kv_args, parse_list_items_input,
+    apply_footnote_props, apply_link_add, apply_link_update, apply_list_add_with_opts,
+    apply_list_restart, apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg,
+    apply_sanitize_with_security, apply_sdt_set, apply_split_and_write, apply_style_import_pkg,
+    apply_sync_fields_full, apply_sync_frontmatter, build_link_check_report_for_part,
+    inspect_package_security_and_metadata, parse_custom_kv_args, parse_list_items_input,
 };
 use crate::edit_cmds::{
     apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
@@ -396,7 +397,7 @@ fn mcp_commit_opts(args: &Value, cfg: &WordxConfig, dry_run: bool) -> CommitOpti
     CommitOptions {
         dry_run,
         word_sync: opt_bool(args, "word_sync", false),
-        session_backup: cfg.session_backup,
+        session_backup: cfg.session_backup && !opt_bool(args, "no_backup", false),
         expected_sha256: opt_str(args, "if_match").map(str::to_string),
         diff: false,
     }
@@ -4692,20 +4693,31 @@ fn dispatch_tool(
             match action {
                 "list" => {
                     let cached = doc_cache.get_or_load(&input)?;
-                    let rels_xml = if cached.pkg.has_part("word/_rels/document.xml.rels") {
+                    let part_path = resolve_part_path(opt_str(args, "part"));
+                    let rels_path = rels_part_for_source(&part_path);
+                    let part_xml_owned;
+                    let part_xml = if part_path == "word/document.xml" {
+                        cached.doc_xml.as_str()
+                    } else {
+                        part_xml_owned = cached
+                            .pkg
+                            .read_part_string(&part_path)
+                            .map_err(|e| e.to_string())?;
+                        part_xml_owned.as_str()
+                    };
+                    let rels_xml = if cached.pkg.has_part(&rels_path) {
                         cached
                             .pkg
-                            .read_part_string("word/_rels/document.xml.rels")
+                            .read_part_string(&rels_path)
                             .map_err(|e| e.to_string())?
                     } else {
                         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#.to_string()
                     };
-                    let items =
-                        list_hyperlinks(&cached.doc_xml, &rels_xml).map_err(|e| e.to_string())?;
+                    let items = list_hyperlinks(part_xml, &rels_xml).map_err(|e| e.to_string())?;
                     serde_json::to_value(items).map_err(|e| e.to_string())
                 }
                 "check" => {
-                    let rep = build_link_check_report(&input)?;
+                    let rep = build_link_check_report_for_part(&input, opt_str(args, "part"))?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 "add" => {
@@ -4738,8 +4750,44 @@ fn dispatch_tool(
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
                 }
+                "update" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dest = sandbox.check_write_path(&dest_raw)?;
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let applied = apply_link_update(
+                        &mut pkg,
+                        opt_str(args, "old_url"),
+                        opt_str(args, "r_id"),
+                        req_str(args, "new_url")?,
+                        opt_bool(args, "update_text", false),
+                        opt_str(args, "new_text"),
+                        opt_str(args, "part"),
+                    )?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    Ok(json!({
+                        "part": applied.part,
+                        "rels_part": applied.rels_part,
+                        "matched_r_ids": applied.result.matched_r_ids,
+                        "old_urls": applied.result.old_urls,
+                        "new_url": applied.result.new_url,
+                        "rels_updated": applied.result.rels_updated,
+                        "hyperlinks_matched": applied.result.hyperlinks_matched,
+                        "text_updated": applied.result.text_updated,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
                 other => Err(format!(
-                    "unknown wordx_link action '{other}' (expected list|add|check)"
+                    "unknown wordx_link action '{other}' (expected list|add|update|check)"
                 )),
             }
         }
@@ -6651,18 +6699,25 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_link",
-            "List, add, or validate external hyperlinks against word/_rels/document.xml.rels.",
+            "List, add, update, or validate external hyperlinks against part .rels (word/_rels/document.xml.rels or header/footer/footnote/endnote .rels).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
-                "action": { "type": "string", "enum": ["list", "add", "check"] },
+                "action": { "type": "string", "enum": ["list", "add", "update", "check"] },
                 "para": { "type": "string" },
                 "anchor": { "type": "string" },
                 "target_text": { "type": "string" },
                 "url": { "type": "string" },
+                "old_url": { "type": "string" },
+                "new_url": { "type": "string" },
+                "r_id": { "type": "string" },
+                "update_text": { "type": "boolean" },
+                "new_text": { "type": "string" },
+                "part": { "type": "string" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
+                "dry_run": { "type": "boolean" },
+                "no_backup": { "type": "boolean" }
             }),
             &["file", "action"],
         ),
@@ -15579,6 +15634,299 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), src_before);
         assert_eq!(resps3[1]["result"]["isError"], false, "{}", resps3[1]);
         assert!(exported_md.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_wordx_link_update_atomic_multipart_cache_invalidation_and_readonly_guard() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 50);
+        let link_def = defs.iter().find(|d| d["name"] == "wordx_link").unwrap();
+        let actions = link_def["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(actions.iter().any(|v| v == "update"));
+        for prop in [
+            "old_url",
+            "new_url",
+            "r_id",
+            "update_text",
+            "new_text",
+            "part",
+            "output",
+            "if_match",
+            "dry_run",
+            "word_sync",
+            "no_backup",
+        ] {
+            assert!(
+                link_def["inputSchema"]["properties"].get(prop).is_some(),
+                "wordx_link schema missing property '{prop}'"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_link_update_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let doc_path = dir.join("links.docx");
+        create_doc_with_para(&doc_path, "Links", "placeholder");
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+                r#"<w:p><w:hyperlink r:id="rId20"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:sz w:val="24"/></w:rPr><w:t>https://example.org/old-repo</w:t></w:r></w:hyperlink></w:p>"#,
+                r#"<w:p><w:hyperlink r:id="rId21"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>Custom Label</w:t></w:r></w:hyperlink></w:p>"#,
+                r#"<w:sectPr><w:headerReference w:type="default" r:id="rId22"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId20" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/old-repo" TargetMode="External"/>"#,
+                r#"<Relationship Id="rId21" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/old-custom" TargetMode="External"/>"#,
+                r#"<Relationship Id="rId22" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:p><w:hyperlink r:id="rId1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>https://example.org/old-header</w:t></w:r></w:hyperlink></w:p>"#,
+                r#"</w:hdr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/header1.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/old-header" TargetMode="External"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let doc_s = doc_path.display().to_string();
+        let cfg = WordxConfig::default();
+
+        // 1. Read-only mode permits list/check and blocks action: "update".
+        let ro_sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let bytes_before_ro = fs::read(&doc_path).unwrap();
+        let ro_reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_link", "arguments": { "file": &doc_s, "action": "list" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_link", "arguments": { "file": &doc_s, "action": "check" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_link",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "update",
+                        "old_url": "https://example.org/old-repo",
+                        "new_url": "https://example.org/new-repo"
+                    }
+                }
+            }),
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(ro_reqs.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let ro_resps: Vec<Value> = String::from_utf8(ro_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(ro_resps.len(), 3);
+        assert_eq!(ro_resps[0]["result"]["isError"], false, "{}", ro_resps[0]);
+        assert_eq!(ro_resps[1]["result"]["isError"], false, "{}", ro_resps[1]);
+        assert_eq!(ro_resps[2]["result"]["isError"], true, "{}", ro_resps[2]);
+        assert_eq!(fs::read(&doc_path).unwrap(), bytes_before_ro);
+
+        // 2. Writable session: warm cache -> dry_run -> commit -> cache invalidated -> update custom + header1 -> validate.
+        let rw_sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let rw_reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_link", "arguments": { "file": &doc_s, "action": "list" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "wordx_link",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "update",
+                        "old_url": "https://example.org/old-repo",
+                        "new_url": "https://example.org/new-repo",
+                        "dry_run": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {
+                    "name": "wordx_link",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "update",
+                        "old_url": "https://example.org/old-repo",
+                        "new_url": "https://example.org/new-repo",
+                        "no_backup": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": { "name": "wordx_link", "arguments": { "file": &doc_s, "action": "list" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": {
+                    "name": "wordx_link",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "update",
+                        "r_id": "rId21",
+                        "new_url": "https://example.org/new-custom",
+                        "update_text": true,
+                        "no_backup": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                "params": {
+                    "name": "wordx_link",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "update",
+                        "part": "header1",
+                        "old_url": "https://example.org/old-header",
+                        "new_url": "https://example.org/new-header",
+                        "no_backup": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+                "params": {
+                    "name": "wordx_link",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "list",
+                        "part": "header1"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+                "params": {
+                    "name": "wordx_validate",
+                    "arguments": { "file": &doc_s }
+                }
+            }),
+        );
+        let mut rw_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(rw_reqs.as_bytes()),
+            &mut rw_out,
+            &rw_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let rw_resps: Vec<Value> = String::from_utf8(rw_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rw_resps.len(), 8);
+        for (i, r) in rw_resps.iter().enumerate() {
+            assert_eq!(r["result"]["isError"], false, "step {i} failed: {r}");
+        }
+
+        // Dry run reported 1 rel & 1 text update with dry_run=true.
+        let dry_payload: Value = serde_json::from_str(
+            rw_resps[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dry_payload["dry_run"], true);
+        assert_eq!(dry_payload["rels_updated"], 1);
+        assert_eq!(dry_payload["text_updated"], 1);
+
+        // In-place commit with no_backup created zero backup_session file.
+        assert!(!dir.join("links.backup_session.docx").exists());
+
+        // Cache invalidation: list immediately after update sees new URL & auto-updated display text.
+        let list_after: Value = serde_json::from_str(
+            rw_resps[3]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_after[0]["url"], "https://example.org/new-repo");
+        assert_eq!(list_after[0]["text"], "https://example.org/new-repo");
+        assert_eq!(list_after[1]["url"], "https://example.org/old-custom");
+        assert_eq!(list_after[1]["text"], "Custom Label");
+
+        // Header1 update verified via part-scoped list.
+        let hdr_list: Value = serde_json::from_str(
+            rw_resps[6]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hdr_list[0]["url"], "https://example.org/new-header");
+        assert_eq!(hdr_list[0]["text"], "https://example.org/new-header");
+
+        // Full package validation passes cleanly.
+        let val_payload: Value = serde_json::from_str(
+            rw_resps[7]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(val_payload["ok"], true, "{val_payload}");
 
         let _ = fs::remove_dir_all(&dir);
     }
