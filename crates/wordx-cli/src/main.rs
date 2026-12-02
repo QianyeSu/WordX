@@ -53,10 +53,11 @@ use figure_cmds::{
     cmd_figure_reorder, cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
 };
 use format_cmds::{
-    cmd_format_break, cmd_format_clear, cmd_format_fonts, cmd_format_inspect, cmd_format_landscape,
-    cmd_format_math, cmd_format_page, cmd_format_page_border, cmd_format_page_break,
-    cmd_format_page_num, cmd_format_para_with_opts, cmd_format_preset, cmd_format_sections,
-    cmd_format_style_set_with_opts, cmd_format_styles, cmd_format_text_with_opts, cmd_format_toc,
+    FormatTocOptions, cmd_format_break, cmd_format_clean_outline, cmd_format_clear,
+    cmd_format_fonts, cmd_format_inspect, cmd_format_landscape, cmd_format_math, cmd_format_page,
+    cmd_format_page_border, cmd_format_page_break, cmd_format_page_num, cmd_format_para_with_opts,
+    cmd_format_preset, cmd_format_sections, cmd_format_style_set_with_opts, cmd_format_styles,
+    cmd_format_text_with_opts, cmd_format_toc_styles, cmd_format_toc_with_opts,
     cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
 };
 use review_cmds::{
@@ -424,6 +425,8 @@ enum Commands {
         #[arg(long)]
         strip_hidden: bool,
         #[arg(long)]
+        clear_update_fields: bool,
+        #[arg(long)]
         dry_run: bool,
         #[arg(long)]
         word_sync: bool,
@@ -492,7 +495,7 @@ enum Commands {
         #[command(subcommand)]
         action: ChartCmd,
     },
-    /// Enable updateFields, sync SEQ/REF/PAGEREF & offline Zotero previews, and optionally probe Zotero/Word
+    /// Sync TOC/TOF/LOT, SEQ/REF/PAGEREF & offline Zotero previews (quiet-open by default), and optionally probe Zotero/Word
     SyncFields {
         file: PathBuf,
         #[arg(long)]
@@ -505,6 +508,8 @@ enum Commands {
         zotero_refresh: bool,
         #[arg(long)]
         zotero_port: Option<u16>,
+        #[arg(long)]
+        update_fields_on_open: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2010,9 +2015,11 @@ enum XrefCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Recompute native Word SEQ/REF cross-reference display text and enable updateFields
+    /// Recompute native Word SEQ/REF/PAGEREF and TOC/TOF/LOT display text (quiet-open by default)
     Sync {
         file: PathBuf,
+        #[arg(long)]
+        update_fields_on_open: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2627,7 +2634,7 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Insert a TOC, Table of Figures (TOF), or List of Tables (LOT) field and enable updateFields
+    /// Insert a TOC, Table of Figures (TOF), or List of Tables (LOT) field (quiet-open, pure-Rust cached population by default)
     Toc {
         file: PathBuf,
         #[arg(long, default_value = "toc")]
@@ -2636,6 +2643,54 @@ enum FormatCmd {
         after: Option<String>,
         #[arg(long)]
         title: Option<String>,
+        #[arg(long)]
+        levels: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        populate: Option<bool>,
+        #[arg(long)]
+        no_populate: bool,
+        #[arg(long)]
+        wrap_sdt: bool,
+        #[arg(long)]
+        harden_styles: bool,
+        #[arg(long)]
+        update_fields_on_open: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Harden TOC1-TOC3 & TableofFigures styles with Latin+CJK fonts and right-aligned dot-leader tab stops
+    TocStyles {
+        file: PathBuf,
+        #[arg(long)]
+        latin_font: Option<String>,
+        #[arg(long)]
+        cjk_font: Option<String>,
+        #[arg(long)]
+        levels: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove stray inline <w:outlineLvl> from non-heading paragraphs while preserving real headings
+    CleanOutline {
+        file: PathBuf,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3788,17 +3843,68 @@ fn run_main() -> u8 {
                 kind,
                 after,
                 title,
+                levels,
+                label,
+                populate,
+                no_populate,
+                wrap_sdt,
+                harden_styles,
+                update_fields_on_open,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_format_toc(
+            } => cmd_format_toc_with_opts(
                 &file,
                 output.as_deref(),
                 &kind,
                 after.as_deref(),
                 title.as_deref(),
+                &FormatTocOptions {
+                    levels,
+                    label,
+                    populate: if no_populate {
+                        false
+                    } else {
+                        populate.unwrap_or(true)
+                    },
+                    wrap_sdt,
+                    harden_styles,
+                    update_fields_on_open,
+                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::TocStyles {
+                file,
+                latin_font,
+                cjk_font,
+                levels,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_toc_styles(
+                &file,
+                output.as_deref(),
+                latin_font.as_deref(),
+                cjk_font.as_deref(),
+                levels.as_deref(),
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            FormatCmd::CleanOutline {
+                file,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_clean_outline(
+                &file,
+                output.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -5188,6 +5294,7 @@ fn run_main() -> u8 {
             XrefCmd::List { file, json } => cmd_xref_list(&file, json),
             XrefCmd::Sync {
                 file,
+                update_fields_on_open,
                 output,
                 dry_run,
                 word_sync,
@@ -5196,6 +5303,7 @@ fn run_main() -> u8 {
             } => cmd_xref_sync(
                 &file,
                 output.as_deref(),
+                update_fields_on_open,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -5397,6 +5505,7 @@ fn run_main() -> u8 {
             strip_external_templates,
             strip_tracking_links,
             strip_hidden,
+            clear_update_fields,
             dry_run,
             word_sync,
             if_match,
@@ -5413,6 +5522,7 @@ fn run_main() -> u8 {
             strip_external_templates,
             strip_tracking_links,
             strip_hidden,
+            clear_update_fields,
             make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),
@@ -5824,6 +5934,7 @@ fn run_main() -> u8 {
             word_refresh,
             zotero_refresh,
             zotero_port,
+            update_fields_on_open,
             output,
             dry_run,
             word_sync,
@@ -5837,6 +5948,7 @@ fn run_main() -> u8 {
             word_refresh,
             zotero_refresh,
             zotero_port,
+            update_fields_on_open,
             make_commit(dry_run, word_sync, &cfg, if_match),
             json,
         ),

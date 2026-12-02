@@ -744,6 +744,188 @@ pub fn lint_document_with_numbering(
     index: &DocumentIndex,
     profile: LintProfile,
 ) -> Vec<LintIssue> {
+    lint_document_with_settings(xml, styles_xml, numbering_xml, None, index, profile)
+}
+
+/// Checks `word/settings.xml` for truthy `<w:updateFields>` (`FIELD_UPDATE_ON_OPEN`)
+/// under `Academic`, `Nature`, and `Submission` profiles.
+pub fn lint_settings_update_fields(settings_xml: &str, profile: LintProfile) -> Vec<LintIssue> {
+    let mut issues = Vec::new();
+    if !matches!(
+        profile,
+        LintProfile::Academic | LintProfile::Nature | LintProfile::Submission
+    ) || !settings_xml.contains("updateFields")
+    {
+        return issues;
+    }
+
+    let mut reader = Reader::from_str(settings_xml);
+    reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Start(ref e) => {
+                if e.name().as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                } else if fallback_depth == 0
+                    && e.name().as_ref() == "w:updateFields"
+                    && is_update_fields_truthy(e)
+                {
+                    issues.push(LintIssue {
+                        code: "FIELD_UPDATE_ON_OPEN".to_string(),
+                        severity: LintSeverity::Warning,
+                        para_idx: None,
+                        message: "word/settings.xml enables <w:updateFields>, causing Word to prompt or recalculate fields on open; run `wordx sanitize --clear-update-fields`".to_string(),
+                        snippet: settings_xml[ev_start..ev_end].chars().take(120).collect(),
+                    });
+                    break;
+                }
+            }
+            Event::Empty(ref e)
+                if fallback_depth == 0
+                    && e.name().as_ref() == "w:updateFields"
+                    && is_update_fields_truthy(e) =>
+            {
+                issues.push(LintIssue {
+                    code: "FIELD_UPDATE_ON_OPEN".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: None,
+                    message: "word/settings.xml enables <w:updateFields>, causing Word to prompt or recalculate fields on open; run `wordx sanitize --clear-update-fields`".to_string(),
+                    snippet: settings_xml[ev_start..ev_end].chars().take(120).collect(),
+                });
+                break;
+            }
+            Event::End(ref e) if e.name().as_ref() == "mc:Fallback" => {
+                fallback_depth = fallback_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    issues
+}
+
+fn is_update_fields_truthy(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for a in e.attributes().flatten() {
+        if a.key.as_ref() == "w:val" {
+            let v = a.value.trim().to_ascii_lowercase();
+            return matches!(v.as_str(), "true" | "1" | "on");
+        }
+    }
+    true
+}
+
+fn check_dirty_fields_on_open(xml: &str, issues: &mut Vec<LintIssue>) {
+    if !xml.contains("w:dirty") {
+        return;
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
+    let mut p_stack: Vec<usize> = Vec::new();
+    let mut next_para_idx = 0usize;
+    let mut dirty_count = 0usize;
+    let mut first_para: Option<usize> = None;
+    let mut first_snippet = String::new();
+
+    let has_truthy_dirty = |e: &quick_xml::events::BytesStart<'_>| -> bool {
+        e.attributes().flatten().any(|a| {
+            a.key.as_ref() == "w:dirty" && {
+                let v = a.value.trim();
+                v.eq_ignore_ascii_case("true") || v == "1"
+            }
+        })
+    };
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(ev) => ev,
+        };
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:p" => {
+                        p_stack.push(next_para_idx);
+                        next_para_idx += 1;
+                    }
+                    "w:fldChar" | "w:fldSimple" if has_truthy_dirty(e) => {
+                        if dirty_count == 0 {
+                            first_para = p_stack.last().copied();
+                            first_snippet = xml[ev_start..ev_end].chars().take(120).collect();
+                        }
+                        dirty_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) if fallback_depth == 0 => match e.name().as_ref() {
+                "w:p" => next_para_idx += 1,
+                "w:fldChar" | "w:fldSimple" if has_truthy_dirty(e) => {
+                    if dirty_count == 0 {
+                        first_para = p_stack.last().copied();
+                        first_snippet = xml[ev_start..ev_end].chars().take(120).collect();
+                    }
+                    dirty_count += 1;
+                }
+                _ => {}
+            },
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                } else if fallback_depth == 0 && qn.as_ref() == "w:p" {
+                    p_stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if dirty_count > 0 {
+        issues.push(LintIssue {
+            code: "FIELD_UPDATE_ON_OPEN".to_string(),
+            severity: LintSeverity::Warning,
+            para_idx: first_para,
+            message: format!(
+                "word/document.xml has {dirty_count} field(s) with w:dirty=\"true\"/\"1\", causing Word to prompt or recalculate fields on open; run `wordx sanitize --clear-update-fields`"
+            ),
+            snippet: first_snippet,
+        });
+    }
+}
+
+/// Runs all lint checks including numbering font sync (`NUM_FONT_DESYNC`),
+/// duplicate/reset heading numbering (`NUM_DUPLICATE_HEADING`), and `FIELD_UPDATE_ON_OPEN`
+/// when `word/numbering.xml` and/or `word/settings.xml` are supplied.
+pub fn lint_document_with_settings(
+    xml: &str,
+    styles_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    settings_xml: Option<&str>,
+    index: &DocumentIndex,
+    profile: LintProfile,
+) -> Vec<LintIssue> {
     let mut issues = Vec::new();
 
     if !index.ignorable_ok {
@@ -1037,6 +1219,12 @@ pub fn lint_document_with_numbering(
                 });
             }
         }
+
+        // FIELD_UPDATE_ON_OPEN: settings.xml <w:updateFields> or document.xml w:dirty="true"/"1".
+        if let Some(sxml) = settings_xml {
+            issues.extend(lint_settings_update_fields(sxml, profile));
+        }
+        check_dirty_fields_on_open(xml, &mut issues);
     }
 
     // Cross-platform font drift check (using accumulated document + styles fonts).
@@ -2184,7 +2372,7 @@ fn is_heading_or_caption_style_name(raw: &str) -> bool {
         || lower.contains("表题")
 }
 
-fn is_bibliography_field_instr(instr: &str) -> bool {
+pub(crate) fn is_bibliography_field_instr(instr: &str) -> bool {
     let trimmed = instr.trim();
     matches!(
         wordx_cite::classify_instr(trimmed),
@@ -2199,7 +2387,7 @@ fn is_bibliography_field_instr(instr: &str) -> bool {
         || trimmed.starts_with("BIBLIOGRAPHY ")
 }
 
-fn collect_bibliography_field_para_indices(index: &DocumentIndex) -> BTreeSet<usize> {
+pub(crate) fn collect_bibliography_field_para_indices(index: &DocumentIndex) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     for field in &index.fields {
         if !is_bibliography_field_instr(&field.instr_text) {
@@ -2220,7 +2408,7 @@ fn collect_bibliography_field_para_indices(index: &DocumentIndex) -> BTreeSet<us
     out
 }
 
-fn is_reference_or_bibliography_style_name(raw: &str) -> bool {
+pub(crate) fn is_reference_or_bibliography_style_name(raw: &str) -> bool {
     if is_bibliography_style_name(raw) {
         return true;
     }
@@ -2440,7 +2628,7 @@ fn has_ref_second_author(rest: &str) -> bool {
         || any_comma_initial_author_regex().find_iter(prefix).count() >= 2
 }
 
-fn is_standalone_reference_entry(trimmed: &str, p_xml: &str) -> bool {
+pub(crate) fn is_standalone_reference_entry(trimmed: &str, p_xml: &str) -> bool {
     if let Some(m) = bracketed_ref_prefix_regex().find(trimmed) {
         let rest = trimmed[m.end()..].trim_start();
         if rest.is_empty() {
@@ -2554,7 +2742,7 @@ fn is_caption_prose_starter(word: &str) -> bool {
     )
 }
 
-fn is_standalone_caption_text(trimmed: &str) -> bool {
+pub(crate) fn is_standalone_caption_text(trimmed: &str) -> bool {
     let clean = trimmed
         .trim_start_matches(['\u{FEFF}', '\u{200B}'])
         .trim_start();
@@ -2613,6 +2801,63 @@ fn is_standalone_section_header(trimmed: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     is_references_heading_title(&lower) || is_known_non_reference_section_title(&lower)
+}
+
+fn list_fragment_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:\(\d+\)|\([A-Za-z]\)|\[\d+\]|\d+\)|[A-Za-z]\)|[•·▪◦●○■□◆◇✓✗\-*]\s+)")
+            .unwrap()
+    })
+}
+
+pub(crate) fn is_list_fragment_text(trimmed: &str) -> bool {
+    let clean = trimmed
+        .trim_start_matches(['\u{FEFF}', '\u{200B}'])
+        .trim_start();
+    if clean.is_empty() {
+        return false;
+    }
+    list_fragment_regex().is_match(clean)
+        || clean
+            .chars()
+            .next()
+            .is_some_and(|c| ('\u{2460}'..='\u{2473}').contains(&c))
+}
+
+fn explicit_heading_prefix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"^(?:\d+(?:\.\d+)+\.?\s+\S|\d+\.\s+[\p{Lu}\u{4E00}-\u{9FFF}]|(?:I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)\.\s+[\p{Lu}\u{4E00}-\u{9FFF}]|第[一二三四五六七八九十百千\d]+[章节部分篇](?:\s*\S|\s+\S)|(?i:chapter|section|appendix)\s+(?:\d+(?:\.\d+)*|[A-Z])(?:\s*[:：\-–—]\s*|\s+)\S)",
+        )
+        .unwrap()
+    })
+}
+
+pub(crate) fn is_explicit_numbered_heading_text(trimmed: &str) -> bool {
+    let clean = trimmed.trim_start_matches(['\u{FEFF}', '\u{200B}']).trim();
+    if clean.is_empty()
+        || clean.chars().count() > 80
+        || clean.split_whitespace().count() > 12
+        || clean.contains(['\n', '\r', '\t'])
+        || clean.contains("....")
+        || clean.contains("···")
+        || is_list_fragment_text(clean)
+    {
+        return false;
+    }
+    if clean.ends_with(['.', '。', '!', '！', '?', '？', ';', '；', ',', '，']) {
+        return false;
+    }
+    let Some(m) = explicit_heading_prefix_regex().find(clean) else {
+        return false;
+    };
+    let rest = &clean[m.end()..];
+    if rest.contains(". ") || rest.contains('。') || rest.contains("? ") || rest.contains("! ") {
+        return false;
+    }
+    true
 }
 
 fn tokenize_alpha_words(text: &str) -> Vec<String> {
@@ -3087,6 +3332,7 @@ struct ScannedParaFmt {
 #[derive(Default)]
 struct ScannedRunFmt {
     caps: Option<bool>,
+    bold: Option<bool>,
     font_ascii: Option<String>,
     font_east_asia: Option<String>,
     size_half_pt: Option<u32>,
@@ -3183,6 +3429,8 @@ fn check_format_numbering_and_layout_rules(
         .map(parse_bordered_table_styles)
         .unwrap_or_default();
     let numbering_map = numbering_xml.and_then(|n| crate::numbering::inspect_numbering_map(n).ok());
+    let toc_field_paras = collect_toc_field_para_indices(index);
+    let bib_field_paras = collect_bibliography_field_para_indices(index);
 
     let mut para_scans: HashMap<usize, ScannedParaFmt> =
         HashMap::with_capacity(index.paragraphs.len());
@@ -3402,6 +3650,11 @@ fn check_format_numbering_and_layout_rules(
                             r.caps = Some(parse_xml_on_off(e));
                         }
                     }
+                    "w:b" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.bold = Some(parse_xml_on_off(e));
+                        }
+                    }
                     "w:rFonts" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
                             if let Some(f) =
@@ -3561,6 +3814,11 @@ fn check_format_numbering_and_layout_rules(
                     "w:caps" if in_run_rpr => {
                         if let Some(r) = cur_run.as_mut() {
                             r.caps = Some(parse_xml_on_off(e));
+                        }
+                    }
+                    "w:b" if in_run_rpr => {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.bold = Some(parse_xml_on_off(e));
                         }
                     }
                     "w:rFonts" if in_run_rpr => {
@@ -3761,9 +4019,31 @@ fn check_format_numbering_and_layout_rules(
                     })
         });
 
-        // 1. FMT_STRAY_OUTLINE_LVL: inline <w:outlineLvl w:val="0..8"/> on non-heading style.
+        let trimmed = p.final_text.trim();
+        let is_caption_para = is_standalone_caption_text(trimmed)
+            || eff_sid.is_some_and(|sid| {
+                let low = sid.trim().to_ascii_lowercase();
+                low.contains("caption") || low.contains("图题") || low.contains("表题")
+            })
+            || style_eff
+                .as_ref()
+                .and_then(|s| s.name.as_deref())
+                .is_some_and(|n| {
+                    let low = n.trim().to_ascii_lowercase();
+                    low.contains("caption") || low.contains("图题") || low.contains("表题")
+                });
+        let is_bib_para = scan.in_zotero_bibl_field
+            || bib_field_paras.contains(&p.index)
+            || eff_sid.is_some_and(is_reference_or_bibliography_style_name)
+            || style_eff
+                .as_ref()
+                .and_then(|s| s.name.as_deref())
+                .is_some_and(is_reference_or_bibliography_style_name)
+            || is_standalone_reference_entry(trimmed, p.span.slice(xml));
+
+        // 1. FMT_STRAY_OUTLINE_LVL: inline <w:outlineLvl w:val="0..8"/> on non-heading / caption / bib paragraph.
         if let Some(lvl) = scan.inline_outline_lvl {
-            if lvl <= 8 && !style_is_heading {
+            if lvl <= 8 && (!style_is_heading || is_caption_para || is_bib_para) {
                 issues.push(LintIssue {
                     code: "FMT_STRAY_OUTLINE_LVL".to_string(),
                     severity: LintSeverity::Warning,
@@ -3772,7 +4052,7 @@ fn check_format_numbering_and_layout_rules(
                         "non-heading paragraph carries inline <w:outlineLvl w:val=\"{lvl}\"/>; clear with `wordx format para --para p{} --outline-lvl clear`",
                         p.index
                     ),
-                    snippet: p.final_text.trim().chars().take(100).collect(),
+                    snippet: trimmed.chars().take(100).collect(),
                 });
             }
         }
@@ -3856,6 +4136,59 @@ fn check_format_numbering_and_layout_rules(
                     .and_then(crate::stats::infer_heading_level_from_name)
                     .and_then(|lvl| u8::try_from(lvl.saturating_sub(1)).ok())
             });
+
+        let is_normal_like_style = match eff_sid {
+            None => true,
+            Some(sid) => {
+                let low = sid.trim().to_ascii_lowercase();
+                matches!(
+                    low.as_str(),
+                    "normal" | "a" | "bodytext" | "body text" | "正文"
+                ) || style_eff
+                    .as_ref()
+                    .and_then(|s| s.name.as_deref())
+                    .is_some_and(|n| {
+                        matches!(
+                            n.trim().to_ascii_lowercase().as_str(),
+                            "normal" | "body text" | "正文"
+                        )
+                    })
+            }
+        };
+        if !p.in_table
+            && !p.in_textbox
+            && !style_is_heading
+            && !style_is_title
+            && eff_outline_lvl.is_none()
+            && is_normal_like_style
+            && !toc_field_paras.contains(&p.index)
+            && !is_caption_para
+            && !is_bib_para
+            && is_explicit_numbered_heading_text(trimmed)
+        {
+            let style_bold = style_eff.as_ref().and_then(|s| s.bold).unwrap_or(false);
+            let mut saw_non_empty_run = false;
+            let all_bold = scan
+                .runs
+                .iter()
+                .filter(|r| !r.text.trim().is_empty())
+                .all(|r| {
+                    saw_non_empty_run = true;
+                    r.bold.unwrap_or(style_bold)
+                });
+            if saw_non_empty_run && all_bold {
+                issues.push(LintIssue {
+                    code: "FMT_TOC_PSEUDO_HEADING".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: Some(p.index),
+                    message: format!(
+                        "bold Normal-style numbered pseudo-heading at p{} lacks Heading style or <w:outlineLvl>; apply a Heading style so it appears in TOC/Outline",
+                        p.index
+                    ),
+                    snippet: trimmed.chars().take(100).collect(),
+                });
+            }
+        }
 
         if let Some(olvl) = eff_outline_lvl {
             let eff_nid = scan
@@ -3996,6 +4329,382 @@ fn check_format_numbering_and_layout_rules(
                     });
                 }
             }
+        }
+    }
+
+    // 6. TOC_STYLE_DRIFT: when document contains a TOC field and styles.xml defines TOC 1..3,
+    // verify right-aligned dot-leader <w:tabs> and portable (non-OS-specific) fonts.
+    if let Some(sxml) = styles_xml {
+        if has_toc_field(index) {
+            audit_toc_styles(sxml, issues);
+        }
+    }
+}
+
+fn is_any_toc_field_instr(instr: &str) -> bool {
+    let mut parts = instr.split_whitespace();
+    let Some(kw) = parts.next() else {
+        return false;
+    };
+    matches!(kw.to_ascii_uppercase().as_str(), "TOC" | "TOF" | "LOT")
+}
+
+fn is_heading_toc_field_instr(instr: &str) -> bool {
+    let mut parts = instr.split_whitespace();
+    let Some(kw) = parts.next() else {
+        return false;
+    };
+    if !kw.eq_ignore_ascii_case("TOC") {
+        return false;
+    }
+    !parts.any(|tok| {
+        tok.eq_ignore_ascii_case(r"\c") || tok.to_ascii_lowercase().starts_with(r#"\c""#)
+    })
+}
+
+fn has_toc_field(index: &DocumentIndex) -> bool {
+    index
+        .fields
+        .iter()
+        .any(|f| is_heading_toc_field_instr(&f.instr_text))
+}
+
+fn collect_toc_field_para_indices(index: &DocumentIndex) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for field in &index.fields {
+        if !is_any_toc_field_instr(&field.instr_text) {
+            continue;
+        }
+        match (field.para_idx, field.end_para_idx) {
+            (Some(start), Some(end)) if start <= end => {
+                for idx in start..=end {
+                    out.insert(idx);
+                }
+            }
+            (Some(start), _) => {
+                out.insert(start);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_toc_1_to_3_style(style_id: &str, name: Option<&str>) -> bool {
+    let matches_key = |raw: &str| {
+        let compact: String = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '_' && *c != '-')
+            .collect();
+        matches!(
+            compact.as_str(),
+            "toc1" | "toc2" | "toc3" | "目录1" | "目录2" | "目录3"
+        )
+    };
+    matches_key(style_id) || name.is_some_and(matches_key)
+}
+
+#[derive(Default)]
+struct TocStyleNode {
+    name: Option<String>,
+    based_on: Option<String>,
+    has_right_dot_leader_tab: bool,
+    clears_tabs: bool,
+    font_ascii: Option<String>,
+    font_hansi: Option<String>,
+    font_east_asia: Option<String>,
+    font_cs: Option<String>,
+}
+
+#[derive(Default)]
+struct TocStylesCatalog {
+    default_ascii: Option<String>,
+    default_hansi: Option<String>,
+    default_east_asia: Option<String>,
+    default_cs: Option<String>,
+    styles: BTreeMap<String, TocStyleNode>,
+}
+
+fn parse_toc_styles_catalog(styles_xml: &str) -> TocStylesCatalog {
+    let mut cat = TocStylesCatalog::default();
+    let mut reader = Reader::from_str(styles_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut in_doc_defaults = false;
+    let mut in_rpr_default = false;
+    let mut in_default_rpr = false;
+
+    let mut in_style = false;
+    let mut style_depth = 0usize;
+    let mut cur_id = String::new();
+    let mut cur_is_para = true;
+    let mut cur_node = TocStyleNode::default();
+    let mut in_style_ppr = false;
+    let mut in_style_tabs = false;
+    let mut in_style_rpr = false;
+
+    let record_rfonts = |e: &quick_xml::events::BytesStart<'_>,
+                         ascii: &mut Option<String>,
+                         hansi: &mut Option<String>,
+                         east_asia: &mut Option<String>,
+                         cs: &mut Option<String>| {
+        if let Some(v) = read_xml_attr(e, "w:ascii") {
+            let t = v.trim();
+            if !t.is_empty() && ascii.is_none() {
+                *ascii = Some(t.to_string());
+            }
+        }
+        if let Some(v) = read_xml_attr(e, "w:hAnsi") {
+            let t = v.trim();
+            if !t.is_empty() && hansi.is_none() {
+                *hansi = Some(t.to_string());
+            }
+        }
+        if let Some(v) = read_xml_attr(e, "w:eastAsia") {
+            let t = v.trim();
+            if !t.is_empty() && east_asia.is_none() {
+                *east_asia = Some(t.to_string());
+            }
+        }
+        if let Some(v) = read_xml_attr(e, "w:cs") {
+            let t = v.trim();
+            if !t.is_empty() && cs.is_none() {
+                *cs = Some(t.to_string());
+            }
+        }
+    };
+
+    let record_tab = |e: &quick_xml::events::BytesStart<'_>, node: &mut TocStyleNode| {
+        let val = read_xml_attr(e, "w:val")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if val == "clear" {
+            node.clears_tabs = true;
+            return;
+        }
+        let leader = read_xml_attr(e, "w:leader")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let pos_ok = read_xml_attr(e, "w:pos")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .is_some_and(|p| p > 0);
+        if val == "right" && leader == "dot" && pos_ok {
+            node.has_right_dot_leader_tab = true;
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "w:docDefaults" {
+                    in_doc_defaults = true;
+                } else if in_doc_defaults {
+                    match qn.as_ref() {
+                        "w:rPrDefault" => in_rpr_default = true,
+                        "w:rPr" if in_rpr_default => in_default_rpr = true,
+                        "w:rFonts" if in_default_rpr => record_rfonts(
+                            e,
+                            &mut cat.default_ascii,
+                            &mut cat.default_hansi,
+                            &mut cat.default_east_asia,
+                            &mut cat.default_cs,
+                        ),
+                        _ => {}
+                    }
+                } else if qn.as_ref() == "w:style" && !in_style {
+                    in_style = true;
+                    style_depth = 1;
+                    cur_id = read_xml_attr(e, "w:styleId").unwrap_or_default();
+                    cur_is_para = read_xml_attr(e, "w:type")
+                        .is_none_or(|t| t.trim().eq_ignore_ascii_case("paragraph"));
+                    cur_node = TocStyleNode::default();
+                    in_style_ppr = false;
+                    in_style_tabs = false;
+                    in_style_rpr = false;
+                } else if in_style {
+                    style_depth += 1;
+                    if style_depth == 2 {
+                        match qn.as_ref() {
+                            "w:name" => cur_node.name = read_xml_attr(e, "w:val"),
+                            "w:basedOn" => cur_node.based_on = read_xml_attr(e, "w:val"),
+                            "w:pPr" => in_style_ppr = true,
+                            "w:rPr" => in_style_rpr = true,
+                            _ => {}
+                        }
+                    } else if in_style_ppr && style_depth == 3 && qn.as_ref() == "w:tabs" {
+                        in_style_tabs = true;
+                    } else if in_style_tabs && style_depth == 4 && qn.as_ref() == "w:tab" {
+                        record_tab(e, &mut cur_node);
+                    } else if in_style_rpr && style_depth == 3 && qn.as_ref() == "w:rFonts" {
+                        record_rfonts(
+                            e,
+                            &mut cur_node.font_ascii,
+                            &mut cur_node.font_hansi,
+                            &mut cur_node.font_east_asia,
+                            &mut cur_node.font_cs,
+                        );
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let qn = e.name();
+                if in_doc_defaults {
+                    if in_default_rpr && qn.as_ref() == "w:rFonts" {
+                        record_rfonts(
+                            e,
+                            &mut cat.default_ascii,
+                            &mut cat.default_hansi,
+                            &mut cat.default_east_asia,
+                            &mut cat.default_cs,
+                        );
+                    }
+                } else if in_style {
+                    if style_depth == 1 {
+                        match qn.as_ref() {
+                            "w:name" => cur_node.name = read_xml_attr(e, "w:val"),
+                            "w:basedOn" => cur_node.based_on = read_xml_attr(e, "w:val"),
+                            _ => {}
+                        }
+                    } else if in_style_tabs && style_depth == 3 && qn.as_ref() == "w:tab" {
+                        record_tab(e, &mut cur_node);
+                    } else if in_style_rpr && style_depth == 2 && qn.as_ref() == "w:rFonts" {
+                        record_rfonts(
+                            e,
+                            &mut cur_node.font_ascii,
+                            &mut cur_node.font_hansi,
+                            &mut cur_node.font_east_asia,
+                            &mut cur_node.font_cs,
+                        );
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if in_doc_defaults {
+                    match qn.as_ref() {
+                        "w:rPr" => in_default_rpr = false,
+                        "w:rPrDefault" => in_rpr_default = false,
+                        "w:docDefaults" => in_doc_defaults = false,
+                        _ => {}
+                    }
+                } else if in_style {
+                    match qn.as_ref() {
+                        "w:tabs" if in_style_tabs => in_style_tabs = false,
+                        "w:pPr" if style_depth == 2 => {
+                            in_style_ppr = false;
+                            in_style_tabs = false;
+                        }
+                        "w:rPr" if style_depth == 2 => in_style_rpr = false,
+                        _ => {}
+                    }
+                    style_depth = style_depth.saturating_sub(1);
+                    if style_depth == 0 {
+                        in_style = false;
+                        if cur_is_para && !cur_id.is_empty() {
+                            cat.styles
+                                .insert(std::mem::take(&mut cur_id), std::mem::take(&mut cur_node));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    cat
+}
+
+fn audit_toc_styles(styles_xml: &str, issues: &mut Vec<LintIssue>) {
+    let cat = parse_toc_styles_catalog(styles_xml);
+
+    for (sid, node) in &cat.styles {
+        if !is_toc_1_to_3_style(sid, node.name.as_deref()) {
+            continue;
+        }
+
+        let mut has_right_dot_tab = false;
+        let mut child_cleared_tabs = false;
+        let mut ascii: Option<&str> = None;
+        let mut hansi: Option<&str> = None;
+        let mut east_asia: Option<&str> = None;
+        let mut cs: Option<&str> = None;
+
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut cur = Some(sid.as_str());
+        for hop in 0..32 {
+            let Some(id) = cur else {
+                break;
+            };
+            if !visited.insert(id) {
+                break;
+            }
+            let Some(st) = cat.styles.get(id) else {
+                break;
+            };
+            if st.has_right_dot_leader_tab && !(hop > 0 && child_cleared_tabs) {
+                has_right_dot_tab = true;
+            }
+            if hop == 0 && st.clears_tabs && !st.has_right_dot_leader_tab {
+                child_cleared_tabs = true;
+            }
+            if ascii.is_none() {
+                ascii = st.font_ascii.as_deref();
+            }
+            if hansi.is_none() {
+                hansi = st.font_hansi.as_deref();
+            }
+            if east_asia.is_none() {
+                east_asia = st.font_east_asia.as_deref();
+            }
+            if cs.is_none() {
+                cs = st.font_cs.as_deref();
+            }
+            cur = st.based_on.as_deref();
+        }
+
+        ascii = ascii.or(cat.default_ascii.as_deref());
+        hansi = hansi.or(cat.default_hansi.as_deref());
+        east_asia = east_asia.or(cat.default_east_asia.as_deref());
+        cs = cs.or(cat.default_cs.as_deref());
+
+        let mut drift_fonts: BTreeSet<String> = BTreeSet::new();
+        for f in [ascii, hansi, east_asia, cs].into_iter().flatten() {
+            if classify_os_specific_font(f).is_some() {
+                drift_fonts.insert(f.to_string());
+            }
+        }
+
+        let mut reasons: Vec<String> = Vec::new();
+        if !has_right_dot_tab {
+            reasons.push("lacks right-aligned dot-leader <w:tabs>".to_string());
+        }
+        if !drift_fonts.is_empty() {
+            let fonts_list: Vec<String> = drift_fonts.into_iter().collect();
+            reasons.push(format!(
+                "uses non-portable OS font(s): {}",
+                fonts_list.join(", ")
+            ));
+        }
+
+        if !reasons.is_empty() {
+            let display = node.name.as_deref().unwrap_or(sid.as_str());
+            issues.push(LintIssue {
+                code: "TOC_STYLE_DRIFT".to_string(),
+                severity: LintSeverity::Warning,
+                para_idx: None,
+                message: format!(
+                    "TOC style '{}' ({sid}) {}; run `wordx format toc` to lock portable fonts and dot-leader tab stops",
+                    display,
+                    reasons.join("; ")
+                ),
+                snippet: sid.clone(),
+            });
         }
     }
 }
@@ -5165,5 +5874,252 @@ mod tests {
         assert_eq!(link_issues.len(), 2, "{link_issues:?}");
         assert_eq!(link_issues[0].para_idx, Some(1));
         assert_eq!(link_issues[1].para_idx, None);
+    }
+
+    #[test]
+    fn issue_244_stray_outline_lvl_captions_and_toc_pseudo_headings() {
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // p0: genuine Heading1 -> clean
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/></w:pPr><w:r><w:t>1. Background</w:t></w:r></w:p>"#,
+            // p1: Fig. N caption carrying stray outlineLvl -> FMT_STRAY_OUTLINE_LVL
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>Fig. 1 | Observed anomalies.</w:t></w:r></w:p>"#,
+            // p2: 表N caption carrying stray outlineLvl -> FMT_STRAY_OUTLINE_LVL
+            r#"<w:p><w:pPr><w:pStyle w:val="Caption"/><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>表1 模型参数汇总</w:t></w:r></w:p>"#,
+            // p3: long body paragraph carrying stray outlineLvl -> FMT_STRAY_OUTLINE_LVL
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>Long body paragraph with stray outline level. It describes experimental setup across multiple models and seasons.</w:t></w:r></w:p>"#,
+            // p4: short bold Normal pseudo-heading -> FMT_TOC_PSEUDO_HEADING
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>1. Introduction</w:t></w:r></w:p>"#,
+            // p5: short bold Normal pseudo-heading (sub-level) -> FMT_TOC_PSEUDO_HEADING
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>1.1 Methods</w:t></w:r></w:p>"#,
+            // p6: short bold Normal pseudo-heading (Chinese chapter) -> FMT_TOC_PSEUDO_HEADING
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>第一章 绪论</w:t></w:r></w:p>"#,
+            // p7: non-bold Normal numbered item -> NOT pseudo-heading
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>1. Ordinary numbered sentence.</w:t></w:r></w:p>"#,
+            // p8: bold Normal numbered item inside table -> NOT pseudo-heading
+            r#"<w:tbl><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>1. Table Label</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            // p9: bold Normal bibliography entry -> NOT pseudo-heading
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>1. Smith, A. et al. Climate dynamics (2020).</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        let general = lint_document_with_styles(doc, Some(styles), &idx, LintProfile::General);
+        assert!(general.iter().all(|i| !matches!(
+            i.code.as_str(),
+            "FMT_STRAY_OUTLINE_LVL" | "FMT_TOC_PSEUDO_HEADING"
+        )));
+
+        for prof in [
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            let issues = lint_document_with_styles(doc, Some(styles), &idx, prof);
+            let stray: Vec<_> = issues
+                .iter()
+                .filter(|i| i.code == "FMT_STRAY_OUTLINE_LVL")
+                .map(|i| i.para_idx)
+                .collect();
+            assert_eq!(stray, vec![Some(1), Some(2), Some(3)], "{issues:?}");
+
+            let pseudo: Vec<_> = issues
+                .iter()
+                .filter(|i| i.code == "FMT_TOC_PSEUDO_HEADING")
+                .map(|i| i.para_idx)
+                .collect();
+            assert_eq!(pseudo, vec![Some(4), Some(5), Some(6)], "{issues:?}");
+        }
+    }
+
+    #[test]
+    fn issue_243_toc_style_drift_audits_tabs_and_os_fonts_only_when_toc_field_present() {
+        let styles_drifted = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="微软雅黑"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/><w:basedOn w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9026"/></w:tabs></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="PingFang SC"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC3"><w:name w:val="toc 3"/><w:basedOn w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9026"/></w:tabs></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+
+        // 1. Without a TOC field, TOC_STYLE_DRIFT must NOT fire even when styles_xml defines drifted TOC1/TOC2.
+        let doc_no_toc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Body text without a table of contents.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_no_toc = DocumentIndex::parse(doc_no_toc).unwrap();
+        let issues_no_toc = lint_document_with_styles(
+            doc_no_toc,
+            Some(styles_drifted),
+            &idx_no_toc,
+            LintProfile::Academic,
+        );
+        assert!(
+            issues_no_toc.iter().all(|i| i.code != "TOC_STYLE_DRIFT"),
+            "{issues_no_toc:?}"
+        );
+
+        // 2. With a TOC field (including inside an SDT container), drifted TOC1 (no dot-leader tab + OS font)
+        //    and TOC2 (OS font only) fire TOC_STYLE_DRIFT, while clean TOC3 passes.
+        let doc_with_sdt_toc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:sdt><w:sdtPr><w:docPartObj><w:docPartGallery w:val="Table of Contents"/></w:docPartObj></w:sdtPr><w:sdtContent>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" \h \z \u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1. Introduction</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"</w:sdtContent></w:sdt>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_toc = DocumentIndex::parse(doc_with_sdt_toc).unwrap();
+        assert!(
+            lint_document_with_styles(
+                doc_with_sdt_toc,
+                Some(styles_drifted),
+                &idx_toc,
+                LintProfile::General
+            )
+            .iter()
+            .all(|i| i.code != "TOC_STYLE_DRIFT")
+        );
+        for prof in [
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            let issues =
+                lint_document_with_styles(doc_with_sdt_toc, Some(styles_drifted), &idx_toc, prof);
+            let toc_issues: Vec<_> = issues
+                .iter()
+                .filter(|i| i.code == "TOC_STYLE_DRIFT")
+                .collect();
+            assert_eq!(toc_issues.len(), 2, "{toc_issues:?}");
+            assert!(toc_issues.iter().any(|i| i.snippet == "TOC1"
+                && i.message.contains("dot-leader")
+                && i.message.contains("Calibri")
+                && i.message.contains("微软雅黑")));
+            assert!(
+                toc_issues
+                    .iter()
+                    .any(|i| i.snippet == "TOC2" && i.message.contains("PingFang SC"))
+            );
+            assert!(toc_issues.iter().all(|i| i.snippet != "TOC3"));
+        }
+
+        // 3. Hardened TOC 1..3 styles produce zero TOC_STYLE_DRIFT warnings.
+        let styles_clean = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC1"><w:name w:val="toc 1"/><w:basedOn w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9026"/></w:tabs></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun" w:cs="Times New Roman"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC2"><w:name w:val="toc 2"/><w:basedOn w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9026"/></w:tabs></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun" w:cs="Times New Roman"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="TOC3"><w:name w:val="toc 3"/><w:basedOn w:val="Normal"/><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9026"/></w:tabs></w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun" w:cs="Times New Roman"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let clean_issues = lint_document_with_styles(
+            doc_with_sdt_toc,
+            Some(styles_clean),
+            &idx_toc,
+            LintProfile::Nature,
+        );
+        assert!(
+            clean_issues.iter().all(|i| i.code != "TOC_STYLE_DRIFT"),
+            "{clean_issues:?}"
+        );
+    }
+
+    #[test]
+    fn field_update_on_open_flags_truthy_update_fields_and_dirty_attrs_in_academic_profiles() {
+        let dirty_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-3" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"<w:p><w:fldSimple w:instr="PAGE" w:dirty="1"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let settings_true = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true"/></w:settings>"#;
+        let settings_bare = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields/></w:settings>"#;
+        let settings_on = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="on"/></w:settings>"#;
+        let settings_false = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="false"/></w:settings>"#;
+
+        let idx_dirty = DocumentIndex::parse(dirty_doc).unwrap();
+        // Inactive in General profile
+        assert!(
+            lint_document_with_settings(
+                dirty_doc,
+                None,
+                None,
+                Some(settings_true),
+                &idx_dirty,
+                LintProfile::General
+            )
+            .iter()
+            .all(|i| i.code != "FIELD_UPDATE_ON_OPEN")
+        );
+
+        // Active in Academic, Nature, Submission
+        for prof in [
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            let issues = lint_document_with_settings(
+                dirty_doc,
+                None,
+                None,
+                Some(settings_true),
+                &idx_dirty,
+                prof,
+            );
+            let field_issues: Vec<_> = issues
+                .iter()
+                .filter(|i| i.code == "FIELD_UPDATE_ON_OPEN")
+                .collect();
+            assert_eq!(field_issues.len(), 2, "{field_issues:?}");
+            assert!(
+                field_issues
+                    .iter()
+                    .all(|i| i.severity == LintSeverity::Warning
+                        && i.message.contains("wordx sanitize --clear-update-fields"))
+            );
+        }
+
+        // Truthy variants in settings.xml
+        assert_eq!(
+            lint_settings_update_fields(settings_bare, LintProfile::Academic).len(),
+            1
+        );
+        assert_eq!(
+            lint_settings_update_fields(settings_on, LintProfile::Nature).len(),
+            1
+        );
+        assert!(lint_settings_update_fields(settings_false, LintProfile::Submission).is_empty());
+
+        // Clean doc (only w:dirty="false" and comment/text mentions) produces zero warnings
+        let clean_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="false"/></w:r><w:r><w:t>w:dirty="true"</w:t></w:r></w:p>"#,
+            r#"</w:body><!-- <w:fldChar w:dirty="true"/> --></w:document>"#,
+        );
+        let idx_clean = DocumentIndex::parse(clean_doc).unwrap();
+        let clean_issues = lint_document_with_settings(
+            clean_doc,
+            None,
+            None,
+            Some(settings_false),
+            &idx_clean,
+            LintProfile::Academic,
+        );
+        assert!(
+            clean_issues
+                .iter()
+                .all(|i| i.code != "FIELD_UPDATE_ON_OPEN")
+        );
     }
 }

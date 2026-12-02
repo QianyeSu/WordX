@@ -16,29 +16,32 @@ use wordx_review::{
     AddBookmarkResult, AddHyperlinkResult, AddListOptions, AddNoteResult, BrokenHyperlink,
     ChartInfo, ChartSummary, ChartUpdateReport, ChartUpdateSpec, ConvertNotesResult,
     DeleteBookmarkResult, ExportMarkdownOptions, FrontMatterSyncOptions, FrontMatterSyncReport,
-    ListItemInput, ListKind, MarkdownView, MediaAuditReport, MergePackageRead, MergePackageWrite,
-    MetaGetReport, MetaSetResult, MetaSetSpec, MetadataReport, NestedXlsxPackage, NoteKind,
-    NoteNumberFormat, NotePropsSpec, NoteRestart, NumberedEqLayout, NumberedEqOptions,
-    NumberedEqReport, ParaSelector, RestartListResult, ReviewError, SanitizeReport, SdtSelector,
-    SdtSetReport, SecurityAuditReport, SetNotePropsResult, SplitByKind, SplitOptions,
-    SplitPackageWrite, SplitReport, StyleImportOptions, StyleImportReport, UpdateHyperlinkOptions,
-    UpdateHyperlinkResult, XrefSyncReport, add_bookmark, add_hyperlink, add_list_items_with_opts,
-    add_note, anonymize_authors_in_xml, apply_meta_set, audit_media_references,
-    audit_package_security, convert_note, delete_bookmark, delete_note_with_opts,
-    ensure_notes_in_content_types, ensure_notes_in_rels, ensure_styles_in_content_types,
-    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels,
-    fix_duplicate_docpr_ids_in_parts, import_styles_xml, insert_numbered_equation, inspect_chart,
-    inspect_full_metadata, inspect_metadata, is_macro_or_activex_part, list_bookmarks, list_charts,
-    list_hyperlinks, list_notes, list_numbered_paragraphs,
-    markdown::export_markdown_with_media_sink, normalize_macro_enabled_content_types,
-    parse_csv_f64_values, parse_csv_strings, prune_content_type_overrides_for_parts,
-    prune_unused_media_rels_in_xml, restart_list_range, sanitize_app_xml, sanitize_core_xml,
-    sdt_get, sdt_list, sdt_set, set_note_props, source_part_for_rels, split_package,
-    strip_external_template_in_settings, strip_hidden_text_in_xml, strip_rsids_in_xml,
-    strip_security_refs_in_xml, strip_security_rels_in_xml, sync_front_matter_paragraphs,
-    sync_native_xrefs, update_chart_data, update_hyperlink,
+    LintProfile, ListItemInput, ListKind, MarkdownView, MediaAuditReport, MergePackageRead,
+    MergePackageWrite, MetaGetReport, MetaSetResult, MetaSetSpec, MetadataReport,
+    NestedXlsxPackage, NoteKind, NoteNumberFormat, NotePropsSpec, NoteRestart, NumberedEqLayout,
+    NumberedEqOptions, NumberedEqReport, ParaSelector, RestartListResult, ReviewError,
+    SanitizeReport, SdtSelector, SdtSetReport, SecurityAuditReport, SetNotePropsResult,
+    SplitByKind, SplitOptions, SplitPackageWrite, SplitReport, StyleImportOptions,
+    StyleImportReport, TocSyncReport, UpdateHyperlinkOptions, UpdateHyperlinkResult,
+    XrefSyncReport, add_bookmark, add_hyperlink, add_list_items_with_opts, add_note,
+    anonymize_authors_in_xml, apply_meta_set, audit_media_references, audit_package_security,
+    convert_note, delete_bookmark, delete_note_with_opts, ensure_notes_in_content_types,
+    ensure_notes_in_rels, ensure_styles_in_content_types, ensure_styles_in_rels,
+    ensure_theme_in_content_types, ensure_theme_in_rels, fix_duplicate_docpr_ids_in_parts,
+    import_styles_xml, insert_numbered_equation, inspect_chart, inspect_full_metadata,
+    inspect_metadata, is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks,
+    list_notes, list_numbered_paragraphs, markdown::export_markdown_with_media_sink,
+    normalize_macro_enabled_content_types, parse_csv_f64_values, parse_csv_strings,
+    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
+    sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, set_note_props,
+    source_part_for_rels, split_package, strip_external_template_in_settings,
+    strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
+    strip_security_rels_in_xml, sync_front_matter_paragraphs, sync_native_xrefs, sync_toc_fields,
+    update_chart_data, update_hyperlink,
 };
-use wordx_span::{DocumentIndex, PatchSet, ensure_update_fields};
+use wordx_span::{
+    DocumentIndex, PatchSet, ensure_update_fields, remove_update_fields, strip_dirty_field_attrs,
+};
 
 use crate::commands::{
     CommitOptions, PkgReadStore, PkgWriteStore, commit_package, parse_range, rels_part_for_source,
@@ -287,7 +290,7 @@ pub fn cmd_footnote_delete(
     Ok(())
 }
 
-fn ensure_settings_part_registered(pkg: &mut DocxPackage) -> Result<(), String> {
+pub(crate) fn ensure_settings_part_registered(pkg: &mut DocxPackage) -> Result<(), String> {
     if pkg.has_part("[Content_Types].xml") {
         let ct_xml = pkg
             .read_part_string("[Content_Types].xml")
@@ -1069,6 +1072,33 @@ pub struct SanitizeSecurityOptions {
     pub strip_external_templates: bool,
     pub strip_tracking_links: bool,
     pub strip_hidden_text: bool,
+    pub clear_update_fields: bool,
+}
+
+fn count_truthy_dirty_attrs(xml: &str) -> usize {
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut count = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            Ok(quick_xml::events::Event::Start(ref e))
+            | Ok(quick_xml::events::Event::Empty(ref e))
+                if matches!(e.name().as_ref(), "w:fldChar" | "w:fldSimple") =>
+            {
+                if e.attributes().flatten().any(|a| {
+                    a.key.as_ref() == "w:dirty" && {
+                        let v = a.value.trim();
+                        v.eq_ignore_ascii_case("true") || v == "1"
+                    }
+                }) {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 #[derive(Debug, Serialize)]
@@ -1393,6 +1423,30 @@ pub fn apply_sanitize_with_security(
         }
     }
 
+    if security.clear_update_fields {
+        if pkg.has_part("word/settings.xml") {
+            let settings_xml = pkg
+                .read_part_string("word/settings.xml")
+                .map_err(|e| e.to_string())?;
+            if let Some(updated_settings) =
+                remove_update_fields(&settings_xml).map_err(|e| e.to_string())?
+            {
+                pkg.set_part_string("word/settings.xml", &updated_settings);
+                rep.update_fields_cleared = true;
+            }
+        }
+        for part in hidden_text_xml_parts(pkg) {
+            let xml = pkg.read_part_string(&part).map_err(|e| e.to_string())?;
+            if let Some(updated_xml) = strip_dirty_field_attrs(&xml).map_err(|e| e.to_string())? {
+                let removed = count_truthy_dirty_attrs(&xml)
+                    .saturating_sub(count_truthy_dirty_attrs(&updated_xml))
+                    .max(1);
+                pkg.set_part_string(&part, &updated_xml);
+                rep.dirty_fields_cleared += removed;
+            }
+        }
+    }
+
     Ok(rep)
 }
 
@@ -1411,6 +1465,8 @@ pub struct SanitizeCliReport {
     pub tracking_links_stripped: usize,
     pub dangerous_rels_stripped: usize,
     pub hidden_runs_stripped: usize,
+    pub update_fields_cleared: bool,
+    pub dirty_fields_cleared: usize,
     pub dry_run: bool,
     pub destination: Option<String>,
 }
@@ -1428,6 +1484,7 @@ pub fn cmd_sanitize(
     strip_external_templates: bool,
     strip_tracking_links: bool,
     strip_hidden_text: bool,
+    clear_update_fields: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -1478,6 +1535,7 @@ pub fn cmd_sanitize(
             strip_external_templates,
             strip_tracking_links,
             strip_hidden_text,
+            clear_update_fields,
         },
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
@@ -1496,6 +1554,8 @@ pub fn cmd_sanitize(
         tracking_links_stripped: rep.tracking_links_stripped,
         dangerous_rels_stripped: rep.dangerous_rels_stripped,
         hidden_runs_stripped: rep.hidden_runs_stripped,
+        update_fields_cleared: rep.update_fields_cleared,
+        dirty_fields_cleared: rep.dirty_fields_cleared,
         dry_run: save_rep.is_none(),
         destination: save_rep
             .as_ref()
@@ -1510,7 +1570,7 @@ pub fn cmd_sanitize(
     } else {
         let prefix = if out_rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
         println!(
-            "{prefix} Sanitized package (core_cleared={:?}, app_cleared={:?}, authors_anonymized={}, rsids_removed={}, pruned_media={}, pruned_rels={}, docpr_ids_reassigned={}, macros_stripped={}, templates_stripped={}, tracking_stripped={}, dangerous_rels_stripped={}, hidden_runs_stripped={}){}",
+            "{prefix} Sanitized package (core_cleared={:?}, app_cleared={:?}, authors_anonymized={}, rsids_removed={}, pruned_media={}, pruned_rels={}, docpr_ids_reassigned={}, macros_stripped={}, templates_stripped={}, tracking_stripped={}, dangerous_rels_stripped={}, hidden_runs_stripped={}, update_fields_cleared={}, dirty_fields_cleared={}){}",
             out_rep.core_fields_cleared,
             out_rep.app_fields_cleared,
             out_rep.authors_anonymized,
@@ -1523,6 +1583,8 @@ pub fn cmd_sanitize(
             out_rep.tracking_links_stripped,
             out_rep.dangerous_rels_stripped,
             out_rep.hidden_runs_stripped,
+            out_rep.update_fields_cleared,
+            out_rep.dirty_fields_cleared,
             out_rep
                 .destination
                 .as_deref()
@@ -3314,6 +3376,7 @@ pub struct SyncFieldsOptions {
     pub word_refresh: bool,
     pub zotero_refresh: bool,
     pub zotero_port: Option<u16>,
+    pub update_fields_on_open: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3322,6 +3385,7 @@ pub struct SyncFieldsReport {
     pub settings_updated: bool,
     pub update_fields_enabled: bool,
     pub xref: XrefSyncReport,
+    pub toc: TocSyncReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cite_style_used: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3339,6 +3403,17 @@ pub struct SyncFieldsReport {
     pub destination: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+fn pkg_has_update_fields_enabled(pkg: &DocxPackage) -> bool {
+    if !pkg.has_part("word/settings.xml") {
+        return false;
+    }
+    let Ok(settings_xml) = pkg.read_part_string("word/settings.xml") else {
+        return false;
+    };
+    !wordx_review::lint::lint_settings_update_fields(&settings_xml, LintProfile::Academic)
+        .is_empty()
 }
 
 fn ensure_sync_fields_settings(pkg: &mut DocxPackage) -> Result<(bool, bool), String> {
@@ -3506,14 +3581,28 @@ fn run_sync_fields_inner(
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
 
-    let (settings_created, settings_updated) = ensure_sync_fields_settings(&mut pkg)?;
+    let (settings_created, mut settings_updated) = if opts.update_fields_on_open {
+        ensure_sync_fields_settings(&mut pkg)?
+    } else {
+        (false, false)
+    };
 
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let (updated_doc, xref_rep) = sync_native_xrefs(&doc_xml).map_err(|e| e.to_string())?;
-    if updated_doc != doc_xml {
-        pkg.set_part_string("word/document.xml", &updated_doc);
+    let styles_xml = if pkg.has_part("word/styles.xml") {
+        Some(
+            pkg.read_part_string("word/styles.xml")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let (after_xref, xref_rep) = sync_native_xrefs(&doc_xml).map_err(|e| e.to_string())?;
+    let (after_toc, toc_rep) =
+        sync_toc_fields(&after_xref, styles_xml.as_deref()).map_err(|e| e.to_string())?;
+    if after_toc != doc_xml {
+        pkg.set_part_string("word/document.xml", &after_toc);
     }
 
     let (cite_style_used, cite_preview) = if opts.offline_cite_preview {
@@ -3525,7 +3614,13 @@ fn run_sync_fields_inner(
         (None, None)
     };
 
-    let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
+    let mut update_fields_enabled = if opts.update_fields_on_open {
+        true
+    } else {
+        pkg_has_update_fields_enabled(&pkg)
+    };
+
+    let save_rep = commit_package(&mut pkg, input, dest, false, commit.clone())?;
     let destination = save_rep
         .as_ref()
         .map(|sr| redact_home_path(&sr.destination.display().to_string()));
@@ -3559,12 +3654,48 @@ fn run_sync_fields_inner(
             match live_res {
                 Ok(mut rep) => {
                     rep.zotero_running = zotero_running;
+                    if !opts.update_fields_on_open {
+                        let mut post_pkg =
+                            DocxPackage::open(target_path).map_err(|e| e.to_string())?;
+                        if post_pkg.has_part("word/settings.xml") {
+                            let sxml = post_pkg
+                                .read_part_string("word/settings.xml")
+                                .map_err(|e| e.to_string())?;
+                            if let Some(cleaned) =
+                                remove_update_fields(&sxml).map_err(|e| e.to_string())?
+                            {
+                                post_pkg.set_part_string("word/settings.xml", &cleaned);
+                                commit_package(
+                                    &mut post_pkg,
+                                    target_path,
+                                    target_path,
+                                    false,
+                                    CommitOptions {
+                                        dry_run: false,
+                                        word_sync: false,
+                                        session_backup: commit.session_backup,
+                                        expected_sha256: None,
+                                        diff: false,
+                                    },
+                                )?;
+                                settings_updated = true;
+                            }
+                        }
+                        update_fields_enabled = pkg_has_update_fields_enabled(&post_pkg);
+                    }
                     (Some("updated".to_string()), Some(rep))
                 }
                 Err(e) => {
-                    warnings.push(redact_home_path(&format!(
-                        "Live Word field refresh skipped/unavailable ({e}); offline updateFields=true remains set"
-                    )));
+                    let msg = if opts.update_fields_on_open {
+                        format!(
+                            "Live Word field refresh skipped/unavailable ({e}); offline updateFields=true remains set"
+                        )
+                    } else {
+                        format!(
+                            "Live Word field refresh skipped/unavailable ({e}); cached fields synced offline (quiet-open)"
+                        )
+                    };
+                    warnings.push(redact_home_path(&msg));
                     (Some("unavailable_fallback".to_string()), None)
                 }
             }
@@ -3577,8 +3708,9 @@ fn run_sync_fields_inner(
         SyncFieldsReport {
             settings_created,
             settings_updated,
-            update_fields_enabled: true,
+            update_fields_enabled,
             xref: xref_rep,
+            toc: toc_rep,
             cite_style_used,
             cite_preview,
             zotero_port,
@@ -3602,6 +3734,7 @@ pub fn cmd_sync_fields(
     word_refresh: bool,
     zotero_refresh: bool,
     zotero_port: Option<u16>,
+    update_fields_on_open: bool,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -3612,6 +3745,7 @@ pub fn cmd_sync_fields(
         word_refresh,
         zotero_refresh,
         zotero_port,
+        update_fields_on_open,
     };
     let rep = apply_sync_fields_full(input, dest, &opts, commit)?;
 
@@ -3622,12 +3756,19 @@ pub fn cmd_sync_fields(
         );
     } else {
         let tag = if rep.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let open_mode = if rep.update_fields_enabled {
+            "updateFields=true"
+        } else {
+            "quiet-open"
+        };
         println!(
-            "{tag} Fields synced (updateFields=true, settings_created={}, seq={}, ref={}, pageref={}{})",
+            "{tag} Fields synced ({open_mode}, settings_created={}, seq={}, ref={}, pageref={}, toc_fields={}, toc_entries={}{})",
             rep.settings_created,
             rep.xref.seq_updated,
             rep.xref.ref_updated,
             rep.xref.pageref_updated,
+            rep.toc.toc_fields_updated,
+            rep.toc.entries_populated,
             rep.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
@@ -3948,6 +4089,7 @@ mod tests {
             true,
             true,
             true,
+            false,
             false,
             CommitOptions::default(),
             false,
@@ -4564,12 +4706,13 @@ mod tests {
             word_refresh: false,
             zotero_refresh: false,
             zotero_port: None,
+            update_fields_on_open: false,
         };
         let rep =
             apply_sync_fields_full(&doc_path, &doc_path, &opts, CommitOptions::default()).unwrap();
-        assert!(rep.settings_created);
-        assert!(rep.settings_updated);
-        assert!(rep.update_fields_enabled);
+        assert!(!rep.settings_created);
+        assert!(!rep.settings_updated);
+        assert!(!rep.update_fields_enabled);
         assert_eq!(rep.xref.seq_updated, 1);
         assert_eq!(rep.xref.ref_updated, 1);
         assert_eq!(rep.cite_style_used.as_deref(), Some("Apa7"));
@@ -4579,27 +4722,43 @@ mod tests {
         assert!(val.ok, "validate failed: {:?}", val.part_errors);
 
         let after = DocxPackage::open(&doc_path).unwrap();
-        assert!(after.has_part("word/settings.xml"));
+        assert!(!after.has_part("word/settings.xml"));
+        let after_doc = after.read_part_string("word/document.xml").unwrap();
+        assert!(after_doc.contains("(Smith, 2020)"));
+
+        // Opt-in update_fields_on_open: true creates/enables word/settings.xml <w:updateFields>
+        let opt_in = apply_sync_fields_full(
+            &doc_path,
+            &doc_path,
+            &SyncFieldsOptions {
+                update_fields_on_open: true,
+                ..Default::default()
+            },
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert!(opt_in.settings_created);
+        assert!(opt_in.settings_updated);
+        assert!(opt_in.update_fields_enabled);
+        let after_opt = DocxPackage::open(&doc_path).unwrap();
         assert!(
-            after
+            after_opt
                 .read_part_string("word/settings.xml")
                 .unwrap()
                 .contains(r#"<w:updateFields w:val="true"/>"#)
         );
         assert!(
-            after
+            after_opt
                 .read_part_string("[Content_Types].xml")
                 .unwrap()
                 .contains("/word/settings.xml")
         );
         assert!(
-            after
+            after_opt
                 .read_part_string("word/_rels/document.xml.rels")
                 .unwrap()
                 .contains("settings.xml")
         );
-        let after_doc = after.read_part_string("word/document.xml").unwrap();
-        assert!(after_doc.contains("(Smith, 2020)"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4809,6 +4968,8 @@ mod tests {
         assert_eq!(sha256_file_hex(&doc_path).unwrap(), sha_before);
 
         // 2. Both word_sync + word_refresh on canonical same path: save_and_close -> commit -> sync_fields -> reopen.
+        // With default quiet-open (update_fields_on_open: false), updateFields is NOT injected,
+        // and even if word/settings.xml had <w:updateFields>, it is stripped after live word_refresh!
         let both_bridge = MockSyncBridge {
             was_open: true,
             events: RefCell::new(Vec::new()),
@@ -4832,8 +4993,60 @@ mod tests {
             *both_bridge.events.borrow(),
             vec!["save_and_close", "sync_fields", "reopen"]
         );
-        assert!(*both_bridge.saw_update_fields_on_disk.borrow());
+        assert!(!*both_bridge.saw_update_fields_on_disk.borrow());
+        assert!(!both_rep.update_fields_enabled);
         assert_eq!(both_rep.word_refresh_status.as_deref(), Some("updated"));
+
+        // Opt-in update_fields_on_open: true writes <w:updateFields> before sync_fields sees it.
+        let opt_in_bridge = MockSyncBridge {
+            was_open: true,
+            events: RefCell::new(Vec::new()),
+            saw_update_fields_on_disk: RefCell::new(false),
+        };
+        let opt_in_rep = apply_sync_fields_full_with_bridge(
+            &doc_path,
+            &canonical_equiv_dest,
+            &SyncFieldsOptions {
+                word_refresh: true,
+                update_fields_on_open: true,
+                ..Default::default()
+            },
+            CommitOptions {
+                word_sync: true,
+                ..Default::default()
+            },
+            Some(&opt_in_bridge),
+        )
+        .unwrap();
+        assert!(*opt_in_bridge.saw_update_fields_on_disk.borrow());
+        assert!(opt_in_rep.update_fields_enabled);
+
+        // Now run live word_refresh with default update_fields_on_open: false and verify pre-existing <w:updateFields> is stripped!
+        let strip_bridge = MockSyncBridge {
+            was_open: true,
+            events: RefCell::new(Vec::new()),
+            saw_update_fields_on_disk: RefCell::new(false),
+        };
+        let strip_rep = apply_sync_fields_full_with_bridge(
+            &doc_path,
+            &canonical_equiv_dest,
+            &SyncFieldsOptions {
+                word_refresh: true,
+                update_fields_on_open: false,
+                ..Default::default()
+            },
+            CommitOptions::default(),
+            Some(&strip_bridge),
+        )
+        .unwrap();
+        assert!(!strip_rep.update_fields_enabled);
+        let post_pkg = DocxPackage::open(&doc_path).unwrap();
+        assert!(
+            !post_pkg
+                .read_part_string("word/settings.xml")
+                .unwrap()
+                .contains("updateFields")
+        );
 
         // 3. word_refresh alone (word_sync=false) still coordinates save_and_close -> sync_fields -> reopen.
         let refresh_only_bridge = MockSyncBridge {
@@ -5309,6 +5522,115 @@ mod tests {
             Some("https://example.org/new-note")
         );
         assert_eq!(fn_items[0].text, "https://example.org/new-note");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_clear_update_fields_and_dirty_attrs_across_parts() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_san_clear_uf");
+        let dir = _dir_guard.path().to_path_buf();
+        let path = dir.join("dirty.docx");
+
+        crate::commands::apply_new(&path, "blank", "a4", Some("Dirty"), Some("Author"), false)
+            .unwrap();
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            pkg.set_part_string(
+                "word/settings.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                    r#"<w:updateFields w:val="true"/>"#,
+                    r#"</w:settings>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/header1.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                    r#"<w:p><w:fldSimple w:instr=" PAGE " w:dirty="1"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>"#,
+                    r#"</w:hdr>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/footnotes.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                    r#"<w:footnote w:id="1"><w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText> SEQ Note </w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:footnote>"#,
+                    r#"</w:footnotes>"#,
+                ),
+            );
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        let before_issues = crate::commands::build_lint_issues(
+            &DocxPackage::open(&path).unwrap(),
+            LintProfile::Academic,
+        )
+        .unwrap();
+        assert!(
+            before_issues
+                .iter()
+                .any(|i| i.code == "FIELD_UPDATE_ON_OPEN"),
+            "expected FIELD_UPDATE_ON_OPEN lint before sanitize: {before_issues:?}"
+        );
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        let rep = apply_sanitize_with_security(
+            &mut pkg,
+            None,
+            false,
+            false,
+            false,
+            SanitizeSecurityOptions {
+                clear_update_fields: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep.update_fields_cleared);
+        assert_eq!(rep.dirty_fields_cleared, 3);
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let after_pkg = DocxPackage::open(&path).unwrap();
+        let after_issues =
+            crate::commands::build_lint_issues(&after_pkg, LintProfile::Academic).unwrap();
+        assert!(
+            !after_issues
+                .iter()
+                .any(|i| i.code == "FIELD_UPDATE_ON_OPEN"),
+            "expected no FIELD_UPDATE_ON_OPEN after sanitize: {after_issues:?}"
+        );
+
+        // Second pass is zero-touch
+        let mut pkg2 = DocxPackage::open(&path).unwrap();
+        let rep2 = apply_sanitize_with_security(
+            &mut pkg2,
+            None,
+            false,
+            false,
+            false,
+            SanitizeSecurityOptions {
+                clear_update_fields: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rep2.update_fields_cleared);
+        assert_eq!(rep2.dirty_fields_cleared, 0);
+        assert!(pkg2.modified_part_names().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

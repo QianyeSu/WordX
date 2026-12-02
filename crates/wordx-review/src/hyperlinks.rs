@@ -84,6 +84,7 @@ pub struct UpdateHyperlinkResult {
 struct RelEntry {
     target: String,
     target_mode: Option<String>,
+    rel_type: Option<String>,
 }
 
 /// Lists all `<w:hyperlink>` elements in `word/document.xml`, resolving external targets
@@ -114,10 +115,14 @@ pub fn list_hyperlinks(doc_xml: &str, rels_xml: &str) -> Result<Vec<HyperlinkIte
                 (None, None, true)
             } else if let Some(entry) = rels.get(rid) {
                 let empty_target = entry.target.trim().is_empty();
+                let non_hyperlink_type = entry
+                    .rel_type
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty() && !t.trim().ends_with("/hyperlink"));
                 (
                     Some(entry.target.clone()),
                     entry.target_mode.clone(),
-                    empty_target,
+                    empty_target || non_hyperlink_type,
                 )
             } else {
                 (None, None, true)
@@ -956,6 +961,23 @@ pub fn validate_hyperlinks(doc_xml: &str, rels_xml: &str) -> Vec<BrokenHyperlink
                 para_idx: item.para_idx,
                 reason: format!("relationship '{rid}' has an empty Target"),
             }),
+            Some(entry)
+                if entry
+                    .rel_type
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty() && !t.trim().ends_with("/hyperlink")) =>
+            {
+                let t = entry.rel_type.as_deref().unwrap_or_default().trim();
+                broken.push(BrokenHyperlink {
+                    index: item.index,
+                    r_id: rid.clone(),
+                    text: item.text,
+                    para_idx: item.para_idx,
+                    reason: format!(
+                        "relationship '{rid}' has non-hyperlink Type '{t}' (cannot be referenced by <w:hyperlink>)"
+                    ),
+                });
+            }
             _ => {}
         }
     }
@@ -978,6 +1000,7 @@ fn parse_rels_map(rels_xml: &str) -> Result<HashMap<String, RelEntry>, ReviewErr
                     let mut id = None;
                     let mut target = None;
                     let mut target_mode = None;
+                    let mut rel_type = None;
                     for attr in e.attributes().flatten() {
                         let val = attr
                             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
@@ -987,6 +1010,7 @@ fn parse_rels_map(rels_xml: &str) -> Result<HashMap<String, RelEntry>, ReviewErr
                             "Id" => id = Some(val),
                             "Target" => target = Some(val),
                             "TargetMode" => target_mode = Some(val),
+                            "Type" => rel_type = Some(val),
                             _ => {}
                         }
                     }
@@ -996,6 +1020,7 @@ fn parse_rels_map(rels_xml: &str) -> Result<HashMap<String, RelEntry>, ReviewErr
                             RelEntry {
                                 target: tgt,
                                 target_mode,
+                                rel_type,
                             },
                         );
                     }
@@ -1700,5 +1725,32 @@ mod tests {
                 "expected error for bad URL '{bad_url}'"
             );
         }
+    }
+
+    #[test]
+    fn validate_hyperlinks_flags_non_hyperlink_relationship_type() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:hyperlink r:id="rId8"><w:r><w:t>Figure link</w:t></w:r></w:hyperlink></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId8" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>"#,
+            r#"</Relationships>"#,
+        );
+        let broken = validate_hyperlinks(doc, rels);
+        assert_eq!(broken.len(), 1);
+        assert_eq!(broken[0].r_id, "rId8");
+        assert_eq!(
+            broken[0].reason,
+            "relationship 'rId8' has non-hyperlink Type 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image' (cannot be referenced by <w:hyperlink>)"
+        );
+
+        let items = list_hyperlinks(doc, rels).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].broken);
     }
 }

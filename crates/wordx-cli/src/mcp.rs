@@ -65,13 +65,14 @@ use crate::edit_cmds::{
 use crate::figure_cmds::{
     apply_cross_docs_renumber, apply_figure_audit, apply_figure_insert_with_opts,
     apply_figure_link, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
-    apply_figure_sync, apply_xref_sync, build_xref_opts, parse_renumber_rule,
+    apply_figure_sync, apply_xref_sync_with_opts, build_xref_opts, parse_renumber_rule,
     rule_to_old_new_pairs,
 };
 use crate::format_cmds::{
-    apply_format_break, apply_format_clear, apply_format_fonts, apply_format_landscape,
-    apply_format_math, apply_format_page_border, apply_format_page_break, apply_format_page_num,
-    apply_format_page_pkg, apply_format_style_set_with_opts, apply_format_toc,
+    FormatTocOptions, apply_format_break, apply_format_clean_outline, apply_format_clear,
+    apply_format_fonts, apply_format_landscape, apply_format_math, apply_format_page_border,
+    apply_format_page_break, apply_format_page_num, apply_format_page_pkg,
+    apply_format_style_set_with_opts, apply_format_toc_styles, apply_format_toc_with_opts,
     apply_format_watermark, apply_header_footer_list, apply_header_footer_set,
     apply_header_footer_unlink, build_para_scope, parse_outline_level_opt, parse_tri_bool,
     parse_twips_or_length,
@@ -3842,11 +3843,20 @@ fn dispatch_tool(
                 }
                 "toc" => {
                     let kind = opt_str(args, "kind").unwrap_or("toc");
-                    let parsed_kind = apply_format_toc(
+                    let toc_opts = FormatTocOptions {
+                        levels: opt_str(args, "levels").map(str::to_string),
+                        label: opt_str(args, "label").map(str::to_string),
+                        populate: opt_bool(args, "populate", true),
+                        wrap_sdt: opt_bool(args, "wrap_sdt", false),
+                        harden_styles: opt_bool(args, "harden_styles", false),
+                        update_fields_on_open: opt_bool(args, "update_fields_on_open", false),
+                    };
+                    let rep = apply_format_toc_with_opts(
                         &mut pkg,
                         kind,
                         opt_str(args, "after"),
                         opt_str(args, "title"),
+                        &toc_opts,
                     )?;
                     let sr = commit_package(
                         &mut pkg,
@@ -3857,7 +3867,46 @@ fn dispatch_tool(
                     )?;
                     return Ok(json!({
                         "action": "toc",
-                        "kind": format!("{parsed_kind:?}"),
+                        "kind": format!("{:?}", rep.kind),
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
+                "toc_styles" => {
+                    let latin_font = opt_str(args, "latin_font").or_else(|| opt_str(args, "font"));
+                    let cjk_font = opt_str(args, "cjk_font").or_else(|| opt_str(args, "east_asia"));
+                    let levels = opt_str(args, "levels");
+                    let rep =
+                        apply_format_toc_styles(&mut pkg, latin_font, cjk_font, levels, dry_run)?;
+                    let styles_updated = rep.updated_styles.len() + rep.created_styles.len();
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "toc_styles",
+                        "styles_updated": styles_updated,
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }));
+                }
+                "clean_outline" => {
+                    let rep = apply_format_clean_outline(&mut pkg, dry_run)?;
+                    let sr = commit_package(
+                        &mut pkg,
+                        &input,
+                        &dest,
+                        false,
+                        mcp_commit_opts(args, cfg, dry_run),
+                    )?;
+                    return Ok(json!({
+                        "action": "clean_outline",
+                        "report": rep,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }));
@@ -4084,8 +4133,10 @@ fn dispatch_tool(
                         .unwrap_or_else(|| input.clone());
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
+                    let update_fields_on_open = opt_bool(args, "update_fields_on_open", false);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_xref_sync(&mut pkg)?;
+                    let (rep, toc_rep) =
+                        apply_xref_sync_with_opts(&mut pkg, update_fields_on_open)?;
                     let sr = commit_package(
                         &mut pkg,
                         &input,
@@ -4095,6 +4146,8 @@ fn dispatch_tool(
                     )?;
                     Ok(json!({
                         "report": rep,
+                        "toc_report": toc_rep,
+                        "update_fields_enabled": update_fields_on_open,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
@@ -4250,6 +4303,7 @@ fn dispatch_tool(
                         word_refresh: opt_bool(args, "word_refresh", false),
                         zotero_refresh: opt_bool(args, "zotero_refresh", false),
                         zotero_port: port,
+                        update_fields_on_open: opt_bool(args, "update_fields_on_open", false),
                     };
                     let rep = apply_sync_fields_full(&input, &dest, &sync_opts, commit_opts)?;
                     serde_json::to_value(rep).map_err(|e| e.to_string())
@@ -4741,6 +4795,7 @@ fn dispatch_tool(
                     strip_external_templates: opt_bool(args, "strip_external_templates", false),
                     strip_tracking_links: opt_bool(args, "strip_tracking_links", false),
                     strip_hidden_text: opt_bool(args, "strip_hidden_text", false),
+                    clear_update_fields: opt_bool(args, "clear_update_fields", false),
                 },
             )?;
             let sr = commit_package(
@@ -6402,11 +6457,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_xref_sync",
-            "List native Word SEQ/REF cross-reference fields or sync display text and enable updateFields.",
+            "List native Word SEQ/REF cross-reference fields or sync SEQ/REF/PAGEREF & TOC/TOF/LOT display text (quiet-open by default; optional update_fields_on_open).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
                 "action": { "type": "string", "enum": ["list", "sync"] },
+                "update_fields_on_open": { "type": "boolean" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
@@ -6415,12 +6471,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_apply",
-            "Apply text/para/page/math formatting, presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, or TOC fields.",
+            "Apply text/para/page/math formatting, presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC style hardening, or stray outline-level cleanup.",
             {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "math", "watermark", "page_border"] },
+                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "toc_styles", "clean_outline", "math", "watermark", "page_border"] },
                     "all": { "type": "boolean" },
                     "include_tables": { "type": "boolean" },
                     "range": { "type": "string" },
@@ -6490,6 +6546,14 @@ fn build_tool_definitions() -> Vec<Value> {
                     "title_pg": { "type": "boolean" },
                     "kind": { "type": "string" },
                     "title": { "type": "string" },
+                    "levels": { "type": "string" },
+                    "label": { "type": "string" },
+                    "populate": { "type": "boolean" },
+                    "wrap_sdt": { "type": "boolean" },
+                    "harden_styles": { "type": "boolean" },
+                    "update_fields_on_open": { "type": "boolean" },
+                    "latin_font": { "type": "string" },
+                    "cjk_font": { "type": "string" },
                     "fix_minus": { "type": "boolean" },
                     "normalize_sty": { "type": "boolean" },
                     "text": { "type": "string" },
@@ -6562,6 +6626,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "word_refresh": { "type": "boolean" },
                 "zotero_refresh": { "type": "boolean" },
                 "zotero_port": { "type": "integer" },
+                "update_fields_on_open": { "type": "boolean" },
                 "track": { "type": "boolean" },
                 "author": { "type": "string" },
                 "word_sync": { "type": "boolean" },
@@ -6717,7 +6782,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_sanitize",
-            "Inspect or strip identifying core.xml/app.xml metadata, anonymize authors, strip rsid attributes, prune unreferenced media/rels, fix duplicate wp:docPr IDs, strip hidden text runs (<w:vanish/>/<w:webHidden/>), and strip VBA macros, remote templates, or tracking/dangerous external links.",
+            "Inspect or strip identifying core.xml/app.xml metadata, anonymize authors, strip rsid attributes, prune unreferenced media/rels, fix duplicate wp:docPr IDs, strip hidden text runs (<w:vanish/>/<w:webHidden/>), clear <w:updateFields> & dirty field flags, and strip VBA macros, remote templates, or tracking/dangerous external links.",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
@@ -6730,6 +6795,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "strip_external_templates": { "type": "boolean" },
                 "strip_tracking_links": { "type": "boolean" },
                 "strip_hidden_text": { "type": "boolean" },
+                "clear_update_fields": { "type": "boolean" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
@@ -11357,8 +11423,13 @@ mod tests {
         assert!(final_doc.contains(r#"<w:jc w:val="center"/>"#));
         assert!(final_doc.contains(" =AVERAGE(ABOVE) "));
         assert!(final_doc.contains("<w:t>15</w:t>"));
-        let final_settings = final_pkg.read_part_string("word/settings.xml").unwrap();
-        assert!(final_settings.contains(r#"<w:updateFields w:val="true"/>"#));
+        assert!(
+            !final_pkg.has_part("word/settings.xml")
+                || !final_pkg
+                    .read_part_string("word/settings.xml")
+                    .unwrap()
+                    .contains("updateFields")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -13421,8 +13492,8 @@ mod tests {
         let rep: Value =
             serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
-        assert_eq!(rep["settings_created"], true);
-        assert_eq!(rep["update_fields_enabled"], true);
+        assert_eq!(rep["settings_created"], false);
+        assert_eq!(rep["update_fields_enabled"], false);
         assert_eq!(rep["zotero_running"], true);
         assert_eq!(rep["xref"]["seq_updated"], 1);
         assert_eq!(rep["xref"]["ref_updated"], 1);
@@ -13436,6 +13507,37 @@ mod tests {
                 .unwrap();
         assert_eq!(dry_rep["dry_run"], true);
         assert_eq!(dry_rep["word_refresh_status"], "skipped_dry_run");
+
+        // Opt-in update_fields_on_open: true enables <w:updateFields w:val="true"/>
+        let opt_in_req = json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {
+                "name": "wordx_eq_xref",
+                "arguments": {
+                    "file": &src_s,
+                    "action": "sync_fields",
+                    "update_fields_on_open": true
+                }
+            }
+        })
+        .to_string();
+        let mut opt_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(opt_in_req.as_bytes()),
+            &mut opt_out,
+            &rw_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let opt_resp: Value =
+            serde_json::from_str(String::from_utf8(opt_out).unwrap().trim()).unwrap();
+        assert_eq!(opt_resp["result"]["isError"], false, "{}", opt_resp);
+        let opt_rep: Value =
+            serde_json::from_str(opt_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(opt_rep["settings_created"], true);
+        assert_eq!(opt_rep["update_fields_enabled"], true);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -16089,5 +16191,140 @@ mod tests {
                 "word/comments.xml",
             ]
         );
+    }
+
+    #[test]
+    fn mcp_toc_toc_styles_clean_outline_and_sanitize_clear_update_fields_preserve_50_tools() {
+        assert_eq!(tool_definitions().len(), 50);
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wave2_toc");
+        let dir = _dir_guard.path().to_path_buf();
+        let path = dir.join("toc.docx");
+
+        apply_new(&path, "blank", "a4", Some("Wave2"), Some("Tester"), false).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Front</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Methods</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>Body with stray outline</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/settings.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                    r#"<w:updateFields w:val="true"/>"#,
+                    r#"</w:settings>"#,
+                ),
+            );
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        let p = path.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p, "target": "clean_outline" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": {
+                        "file": &p,
+                        "target": "toc",
+                        "kind": "toc",
+                        "after": "p0",
+                        "title": "Contents",
+                        "levels": "1-3",
+                        "populate": true,
+                        "wrap_sdt": true,
+                        "harden_styles": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_format_apply",
+                    "arguments": {
+                        "file": &p,
+                        "target": "toc_styles",
+                        "latin_font": "Times New Roman",
+                        "cjk_font": "SimSun"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_sanitize",
+                    "arguments": { "file": &p, "clear_update_fields": true }
+                }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 5);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+
+        let clean_val: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(clean_val["report"]["cleaned_count"], 1);
+
+        let toc_val: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(toc_val["report"]["populated"], true);
+        assert_eq!(toc_val["report"]["wrap_sdt"], true);
+        assert_eq!(toc_val["report"]["update_fields_enabled"], false);
+
+        let ts_val: Value =
+            serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ts_val["styles_updated"], 0);
+
+        let san_val: Value =
+            serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(san_val["report"]["update_fields_cleared"], true);
+
+        let after_pkg = DocxPackage::open(&path).unwrap();
+        let doc_xml = after_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains("<w:sdt>"));
+        assert!(doc_xml.contains("Methods"));
+        assert!(
+            !after_pkg
+                .read_part_string("word/settings.xml")
+                .unwrap()
+                .contains("updateFields")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

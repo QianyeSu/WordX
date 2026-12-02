@@ -54,6 +54,10 @@ pub struct SanitizeReport {
     pub dangerous_rels_stripped: usize,
     #[serde(default)]
     pub hidden_runs_stripped: usize,
+    #[serde(default)]
+    pub update_fields_cleared: bool,
+    #[serde(default)]
+    pub dirty_fields_cleared: usize,
 }
 
 /// Category of an active security threat detected by [`audit_package_security`].

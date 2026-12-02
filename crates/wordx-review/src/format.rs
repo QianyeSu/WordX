@@ -518,6 +518,27 @@ pub struct FormatReport {
     pub items_updated: usize,
 }
 
+/// Summary of a single paragraph whose stray `<w:outlineLvl>` was removed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanedOutlinePara {
+    pub para_idx: usize,
+    pub outline_lvl: u8,
+    pub style: Option<String>,
+    pub reason: String,
+    pub preview: String,
+}
+
+/// Report returned by [`clean_stray_outline_levels`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CleanOutlineReport {
+    pub dry_run: bool,
+    pub scanned_with_outline_lvl: usize,
+    pub cleaned_count: usize,
+    pub preserved_heading_count: usize,
+    pub para_indices: Vec<usize>,
+    pub cleaned: Vec<CleanedOutlinePara>,
+}
+
 #[derive(Debug, Clone)]
 struct XmlChildElem {
     name: String,
@@ -1720,6 +1741,237 @@ fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, Re
     Ok(format!("<w:pPr>{inner}</w:pPr>"))
 }
 
+fn find_inline_outline_lvl_spans(
+    para_xml: &str,
+    para_start: usize,
+) -> Result<Vec<(ByteSpan, u8)>, ReviewError> {
+    if !para_xml.contains("outlineLvl") {
+        return Ok(Vec::new());
+    }
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut out = Vec::new();
+    let mut fallback_depth = 0usize;
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut open_outline: Option<(usize, Option<u8>)> = None;
+
+    let parse_lvl = |e: &quick_xml::events::BytesStart<'_>| -> Option<u8> {
+        for a in e.attributes().flatten() {
+            if a.key.as_ref() == "w:val" {
+                if let Ok(v) = a.value.trim().parse::<u8>() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    };
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 && ppr_depth == 0 => ppr_depth = 1,
+                    "w:pPrChange" if p_depth == 1 && ppr_depth >= 1 => ppr_depth += 1,
+                    "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 => {
+                        open_outline = Some((ev_start, parse_lvl(e)));
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth == 0
+                    && p_depth == 1
+                    && ppr_depth == 1
+                    && e.name().as_ref() == "w:outlineLvl"
+                {
+                    if let Some(lvl) = parse_lvl(e) {
+                        out.push((
+                            ByteSpan {
+                                start: para_start + ev_start,
+                                end: para_start + ev_end,
+                            },
+                            lvl,
+                        ));
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 => {
+                        if let Some((st, Some(lvl))) = open_outline.take() {
+                            out.push((
+                                ByteSpan {
+                                    start: para_start + st,
+                                    end: para_start + ev_end,
+                                },
+                                lvl,
+                            ));
+                        }
+                    }
+                    "w:pPrChange" if p_depth == 1 && ppr_depth > 1 => {
+                        ppr_depth = ppr_depth.saturating_sub(1);
+                    }
+                    "w:pPr" if p_depth == 1 && ppr_depth == 1 => {
+                        break;
+                    }
+                    "w:p" => {
+                        p_depth = p_depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(out)
+}
+
+/// Scans body and table paragraphs for inline `<w:outlineLvl w:val="0..8"/>` on `<w:pPr>` and
+/// surgically removes it from non-heading paragraphs (body prose, captions, list fragments,
+/// and bibliography entries) while leaving authentic headings and `w:val="9"` overrides intact.
+pub fn clean_stray_outline_levels(
+    doc_xml: &str,
+    styles_xml: Option<&str>,
+    dry_run: bool,
+) -> Result<(String, CleanOutlineReport), ReviewError> {
+    let index = DocumentIndex::parse(doc_xml)?;
+    let styles_cat = styles_xml
+        .map(crate::styles::parse_styles_runtime_catalog)
+        .transpose()?;
+
+    let bib_field_paras = crate::lint::collect_bibliography_field_para_indices(&index);
+
+    let mut patches = PatchSet::new();
+    let mut report = CleanOutlineReport {
+        dry_run,
+        ..Default::default()
+    };
+
+    for p in &index.paragraphs {
+        let para_xml = p.span.slice(doc_xml);
+        let spans = find_inline_outline_lvl_spans(para_xml, p.span.start)?;
+        let heading_spans: Vec<(ByteSpan, u8)> =
+            spans.into_iter().filter(|(_, lvl)| *lvl <= 8).collect();
+        if heading_spans.is_empty() {
+            continue;
+        }
+        let first_lvl = heading_spans[0].1;
+        report.scanned_with_outline_lvl += 1;
+
+        let eff_sid = p.style.as_deref().or_else(|| {
+            styles_cat
+                .as_ref()
+                .and_then(|c| c.default_paragraph_style_id.as_deref())
+        });
+        let style_eff = styles_cat
+            .as_ref()
+            .zip(eff_sid)
+            .map(|(cat, sid)| cat.resolve(sid));
+        let style_is_heading = eff_sid.is_some_and(|sid| {
+            styles_cat
+                .as_ref()
+                .map(|c| c.is_heading_style(sid))
+                .unwrap_or_else(|| crate::stats::infer_heading_level_from_name(sid).is_some())
+        });
+
+        let trimmed = p.final_text.trim();
+        let is_caption = crate::lint::is_standalone_caption_text(trimmed)
+            || eff_sid.is_some_and(|sid| {
+                let low = sid.trim().to_ascii_lowercase();
+                low.contains("caption") || low.contains("图题") || low.contains("表题")
+            })
+            || style_eff
+                .as_ref()
+                .and_then(|s| s.name.as_deref())
+                .is_some_and(|n| {
+                    let low = n.trim().to_ascii_lowercase();
+                    low.contains("caption") || low.contains("图题") || low.contains("表题")
+                });
+        let is_bib = bib_field_paras.contains(&p.index)
+            || eff_sid.is_some_and(crate::lint::is_reference_or_bibliography_style_name)
+            || style_eff
+                .as_ref()
+                .and_then(|s| s.name.as_deref())
+                .is_some_and(crate::lint::is_reference_or_bibliography_style_name)
+            || crate::lint::is_standalone_reference_entry(trimmed, para_xml);
+
+        let reason: Option<&'static str> = if is_caption {
+            Some("figure/table caption carries stray <w:outlineLvl>")
+        } else if is_bib {
+            Some("bibliography/reference entry carries stray <w:outlineLvl>")
+        } else if style_is_heading {
+            None
+        } else if trimmed.is_empty() {
+            Some("empty non-heading paragraph carries stray <w:outlineLvl>")
+        } else if crate::lint::is_list_fragment_text(trimmed) {
+            Some("list-like fragment carries stray <w:outlineLvl>")
+        } else if !p.in_table && crate::lint::is_explicit_numbered_heading_text(trimmed) {
+            None
+        } else if trimmed.chars().count() > 80
+            || trimmed.split_whitespace().count() > 12
+            || trimmed.contains(". ")
+            || trimmed.contains('。')
+            || trimmed.ends_with(['.', '。', '!', '！', '?', '？', ';', '；', ',', '，'])
+        {
+            Some("body prose / long multi-sentence paragraph carries stray <w:outlineLvl>")
+        } else {
+            Some("non-heading paragraph carries stray <w:outlineLvl>")
+        };
+
+        if let Some(reason_str) = reason {
+            for (sp, _) in heading_spans {
+                patches.delete(sp);
+            }
+            report.cleaned_count += 1;
+            report.para_indices.push(p.index);
+            report.cleaned.push(CleanedOutlinePara {
+                para_idx: p.index,
+                outline_lvl: first_lvl,
+                style: p.style.clone(),
+                reason: reason_str.to_string(),
+                preview: trimmed.chars().take(100).collect(),
+            });
+        } else {
+            report.preserved_heading_count += 1;
+        }
+    }
+
+    if dry_run || patches.is_empty() {
+        return Ok((doc_xml.to_string(), report));
+    }
+
+    let updated = patches.apply(doc_xml)?;
+    wordx_span::verify_well_formed_xml(&updated)?;
+    Ok((updated, report))
+}
+
 /// Surgically updates `<w:sectPr>` page size, orientation, margins, and line numbering.
 pub fn format_page(
     doc_xml: &str,
@@ -2914,5 +3166,118 @@ mod tests {
             },
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn issue_244_clean_stray_outline_levels_removes_only_non_heading_strays() {
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="CustomChap"><w:name w:val="Custom Chapter"/><w:basedOn w:val="Heading1"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Caption"><w:name w:val="caption"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // p0: authentic Heading1 with inline outlineLvl -> KEEP
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>1. Introduction</w:t></w:r></w:p>"#,
+            // p1: authentic custom basedOn Heading1 -> KEEP
+            r#"<w:p><w:pPr><w:pStyle w:val="CustomChap"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Background Overview</w:t></w:r></w:p>"#,
+            // p2: Normal style explicit numbered heading -> KEEP conservatively
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>1.1 Study Region</w:t></w:r></w:p>"#,
+            // p3: Normal style Chinese chapter heading -> KEEP conservatively
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>第一章 绪论</w:t></w:r></w:p>"#,
+            // p4: Normal style long body prose with stray outlineLvl + sibling jc -> CLEAN ONLY outlineLvl
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:jc w:val="both"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>This is a long multi-sentence body paragraph that accidentally inherited an outline level. It must be cleaned while preserving justification.</w:t></w:r></w:p>"#,
+            // p5: Figure caption with stray outlineLvl -> CLEAN
+            r#"<w:p><w:pPr><w:pStyle w:val="Caption"/><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>Fig. 1 | Spatial distribution of sea surface temperature.</w:t></w:r></w:p>"#,
+            // p6: Chinese table caption in Normal style with stray outlineLvl -> CLEAN
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>表1 观测站点经纬度信息</w:t></w:r></w:p>"#,
+            // p7: List fragment with stray outlineLvl -> CLEAN
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>(1) First data preprocessing step</w:t></w:r></w:p>"#,
+            // p8: Bibliography entry starting with "1. " and stray outlineLvl -> CLEAN
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>1. Smith, A. et al. Climate variability in CMIP6. Journal of Examples 10, 1–5 (2020).</w:t></w:r></w:p>"#,
+            // p9: Table cell paragraph with stray outlineLvl -> CLEAN
+            r#"<w:tbl><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>1. Baseline cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            // p10: Explicit w:val="9" body-text sentinel -> UNTOUCHED
+            r#"<w:p><w:pPr><w:pStyle w:val="Normal"/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>Explicit body-text override.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        // Dry run inspects without modifying XML
+        let (dry_xml, dry_rep) = clean_stray_outline_levels(doc, Some(styles), true).unwrap();
+        assert_eq!(dry_xml, doc);
+        assert!(dry_rep.dry_run);
+        assert_eq!(dry_rep.scanned_with_outline_lvl, 10);
+        assert_eq!(dry_rep.preserved_heading_count, 4);
+        assert_eq!(dry_rep.cleaned_count, 6);
+        assert_eq!(dry_rep.para_indices, vec![4, 5, 6, 7, 8, 9]);
+
+        // Live cleanup removes ONLY <w:outlineLvl .../> from p4..=p9
+        let (cleaned_xml, rep) = clean_stray_outline_levels(doc, Some(styles), false).unwrap();
+        assert!(!rep.dry_run);
+        assert_eq!(rep.para_indices, vec![4, 5, 6, 7, 8, 9]);
+        assert_eq!(rep.cleaned.len(), 6);
+        assert!(rep.cleaned[0].preview.contains("long multi-sentence"));
+        assert!(rep.cleaned[1].preview.starts_with("Fig. 1"));
+
+        let idx_after = DocumentIndex::parse(&cleaned_xml).unwrap();
+        assert_eq!(idx_after.paragraphs.len(), 11);
+        // Preserved headings still have outlineLvl
+        assert!(
+            idx_after.paragraphs[0]
+                .span
+                .slice(&cleaned_xml)
+                .contains(r#"<w:outlineLvl w:val="0"/>"#)
+        );
+        assert!(
+            idx_after.paragraphs[1]
+                .span
+                .slice(&cleaned_xml)
+                .contains(r#"<w:outlineLvl w:val="0"/>"#)
+        );
+        assert!(
+            idx_after.paragraphs[2]
+                .span
+                .slice(&cleaned_xml)
+                .contains(r#"<w:outlineLvl w:val="1"/>"#)
+        );
+        assert!(
+            idx_after.paragraphs[3]
+                .span
+                .slice(&cleaned_xml)
+                .contains(r#"<w:outlineLvl w:val="0"/>"#)
+        );
+        // Cleaned paragraphs lost outlineLvl while keeping sibling pPr tags
+        for i in 4..=9 {
+            assert!(
+                !idx_after.paragraphs[i]
+                    .span
+                    .slice(&cleaned_xml)
+                    .contains("w:outlineLvl"),
+                "p{i} should have lost outlineLvl"
+            );
+        }
+        assert!(
+            idx_after.paragraphs[4]
+                .span
+                .slice(&cleaned_xml)
+                .contains(r#"<w:jc w:val="both"/>"#)
+        );
+        // w:val="9" remains intact
+        assert!(
+            idx_after.paragraphs[10]
+                .span
+                .slice(&cleaned_xml)
+                .contains(r#"<w:outlineLvl w:val="9"/>"#)
+        );
+
+        // Second pass is a clean no-op
+        let (noop_xml, noop_rep) =
+            clean_stray_outline_levels(&cleaned_xml, Some(styles), false).unwrap();
+        assert_eq!(noop_xml, cleaned_xml);
+        assert_eq!(noop_rep.cleaned_count, 0);
+        assert_eq!(noop_rep.preserved_heading_count, 4);
     }
 }

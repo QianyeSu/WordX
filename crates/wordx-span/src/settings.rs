@@ -281,6 +281,182 @@ fn ensure_setting_element(
     Ok(Some(updated))
 }
 
+/// Surgically removes `<w:updateFields .../>` (self-closing) and
+/// `<w:updateFields ...>...</w:updateFields>` (paired) elements from `word/settings.xml`,
+/// ignoring XML comments. Returns `Ok(None)` when no `<w:updateFields>` element exists.
+pub fn remove_update_fields(settings_xml: &str) -> Result<Option<String>, SpanError> {
+    if !settings_xml.contains("updateFields") {
+        return Ok(None);
+    }
+
+    let mut reader = Reader::from_str(settings_xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut uf_depth = 0usize;
+    let mut uf_start = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: ev_start,
+            detail: e.to_string(),
+        })?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) if uf_depth == 0 && e.name().as_ref() == "w:updateFields" => {
+                patches.delete(ByteSpan {
+                    start: ev_start,
+                    end: ev_end,
+                });
+            }
+            Event::Start(ref e) if e.name().as_ref() == "w:updateFields" => {
+                if uf_depth == 0 {
+                    uf_start = ev_start;
+                }
+                uf_depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == "w:updateFields" => {
+                if uf_depth > 0 {
+                    uf_depth -= 1;
+                    if uf_depth == 0 {
+                        patches.delete(ByteSpan {
+                            start: uf_start,
+                            end: ev_end,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if uf_depth != 0 {
+        return Err(SpanError::XmlParse {
+            offset: uf_start,
+            detail: "unclosed <w:updateFields> element".to_string(),
+        });
+    }
+
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    patches.apply(settings_xml).map(Some)
+}
+
+/// Surgically removes truthy `w:dirty="true"` / `w:dirty="1"` attributes (single or double
+/// quotes, along with their leading whitespace) inside `<w:fldChar ...>` and `<w:fldSimple ...>`
+/// start/empty tags. Ignores XML comments and `<w:t>` text, preserves `w:dirty="false"`,
+/// and returns `Ok(None)` if no truthy `w:dirty` attribute is present.
+pub fn strip_dirty_field_attrs(xml: &str) -> Result<Option<String>, SpanError> {
+    if !xml.contains("w:dirty") {
+        return Ok(None);
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().map_err(|e| SpanError::XmlParse {
+            offset: ev_start,
+            detail: e.to_string(),
+        })?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) | Event::Empty(ref e)
+                if matches!(e.name().as_ref(), "w:fldChar" | "w:fldSimple") =>
+            {
+                let has_truthy_dirty = e.attributes().flatten().any(|a| {
+                    a.key.as_ref() == "w:dirty" && {
+                        let v = a.value.trim();
+                        v.eq_ignore_ascii_case("true") || v == "1"
+                    }
+                });
+                if has_truthy_dirty {
+                    collect_dirty_attr_deletes(&xml[ev_start..ev_end], ev_start, &mut patches);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if patches.is_empty() {
+        return Ok(None);
+    }
+    patches.apply(xml).map(Some)
+}
+
+fn collect_dirty_attr_deletes(tag: &str, base_offset: usize, patches: &mut PatchSet) {
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    if i < len && bytes[i] == b'<' {
+        i += 1;
+    }
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        i += 1;
+    }
+
+    while i < len {
+        let ws_start = i;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &tag[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < len && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let val = tag[val_start..i].trim();
+        i += 1;
+        if attr_name == "w:dirty" && (val.eq_ignore_ascii_case("true") || val == "1") {
+            patches.delete(ByteSpan {
+                start: base_offset + ws_start,
+                end: base_offset + i,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +508,57 @@ mod tests {
             "{i_eo}"
         );
         assert!(ensure_even_and_odd_headers(&i_eo).unwrap().is_none());
+    }
+
+    #[test]
+    fn remove_update_fields_strips_self_closing_and_paired_ignoring_comments() {
+        let clean = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><!-- <w:updateFields w:val="true"/> --><w:zoom w:percent="100"/></w:settings>"#;
+        assert!(remove_update_fields(clean).unwrap().is_none());
+
+        let self_closing = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><!-- <w:updateFields w:val="true"/> --><w:updateFields w:val="true"/><w:zoom w:percent="100"/></w:settings>"#;
+        let out1 = remove_update_fields(self_closing).unwrap().unwrap();
+        verify_well_formed_xml(&out1).unwrap();
+        assert_eq!(out1, clean);
+        assert!(remove_update_fields(&out1).unwrap().is_none());
+
+        let paired = r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><!-- <w:updateFields w:val="1"/> --><w:updateFields w:val="1"></w:updateFields><w:zoom w:percent="100"/></w:settings>"#;
+        let out2 = remove_update_fields(paired).unwrap().unwrap();
+        verify_well_formed_xml(&out2).unwrap();
+        assert_eq!(
+            out2,
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><!-- <w:updateFields w:val="1"/> --><w:zoom w:percent="100"/></w:settings>"#
+        );
+        assert!(remove_update_fields(&out2).unwrap().is_none());
+    }
+
+    #[test]
+    fn strip_dirty_field_attrs_strips_truthy_only_and_preserves_comments_text_and_false() {
+        let clean = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="false"/></w:r><w:r><w:t>w:dirty="true"</w:t></w:r></w:p></w:body><!-- <w:fldChar w:dirty="true"/> --></w:document>"#;
+        assert!(strip_dirty_field_attrs(clean).unwrap().is_none());
+
+        let dirty = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>"#,
+            r#"<w:r><w:fldChar w:dirty='1' w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:fldChar w:dirty="false" w:fldCharType="end"/></w:r>"#,
+            r#"<w:fldSimple w:instr="a > b" w:dirty="true"><w:r><w:t>w:dirty="true"</w:t></w:r></w:fldSimple>"#,
+            r#"<w:fldSimple w:dirty="1"/>"#,
+            r#"</w:p></w:body><!-- <w:fldChar w:dirty="true"/> --></w:document>"#,
+        );
+        let stripped = strip_dirty_field_attrs(dirty).unwrap().unwrap();
+        verify_well_formed_xml(&stripped).unwrap();
+        assert_eq!(
+            stripped,
+            concat!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:fldChar w:dirty="false" w:fldCharType="end"/></w:r>"#,
+                r#"<w:fldSimple w:instr="a > b"><w:r><w:t>w:dirty="true"</w:t></w:r></w:fldSimple>"#,
+                r#"<w:fldSimple/>"#,
+                r#"</w:p></w:body><!-- <w:fldChar w:dirty="true"/> --></w:document>"#,
+            )
+        );
+        assert!(strip_dirty_field_attrs(&stripped).unwrap().is_none());
     }
 }
