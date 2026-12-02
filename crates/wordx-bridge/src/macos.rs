@@ -601,6 +601,43 @@ end timeout"#
     )
 }
 
+fn parse_save_and_close_output(
+    status_ok: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<bool, BridgeError> {
+    let stdout = stdout.trim();
+    let stderr = stderr.trim();
+    if !status_ok {
+        let detail = if !stderr.is_empty() {
+            if stderr.contains("-1743") {
+                format!(
+                    "osascript save_and_close failed (macOS Automation/TCC permission denied: {stderr}). Grant Automation permission for Microsoft Word in System Settings > Privacy & Security > Automation."
+                )
+            } else {
+                format!("osascript save_and_close failed: {stderr}")
+            }
+        } else if let Some(err) = stdout.strip_prefix("ERR:") {
+            err.trim().to_string()
+        } else if !stdout.is_empty() {
+            format!("osascript save_and_close failed: {stdout}")
+        } else {
+            "osascript save_and_close failed with non-zero exit status and empty output".to_string()
+        };
+        return Err(BridgeError::Automation(detail));
+    }
+    if let Some(err) = stdout.strip_prefix("ERR:") {
+        return Err(BridgeError::Automation(err.trim().to_string()));
+    }
+    match stdout {
+        "CLOSED" => Ok(true),
+        "NOT_OPEN" => Ok(false),
+        _ => Err(BridgeError::Automation(format!(
+            "unexpected osascript save_and_close output: {stdout}"
+        ))),
+    }
+}
+
 impl WordBridge for MacOsWordBridge {
     fn is_live(&self) -> bool {
         let out = Command::new("pgrep")
@@ -625,12 +662,9 @@ impl WordBridge for MacOsWordBridge {
         let script = build_save_and_close_script(&abs, &raw_abs, doc_name);
 
         let out = run_osascript(&script)?;
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if let Some(err) = stdout.strip_prefix("ERR:") {
-            return Err(BridgeError::Automation(err.to_string()));
-        }
-
-        let was_open = stdout == "CLOSED";
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let was_open = parse_save_and_close_output(out.status.success(), &stdout, &stderr)?;
         if was_open {
             if let Some(lock) = lock_file_path(doc_path) {
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -1316,5 +1350,52 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parses_save_and_close_output_across_success_and_error_cases() {
+        assert!(parse_save_and_close_output(true, "CLOSED\n", "").unwrap());
+        assert!(!parse_save_and_close_output(true, "  NOT_OPEN\r\n", "").unwrap());
+
+        let tcc_err = parse_save_and_close_output(
+            false,
+            "",
+            "execution error: Not authorized to send Apple events to Microsoft Word. (-1743)",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(tcc_err, BridgeError::Automation(ref m) if m.contains("-1743") && m.contains("Not authorized")),
+            "unexpected TCC error: {tcc_err:?}"
+        );
+
+        let nonzero_with_closed =
+            parse_save_and_close_output(false, "CLOSED", "osascript aborted").unwrap_err();
+        assert!(
+            matches!(nonzero_with_closed, BridgeError::Automation(ref m) if m.contains("osascript aborted")),
+            "unexpected non-zero error: {nonzero_with_closed:?}"
+        );
+
+        let nonzero_empty = parse_save_and_close_output(false, "", "").unwrap_err();
+        assert!(matches!(nonzero_empty, BridgeError::Automation(_)));
+
+        let nonzero_stdout_err =
+            parse_save_and_close_output(false, "ERR: failed in script", "").unwrap_err();
+        assert!(
+            matches!(nonzero_stdout_err, BridgeError::Automation(ref m) if m.contains("failed in script"))
+        );
+
+        let app_err =
+            parse_save_and_close_output(true, "ERR: document is read-only", "").unwrap_err();
+        assert!(
+            matches!(app_err, BridgeError::Automation(ref m) if m.contains("document is read-only"))
+        );
+
+        let empty_ok = parse_save_and_close_output(true, "   ", "").unwrap_err();
+        assert!(
+            matches!(empty_ok, BridgeError::Automation(ref m) if m.contains("unexpected osascript save_and_close output"))
+        );
+
+        let unexpected_ok = parse_save_and_close_output(true, "MAYBE", "").unwrap_err();
+        assert!(matches!(unexpected_ok, BridgeError::Automation(ref m) if m.contains("MAYBE")));
     }
 }

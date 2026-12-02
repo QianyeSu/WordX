@@ -3839,17 +3839,6 @@ fn compile_markdown_blocks(
         &footnote_collector.ordered_notes,
         base_run_style,
     )?;
-    if updated_footnotes.is_some() {
-        if let Some(ct) = cur_ct.take() {
-            let (next_ct, _) = ensure_notes_in_content_types(&ct, NoteKind::Footnote)?;
-            cur_ct = Some(next_ct);
-        }
-        if let Some(rels) = cur_rels.take() {
-            let (next_rels, _) = ensure_notes_in_rels(&rels, NoteKind::Footnote)?;
-            cur_rels = Some(next_rels);
-        }
-    }
-
     if !new_rels.is_empty() {
         if let Some(rels) = cur_rels.take() {
             let close_idx = rels
@@ -3858,6 +3847,17 @@ fn compile_markdown_blocks(
             let mut p = PatchSet::new();
             p.insert_at(close_idx, new_rels.concat());
             cur_rels = Some(p.apply(&rels)?);
+        }
+    }
+
+    if updated_footnotes.is_some() {
+        if let Some(ct) = cur_ct.take() {
+            let (next_ct, _) = ensure_notes_in_content_types(&ct, NoteKind::Footnote)?;
+            cur_ct = Some(next_ct);
+        }
+        if let Some(rels) = cur_rels.take() {
+            let (next_rels, _) = ensure_notes_in_rels(&rels, NoteKind::Footnote)?;
+            cur_rels = Some(next_rels);
         }
     }
 
@@ -4883,5 +4883,59 @@ mod tests {
         .unwrap();
         assert!(!no_comments.markdown.contains("[comment #7"));
         assert!(no_comments.markdown.contains("$x^2$ new"));
+    }
+
+    #[test]
+    fn markdown_with_hyperlink_and_footnote_produces_unique_relationship_ids() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Intro</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let ct = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+
+        let mut pkg = MemPkg::new()
+            .with_str("[Content_Types].xml", ct)
+            .with_str("word/document.xml", doc)
+            .with_str("word/_rels/document.xml.rels", rels);
+
+        let md =
+            "See [Example](https://example.com) for details[^1].\n\n[^1]: Supporting footnote.\n";
+        let rep = append_markdown_to_pkg_ext(
+            &mut pkg,
+            md,
+            &AppendMarkdownExtOptions {
+                base: AppendMarkdownOptions::default(),
+                no_trailing_empty_para: true,
+                apply_frontmatter_to_core: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.footnotes_inserted, 1);
+
+        let out_rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        let out_doc = pkg.read_part_string("word/document.xml").unwrap();
+        verify_well_formed_xml(&out_rels).unwrap();
+        verify_well_formed_xml(&out_doc).unwrap();
+
+        let parsed_rels = parse_rels(&out_rels).unwrap();
+        assert_eq!(parsed_rels.len(), 2);
+        let unique_ids: BTreeSet<&str> = parsed_rels.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(
+            unique_ids.len(),
+            parsed_rels.len(),
+            "duplicate Relationship/@Id in rels: {out_rels}"
+        );
+
+        let link_rel = parsed_rels
+            .iter()
+            .find(|r| r.target == "https://example.com")
+            .unwrap();
+        let fn_rel = parsed_rels
+            .iter()
+            .find(|r| r.target.ends_with("footnotes.xml"))
+            .unwrap();
+        assert_ne!(link_rel.id, fn_rel.id);
+        assert!(out_doc.contains(&format!(r#"<w:hyperlink r:id="{}""#, link_rel.id)));
     }
 }

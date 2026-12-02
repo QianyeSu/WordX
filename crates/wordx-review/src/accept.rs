@@ -2234,26 +2234,46 @@ pub fn reject_revisions(
                             {
                                 let frame = rev_stack.remove(pos);
                                 if frame.matched && !frame.ancestor_deleting {
+                                    if let Some(tr) = tr_stack.last_mut() {
+                                        if tr.tr_pr_depth.is_some_and(|d| closing_depth == d + 1) {
+                                            tr.tr_pr_has_other_children = true;
+                                        }
+                                    }
                                     let inner_xml = &doc_xml[frame.open_span.end..ev_start];
                                     let restored = enclosing_pr_tag_for_change(qn.as_ref())
                                         .and_then(|pt| {
                                             let snap = extract_snapshot_pr(inner_xml, pt)?;
+                                            let snap_inner = extract_pr_inner(snap, pt)?;
                                             let (ps, _) = pr_stack
                                                 .iter()
                                                 .rev()
                                                 .find(|(_, t)| *t == pt)
                                                 .copied()?;
-                                            Some((ps, pt, snap))
+                                            let pe = find_matching_pr_end(doc_xml, ps, pt)?;
+                                            let (outer_empty, base_span) =
+                                                inspect_outer_pr_base_span(doc_xml, ps, pe, pt)?;
+                                            Some((outer_empty, base_span, snap, snap_inner))
                                         });
-                                    if let Some((ps, pt, snap)) = restored {
-                                        if let Some(pe) = find_matching_pr_end(doc_xml, ps, pt) {
-                                            pr_replacements.push((
-                                                ByteSpan { start: ps, end: pe },
-                                                snap.to_string(),
+                                    if let Some((outer_empty, base_span, snap, snap_inner)) =
+                                        restored
+                                    {
+                                        if outer_empty {
+                                            pr_replacements.push((base_span, snap.to_string()));
+                                        } else {
+                                            if !base_span.is_empty() || !snap_inner.is_empty() {
+                                                pr_replacements
+                                                    .push((base_span, snap_inner.to_string()));
+                                            }
+                                            pending_ops.push((
+                                                ByteSpan {
+                                                    start: frame.open_span.start,
+                                                    end: ev_end,
+                                                },
+                                                String::new(),
                                             ));
-                                            prop_changes_removed += 1;
-                                            continue;
                                         }
+                                        prop_changes_removed += 1;
+                                        continue;
                                     }
                                     pending_ops.push((
                                         ByteSpan {
@@ -2520,6 +2540,113 @@ fn find_matching_pr_end(doc_xml: &str, pr_start: usize, pr_tag: &str) -> Option<
                 depth -= 1;
                 if depth == 0 {
                     return Some(pr_start + ev_end);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_preserved_pr_tail_child(pr_tag: &str, child_tag: &str) -> bool {
+    if PROP_CHANGE_TAGS.contains(&child_tag) {
+        return true;
+    }
+    match pr_tag {
+        "w:pPr" => matches!(child_tag, "w:rPr" | "w:sectPr"),
+        "w:trPr" => matches!(child_tag, "w:ins" | "w:del"),
+        "w:tcPr" => matches!(child_tag, "w:cellIns" | "w:cellDel" | "w:cellMerge"),
+        "w:rPr" => matches!(child_tag, "w:ins" | "w:del"),
+        _ => false,
+    }
+}
+
+fn extract_pr_inner<'a>(snap: &'a str, pr_tag: &str) -> Option<&'a str> {
+    let mut reader = Reader::from_str(snap);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut open_end = 0usize;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().ok()?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => return None,
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == pr_tag => {
+                return Some("");
+            }
+            Event::Start(ref e) if e.name().as_ref() == pr_tag => {
+                if depth == 0 {
+                    open_end = ev_end;
+                }
+                depth += 1;
+            }
+            Event::End(ref e) if depth > 0 && e.name().as_ref() == pr_tag => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&snap[open_end..ev_start]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Inspects direct children of `&doc_xml[ps..pe]` (`<w:*Pr>...</w:*Pr>`) and returns
+/// `(is_self_closing, base_children_span)` from `outer_open_end` up to the first
+/// preserved non-base tail child (or `outer_close_start`).
+fn inspect_outer_pr_base_span(
+    doc_xml: &str,
+    ps: usize,
+    pe: usize,
+    pr_tag: &str,
+) -> Option<(bool, ByteSpan)> {
+    let outer = &doc_xml[ps..pe];
+    let mut reader = Reader::from_str(outer);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut open_end = 0usize;
+    let mut first_tail_start: Option<usize> = None;
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader.read_event().ok()?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => return None,
+            Event::Empty(ref e) if depth == 0 && e.name().as_ref() == pr_tag => {
+                return Some((true, ByteSpan { start: ps, end: pe }));
+            }
+            Event::Start(ref e) if depth == 0 && e.name().as_ref() == pr_tag => {
+                open_end = ps + ev_end;
+                depth = 1;
+            }
+            Event::Start(ref e) => {
+                if depth == 1
+                    && first_tail_start.is_none()
+                    && is_preserved_pr_tail_child(pr_tag, e.name().as_ref())
+                {
+                    first_tail_start = Some(ps + ev_start);
+                }
+                depth += 1;
+            }
+            Event::Empty(ref e) => {
+                if depth == 1
+                    && first_tail_start.is_none()
+                    && is_preserved_pr_tail_child(pr_tag, e.name().as_ref())
+                {
+                    first_tail_start = Some(ps + ev_start);
+                }
+            }
+            Event::End(ref e) if depth > 0 => {
+                depth -= 1;
+                if depth == 0 && e.name().as_ref() == pr_tag {
+                    let base_end = first_tail_start.unwrap_or(ps + ev_start);
+                    return Some((
+                        false,
+                        ByteSpan {
+                            start: open_end,
+                            end: base_end,
+                        },
+                    ));
                 }
             }
             _ => {}
@@ -3686,5 +3813,111 @@ mod tests {
         assert!(!doc_stripped.contains("commentReference"));
         assert!(!doc_stripped.contains("commentRange"));
         verify_well_formed_xml(doc_stripped).unwrap();
+    }
+
+    #[test]
+    fn reject_ppr_change_preserves_sectpr_rpr_and_handles_nested_changes() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:pPr>"#,
+            r#"<w:pStyle w:val="Heading1"/>"#,
+            r#"<w:rPr><w:b/><w:rPrChange w:id="2" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:headerReference w:type="default" r:id="rId5"/><w:sectPrChange w:id="3" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:headerReference w:type="default" r:id="rId5"/></w:sectPr></w:sectPrChange></w:sectPr>"#,
+            r#"<w:pPrChange w:id="1" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:pPrChange>"#,
+            r#"</w:pPr><w:r><w:t>Section break para</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr>"#,
+            r#"<w:jc w:val="center"/>"#,
+            r#"<w:rPr><w:ins w:id="4" w:author="Alice" w:date="2026-12-01T00:00:00Z"/></w:rPr>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:headerReference w:type="default" r:id="rId6"/></w:sectPr>"#,
+            r#"<w:pPrChange w:id="5" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:pPr><w:jc w:val="left"/></w:pPr></w:pPrChange>"#,
+            r#"</w:pPr><w:r><w:t>Second para</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        // Reject Bob only: rejects pPrChange, rPrChange, sectPrChange in one pass while
+        // preserving <w:sectPr> (landscape/headers), <w:rPr>, and Alice's <w:ins/> inside <w:rPr>.
+        let (rej_bob, rep_bob) = reject_revisions(
+            doc,
+            &idx,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Bob".to_string()),
+            },
+            false,
+        )
+        .unwrap();
+        verify_well_formed_xml(&rej_bob).unwrap();
+        assert_eq!(rep_bob.prop_changes_removed, 4);
+        assert!(!rej_bob.contains("<w:pPrChange"));
+        assert!(!rej_bob.contains("<w:rPrChange"));
+        assert!(!rej_bob.contains("<w:sectPrChange"));
+        assert!(rej_bob.contains(r#"<w:pStyle w:val="Normal"/>"#));
+        assert!(!rej_bob.contains(r#"<w:pStyle w:val="Heading1"/>"#));
+        assert!(rej_bob.contains("<w:rPr><w:i/></w:rPr>"));
+        assert!(!rej_bob.contains("<w:b/>"));
+        assert!(rej_bob.contains(r#"<w:pgSz w:w="11906" w:h="16838"/>"#));
+        assert!(rej_bob.contains(r#"<w:headerReference w:type="default" r:id="rId5"/>"#));
+        assert!(rej_bob.contains(r#"<w:jc w:val="left"/>"#));
+        assert!(rej_bob.contains(r#"<w:ins w:id="4" w:author="Alice""#));
+        assert!(rej_bob.contains(r#"<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/>"#));
+        assert!(rej_bob.contains(r#"<w:headerReference w:type="default" r:id="rId6"/>"#));
+
+        // Reject ALL: also rejects Alice's <w:ins/> inside <w:rPr> without discarding it!
+        let (rej_all, rep_all) = reject_all_revisions(doc, &idx).unwrap();
+        verify_well_formed_xml(&rej_all).unwrap();
+        assert_eq!(rep_all.prop_changes_removed, 4);
+        assert_eq!(rep_all.ins_removed, 1);
+        assert!(!rej_all.contains("<w:ins"));
+        assert!(rej_all.contains(r#"<w:headerReference w:type="default" r:id="rId6"/>"#));
+    }
+
+    #[test]
+    fn reject_trpr_change_preserves_row_ins_and_del() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr><w:trPr><w:trHeight w:val="500"/><w:ins w:id="10" w:author="Alice" w:date="2026-12-01T00:00:00Z"/><w:trPrChange w:id="11" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:trPr><w:trHeight w:val="300"/></w:trPr></w:trPrChange></w:trPr><w:tc><w:p><w:r><w:t>R0</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:trPr><w:cantSplit/><w:del w:id="12" w:author="Alice" w:date="2026-12-01T00:00:00Z"/><w:trPrChange w:id="13" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:trPr><w:tblHeader/></w:trPr></w:trPrChange></w:trPr><w:tc><w:p><w:r><w:t>R1</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        // Selective reject of Bob's trPrChange preserves Alice's row <w:ins/> and <w:del/>.
+        let (rej_bob, rep_bob) = reject_revisions(
+            doc,
+            &idx,
+            &RevisionFilter {
+                ids: Vec::new(),
+                author: Some("Bob".to_string()),
+            },
+            false,
+        )
+        .unwrap();
+        verify_well_formed_xml(&rej_bob).unwrap();
+        assert_eq!(rep_bob.prop_changes_removed, 2);
+        assert_eq!(rep_bob.ins_removed, 0);
+        assert_eq!(rep_bob.del_restored, 0);
+        assert!(!rej_bob.contains("<w:trPrChange"));
+        assert!(rej_bob.contains(r#"<w:trHeight w:val="300"/>"#));
+        assert!(!rej_bob.contains(r#"<w:trHeight w:val="500"/>"#));
+        assert!(rej_bob.contains(r#"<w:ins w:id="10" w:author="Alice""#));
+        assert!(rej_bob.contains("<w:tblHeader/>"));
+        assert!(!rej_bob.contains("<w:cantSplit/>"));
+        assert!(rej_bob.contains(r#"<w:del w:id="12" w:author="Alice""#));
+
+        // Reject all on row 1 alone restores <w:tblHeader/> and strips <w:del/>.
+        let row1_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr><w:trPr><w:del w:id="12" w:author="Alice" w:date="2026-12-01T00:00:00Z"/><w:trPrChange w:id="13" w:author="Bob" w:date="2026-12-01T00:00:00Z"><w:trPr><w:tblHeader/></w:trPr></w:trPrChange></w:trPr><w:tc><w:p><w:r><w:t>R1</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+        let idx1 = DocumentIndex::parse(row1_doc).unwrap();
+        let (rej_row1, rep_row1) = reject_all_revisions(row1_doc, &idx1).unwrap();
+        verify_well_formed_xml(&rej_row1).unwrap();
+        assert_eq!(rep_row1.prop_changes_removed, 1);
+        assert_eq!(rep_row1.del_restored, 1);
+        assert!(!rej_row1.contains("<w:del"));
+        assert!(!rej_row1.contains("<w:trPrChange"));
+        assert!(rej_row1.contains("<w:tblHeader/>"));
     }
 }

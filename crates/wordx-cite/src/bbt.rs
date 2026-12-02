@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -116,6 +116,12 @@ impl BbtClient {
                 "BBT endpoint '{host_port}' resolved to no addresses"
             )));
         }
+        if let Some(non_loopback) = addrs.iter().find(|addr| !addr.ip().is_loopback()) {
+            return Err(CiteError::BibParse(format!(
+                "BBT endpoint '{host_port}' resolved to non-loopback address {}; only loopback targets are allowed",
+                non_loopback.ip()
+            )));
+        }
 
         let mut last_err: Option<std::io::Error> = None;
         let mut connected: Option<TcpStream> = None;
@@ -163,7 +169,113 @@ impl BbtClient {
     }
 }
 
+fn has_control_or_whitespace(s: &str) -> bool {
+    s.bytes()
+        .any(|b| b < 0x20 || b == 0x7f || matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        || s.chars().any(char::is_whitespace)
+}
+
+fn validate_and_normalize_loopback_host_port(host_port: &str) -> Result<String, CiteError> {
+    if host_port.is_empty() {
+        return Err(CiteError::BibParse(
+            "BBT endpoint host must not be empty".into(),
+        ));
+    }
+    if has_control_or_whitespace(host_port) {
+        return Err(CiteError::BibParse(
+            "BBT endpoint host/port must not contain whitespace or control characters".into(),
+        ));
+    }
+    if host_port.contains(['@', '?', '#']) {
+        return Err(CiteError::BibParse(format!(
+            "invalid characters in BBT endpoint host/port '{host_port}'"
+        )));
+    }
+
+    let (host, port_opt) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((addr_str, rest)) = after_open.split_once(']') else {
+            return Err(CiteError::BibParse(format!(
+                "malformed IPv6 host in BBT endpoint '{host_port}'"
+            )));
+        };
+        let port_opt = if rest.is_empty() {
+            None
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            if port_str.is_empty() {
+                return Err(CiteError::BibParse(format!(
+                    "empty port in BBT endpoint '{host_port}'"
+                )));
+            }
+            let port: u16 = port_str.parse().map_err(|_| {
+                CiteError::BibParse(format!("invalid port in BBT endpoint '{host_port}'"))
+            })?;
+            Some(port)
+        } else {
+            return Err(CiteError::BibParse(format!(
+                "invalid host/port syntax in BBT endpoint '{host_port}'"
+            )));
+        };
+        let v6: Ipv6Addr = addr_str.parse().map_err(|_| {
+            CiteError::BibParse(format!(
+                "invalid IPv6 address in BBT endpoint '{host_port}'"
+            ))
+        })?;
+        if !v6.is_loopback() {
+            return Err(CiteError::BibParse(format!(
+                "BBT endpoint '{host_port}' must target a loopback address (got {v6})"
+            )));
+        }
+        return Ok(match port_opt {
+            Some(p) => format!("[{v6}]:{p}"),
+            None => format!("[{v6}]:23119"),
+        });
+    } else if let Some((h, p_str)) = host_port.split_once(':') {
+        if p_str.is_empty() || p_str.contains(':') {
+            return Err(CiteError::BibParse(format!(
+                "invalid host/port syntax in BBT endpoint '{host_port}'"
+            )));
+        }
+        let port: u16 = p_str.parse().map_err(|_| {
+            CiteError::BibParse(format!("invalid port in BBT endpoint '{host_port}'"))
+        })?;
+        (h, Some(port))
+    } else {
+        (host_port, None)
+    };
+
+    if host.is_empty() {
+        return Err(CiteError::BibParse(format!(
+            "empty host in BBT endpoint '{host_port}'"
+        )));
+    }
+    let is_loopback_host = if host.eq_ignore_ascii_case("localhost") {
+        true
+    } else if let Ok(ip) = host.parse::<IpAddr>() {
+        ip.is_loopback()
+    } else {
+        false
+    };
+    if !is_loopback_host {
+        return Err(CiteError::BibParse(format!(
+            "BBT endpoint '{host_port}' must target loopback (127.0.0.1, localhost, or [::1])"
+        )));
+    }
+
+    Ok(match port_opt {
+        Some(p) => format!("{host}:{p}"),
+        None => format!("{host}:23119"),
+    })
+}
+
 fn parse_endpoint(raw: &str) -> Result<(String, String), CiteError> {
+    if raw
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'\t' | b'\r' | b'\n'))
+    {
+        return Err(CiteError::BibParse(
+            "BBT endpoint must not contain control characters or CR/LF/TAB".into(),
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok((
@@ -171,30 +283,45 @@ fn parse_endpoint(raw: &str) -> Result<(String, String), CiteError> {
             DEFAULT_BBT_RPC_PATH.to_string(),
         ));
     }
-    let after_scheme = if let Some(rest) = trimmed.strip_prefix("http://") {
-        rest
-    } else if trimmed.starts_with("https://") {
+    let lower = trimmed.to_ascii_lowercase();
+    let after_scheme = if lower.starts_with("http://") {
+        &trimmed["http://".len()..]
+    } else if lower.starts_with("https://") {
         return Err(CiteError::BibParse(
             "https:// is not supported for local Better BibTeX RPC (use http:// or host:port)"
                 .into(),
+        ));
+    } else if trimmed.contains("://") {
+        return Err(CiteError::BibParse(
+            "unsupported URL scheme for Better BibTeX RPC (use http:// or host:port)".into(),
         ));
     } else {
         trimmed
     };
 
-    if let Some((host_port, rest_path)) = after_scheme.split_once('/') {
-        let path = if rest_path.trim().is_empty() {
+    let (raw_host_port, path) = if let Some((hp, rest_path)) = after_scheme.split_once('/') {
+        if has_control_or_whitespace(rest_path) {
+            return Err(CiteError::BibParse(
+                "BBT endpoint path must not contain whitespace or control characters".into(),
+            ));
+        }
+        let path = if rest_path.is_empty() {
             DEFAULT_BBT_RPC_PATH.to_string()
         } else {
             format!("/{}", rest_path.trim_start_matches('/'))
         };
-        Ok((host_port.trim().to_string(), path))
+        if has_control_or_whitespace(&path) {
+            return Err(CiteError::BibParse(
+                "BBT endpoint path must not contain whitespace or control characters".into(),
+            ));
+        }
+        (hp, path)
     } else {
-        Ok((
-            after_scheme.trim().to_string(),
-            DEFAULT_BBT_RPC_PATH.to_string(),
-        ))
-    }
+        (after_scheme, DEFAULT_BBT_RPC_PATH.to_string())
+    };
+
+    let normalized_host_port = validate_and_normalize_loopback_host_port(raw_host_port)?;
+    Ok((normalized_host_port, path))
 }
 
 pub(crate) struct BoundedHttpResponse {
@@ -887,6 +1014,92 @@ mod tests {
                 err.to_string().contains("exceeds maximum allowed"),
                 "unexpected error message: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn parse_endpoint_rejects_ssrf_crlf_and_whitespace_and_allows_loopback() {
+        // Valid loopback endpoints
+        assert_eq!(
+            parse_endpoint("127.0.0.1").unwrap(),
+            (
+                "127.0.0.1:23119".to_string(),
+                DEFAULT_BBT_RPC_PATH.to_string()
+            )
+        );
+        assert_eq!(
+            parse_endpoint("http://127.0.0.1:23119/better-bibtex/json-rpc").unwrap(),
+            (
+                "127.0.0.1:23119".to_string(),
+                "/better-bibtex/json-rpc".to_string()
+            )
+        );
+        assert_eq!(
+            parse_endpoint("http://localhost:23119").unwrap(),
+            (
+                "localhost:23119".to_string(),
+                DEFAULT_BBT_RPC_PATH.to_string()
+            )
+        );
+        assert_eq!(
+            parse_endpoint("localhost").unwrap(),
+            (
+                "localhost:23119".to_string(),
+                DEFAULT_BBT_RPC_PATH.to_string()
+            )
+        );
+        assert_eq!(
+            parse_endpoint("http://[::1]:23119/better-bibtex/json-rpc").unwrap(),
+            (
+                "[::1]:23119".to_string(),
+                "/better-bibtex/json-rpc".to_string()
+            )
+        );
+        assert_eq!(
+            parse_endpoint("[::1]").unwrap(),
+            ("[::1]:23119".to_string(), DEFAULT_BBT_RPC_PATH.to_string())
+        );
+
+        // CRLF smuggling, control characters, and whitespace in URL
+        for bad in [
+            "http://127.0.0.1:23119/rpc\r\nHost: evil.com",
+            "http://127.0.0.1:23119\r\nX-Injected: 1",
+            "http://127.0.0.1:23119/rpc HTTP/1.1\r\nHost: evil.com",
+            "http://127.0.0.1:23119/rpc with space",
+            "http://127.0.0.1 :23119/better-bibtex/json-rpc",
+            "http://127.0.0.1:23119/\tbad",
+            "http://127.0.0.1:23119/\x7fbad",
+            "http://127.0.0.1@evil.com:80",
+            "http://127.0.0.1:23119?q=1",
+            "http://127.0.0.1:23119#frag",
+        ] {
+            assert!(
+                parse_endpoint(bad).is_err(),
+                "expected parse_endpoint to reject {bad:?}"
+            );
+            let client = BbtClient::new(bad, Duration::from_millis(50));
+            let err = client.search_entries("Smith", 1).unwrap_err();
+            assert!(matches!(err, CiteError::BibParse(_)));
+        }
+
+        // External IP / host / non-loopback rejection
+        for external in [
+            "169.254.169.254:80",
+            "http://169.254.169.254:80/latest/meta-data/",
+            "example.com:80",
+            "http://example.com:80/better-bibtex/json-rpc",
+            "http://0.0.0.0:23119",
+            "http://[::]:23119",
+            "http://127.0.0.1.nip.io:23119",
+            "https://127.0.0.1:23119",
+        ] {
+            assert!(
+                parse_endpoint(external).is_err(),
+                "expected parse_endpoint to reject external/non-loopback {external:?}"
+            );
+            let client = BbtClient::new(external, Duration::from_millis(50));
+            let err = client.search_entries("Smith", 1).unwrap_err();
+            assert!(matches!(err, CiteError::BibParse(_)));
         }
     }
 }

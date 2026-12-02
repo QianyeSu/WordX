@@ -1094,11 +1094,9 @@ pub fn add_comment_with_range_and_extensible(
         }
         let mut trailing_reopen: Option<String> = None;
         if let Some(ref ins) = cluster.ins_wrapper {
-            if !tail.is_empty() {
-                let reopen_tail = crate::track::reopen_ins_tag_with_id(&ins.open_tag, next_rev_id);
-                rebuilt.push_str(&reopen_tail);
-                trailing_reopen = Some(reopen_tail);
-            }
+            let reopen_tail = crate::track::reopen_ins_tag_with_id(&ins.open_tag, next_rev_id);
+            rebuilt.push_str(&reopen_tail);
+            trailing_reopen = Some(reopen_tail);
         }
         if !tail.is_empty() {
             rebuilt.push_str(&format!(
@@ -1187,6 +1185,7 @@ pub fn add_comment_with_range_and_extensible(
     }
 
     let updated_doc_xml = patches.apply(doc_xml)?;
+    verify_well_formed_xml(&updated_doc_xml)?;
 
     let date = date_iso
         .map(str::to_string)
@@ -2928,5 +2927,80 @@ mod tests {
         assert!(!cex_after.contains(&r1.durable_id_hex));
         assert!(!cex_after.contains(&r2.durable_id_hex));
         assert!(cex_after.contains(&r3.durable_id_hex));
+    }
+
+    #[test]
+    fn comment_on_end_entirety_and_first_run_of_ins_produces_balanced_xml() {
+        // 1. Comment at the end of a <w:ins> run.
+        let doc_end = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t>say hello</w:t></w:r></w:ins></w:p></w:body></w:document>"#;
+        let res_end = add_comment(
+            doc_end,
+            None,
+            None,
+            None,
+            &ParaSelector::Index(0),
+            Some("hello"),
+            "At end of ins",
+            "Reviewer",
+            None,
+            None,
+            Some("2026-12-02T00:00:00Z"),
+        )
+        .unwrap();
+        verify_well_formed_xml(&res_end.updated_doc_xml).unwrap();
+        let idx_end = DocumentIndex::parse(&res_end.updated_doc_xml).unwrap();
+        assert_eq!(idx_end.paragraphs[0].final_text, "say hello");
+        let parsed_end =
+            parse_comments_with_anchors(&res_end.updated_comments_xml, &res_end.updated_doc_xml)
+                .unwrap();
+        assert_eq!(parsed_end[0].anchored_text.as_deref(), Some("hello"));
+
+        // 2. Comment covering the entirety of a <w:ins>.
+        let doc_full = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t>hello</w:t></w:r></w:ins></w:p></w:body></w:document>"#;
+        let res_full = add_comment(
+            doc_full,
+            None,
+            None,
+            None,
+            &ParaSelector::Index(0),
+            Some("hello"),
+            "Entire ins",
+            "Reviewer",
+            None,
+            None,
+            Some("2026-12-02T00:00:00Z"),
+        )
+        .unwrap();
+        verify_well_formed_xml(&res_full.updated_doc_xml).unwrap();
+        let idx_full = DocumentIndex::parse(&res_full.updated_doc_xml).unwrap();
+        assert_eq!(idx_full.paragraphs[0].final_text, "hello");
+        assert_eq!(idx_full.revision_stats.ins_count, 1);
+
+        // 3. Comment on the first run of a multi-run <w:ins>.
+        let doc_multi = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:ins w:id="1" w:author="Alice" w:date="2026-12-01T00:00:00Z"><w:r><w:t xml:space="preserve">first run </w:t></w:r><w:r><w:t>second run</w:t></w:r></w:ins></w:p></w:body></w:document>"#;
+        let res_multi = add_comment(
+            doc_multi,
+            None,
+            None,
+            None,
+            &ParaSelector::Index(0),
+            Some("first run "),
+            "First run only",
+            "Reviewer",
+            None,
+            None,
+            Some("2026-12-02T00:00:00Z"),
+        )
+        .unwrap();
+        verify_well_formed_xml(&res_multi.updated_doc_xml).unwrap();
+        let idx_multi = DocumentIndex::parse(&res_multi.updated_doc_xml).unwrap();
+        assert_eq!(idx_multi.paragraphs[0].final_text, "first run second run");
+        assert_eq!(idx_multi.revision_stats.ins_count, 2);
+        let parsed_multi = parse_comments_with_anchors(
+            &res_multi.updated_comments_xml,
+            &res_multi.updated_doc_xml,
+        )
+        .unwrap();
+        assert_eq!(parsed_multi[0].anchored_text.as_deref(), Some("first run "));
     }
 }

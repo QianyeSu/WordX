@@ -1834,7 +1834,9 @@ impl DocumentIndex {
                         }
                         "w:pPr" => {
                             if let Some(p) = p_stack.last_mut() {
-                                p.ppr_depth += 1;
+                                if p.ppr_depth == 0 && p.p_pr_end.is_none() {
+                                    p.p_pr_end = Some(ev_end);
+                                }
                             }
                         }
                         "w:ins" => {
@@ -2766,5 +2768,24 @@ mod tests {
         assert_eq!(idx.fields.len(), 1);
         assert_eq!(idx.fields[0].fld_data.as_deref(), Some("SGVsbG8="));
         assert_eq!(idx.fields[0].display_text, "(Smith, 2024)");
+    }
+
+    #[test]
+    fn self_closing_w_ppr_sets_p_pr_end_without_leaking_ppr_depth() {
+        let doc1 = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr/><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>"#;
+        let idx1 = DocumentIndex::parse(doc1).unwrap();
+        assert_eq!(idx1.paragraphs.len(), 1);
+        assert_eq!(idx1.paragraphs[0].p_pr_end, doc1.find("<w:r>"));
+        assert_eq!(idx1.paragraphs[0].style, None);
+        assert_eq!(idx1.paragraphs[0].plain_text, "x");
+        assert_eq!(idx1.paragraphs[0].final_text, "x");
+
+        let doc2 = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:pPr><w:pPrChange w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p></w:body></w:document>"#;
+        let idx2 = DocumentIndex::parse(doc2).unwrap();
+        assert_eq!(idx2.paragraphs.len(), 1);
+        assert_eq!(idx2.paragraphs[0].style.as_deref(), Some("Heading1"));
+        assert_eq!(idx2.paragraphs[0].p_pr_end, doc2.find("<w:r>"));
+        assert_eq!(idx2.paragraphs[0].plain_text, "x");
+        assert_eq!(idx2.paragraphs[0].final_text, "x");
     }
 }

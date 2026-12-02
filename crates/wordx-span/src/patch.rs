@@ -172,14 +172,85 @@ fn check_root_ignorable(root_open_tag: &str) -> Result<(), SpanError> {
     }
 }
 
+fn validate_element_attributes(
+    e: &quick_xml::events::BytesStart<'_>,
+    pos: usize,
+) -> Result<(), SpanError> {
+    for attr_res in e.attributes() {
+        let attr = attr_res.map_err(|err| SpanError::XmlParse {
+            offset: pos,
+            detail: err.to_string(),
+        })?;
+        let decoded = crate::decode_attr_value(&attr).map_err(|err| SpanError::XmlParse {
+            offset: pos,
+            detail: err.to_string(),
+        })?;
+        if let Some(bad) = decoded.chars().find(|&c| !crate::is_valid_xml_1_0_char(c)) {
+            return Err(SpanError::XmlParse {
+                offset: pos,
+                detail: format!(
+                    "illegal XML 1.0 character U+{:04X} in attribute value",
+                    bad as u32
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Checks XML well-formedness via `quick-xml` without altering bytes.
 pub fn verify_well_formed_xml(xml: &str) -> Result<(), SpanError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
+    let mut open_depth = 0usize;
     loop {
         let pos = reader.buffer_position() as usize;
         match reader.read_event() {
-            Ok(Event::Eof) => break,
+            Ok(Event::Start(ref e)) => {
+                open_depth += 1;
+                validate_element_attributes(e, pos)?;
+            }
+            Ok(Event::Empty(ref e)) => {
+                validate_element_attributes(e, pos)?;
+            }
+            Ok(Event::End(_)) => {
+                open_depth = open_depth
+                    .checked_sub(1)
+                    .ok_or_else(|| SpanError::XmlParse {
+                        offset: pos,
+                        detail: "unexpected closing tag".to_string(),
+                    })?;
+            }
+            Ok(Event::Text(ref e)) => {
+                let text = e.xml10_content();
+                if text.contains("]]>") {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: "illegal `]]>` sequence in XML text".to_string(),
+                    });
+                }
+                if let Some(bad) = text.chars().find(|&c| !crate::is_valid_xml_1_0_char(c)) {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: format!("illegal XML 1.0 character U+{:04X} in text", bad as u32),
+                    });
+                }
+            }
+            Ok(Event::GeneralRef(ref e)) => {
+                crate::decode_general_ref(e).map_err(|err| SpanError::XmlParse {
+                    offset: pos,
+                    detail: err.to_string(),
+                })?;
+            }
+            Ok(Event::Eof) => {
+                if open_depth != 0 {
+                    return Err(SpanError::XmlParse {
+                        offset: pos,
+                        detail: format!("unclosed XML element(s) at EOF (depth={open_depth})"),
+                    });
+                }
+                break;
+            }
             Ok(_) => {}
             Err(e) => {
                 return Err(SpanError::XmlParse {
@@ -263,5 +334,84 @@ mod tests {
         assert!(
             matches!(err, SpanError::IgnorableNamespacesMissing(ref m) if m.contains("w14") && m.contains("w99"))
         );
+    }
+
+    #[test]
+    fn verify_well_formed_xml_rejects_malformed_and_illegal_xml10_constructs() {
+        let invalid_cases = [
+            // Truncated / unclosed element at EOF
+            r#"<w:p><w:r><w:t>hello</w:t></w:r>"#,
+            // Stray closing tag
+            r#"<w:p></w:p></w:p>"#,
+            // Duplicate attributes on Start and Empty
+            r#"<w:p w:val="1" w:val="2"><w:r/></w:p>"#,
+            r#"<w:pStyle w:val="1" w:val="2"/>"#,
+            // Unquoted attribute
+            r#"<w:pStyle w:val=Heading1/>"#,
+            // Undeclared named entities in text and attributes
+            r#"<w:t>&nbsp;</w:t>"#,
+            r#"<w:t>&unknown;</w:t>"#,
+            r#"<w:p w:val="&nbsp;"/>"#,
+            // Illegal XML 1.0 character references in text and attributes
+            r#"<w:t>&#0;</w:t>"#,
+            r#"<w:t>&#x0B;</w:t>"#,
+            r#"<w:t>&#xFFFE;</w:t>"#,
+            r#"<w:p w:val="&#0;"/>"#,
+            r#"<w:p w:val="&#x0B;"/>"#,
+            // Illegal CDEnd outside CDATA
+            r#"<w:t>bad ]]> sequence</w:t>"#,
+            // Raw illegal XML 1.0 control chars & noncharacters
+            "<w:t>raw\x00null</w:t>",
+            "<w:t>raw\x0Bvt</w:t>",
+            "<w:t>nonchar\u{FFFE}</w:t>",
+            "<w:t>nonchar\u{FFFF}</w:t>",
+            "<w:p w:val=\"raw\x00attr\"/>",
+            "<w:p w:val=\"raw\x0Battr\"/>",
+        ];
+
+        for case in invalid_cases {
+            let err = verify_well_formed_xml(case).unwrap_err();
+            assert!(
+                matches!(err, SpanError::XmlParse { .. }),
+                "expected XmlParse error for {case:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_well_formed_xml_accepts_empty_multi_element_fragments_and_valid_xml10() {
+        verify_well_formed_xml("").unwrap();
+        verify_well_formed_xml(
+            "<w:r><w:t>Alpha &amp; &#x2013; &#160;</w:t></w:r><w:r><w:t>Beta\t\n\r</w:t></w:r>",
+        )
+        .unwrap();
+        verify_well_formed_xml(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>&lt;ok&gt; &quot;quoted&quot; &apos;s&apos;</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+
+        let fragment = r#"<w:r><w:t>One</w:t></w:r><w:r><w:t>Two</w:t></w:r>"#;
+        let pos = fragment.find("Two").unwrap();
+        let mut patches = PatchSet::new();
+        patches.replace(
+            ByteSpan {
+                start: pos,
+                end: pos + 3,
+            },
+            "Three",
+        );
+        let patched = patches.apply(fragment).unwrap();
+        assert_eq!(
+            patched,
+            r#"<w:r><w:t>One</w:t></w:r><w:r><w:t>Three</w:t></w:r>"#
+        );
+
+        assert!(crate::is_valid_xml_1_0_char('\t'));
+        assert!(crate::is_valid_xml_1_0_char('\n'));
+        assert!(crate::is_valid_xml_1_0_char('\r'));
+        assert!(!crate::is_valid_xml_1_0_char('\0'));
+        assert!(!crate::is_valid_xml_1_0_char('\x0B'));
+        assert!(!crate::is_valid_xml_1_0_char('\u{FFFE}'));
+        assert!(!crate::is_valid_xml_1_0_char('\u{FFFF}'));
     }
 }

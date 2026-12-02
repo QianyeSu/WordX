@@ -382,7 +382,8 @@ pub fn repair_citations_in_parts_with_options(
 
         let mut patched_this_field = false;
 
-        if props_need_backfill || pf.separate_run_span.is_none() {
+        let is_simple = is_simple_field(field_slice, pf.begin_run_span, pf.separate_run_span);
+        if props_need_backfill || pf.separate_run_span.is_none() || is_simple {
             if pf.in_revision || contains_revision_tag(field_slice) {
                 report.warnings.push(format!(
                     "{}: field {} overlaps Track Changes; skipped structural field rebuild",
@@ -400,6 +401,13 @@ pub fn repair_citations_in_parts_with_options(
         } else {
             let sep_span = pf.separate_run_span.expect("checked Some above");
             let end_span = pf.end_run_span.expect("balanced field has end_run_span");
+            if pf.begin_run_span.end > sep_span.start || sep_span.end > end_span.start {
+                report.warnings.push(format!(
+                    "{}: field {} has overlapping field spans; skipped",
+                    part_name, pf.field_index
+                ));
+                continue;
+            }
 
             if rtf_changed || need_id_reassign {
                 let instr_span = ByteSpan {
@@ -1090,7 +1098,8 @@ fn repair_endnote_field_if_needed(
         let Some(end_span) = field.end_run_span else {
             return;
         };
-        if contains_revision_tag(field.full_span.slice(xml)) {
+        let field_slice = field.full_span.slice(xml);
+        if field.in_revision || contains_revision_tag(field_slice) {
             warnings.push(format!(
                 "{part_name}: EndNote field {} overlaps Track Changes; skipped structural repair",
                 field.index
@@ -1100,6 +1109,23 @@ fn repair_endnote_field_if_needed(
         let run_style = extract_field_run_style(field.begin_run_span.slice(xml));
         let fld_rpr = RunBuilder::from_style("", &run_style).build_rpr_xml();
         let disp_run = RunBuilder::from_style(&display_text, &run_style).build_xml();
+        if field_slice.trim_start().starts_with("<w:fldSimple") && field_slice.ends_with("/>") {
+            patches.replace(
+                ByteSpan {
+                    start: field.full_span.end - 2,
+                    end: field.full_span.end,
+                },
+                format!(">{disp_run}</w:fldSimple>"),
+            );
+            repaired.push(RepairedEndNoteField {
+                part: part_name.to_string(),
+                field_index: field.index,
+                para_idx: field.para_idx,
+                kind: "empty_display".to_string(),
+                display_text,
+            });
+            return;
+        }
         patches.replace(
             ByteSpan {
                 start: end_span.start,
@@ -1137,6 +1163,10 @@ fn repair_endnote_field_if_needed(
             display_text,
         });
     }
+}
+
+fn is_simple_field(field_slice: &str, begin: ByteSpan, sep: Option<ByteSpan>) -> bool {
+    field_slice.trim_start().starts_with("<w:fldSimple") || sep.is_some_and(|s| begin.end > s.start)
 }
 
 fn synthesize_endnote_display_text(parsed: &EndNoteFieldData) -> Option<String> {
@@ -2141,5 +2171,73 @@ mod tests {
                 .iter()
                 .all(|f| !contains_revision_tag(f.full_span.slice(repaired_doc)))
         );
+    }
+
+    #[test]
+    fn repairs_simple_zotero_and_self_closing_endnote_fldsimple_fields_without_panic() {
+        let zot_payload = json!({
+            "citationID": "cidSimple1",
+            "properties": {
+                "formattedCitation": "(Smith, 2020)",
+                "plainCitation": "(Smith, 2020)"
+            },
+            "citationItems": [{
+                "id": "http://zotero.org/users/99/items/K1",
+                "uris": ["http://zotero.org/users/99/items/K1"],
+                "itemData": {
+                    "id": "http://zotero.org/users/99/items/K1",
+                    "type": "article-journal",
+                    "title": "Simple Field Study",
+                    "author": [{ "family": "Smith" }],
+                    "issued": { "date-parts": [[2020]] }
+                }
+            }]
+        })
+        .to_string();
+        let zot_instr = format!(
+            " ADDIN ZOTERO_ITEM CSL_CITATION {} ",
+            zot_payload.replace('"', "&quot;")
+        );
+        let en_instr = " ADDIN EN.CITE &lt;EndNote&gt;&lt;Cite&gt;&lt;Author&gt;Taylor&lt;/Author&gt;&lt;Year&gt;2023&lt;/Year&gt;&lt;RecNum&gt;77&lt;/RecNum&gt;&lt;DisplayText&gt;(Taylor, 2023)&lt;/DisplayText&gt;&lt;/Cite&gt;&lt;/EndNote&gt; ";
+
+        let doc = wrap_doc(&format!(
+            concat!(
+                r#"<w:p><w:r><w:t xml:space="preserve">Zotero simple: </w:t></w:r>"#,
+                r#"<w:fldSimple w:instr="{zot_instr}"><w:r><w:t>stale</w:t></w:r></w:fldSimple></w:p>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">EndNote self-closing: </w:t></w:r>"#,
+                r#"<w:fldSimple w:instr="{en_instr}"/></w:p>"#,
+            ),
+            zot_instr = zot_instr,
+            en_instr = en_instr,
+        ));
+        let (custom, _) = ensure_zotero_prefs(None, None, "sess_fldsimple").unwrap();
+
+        let res = repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+        assert_eq!(res.report.display_runs_normalized.len(), 1);
+        assert_eq!(res.report.endnote_fields_repaired.len(), 1);
+        assert_eq!(
+            res.report.endnote_fields_repaired[0].display_text,
+            "(Taylor, 2023)"
+        );
+
+        let repaired_doc = &res.updated_parts[0].1;
+        verify_well_formed_xml(repaired_doc).unwrap();
+        // Self-closing EndNote fldSimple expanded into <w:fldSimple ...><w:r>...</w:r></w:fldSimple>
+        // without injecting an orphaned <w:fldChar w:fldCharType="separate"/> before it.
+        assert!(repaired_doc.contains("</w:fldSimple>"));
+        assert_eq!(
+            repaired_doc.matches(r#"w:fldCharType="begin""#).count(),
+            repaired_doc.matches(r#"w:fldCharType="separate""#).count()
+        );
+        assert_eq!(
+            repaired_doc.matches(r#"w:fldCharType="begin""#).count(),
+            repaired_doc.matches(r#"w:fldCharType="end""#).count()
+        );
+
+        let idx_after = DocumentIndex::parse(repaired_doc).unwrap();
+        assert_eq!(idx_after.fields.len(), 2);
+        assert_eq!(idx_after.fields[0].display_text, "(Smith, 2020)");
+        assert_eq!(idx_after.fields[1].display_text, "(Taylor, 2023)");
+        assert!(validate_citations(repaired_doc, &idx_after).is_ok());
     }
 }

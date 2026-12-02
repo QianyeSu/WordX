@@ -32,11 +32,27 @@ pub use style::{
 };
 pub use table::{TableCellSpan, TableRowSpan, parse_table_structure};
 
+/// Returns `true` if `ch` is a valid XML 1.0 `Char` production.
+pub fn is_valid_xml_1_0_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
 /// Resolves an XML `Event::GeneralRef` (`&amp;`, `&#x2013;`, etc.) into decoded text.
 pub fn decode_general_ref(
     e: &quick_xml::events::BytesRef<'_>,
 ) -> Result<std::borrow::Cow<'static, str>, quick_xml::errors::Error> {
     if let Some(ch) = e.resolve_char_ref()? {
+        if !is_valid_xml_1_0_char(ch) {
+            return Err(quick_xml::errors::Error::Escape(
+                quick_xml::escape::EscapeError::UnrecognizedEntity(
+                    0..e.len(),
+                    format!("illegal XML 1.0 character reference: &#x{:X};", ch as u32),
+                ),
+            ));
+        }
         return Ok(std::borrow::Cow::Owned(ch.to_string()));
     }
     if let Some(pre) = quick_xml::escape::resolve_predefined_entity(e.as_ref()) {

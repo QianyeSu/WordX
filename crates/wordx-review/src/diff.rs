@@ -2014,7 +2014,6 @@ fn build_inserted_paragraph_xml(
     let mut protected_depth = 0usize;
     let mut protected_start = 0usize;
     let mut hyperlink_depth = 0usize;
-    let mut hyperlink_start = 0usize;
     let mut complex_field_depth = 0usize;
 
     let mut run_start: Option<usize> = None;
@@ -2051,7 +2050,7 @@ fn build_inserted_paragraph_xml(
                 if ppr_depth > 0 {
                     continue;
                 }
-                if qn.as_ref() == "w:del" && protected_depth == 0 && hyperlink_depth == 0 {
+                if qn.as_ref() == "w:del" && protected_depth == 0 {
                     del_depth += 1;
                     continue;
                 }
@@ -2068,15 +2067,9 @@ fn build_inserted_paragraph_xml(
                             | "w:sdt"
                             | "w:fldSimple"
                             | "mc:AlternateContent"
+                            | "w:hyperlink"
                     ) {
                         protected_depth += 1;
-                    }
-                    continue;
-                }
-
-                if hyperlink_depth > 0 {
-                    if qn.as_ref() == "w:hyperlink" {
-                        hyperlink_depth += 1;
                     }
                     continue;
                 }
@@ -2099,12 +2092,13 @@ fn build_inserted_paragraph_xml(
                 }
 
                 if run_start.is_none() && qn.as_ref() == "w:hyperlink" {
+                    flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
                     if complex_field_depth > 0 {
                         protected_depth = 1;
                         protected_start = ev_start;
                     } else {
-                        hyperlink_depth = 1;
-                        hyperlink_start = ev_start;
+                        hyperlink_depth += 1;
+                        body.push_str(&para_xml[ev_start..ev_end]);
                     }
                     continue;
                 }
@@ -2140,12 +2134,7 @@ fn build_inserted_paragraph_xml(
             }
             Event::Empty(ref e) => {
                 let qn = e.name();
-                if p_depth != 1
-                    || ppr_depth > 0
-                    || del_depth > 0
-                    || protected_depth > 0
-                    || hyperlink_depth > 0
-                {
+                if p_depth != 1 || ppr_depth > 0 || del_depth > 0 || protected_depth > 0 {
                     continue;
                 }
                 if run_start.is_some() {
@@ -2175,6 +2164,7 @@ fn build_inserted_paragraph_xml(
                         | "w:fldSimple"
                         | "w:bookmarkStart"
                         | "w:bookmarkEnd"
+                        | "w:hyperlink"
                 ) {
                     flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
                     body.push_str(&para_xml[ev_start..ev_end]);
@@ -2212,6 +2202,7 @@ fn build_inserted_paragraph_xml(
                             | "w:sdt"
                             | "w:fldSimple"
                             | "mc:AlternateContent"
+                            | "w:hyperlink"
                     ) {
                         protected_depth -= 1;
                         if protected_depth == 0 {
@@ -2220,13 +2211,10 @@ fn build_inserted_paragraph_xml(
                     }
                     continue;
                 }
-                if hyperlink_depth > 0 {
-                    if qn.as_ref() == "w:hyperlink" {
-                        hyperlink_depth -= 1;
-                        if hyperlink_depth == 0 {
-                            buffered_runs.push_str(&para_xml[hyperlink_start..ev_end]);
-                        }
-                    }
+                if qn.as_ref() == "w:hyperlink" && hyperlink_depth > 0 {
+                    flush_buf(&mut buffered_runs, &mut body, tb, insertions)?;
+                    body.push_str(&para_xml[ev_start..ev_end]);
+                    hyperlink_depth -= 1;
                     continue;
                 }
                 if qn.as_ref() == "w:r" {
@@ -2620,5 +2608,84 @@ mod tests {
             .collect();
         assert!(equal_texts.contains(&"实验样本处理流程"), "{equal_texts:?}");
         assert!(equal_texts.contains(&"稳定"), "{equal_texts:?}");
+    }
+
+    #[test]
+    fn inserted_paragraph_preserves_field_wrapped_and_standalone_hyperlinks() {
+        let old_doc = wrap_doc(r#"<w:p><w:r><w:t>Anchor.</w:t></w:r></w:p>"#);
+        let new_doc = wrap_doc(concat!(
+            r#"<w:p><w:r><w:t>Anchor.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> HYPERLINK \l "_Toc123" </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:hyperlink w:anchor="_Toc123"><w:r><w:t>1. Introduction</w:t></w:r></w:hyperlink>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">See </w:t></w:r>"#,
+            r#"<w:hyperlink r:id="rId5"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>Example</w:t></w:r></w:hyperlink>"#,
+            r#"<w:r><w:t> for details.</w:t></w:r></w:p>"#,
+        ));
+
+        let (diffed, rep) =
+            diff_documents(&old_doc, &new_doc, "Editor", Some("2026-12-02T00:00:00Z")).unwrap();
+        wordx_span::verify_well_formed_xml(&diffed).unwrap();
+        assert_eq!(rep.paragraphs_inserted, 2);
+
+        // Verify balanced <w:fldChar begin/end> and that <w:hyperlink> is NEVER inside <w:ins>.
+        let mut reader = Reader::from_str(&diffed);
+        reader.config_mut().trim_text(false);
+        let mut ins_depth = 0usize;
+        let mut fld_begins = 0usize;
+        let mut fld_ends = 0usize;
+        let mut hyperlink_count = 0usize;
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Eof => break,
+                Event::Start(ref e) => match e.name().as_ref() {
+                    "w:ins" => ins_depth += 1,
+                    "w:hyperlink" => {
+                        assert_eq!(ins_depth, 0, "<w:hyperlink> must never be inside <w:ins>");
+                        hyperlink_count += 1;
+                    }
+                    _ => {}
+                },
+                Event::End(ref e) => {
+                    if e.name().as_ref() == "w:ins" {
+                        ins_depth = ins_depth.saturating_sub(1);
+                    }
+                }
+                Event::Empty(ref e) => {
+                    if e.name().as_ref() == "w:fldChar" {
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == "w:fldCharType" {
+                                match a.value.as_ref() {
+                                    "begin" => fld_begins += 1,
+                                    "end" => fld_ends += 1,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(fld_begins, 1);
+        assert_eq!(fld_ends, 1);
+        assert_eq!(hyperlink_count, 2);
+
+        let diff_idx = DocumentIndex::parse(&diffed).unwrap();
+        assert_eq!(diff_idx.paragraphs[1].final_text, "1. Introduction");
+        assert_eq!(
+            diff_idx.paragraphs[2].final_text,
+            "See Example for details."
+        );
+
+        let (accepted, _) = accept_all_revisions(&diffed, &diff_idx).unwrap();
+        wordx_span::verify_well_formed_xml(&accepted).unwrap();
+        let acc_idx = DocumentIndex::parse(&accepted).unwrap();
+        assert_eq!(acc_idx.paragraphs[1].final_text, "1. Introduction");
+        assert_eq!(acc_idx.paragraphs[2].final_text, "See Example for details.");
     }
 }
