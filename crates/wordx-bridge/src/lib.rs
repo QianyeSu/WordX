@@ -975,12 +975,16 @@ mod tests {
         assert_eq!(candidates[0], PathBuf::from("soffice.exe"));
         assert_eq!(candidates[1], PathBuf::from("soffice"));
         assert_eq!(candidates[2], PathBuf::from("libreoffice"));
-        assert!(candidates.contains(&PathBuf::from(
-            r"D:\Program Files\LibreOffice\program\soffice.exe"
-        )));
-        assert!(candidates.contains(&PathBuf::from(
-            r"D:\Program Files (x86)\LibreOffice\program\soffice.exe"
-        )));
+        let expected_pf = PathBuf::from(r"D:\Program Files")
+            .join("LibreOffice")
+            .join("program")
+            .join("soffice.exe");
+        let expected_x86 = PathBuf::from(r"D:\Program Files (x86)")
+            .join("LibreOffice")
+            .join("program")
+            .join("soffice.exe");
+        assert!(candidates.contains(&expected_pf));
+        assert!(candidates.contains(&expected_x86));
         assert!(candidates.contains(&PathBuf::from(
             r"C:\Program Files\LibreOffice\program\soffice.exe"
         )));
