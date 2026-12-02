@@ -170,6 +170,7 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     depth: usize,
+    active_style: Option<MathRunStyle>,
 }
 
 impl<'a> Parser<'a> {
@@ -178,6 +179,7 @@ impl<'a> Parser<'a> {
             src,
             pos: 0,
             depth: 0,
+            active_style: None,
         }
     }
 
@@ -331,13 +333,24 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 Some('(') => {
                     paren_depth += 1;
-                    items.push(self.parse_scripted()?);
+                    let item = self.parse_scripted()?;
+                    if !matches!(&item, Expr::Seq(v) if v.is_empty()) {
+                        items.push(item);
+                    }
                 }
                 Some(')') => {
                     paren_depth = paren_depth.saturating_sub(1);
-                    items.push(self.parse_scripted()?);
+                    let item = self.parse_scripted()?;
+                    if !matches!(&item, Expr::Seq(v) if v.is_empty()) {
+                        items.push(item);
+                    }
                 }
-                _ => items.push(self.parse_scripted()?),
+                _ => {
+                    let item = self.parse_scripted()?;
+                    if !matches!(&item, Expr::Seq(v) if v.is_empty()) {
+                        items.push(item);
+                    }
+                }
             }
         }
         Ok(collapse_seq(items))
@@ -471,11 +484,22 @@ impl<'a> Parser<'a> {
             return Ok(base);
         }
 
+        let mut limits_override: Option<bool> = None;
         let mut sub: Option<Expr> = None;
         let mut sup: Option<Expr> = None;
 
         loop {
             self.skip_ws();
+            if starts_with_command(self.rest(), "limits") {
+                self.pos += r"\limits".len();
+                limits_override = Some(true);
+                continue;
+            }
+            if starts_with_command(self.rest(), "nolimits") {
+                self.pos += r"\nolimits".len();
+                limits_override = Some(false);
+                continue;
+            }
             match self.peek() {
                 Some('\'') if sup.is_none() && sub.is_none() => {
                     self.bump();
@@ -488,7 +512,7 @@ impl<'a> Parser<'a> {
                         base: Box::new(base),
                         sup: Box::new(Expr::Run {
                             text: primes,
-                            style: MathRunStyle::Plain,
+                            style: self.active_style.unwrap_or(MathRunStyle::Plain),
                         }),
                     };
                 }
@@ -504,21 +528,10 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(match (sub, sup) {
-            (Some(s), Some(p)) => Expr::SubSup {
-                base: Box::new(base),
-                sub: Box::new(s),
-                sup: Box::new(p),
-            },
-            (Some(s), None) => Expr::Sub {
-                base: Box::new(base),
-                sub: Box::new(s),
-            },
-            (None, Some(p)) => Expr::Sup {
-                base: Box::new(base),
-                sup: Box::new(p),
-            },
-            (None, None) => base,
+        Ok(if limits_override == Some(true) {
+            wrap_lim_low_upp(base, sub, sup)
+        } else {
+            wrap_sub_sup(base, sub, sup)
         })
     }
 
@@ -601,7 +614,7 @@ impl<'a> Parser<'a> {
             Some(ch) => {
                 self.bump();
                 let mapped = if ch == '-' { '−' } else { ch };
-                let style = if mapped.is_ascii_digit()
+                let default_style = if mapped.is_ascii_digit()
                     || matches!(
                         mapped,
                         '+' | '−' | '=' | ',' | '.' | '(' | ')' | '[' | ']' | '|'
@@ -612,7 +625,7 @@ impl<'a> Parser<'a> {
                 };
                 Ok(Expr::Run {
                     text: mapped.to_string(),
-                    style,
+                    style: self.active_style.unwrap_or(default_style),
                 })
             }
             None => Err(OmmlError::UnexpectedEnd),
@@ -630,7 +643,7 @@ impl<'a> Parser<'a> {
         };
         Ok(Expr::Run {
             text,
-            style: MathRunStyle::Plain,
+            style: self.active_style.unwrap_or(MathRunStyle::Plain),
         })
     }
 
@@ -638,9 +651,14 @@ impl<'a> Parser<'a> {
     fn parse_nary_cmd(
         &mut self,
         chr: &'static str,
-        lim_loc: NaryLimLoc,
+        default_lim_loc: NaryLimLoc,
     ) -> Result<Expr, OmmlError> {
-        let (sub, sup) = self.parse_optional_sub_sup()?;
+        let (limits_override, sub, sup) = self.parse_optional_limits_and_sub_sup()?;
+        let lim_loc = match limits_override {
+            Some(true) => NaryLimLoc::UndOvr,
+            Some(false) => NaryLimLoc::SubSup,
+            None => default_lim_loc,
+        };
         let body = self.parse_nary_body()?;
         Ok(Expr::Nary(Box::new(NaryExpr {
             chr,
@@ -653,12 +671,17 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_limit_op_cmd(&mut self, op_text: &str) -> Result<Expr, OmmlError> {
-        let (sub, sup) = self.parse_optional_sub_sup()?;
+        let (limits_override, sub, sup) = self.parse_optional_limits_and_sub_sup()?;
         let base = Expr::Run {
             text: op_text.to_string(),
-            style: MathRunStyle::Plain,
+            style: self.active_style.unwrap_or(MathRunStyle::Plain),
         };
-        Ok(wrap_lim_low_upp(base, sub, sup))
+        let use_limits = limits_override.unwrap_or(true);
+        Ok(if use_limits {
+            wrap_lim_low_upp(base, sub, sup)
+        } else {
+            wrap_sub_sup(base, sub, sup)
+        })
     }
 
     #[inline(never)]
@@ -695,7 +718,7 @@ impl<'a> Parser<'a> {
         pos: &'static str,
     ) -> Result<Expr, OmmlError> {
         let inner = self.parse_group()?;
-        let (sub, sup) = self.parse_optional_sub_sup()?;
+        let (_, sub, sup) = self.parse_optional_limits_and_sub_sup()?;
         let grp = Expr::GroupChr(Box::new(GroupChrExpr { chr, pos, inner }));
         Ok(wrap_lim_low_upp(grp, sub, sup))
     }
@@ -721,7 +744,7 @@ impl<'a> Parser<'a> {
             } else {
                 "←".to_string()
             },
-            style: MathRunStyle::Plain,
+            style: self.active_style.unwrap_or(MathRunStyle::Plain),
         };
         Ok(wrap_lim_low_upp(arrow, sub, sup))
     }
@@ -764,7 +787,7 @@ impl<'a> Parser<'a> {
                     let last = parts.last_mut().unwrap();
                     let extra = Expr::Run {
                         text: mid,
-                        style: MathRunStyle::Plain,
+                        style: self.active_style.unwrap_or(MathRunStyle::Plain),
                     };
                     let merged = collapse_seq(vec![
                         std::mem::replace(last, Expr::Seq(Vec::new())),
@@ -865,7 +888,7 @@ impl<'a> Parser<'a> {
         let env_raw = self.read_brace_text()?;
         let env = env_raw.trim();
         match env {
-            "aligned" | "align*" | "align" => {
+            "aligned" | "align*" | "align" | "split" | "gather" | "gather*" | "gathered" => {
                 let lines = self.parse_aligned_lines(env)?;
                 return Ok(Expr::EqArr { lines });
             }
@@ -882,7 +905,7 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         let (delim, left_align) = match env {
-            "matrix" => (None, false),
+            "matrix" | "smallmatrix" => (None, false),
             "pmatrix" => (Some(("(".to_string(), ")".to_string())), false),
             "bmatrix" => (Some(("[".to_string(), "]".to_string())), false),
             "Bmatrix" => (Some(("{".to_string(), "}".to_string())), false),
@@ -916,8 +939,35 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_styled_group(&mut self, style: MathRunStyle) -> Result<Expr, OmmlError> {
-        let inner = self.parse_group()?;
-        Ok(apply_run_style(inner, style))
+        let prev = self.active_style;
+        self.active_style = Some(style);
+        let res = self.parse_group();
+        self.active_style = prev;
+        res
+    }
+
+    #[inline(never)]
+    fn parse_operatorname_cmd(&mut self) -> Result<Expr, OmmlError> {
+        self.skip_ws();
+        let mut use_limits = if self.peek() == Some('*') {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        let base = self.parse_styled_group(MathRunStyle::Plain)?;
+        let (limits_override, sub, sup) = self.parse_optional_limits_and_sub_sup()?;
+        if let Some(lim) = limits_override {
+            use_limits = lim;
+        }
+        if sub.is_none() && sup.is_none() {
+            return Ok(base);
+        }
+        Ok(if use_limits {
+            wrap_lim_low_upp(base, sub, sup)
+        } else {
+            wrap_sub_sup(base, sub, sup)
+        })
     }
 
     #[inline(never)]
@@ -982,16 +1032,17 @@ impl<'a> Parser<'a> {
     }
 
     #[inline(never)]
-    fn parse_symbol_cmd(cmd: &str) -> Result<Expr, OmmlError> {
+    fn parse_symbol_cmd(&self, cmd: &str) -> Result<Expr, OmmlError> {
         let (sym, upright) =
             map_symbol(cmd).ok_or_else(|| OmmlError::UnsupportedCommand(cmd.to_string()))?;
+        let default_style = if upright {
+            MathRunStyle::Plain
+        } else {
+            MathRunStyle::Italic
+        };
         Ok(Expr::Run {
             text: sym.to_string(),
-            style: if upright {
-                MathRunStyle::Plain
-            } else {
-                MathRunStyle::Italic
-            },
+            style: self.active_style.unwrap_or(default_style),
         })
     }
 
@@ -1018,13 +1069,18 @@ impl<'a> Parser<'a> {
         match cmd {
             "frac" | "dfrac" | "tfrac" => self.parse_frac_cmd(),
             "binom" | "dbinom" | "tbinom" => self.parse_binom_cmd(),
-            "mathrm" | "operatorname" => self.parse_styled_group(MathRunStyle::Plain),
+            "mathrm" => self.parse_styled_group(MathRunStyle::Plain),
+            "operatorname" => self.parse_operatorname_cmd(),
+            "mathit" => self.parse_styled_group(MathRunStyle::Italic),
             "text" | "textrm" | "mbox" => self.parse_text_cmd(MathRunStyle::NormalText),
             "mathbf" => self.parse_styled_group(MathRunStyle::Bold),
             "boldsymbol" | "bm" => self.parse_styled_group(MathRunStyle::BoldItalic),
             "mathsf" => self.parse_styled_group(MathRunStyle::SansSerif),
             "mathfrak" => self.parse_styled_group(MathRunStyle::Fraktur),
             "mathtt" => self.parse_styled_group(MathRunStyle::Monospace),
+            "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle" => {
+                Ok(Expr::Seq(Vec::new()))
+            }
             "boxed" => self.parse_boxed_cmd(),
             "prescript" => self.parse_prescript_cmd(),
             "substack" => self.parse_substack_cmd(),
@@ -1045,15 +1101,28 @@ impl<'a> Parser<'a> {
             "sqrt" => self.parse_sqrt_cmd(),
             "left" => self.parse_left_cmd(),
             "begin" => self.parse_begin_cmd(),
-            _ => Self::parse_symbol_cmd(cmd),
+            _ => self.parse_symbol_cmd(cmd),
         }
     }
 
-    fn parse_optional_sub_sup(&mut self) -> Result<(Option<Expr>, Option<Expr>), OmmlError> {
-        let mut sub = None;
-        let mut sup = None;
+    fn parse_optional_limits_and_sub_sup(
+        &mut self,
+    ) -> Result<(Option<bool>, Option<Expr>, Option<Expr>), OmmlError> {
+        let mut limits_override: Option<bool> = None;
+        let mut sub: Option<Expr> = None;
+        let mut sup: Option<Expr> = None;
         loop {
             self.skip_ws();
+            if starts_with_command(self.rest(), "limits") {
+                self.pos += r"\limits".len();
+                limits_override = Some(true);
+                continue;
+            }
+            if starts_with_command(self.rest(), "nolimits") {
+                self.pos += r"\nolimits".len();
+                limits_override = Some(false);
+                continue;
+            }
             match self.peek() {
                 Some('_') if sub.is_none() => {
                     self.bump();
@@ -1066,7 +1135,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
-        Ok((sub, sup))
+        Ok((limits_override, sub, sup))
     }
 
     fn read_delim(&mut self) -> Result<String, OmmlError> {
@@ -1114,10 +1183,14 @@ impl<'a> Parser<'a> {
 }
 
 fn collapse_seq(items: Vec<Expr>) -> Expr {
-    if items.len() == 1 {
-        items.into_iter().next().unwrap()
+    let non_empty: Vec<Expr> = items
+        .into_iter()
+        .filter(|e| !matches!(e, Expr::Seq(v) if v.is_empty()))
+        .collect();
+    if non_empty.len() == 1 {
+        non_empty.into_iter().next().unwrap()
     } else {
-        Expr::Seq(items)
+        Expr::Seq(non_empty)
     }
 }
 
@@ -1126,6 +1199,25 @@ fn is_empty_expr(expr: &Expr) -> bool {
         Expr::Seq(items) => items.iter().all(is_empty_expr),
         Expr::Run { text, .. } => text.is_empty(),
         _ => false,
+    }
+}
+
+fn wrap_sub_sup(base: Expr, sub: Option<Expr>, sup: Option<Expr>) -> Expr {
+    match (sub, sup) {
+        (Some(s), Some(p)) => Expr::SubSup {
+            base: Box::new(base),
+            sub: Box::new(s),
+            sup: Box::new(p),
+        },
+        (Some(s), None) => Expr::Sub {
+            base: Box::new(base),
+            sub: Box::new(s),
+        },
+        (None, Some(p)) => Expr::Sup {
+            base: Box::new(base),
+            sup: Box::new(p),
+        },
+        (None, None) => base,
     }
 }
 
@@ -1161,109 +1253,6 @@ fn parse_array_col_spec(spec: &str) -> Vec<&'static str> {
         }
     }
     aligns
-}
-
-fn apply_run_style(expr: Expr, new_style: MathRunStyle) -> Expr {
-    match expr {
-        Expr::Run { text, .. } => Expr::Run {
-            text,
-            style: new_style,
-        },
-        Expr::Seq(items) => Expr::Seq(
-            items
-                .into_iter()
-                .map(|x| apply_run_style(x, new_style))
-                .collect(),
-        ),
-        Expr::Frac { num, den, no_bar } => Expr::Frac {
-            num: Box::new(apply_run_style(*num, new_style)),
-            den: Box::new(apply_run_style(*den, new_style)),
-            no_bar,
-        },
-        Expr::Sup { base, sup } => Expr::Sup {
-            base: Box::new(apply_run_style(*base, new_style)),
-            sup: Box::new(apply_run_style(*sup, new_style)),
-        },
-        Expr::Sub { base, sub } => Expr::Sub {
-            base: Box::new(apply_run_style(*base, new_style)),
-            sub: Box::new(apply_run_style(*sub, new_style)),
-        },
-        Expr::SubSup { base, sub, sup } => Expr::SubSup {
-            base: Box::new(apply_run_style(*base, new_style)),
-            sub: Box::new(apply_run_style(*sub, new_style)),
-            sup: Box::new(apply_run_style(*sup, new_style)),
-        },
-        Expr::PreScript(p) => Expr::PreScript(Box::new(PreScriptExpr {
-            sub: apply_run_style(p.sub, new_style),
-            sup: apply_run_style(p.sup, new_style),
-            base: apply_run_style(p.base, new_style),
-        })),
-        Expr::Delim(d) => Expr::Delim(Box::new(DelimExpr {
-            beg: d.beg,
-            sep: d.sep,
-            end: d.end,
-            parts: d
-                .parts
-                .into_iter()
-                .map(|p| apply_run_style(p, new_style))
-                .collect(),
-        })),
-        Expr::BorderBox { inner } => Expr::BorderBox {
-            inner: Box::new(apply_run_style(*inner, new_style)),
-        },
-        Expr::Bar { pos, inner } => Expr::Bar {
-            pos,
-            inner: Box::new(apply_run_style(*inner, new_style)),
-        },
-        Expr::Acc { chr, inner } => Expr::Acc {
-            chr,
-            inner: Box::new(apply_run_style(*inner, new_style)),
-        },
-        Expr::Rad { deg, inner } => Expr::Rad {
-            deg: deg.map(|d| Box::new(apply_run_style(*d, new_style))),
-            inner: Box::new(apply_run_style(*inner, new_style)),
-        },
-        Expr::GroupChr(g) => Expr::GroupChr(Box::new(GroupChrExpr {
-            chr: g.chr,
-            pos: g.pos,
-            inner: apply_run_style(g.inner, new_style),
-        })),
-        Expr::Nary(n) => Expr::Nary(Box::new(NaryExpr {
-            chr: n.chr,
-            lim_loc: n.lim_loc,
-            sub: n.sub.map(|s| apply_run_style(s, new_style)),
-            sup: n.sup.map(|p| apply_run_style(p, new_style)),
-            body: apply_run_style(n.body, new_style),
-        })),
-        Expr::LimLow { base, lim } => Expr::LimLow {
-            base: Box::new(apply_run_style(*base, new_style)),
-            lim: Box::new(apply_run_style(*lim, new_style)),
-        },
-        Expr::LimUpp { base, lim } => Expr::LimUpp {
-            base: Box::new(apply_run_style(*base, new_style)),
-            lim: Box::new(apply_run_style(*lim, new_style)),
-        },
-        Expr::Matrix(m) => Expr::Matrix(Box::new(MatrixExpr {
-            rows: m
-                .rows
-                .into_iter()
-                .map(|r| {
-                    r.into_iter()
-                        .map(|c| apply_run_style(c, new_style))
-                        .collect()
-                })
-                .collect(),
-            default_align: m.default_align,
-            col_aligns: m.col_aligns,
-        })),
-        Expr::EqArr { lines } => Expr::EqArr {
-            lines: lines
-                .into_iter()
-                .map(|l| apply_run_style(l, new_style))
-                .collect(),
-        },
-        Expr::Aln => Expr::Aln,
-    }
 }
 
 fn map_blackboard_bold(s: &str) -> String {
@@ -1884,19 +1873,44 @@ pub fn compile_latex_to_omml(latex: &str, display: bool) -> Result<String, OmmlE
 
     let mut parser = Parser::new(body_src);
     let expr = parser.parse_seq(false, false)?;
-    let inner_xml = emit_expr(&expr);
 
     if let Some(num) = eq_num {
         let num_run = emit_run_styled(num, MathRunStyle::Plain);
         let hash_run = emit_run_styled("#", MathRunStyle::Italic);
-        Ok(format!(
-            r#"<m:oMathPara><m:oMath><m:eqArr><m:eqArrPr><m:maxDist m:val="1"/>{CTRL_PR}</m:eqArrPr><m:e>{inner_xml}{hash_run}<m:d><m:dPr>{CTRL_PR}</m:dPr><m:e>{num_run}</m:e></m:d></m:e></m:eqArr></m:oMath></m:oMathPara>"#
-        ))
+        if let Expr::EqArr { lines } = &expr {
+            let mut lines_xml = String::new();
+            if lines.is_empty() {
+                lines_xml.push_str(&format!(
+                    "<m:e>{hash_run}<m:d><m:dPr>{CTRL_PR}</m:dPr><m:e>{num_run}</m:e></m:d></m:e>"
+                ));
+            } else {
+                for (idx, line) in lines.iter().enumerate() {
+                    let line_xml = emit_expr(line);
+                    if idx + 1 == lines.len() {
+                        lines_xml.push_str(&format!(
+                            "<m:e>{line_xml}{hash_run}<m:d><m:dPr>{CTRL_PR}</m:dPr><m:e>{num_run}</m:e></m:d></m:e>"
+                        ));
+                    } else {
+                        lines_xml.push_str(&format!("<m:e>{line_xml}</m:e>"));
+                    }
+                }
+            }
+            Ok(format!(
+                r#"<m:oMathPara><m:oMath><m:eqArr><m:eqArrPr><m:maxDist m:val="1"/>{CTRL_PR}</m:eqArrPr>{lines_xml}</m:eqArr></m:oMath></m:oMathPara>"#
+            ))
+        } else {
+            let inner_xml = emit_expr(&expr);
+            Ok(format!(
+                r#"<m:oMathPara><m:oMath><m:eqArr><m:eqArrPr><m:maxDist m:val="1"/>{CTRL_PR}</m:eqArrPr><m:e>{inner_xml}{hash_run}<m:d><m:dPr>{CTRL_PR}</m:dPr><m:e>{num_run}</m:e></m:d></m:e></m:eqArr></m:oMath></m:oMathPara>"#
+            ))
+        }
     } else if display {
+        let inner_xml = emit_expr(&expr);
         Ok(format!(
             "<m:oMathPara><m:oMath>{inner_xml}</m:oMath></m:oMathPara>"
         ))
     } else {
+        let inner_xml = emit_expr(&expr);
         Ok(format!("<m:oMath>{inner_xml}</m:oMath>"))
     }
 }
@@ -2177,5 +2191,133 @@ mod tests {
         assert!(scripts.contains(r#"<m:scr m:val="fraktur"/>"#));
         assert!(scripts.contains(r#"<m:scr m:val="monospace"/>"#));
         assert!(crate::lint::lint_omml(&scripts).is_empty());
+    }
+
+    #[test]
+    fn compiles_limits_nolimits_displaystyle_operatorname_star_and_envs() {
+        let sum_lim = compile_latex_to_omml(r"\sum\limits_{i=1}^n x_i", false).unwrap();
+        assert!(sum_lim.contains(r#"<m:limLoc m:val="undOvr"/>"#));
+        assert!(lint_omml(&sum_lim).is_empty());
+
+        let sum_nolim = compile_latex_to_omml(r"\sum\nolimits_{i=1}^n x_i", true).unwrap();
+        assert!(sum_nolim.contains(r#"<m:limLoc m:val="subSup"/>"#));
+        assert!(lint_omml(&sum_nolim).is_empty());
+
+        let int_lim = compile_latex_to_omml(r"\int\limits_0^\infty e^{-x}\,dx", false).unwrap();
+        assert!(int_lim.contains(r#"<m:limLoc m:val="undOvr"/>"#));
+        assert!(lint_omml(&int_lim).is_empty());
+
+        let int_nolim = compile_latex_to_omml(r"\int\nolimits_a^b f(x)\,dx", true).unwrap();
+        assert!(int_nolim.contains(r#"<m:limLoc m:val="subSup"/>"#));
+        assert!(lint_omml(&int_nolim).is_empty());
+
+        let lim_nolim = compile_latex_to_omml(r"\lim\nolimits_{x\to 0} f(x)", false).unwrap();
+        assert!(lim_nolim.contains("<m:sSub>"));
+        assert!(!lim_nolim.contains("<m:limLow>"));
+        assert!(lint_omml(&lim_nolim).is_empty());
+
+        let ds = compile_latex_to_omml(
+            r"\displaystyle \frac{\displaystyle \sum_{i=1}^n \displaystyle -a_i}{\displaystyle n}",
+            false,
+        )
+        .unwrap();
+        assert!(ds.contains("<m:f>"));
+        assert!(ds.contains("<m:nary>"));
+        assert!(ds.contains("−"));
+        assert!(lint_omml(&ds).is_empty());
+
+        let argmax = compile_latex_to_omml(r"\operatorname*{argmax}_{x\in X} f(x)", true).unwrap();
+        assert!(argmax.contains("<m:limLow>"));
+        assert!(argmax.contains(r#"<m:sty m:val="p"/>"#));
+        assert!(argmax.contains("<m:t>argmax</m:t>"));
+        assert!(lint_omml(&argmax).is_empty());
+
+        let argmax_both =
+            compile_latex_to_omml(r"\operatorname*{arg\,max}_{i=1}^{N} a_i", true).unwrap();
+        assert!(argmax_both.contains("<m:limUpp>"));
+        assert!(argmax_both.contains("<m:limLow>"));
+        assert!(argmax_both.contains("<m:t>arg max</m:t>"));
+        assert!(lint_omml(&argmax_both).is_empty());
+
+        let argmax_nolim =
+            compile_latex_to_omml(r"\operatorname*{argmax}\nolimits_{x} f(x)", false).unwrap();
+        assert!(argmax_nolim.contains("<m:sSub>"));
+        assert!(!argmax_nolim.contains("<m:limLow>"));
+
+        let argmax_bare = compile_latex_to_omml(r"\operatorname*{argmax}(f)", false).unwrap();
+        assert!(!argmax_bare.contains("<m:limLow>"));
+        assert!(argmax_bare.contains("<m:t>argmax</m:t>"));
+
+        let op_plain = compile_latex_to_omml(r"\operatorname{sgn}_0(x)", false).unwrap();
+        assert!(op_plain.contains("<m:sSub>"));
+        assert!(!op_plain.contains("<m:limLow>"));
+
+        let split_xml =
+            compile_latex_to_omml(r"\begin{split} a &= b + c \\ &= d \end{split}", true).unwrap();
+        assert_eq!(split_xml.matches("<m:eqArr>").count(), 1);
+        assert_eq!(split_xml.matches("<m:aln/>").count(), 2);
+        assert!(lint_omml(&split_xml).is_empty());
+
+        let gather_xml =
+            compile_latex_to_omml(r"\begin{gather} x = 1 \\ y = 2 \end{gather}", true).unwrap();
+        assert_eq!(gather_xml.matches("<m:eqArr>").count(), 1);
+        assert_eq!(gather_xml.matches("<m:e>").count(), 2);
+        assert!(!gather_xml.contains("<m:aln/>"));
+        assert!(lint_omml(&gather_xml).is_empty());
+
+        let small_mat = compile_latex_to_omml(
+            r"\left(\begin{smallmatrix} a & b \\ c & d \end{smallmatrix}\right)",
+            false,
+        )
+        .unwrap();
+        assert!(small_mat.contains("<m:d>"));
+        assert!(small_mat.contains("<m:m>"));
+        assert_eq!(small_mat.matches("<m:mr>").count(), 2);
+        assert!(lint_omml(&small_mat).is_empty());
+    }
+
+    #[test]
+    fn preserves_nested_style_scoping_and_avoids_double_eqarr_on_numbered_aligned() {
+        let rm_bf = compile_latex_to_omml(r"\mathrm{a+\mathbf{b}+c}", false).unwrap();
+        assert!(rm_bf.contains(r#"<m:rPr><m:sty m:val="p"/></m:rPr>"#));
+        assert!(rm_bf.contains(r#"<m:rPr><m:sty m:val="b"/></m:rPr>"#));
+        assert!(rm_bf.contains("<m:t>a+</m:t>"));
+        assert!(rm_bf.contains("<m:t>b</m:t>"));
+        assert!(rm_bf.contains("<m:t>+c</m:t>"));
+        assert!(lint_omml(&rm_bf).is_empty());
+
+        let bf_rm_bm =
+            compile_latex_to_omml(r"\mathbf{a+\mathrm{b}+\boldsymbol{c}}", false).unwrap();
+        assert!(bf_rm_bm.contains(r#"<m:sty m:val="b"/>"#));
+        assert!(bf_rm_bm.contains(r#"<m:sty m:val="p"/>"#));
+        assert!(bf_rm_bm.contains(r#"<m:sty m:val="bi"/>"#));
+        assert!(lint_omml(&bf_rm_bm).is_empty());
+
+        let bf_it = compile_latex_to_omml(r"\mathbf{A+\mathit{x}}", false).unwrap();
+        assert!(bf_it.contains(r#"<m:sty m:val="b"/>"#));
+        assert!(bf_it.contains(&format!("{R_FONTS}<m:t>x</m:t>")));
+        assert!(lint_omml(&bf_it).is_empty());
+
+        let rm_txt = compile_latex_to_omml(r"\mathrm{\text{hi}+x}", false).unwrap();
+        assert!(rm_txt.contains(r#"<m:rPr><m:nor/></m:rPr>"#));
+        assert!(rm_txt.contains(r#"<m:rPr><m:sty m:val="p"/></m:rPr>"#));
+        assert!(lint_omml(&rm_txt).is_empty());
+
+        let numbered_aligned = compile_latex_to_omml(
+            r"\begin{aligned} a &= b + 1 \\ c &= d \end{aligned} #(1)",
+            true,
+        )
+        .unwrap();
+        assert_eq!(numbered_aligned.matches("<m:eqArr>").count(), 1);
+        assert!(numbered_aligned.contains(r#"<m:maxDist m:val="1"/>"#));
+        assert!(numbered_aligned.contains("<m:t>#</m:t>"));
+        assert!(numbered_aligned.contains("<m:t>1</m:t>"));
+        assert!(lint_omml(&numbered_aligned).is_empty());
+
+        let numbered_split =
+            compile_latex_to_omml(r"\begin{split} x &= 1 \\ y &= 2 \end{split} #(2)", true)
+                .unwrap();
+        assert_eq!(numbered_split.matches("<m:eqArr>").count(), 1);
+        assert!(lint_omml(&numbered_split).is_empty());
     }
 }

@@ -1296,16 +1296,8 @@ pub fn builtin_catalog_by_slug() -> BTreeMap<&'static str, &'static JournalAlias
 mod tests {
     use super::*;
 
-    fn temp_test_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wordx_csl_{tag}_{}_{}", std::process::id(), nanos));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_test_dir(tag: &str) -> crate::TempDirGuard {
+        crate::TempDirGuard::create_unique(&format!("wordx_csl_{tag}"))
     }
 
     #[test]

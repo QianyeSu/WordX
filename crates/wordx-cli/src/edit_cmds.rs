@@ -16,7 +16,7 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::commands::{
     CommitOptions, PaginatedResult, PkgWriteStore, ReadFormat, ReadView, SearchHitItem,
-    commit_package, resolve_part_path, search_paragraphs_streaming, strip_comments_from_package,
+    commit_package, resolve_part_path, search_docx_parts, strip_comments_from_package,
 };
 
 pub fn cmd_search(
@@ -31,10 +31,10 @@ pub fn cmd_search(
     max_chars: Option<usize>,
 ) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let part_path = resolve_part_path(part);
-    let doc_bytes = pkg.read_part_bytes(&part_path).map_err(|e| e.to_string())?;
-
-    let all_hits = search_paragraphs_streaming(&doc_bytes, pattern, use_regex, view)?;
+    let is_all_parts = part
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    let all_hits = search_docx_parts(&pkg, None, part, pattern, use_regex, view)?;
     let paginated = limit.is_some() || offset.is_some() || max_chars.is_some();
 
     if !paginated {
@@ -49,7 +49,12 @@ pub fn cmd_search(
             println!("Found {} matching paragraph(s):", all_hits.len());
             for h in all_hits {
                 let tbl = if h.in_table { " [tbl]" } else { "" };
-                println!("[p{}{tbl}] {}", h.para_idx, h.text);
+                let part_prefix = if is_all_parts {
+                    format!("{} ", h.part.as_deref().unwrap_or("word/document.xml"))
+                } else {
+                    String::new()
+                };
+                println!("[{part_prefix}p{}{tbl}] {}", h.para_idx, h.text);
             }
         }
         return Ok(());
@@ -108,7 +113,12 @@ pub fn cmd_search(
         );
         for h in &hits {
             let tbl = if h.in_table { " [tbl]" } else { "" };
-            println!("[p{}{tbl}] {}", h.para_idx, h.text);
+            let part_prefix = if is_all_parts {
+                format!("{} ", h.part.as_deref().unwrap_or("word/document.xml"))
+            } else {
+                String::new()
+            };
+            println!("[{part_prefix}p{}{tbl}] {}", h.para_idx, h.text);
         }
         if has_more {
             println!(
@@ -1068,22 +1078,21 @@ pub fn cmd_comments_delete(
 mod tests {
     use super::*;
     use crate::commands::apply_new;
-    use std::path::PathBuf;
+    use crate::config::TempDirGuard;
 
-    struct TestDirGuard(PathBuf);
+    struct TestDirGuard(TempDirGuard);
 
     impl TestDirGuard {
         fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("wordx_{label}_{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            Self(TempDirGuard::create_unique(&format!("wordx_{label}")))
         }
     }
 
-    impl Drop for TestDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+    impl std::ops::Deref for TestDirGuard {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            self.0.path()
         }
     }
 
@@ -1227,5 +1236,122 @@ mod tests {
         assert!(!cex_after.contains(&r1.durable_id_hex));
         assert!(!cex_after.contains(&r2.durable_id_hex));
         assert!(cex_after.contains(&r3.durable_id_hex));
+    }
+
+    #[test]
+    fn search_part_all_scans_body_headers_footers_notes_and_comments_with_part_tags() {
+        let guard = TestDirGuard::new("search_part_all");
+        let doc_path = guard.join("multi.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Multi"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Needle in body paragraph</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:p><w:r><w:t>Needle in header one</w:t></w:r></w:p>"#,
+                r#"</w:hdr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/footer1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:p><w:r><w:t>Needle in footer one</w:t></w:r></w:p>"#,
+                r#"</w:ftr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:footnote w:id="1"><w:p><w:r><w:t>Needle in footnote</w:t></w:r></w:p></w:footnote>"#,
+                r#"</w:footnotes>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/endnotes.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:endnote w:id="1"><w:p><w:r><w:t>Needle in endnote</w:t></w:r></w:p></w:endnote>"#,
+                r#"</w:endnotes>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/comments.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:comment w:id="0" w:author="Rev" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>Needle in comment</w:t></w:r></w:p></w:comment>"#,
+                r#"</w:comments>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let disk_pkg = DocxPackage::open(&doc_path).unwrap();
+        let hits = search_docx_parts(
+            &disk_pkg,
+            None,
+            Some("all"),
+            "Needle",
+            false,
+            ReadView::Final,
+        )
+        .unwrap();
+        let matched_parts: Vec<&str> = hits.iter().map(|h| h.part.as_deref().unwrap()).collect();
+        assert_eq!(
+            matched_parts,
+            vec![
+                "word/document.xml",
+                "word/header1.xml",
+                "word/footer1.xml",
+                "word/footnotes.xml",
+                "word/endnotes.xml",
+                "word/comments.xml",
+            ]
+        );
+        assert!(
+            cmd_search(
+                &doc_path,
+                "Needle",
+                Some("all"),
+                false,
+                ReadView::Final,
+                true,
+                None,
+                None,
+                None,
+            )
+            .is_ok()
+        );
     }
 }

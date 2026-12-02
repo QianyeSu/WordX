@@ -3,9 +3,7 @@ all-features = true
 
 [advisories]
 yanked = "warn"
-ignore = [
-  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is only used by wordx-review for local ISO-8601 timestamps; migration tracked separately" },
-]
+ignore = []
 
 [licenses]
 allow = [

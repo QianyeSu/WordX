@@ -42,11 +42,11 @@ use crate::cite_cmds::{
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_cite_unlink,
     apply_merge, apply_new, apply_new_from_dotx, apply_stats_sync_app_xml, apply_template_fill,
-    apply_template_inspect, apply_textbox_replace, build_inspect_report, build_inspect_report_fast,
-    build_lint_issues, build_outline_report, build_stats_report, build_validate_report,
-    commit_package, detect_package_citations, paginate_items, parse_range, parse_unlink_scope,
-    rels_part_for_source, render_paragraph_compact, resolve_part_path, search_paragraphs,
-    search_paragraphs_streaming,
+    apply_template_inspect, apply_textbox_replace, build_inspect_report_fast,
+    build_inspect_report_from_cached, build_lint_issues, build_outline_report, build_stats_report,
+    build_validate_report_from_cached, commit_package, detect_package_citations, open_docx_counted,
+    paginate_items, parse_doc_index_counted, parse_range, parse_unlink_scope, rels_part_for_source,
+    render_paragraph_compact, resolve_part_path, search_docx_parts,
 };
 use crate::config::WordxConfig;
 use crate::doc_cmds::{
@@ -57,7 +57,7 @@ use crate::doc_cmds::{
     apply_list_restart, apply_math_insert_numbered, apply_meta_get, apply_meta_set_pkg,
     apply_sanitize_with_security, apply_sdt_set, apply_split_and_write, apply_style_import_pkg,
     apply_sync_fields_full, apply_sync_frontmatter, build_link_check_report_for_part,
-    inspect_package_security_and_metadata, parse_custom_kv_args, parse_list_items_input,
+    inspect_package_security_and_metadata, parse_custom_json_value, parse_list_items_input,
 };
 use crate::edit_cmds::{
     apply_comments_add_with_range, apply_comments_delete, apply_edit_append_md,
@@ -834,22 +834,54 @@ struct CachedDocEntry {
     validate_accounted: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct McpCacheStats {
+    hits: usize,
+    misses: usize,
+    evictions: usize,
+    entries: usize,
+    total_bytes: usize,
+}
+
 struct McpDocCache {
     max_docs: usize,
     max_bytes: usize,
     total_bytes: usize,
     entries: VecDeque<CachedDocEntry>,
-    #[allow(dead_code)]
     hits: usize,
-    #[allow(dead_code)]
     misses: usize,
-    #[allow(dead_code)]
     evictions: usize,
 }
 
 impl McpDocCache {
     fn new() -> Self {
         Self::with_limits(MAX_CACHE_DOCS, MAX_CACHE_BYTES)
+    }
+
+    fn cache_stats(&self) -> McpCacheStats {
+        McpCacheStats {
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            entries: self.entries.len(),
+            total_bytes: self.total_bytes,
+        }
+    }
+
+    fn invalidate_prefix(&mut self, dir: &Path) {
+        let canon_dir = canonical_cache_path(dir);
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].doc.canonical_path.starts_with(&canon_dir)
+                || self.entries[idx].doc.canonical_path.starts_with(dir)
+            {
+                if let Some(removed) = self.entries.remove(idx) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.tracked_bytes);
+                }
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     fn with_limits(max_docs: usize, max_bytes: usize) -> Self {
@@ -880,6 +912,7 @@ impl McpDocCache {
         }
     }
 
+    #[allow(dead_code)]
     fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
@@ -983,11 +1016,11 @@ impl McpDocCache {
         }
 
         self.misses += 1;
-        let pkg = DocxPackage::open(&canon).map_err(|e| e.to_string())?;
+        let pkg = open_docx_counted(&canon)?;
         let doc_xml = pkg
             .read_part_string("word/document.xml")
             .map_err(|e| e.to_string())?;
-        let doc_index = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+        let doc_index = parse_doc_index_counted(&doc_xml)?;
         let approx_bytes = estimate_cached_doc_bytes(&pkg, &doc_xml, &doc_index);
         let doc = Arc::new(CachedDoc {
             canonical_path: canon,
@@ -1076,7 +1109,21 @@ fn invalidate_cache_after_tool(cache: &mut McpDocCache, name: &str, args: &Value
         return;
     }
     if name == "wordx_batch" {
-        cache.clear();
+        let modified = opt_str(args, "output")
+            .filter(|s| !s.is_empty())
+            .or_else(|| opt_str(args, "file"));
+        if let Some(p) = modified {
+            cache.invalidate_path(Path::new(p));
+        }
+        if let Some(ops) = args.get("ops").and_then(Value::as_array) {
+            for op in ops {
+                if op.get("op").and_then(Value::as_str) == Some("split") {
+                    if let Some(out_dir) = op.get("out_dir").and_then(Value::as_str) {
+                        cache.invalidate_prefix(Path::new(out_dir));
+                    }
+                }
+            }
+        }
         return;
     }
     for key in ["file", "output", "base"] {
@@ -1277,6 +1324,14 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                 "id": id,
                 "result": {}
             }),
+            "wordx/cache_stats" => {
+                let stats = doc_cache.cache_stats();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": stats
+                })
+            }
             "tools/list" => {
                 let tools: Vec<&Value> = tool_definitions()
                     .iter()
@@ -1638,7 +1693,12 @@ fn dispatch_tool(
             if let Some(val) = cached.inspect_report.get() {
                 return Ok(val.clone());
             }
-            let rep = build_inspect_report(&file)?;
+            let rep = build_inspect_report_from_cached(
+                &file,
+                &cached.pkg,
+                &cached.doc_xml,
+                &cached.doc_index,
+            )?;
             let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
             doc_cache.cache_inspect_report(&cached, val.clone());
             Ok(val)
@@ -1830,20 +1890,20 @@ fn dispatch_tool(
             let pattern = req_str(args, "pattern")?;
             let use_regex = opt_bool(args, "regex", false);
             let view = parse_view(opt_str(args, "view"))?;
-            let part_path = resolve_part_path(opt_str(args, "part"));
+            let part_arg = opt_str(args, "part");
             let (offset, limit, max_bytes) = parse_pagination_args(args);
-            let hits = if part_path == "word/document.xml" {
-                if let Some(cached) = doc_cache.get_if_fresh(&file) {
-                    search_paragraphs(&cached.doc_xml, &cached.doc_index, pattern, use_regex, view)?
-                } else {
-                    let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-                    let part_bytes = pkg.read_part_bytes(&part_path).map_err(|e| e.to_string())?;
-                    search_paragraphs_streaming(&part_bytes, pattern, use_regex, view)?
-                }
+            let hits = if let Some(cached) = doc_cache.get_if_fresh(&file) {
+                search_docx_parts(
+                    &cached.pkg,
+                    Some((&cached.doc_xml, &cached.doc_index)),
+                    part_arg,
+                    pattern,
+                    use_regex,
+                    view,
+                )?
             } else {
                 let pkg = DocxPackage::open(&file).map_err(|e| e.to_string())?;
-                let part_bytes = pkg.read_part_bytes(&part_path).map_err(|e| e.to_string())?;
-                search_paragraphs_streaming(&part_bytes, pattern, use_regex, view)?
+                search_docx_parts(&pkg, None, part_arg, pattern, use_regex, view)?
             };
             let paged = paginate_items(hits, offset, limit, max_bytes);
             serde_json::to_value(paged).map_err(|e| e.to_string())
@@ -1855,7 +1915,11 @@ fn dispatch_tool(
             let val = if let Some(v) = cached.validate_report.get() {
                 v.clone()
             } else {
-                let rep = build_validate_report(&file)?;
+                let rep = build_validate_report_from_cached(
+                    &cached.pkg,
+                    &cached.doc_xml,
+                    &cached.doc_index,
+                )?;
                 let v = serde_json::to_value(rep).map_err(|e| e.to_string())?;
                 doc_cache.cache_validate_report(&cached, v.clone());
                 v
@@ -4071,6 +4135,11 @@ fn dispatch_tool(
                     BatchOp::Split { out_dir, .. } => {
                         *out_dir = sandbox.check_write_path(out_dir)?;
                     }
+                    BatchOp::AppendMd { md_file, .. } => {
+                        if let Some(p) = md_file {
+                            *p = sandbox.check_read_path(p)?;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -5588,40 +5657,10 @@ fn dispatch_tool(
                     let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
 
-                    let mut custom_pairs: Vec<(String, String)> = Vec::new();
-                    if let Some(cval) = args.get("custom") {
-                        match cval {
-                            Value::Object(map) => {
-                                for (k, v) in map {
-                                    let s = match v {
-                                        Value::String(s) => s.clone(),
-                                        Value::Number(n) => n.to_string(),
-                                        Value::Bool(b) => b.to_string(),
-                                        Value::Null => String::new(),
-                                        _ => {
-                                            return Err(format!(
-                                                "custom property '{k}' must be scalar"
-                                            ));
-                                        }
-                                    };
-                                    custom_pairs.push((k.clone(), s));
-                                }
-                            }
-                            Value::Array(arr) => {
-                                let raw: Vec<String> = arr
-                                    .iter()
-                                    .filter_map(|v| v.as_str().map(str::to_string))
-                                    .collect();
-                                custom_pairs = parse_custom_kv_args(&raw)?;
-                            }
-                            _ => {
-                                return Err(
-                                    "'custom' must be an object or array of 'key=value' strings"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    }
+                    let custom_pairs = match args.get("custom") {
+                        Some(cval) => parse_custom_json_value(cval)?,
+                        None => Vec::new(),
+                    };
 
                     let spec = MetaSetSpec {
                         title: opt_str(args, "title").map(str::to_string),
@@ -5961,7 +6000,7 @@ fn build_tool_definitions() -> Vec<Value> {
             json!({
                 "file": { "type": "string" },
                 "pattern": { "type": "string" },
-                "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
+                "part": { "type": "string", "description": "Optional part: body|all|header1|footer1|footnotes|endnotes|comments|word/..." },
                 "regex": { "type": "boolean" },
                 "view": { "type": "string", "enum": ["final", "original", "markup"] },
                 "limit": { "type": "integer", "minimum": 1 },
@@ -6968,13 +7007,14 @@ fn build_tool_definitions() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::{build_inspect_report, build_validate_report};
     use std::io::Cursor;
     use wordx_pkg::sha256_file_hex;
 
     #[test]
     fn sandbox_blocks_outside_paths_and_readonly_writes() {
-        let dir = std::env::temp_dir().join("wordx_mcp_sandbox_test");
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_sandbox_test");
+        let dir = _dir_guard.path().to_path_buf();
         let inside = dir.join("ok.docx");
         fs::write(&inside, b"stub").unwrap();
 
@@ -7002,8 +7042,8 @@ mod tests {
 
     #[test]
     fn sandbox_rejects_windows_unc_device_and_dos_names_lexically() {
-        let dir = std::env::temp_dir().join("wordx_mcp_lexical_guard_test");
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_lexical_guard_test");
+        let dir = _dir_guard.path().to_path_buf();
         let rw = McpSandbox::new(&[dir.clone()], false).unwrap();
 
         let blocked = [
@@ -7074,11 +7114,11 @@ mod tests {
 
     #[test]
     fn mcp_stdio_session_handles_initialize_list_and_calls() {
-        let dir = std::env::temp_dir().join("wordx_mcp_session_test");
-        let outside_file = std::env::temp_dir().join(format!(
-            "wordx_mcp_session_outside_{}.docx",
-            std::process::id()
-        ));
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_session_test");
+        let dir = _dir_guard.path().to_path_buf();
+        let _outside_guard =
+            crate::config::TempDirGuard::create_unique("wordx_mcp_session_outside");
+        let outside_file = _outside_guard.path().join("outside.docx");
         fs::create_dir_all(&dir).unwrap();
         fs::write(&outside_file, b"outside").unwrap();
         let outside_s = outside_file.display().to_string();
@@ -7148,8 +7188,8 @@ mod tests {
 
     #[test]
     fn mcp_toolset_and_untrusted_fence_work() {
-        let dir = std::env::temp_dir().join("wordx_mcp_opts_test");
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_opts_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("sample.docx");
         let empty_zip: Vec<u8> =
             b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -7245,9 +7285,8 @@ mod tests {
 
     #[test]
     fn mcp_outline_pagination_and_compact_json_work() {
-        let dir = std::env::temp_dir().join("wordx_mcp_outline_page_test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_outline_page_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("large.docx");
 
         let mut body = String::from(
@@ -7387,8 +7426,8 @@ mod tests {
 
     #[test]
     fn mcp_header_footer_roundtrip_works() {
-        let dir = std::env::temp_dir().join("wordx_mcp_hf_test");
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_hf_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("hf.docx");
         let empty_zip: Vec<u8> =
             b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -7478,9 +7517,8 @@ mod tests {
 
     #[test]
     fn mcp_sdt_bookmark_and_validate_roundtrip() {
-        let dir = std::env::temp_dir().join("wordx_mcp_sdt_bm_test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_sdt_bm_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("sdt_bm.docx");
         let empty_zip: Vec<u8> =
             b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -7611,9 +7649,8 @@ mod tests {
 
     #[test]
     fn mcp_comments_delete_and_list_continue_restart_roundtrip() {
-        let dir = std::env::temp_dir().join("wordx_mcp_comments_list_test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_comments_list_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("cl.docx");
         let empty_zip: Vec<u8> =
             b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -7757,9 +7794,8 @@ mod tests {
 
     #[test]
     fn mcp_and_batch_cite_locators_roundtrip() {
-        let dir = std::env::temp_dir().join("wordx_mcp_cite_locators_test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_locators_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("cite_loc.docx");
         let bib_path = dir.join("refs.bib");
         fs::write(
@@ -7946,14 +7982,8 @@ mod tests {
 
     #[test]
     fn doc_cache_lru_evicts_after_four_docs_respects_byte_cap_and_invalidates_on_edit() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_cache_{}",
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cache");
+        let dir = _dir_guard.path().to_path_buf();
 
         let make_doc = |name: &str, text: &str| {
             let p = dir.join(name);
@@ -8090,14 +8120,8 @@ mod tests {
 
     #[test]
     fn doc_fingerprint_head_tail_invalidates_same_length_same_mtime_without_hashing_middle_media() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_fp_head_tail_{}",
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_fp_head_tail");
+        let dir = _dir_guard.path().to_path_buf();
 
         let write_docx = |path: &Path, text: &str, media: Option<&[u8]>| {
             let empty_zip: Vec<u8> =
@@ -8287,14 +8311,8 @@ mod tests {
 
     #[test]
     fn doc_cache_accounts_for_index_collections_and_evicts_on_report_population() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_cache_budget_{}",
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cache_budget");
+        let dir = _dir_guard.path().to_path_buf();
 
         let make_doc = |name: &str, body_xml: &str| {
             let p = dir.join(name);
@@ -8512,14 +8530,8 @@ mod tests {
         assert!(line_err.contains("exceeds maximum"), "got: {line_err}");
 
         // End-to-end server emits structured JSON-RPC error before returning Err
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_cap_{}",
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cap");
+        let dir = _dir_guard.path().to_path_buf();
         let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
@@ -8544,9 +8556,8 @@ mod tests {
 
     #[test]
     fn mcp_cite_prefs_get_set_roundtrip() {
-        let dir = std::env::temp_dir().join("wordx_mcp_cite_prefs_test");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_prefs_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("prefs.docx");
 
         let empty_zip: Vec<u8> =
@@ -8687,9 +8698,8 @@ mod tests {
 
     #[test]
     fn mcp_pagination_format_and_lint_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_pag_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_pag_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("pag.docx");
 
         let empty_zip: Vec<u8> =
@@ -8800,9 +8810,8 @@ mod tests {
 
     #[test]
     fn mcp_wordx_new_scaffolds_and_validates_all_presets() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_new_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_new_test");
+        let dir = _dir_guard.path().to_path_buf();
         let out_docx = dir.join("zh.docx");
         let p_s = out_docx.display().to_string();
 
@@ -8859,9 +8868,8 @@ mod tests {
 
     #[test]
     fn mcp_cite_audit_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_cite_audit_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_audit");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("manuscript.docx");
         let bib_path = dir.join("refs.bib");
 
@@ -9008,14 +9016,8 @@ mod tests {
 
     #[test]
     fn mcp_untrusted_fence_covers_all_reading_tools_and_preserves_unfenced_json() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_fence_all_{}",
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_fence_all");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("fence.docx");
         let empty_zip: Vec<u8> =
             b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -9209,14 +9211,8 @@ mod tests {
         );
 
         // 3. Live MCP structured errors + `if_match` SHA-256 enforcement on wordx_edit_replace_text & wordx_batch
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_err_ifmatch_{}",
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_err_ifmatch");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("target.docx");
         let empty_zip: Vec<u8> =
             b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -9241,8 +9237,8 @@ mod tests {
         .unwrap();
 
         let p = docx_path.display().to_string();
-        let outside_file =
-            std::env::temp_dir().join(format!("wordx_mcp_err_outside_{}.docx", std::process::id()));
+        let _outside_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_err_outside");
+        let outside_file = _outside_guard.path().join("outside.docx");
         fs::write(&outside_file, b"outside").unwrap();
         let outside_s = outside_file.display().to_string();
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
@@ -9323,10 +9319,8 @@ mod tests {
 
     #[test]
     fn mcp_cite_repair_roundtrip() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_cite_repair_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_repair");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("repair.docx");
 
         let e1 = wordx_cite::BibEntry {
@@ -9528,9 +9522,8 @@ mod tests {
 
     #[test]
     fn mcp_columns_and_section_break_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_cols_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cols_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("cols.docx");
         apply_new(&docx_path, "blank", "a4", Some("Sample Title"), None, true).unwrap();
 
@@ -9598,9 +9591,8 @@ mod tests {
 
     #[test]
     fn mcp_textbox_read_fenced_and_replace_text_with_if_match_syncs_choice_and_fallback() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_tb_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_tb");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("tb.docx");
         let p = path.display().to_string();
 
@@ -9700,10 +9692,8 @@ mod tests {
 
     #[test]
     fn mcp_cite_search_and_list_filters_roundtrip() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_cite_filters_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_filters");
+        let dir = _dir_guard.path().to_path_buf();
         let bib_path = dir.join("refs.bib");
         fs::write(
             &bib_path,
@@ -9807,9 +9797,8 @@ mod tests {
 
     #[test]
     fn mcp_inspect_fast_and_streaming_search_match_parity() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_stream_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_stream");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("stream.docx");
         let p = path.display().to_string();
 
@@ -9897,9 +9886,8 @@ mod tests {
 
     #[test]
     fn mcp_merge_docx_roundtrip_and_guards() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_merge_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_merge_test");
+        let dir = _dir_guard.path().to_path_buf();
 
         let base_path = dir.join("base.docx");
         let part_path = dir.join("part.docx");
@@ -10008,9 +9996,8 @@ mod tests {
 
     #[test]
     fn mcp_lint_and_format_math_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_math_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_math_test");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("math.docx");
         apply_new(&docx_path, "blank", "a4", Some("Math Test"), None, true).unwrap();
 
@@ -10112,9 +10099,8 @@ mod tests {
 
     #[test]
     fn mcp_nested_table_read_and_outer_edit_preserves_inner_table() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_nested_tbl_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_nested_tbl");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("nested.docx");
         apply_new(&docx_path, "blank", "a4", Some("Nested Doc"), None, true).unwrap();
 
@@ -10225,10 +10211,8 @@ mod tests {
 
     #[test]
     fn mcp_cite_notes_tables_and_delete_guards_roundtrip() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_cite_notes_tbl_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_notes_tbl");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("manuscript.docx");
         let unlinked_path = dir.join("unlinked.docx");
         let bib_path = dir.join("refs.bib");
@@ -10453,9 +10437,8 @@ mod tests {
 
     #[test]
     fn mcp_sanitize_inspect_security_and_strip_threats_with_if_match() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_sec_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_sec");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("sec.docx");
         let p = path.display().to_string();
 
@@ -10586,9 +10569,8 @@ mod tests {
 
     #[test]
     fn mcp_submission_lint_and_sanitize_strip_hidden_text() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_sub_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_sub");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("sub.docx");
         let p = path.display().to_string();
 
@@ -10682,10 +10664,8 @@ mod tests {
     #[test]
     fn mcp_cite_sync_preview_styles_and_bib_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_cite_sync_styles_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_sync_styles");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("manuscript.docx");
         let bib_path = dir.join("refs.bib");
 
@@ -10865,9 +10845,8 @@ mod tests {
 
     #[test]
     fn mcp_markdown_export_and_append_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_md_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_md");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("doc.docx");
         let md_out = dir.join("exported.md");
         let p = path.display().to_string();
@@ -10975,10 +10954,8 @@ mod tests {
     #[test]
     fn mcp_cite_list_export_bib_ris_json_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_cite_export_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_export");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("traveling.docx");
         let seed_bib = dir.join("seed.bib");
         let out_bib = dir.join("exported.bib");
@@ -11139,9 +11116,8 @@ mod tests {
 
     #[test]
     fn mcp_template_inspect_and_fill_with_if_match_and_untrusted_fence() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_tpl_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_tpl");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("tpl.docx");
         let p = path.display().to_string();
 
@@ -11263,9 +11239,8 @@ mod tests {
 
     #[test]
     fn mcp_table_presets_h_align_and_formula_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_tbl_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_tbl");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("tbl.docx");
         let p = path.display().to_string();
 
@@ -11390,9 +11365,8 @@ mod tests {
 
     #[test]
     fn mcp_footnote_convert_and_props_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_fn_conv_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_fn_conv");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("fn.docx");
         let p = path.display().to_string();
 
@@ -11498,9 +11472,8 @@ mod tests {
         use std::thread;
 
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_csl_bbt_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csl_bbt");
+        let dir = _dir_guard.path().to_path_buf();
         let docx_path = dir.join("manuscript.docx");
         let csl_path = dir.join("refs.json");
         let missing_db = dir.join("bad_zotero.sqlite");
@@ -11605,10 +11578,8 @@ mod tests {
             }
         });
 
-        // Closed port for offline BBT fallback check
-        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_addr = closed.local_addr().unwrap().to_string();
-        drop(closed);
+        // Unbindable port 0 for offline BBT fallback check (avoids ephemeral drop/rebind TOCTOU).
+        let closed_addr = "127.0.0.1:0";
 
         let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
         let cfg = WordxConfig::default();
@@ -11701,9 +11672,8 @@ mod tests {
     #[test]
     fn mcp_xref_sync_pageref_and_lint_xref001_xref002() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_xref_lint_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_xref_lint");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("xref.docx");
 
         apply_new(&path, "blank", "a4", Some("Xref"), Some("Tester"), false).unwrap();
@@ -11775,9 +11745,8 @@ mod tests {
 
     #[test]
     fn mcp_table_export_and_from_csv_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_csv_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csv");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("csv.docx");
         let p = path.display().to_string();
 
@@ -11863,9 +11832,8 @@ mod tests {
     #[test]
     fn mcp_meta_get_set_and_style_import_with_if_match_and_fence() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_meta_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_meta");
+        let dir = _dir_guard.path().to_path_buf();
         let target = dir.join("target.docx");
         let ref_doc = dir.join("ref.docx");
         let tp = target.display().to_string();
@@ -12012,12 +11980,8 @@ mod tests {
     #[test]
     fn mcp_fldsimple_endnote_unformat_and_upgrade_temp_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_fldsimple_endnote_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_fldsimple_endnote");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("manuscript.docx");
         let unlinked_path = dir.join("unlinked.docx");
         let p = path.display().to_string();
@@ -12166,9 +12130,8 @@ mod tests {
     #[test]
     fn mcp_format_watermark_and_page_border_roundtrip_with_if_match() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_wm_pb_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wm_pb");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("wm_pb.docx");
 
         apply_new(&path, "blank", "a4", Some("WM Test"), Some("Tester"), false).unwrap();
@@ -12243,8 +12206,8 @@ mod tests {
     #[test]
     fn mcp_cite_styles_list_search_info_install_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_csl_styles_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_csl_styles");
+        let dir = _dir_guard.path().to_path_buf();
         let src_dir = dir.join("src");
         let styles_dir = dir.join("styles");
         fs::create_dir_all(&src_dir).unwrap();
@@ -12338,10 +12301,8 @@ mod tests {
 
         assert_eq!(tool_definitions().len(), 50);
 
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_cite_import_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_import");
+        let dir = _dir_guard.path().to_path_buf();
 
         let bib_path = dir.join("import.bib");
         fs::write(
@@ -12365,10 +12326,18 @@ mod tests {
         .unwrap();
         let bib_s = bib_path.display().to_string();
 
-        // Ephemeral closed port for offline error assertion
+        // Held unavailable Zotero Connector listener for deterministic offline/unavailable error assertion
         let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_port = dead_listener.local_addr().unwrap().port();
-        drop(dead_listener);
+        let dead_handle = thread::spawn(move || {
+            let (mut stream, _) = dead_listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        });
 
         // Live mock Zotero Connector listener: ping + getSelectedCollection + saveItems + updateSession
         let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12512,6 +12481,7 @@ mod tests {
         )
         .unwrap();
         srv_handle.join().unwrap();
+        dead_handle.join().unwrap();
 
         let rw_resps: Vec<Value> = String::from_utf8(rw_out)
             .unwrap()
@@ -12536,9 +12506,8 @@ mod tests {
 
     #[test]
     fn mcp_merge_split_mode_validates_enforces_if_match_and_sandbox() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_split_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_split");
+        let dir = _dir_guard.path().to_path_buf();
 
         let src_path = dir.join("book.docx");
         apply_new(
@@ -12659,10 +12628,8 @@ mod tests {
     #[test]
     fn mcp_comments_export_and_review_summary_fenced_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_comments_summary_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_comments_summary");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("review.docx");
 
         apply_new(
@@ -12836,9 +12803,8 @@ mod tests {
 
     #[test]
     fn mcp_cite_switch_style_roundtrip_and_if_match() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_switch_style_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_switch_style");
+        let dir = _dir_guard.path().to_path_buf();
         let styles_dir = dir.join("styles");
         fs::create_dir_all(&styles_dir).unwrap();
         fs::write(
@@ -12999,9 +12965,8 @@ mod tests {
 
     #[test]
     fn mcp_math_insert_numbered_and_suppress_line_numbers_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_eq_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_eq");
+        let dir = _dir_guard.path().to_path_buf();
 
         let src_path = dir.join("eq.docx");
         apply_new(
@@ -13127,13 +13092,8 @@ mod tests {
 
     #[test]
     fn mcp_chart_list_inspect_update_fenced_and_if_match_roundtrip() {
-        let ts = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_chart_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_chart");
+        let dir = _dir_guard.path().to_path_buf();
 
         let src_path = dir.join("chart_mcp.docx");
         apply_new(
@@ -13327,14 +13287,8 @@ mod tests {
 
         assert_eq!(tool_definitions().len(), 50);
 
-        let ts = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_sync_fields_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_sync_fields");
+        let dir = _dir_guard.path().to_path_buf();
 
         let src_path = dir.join("sync_mcp.docx");
         apply_new(
@@ -13488,14 +13442,8 @@ mod tests {
 
     #[test]
     fn mcp_dotx_instantiate_font_table_audit_and_lint_zero_false_positives() {
-        let ts = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_dotx_fonts_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_dotx_fonts");
+        let dir = _dir_guard.path().to_path_buf();
 
         // 1. All wordx new presets must produce 0 FONT001/FONT002 noise even under Submission.
         for preset in [
@@ -13628,14 +13576,8 @@ mod tests {
 
     #[test]
     fn mcp_figure_audit_detects_stale_fresh_alpha_low_dpi_and_enforces_sandbox() {
-        let ts = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_fig_audit_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_fig_audit");
+        let dir = _dir_guard.path().to_path_buf();
         let src_dir = dir.join("figs_src");
         fs::create_dir_all(&src_dir).unwrap();
 
@@ -13710,9 +13652,8 @@ mod tests {
 
         let doc_s = doc_path.display().to_string();
         let src_s = src_dir.display().to_string();
-        let outside_dir =
-            std::env::temp_dir().join(format!("wordx_fig_outside_{}", std::process::id()));
-        fs::create_dir_all(&outside_dir).unwrap();
+        let _outside_guard = crate::config::TempDirGuard::create_unique("wordx_fig_outside");
+        let outside_dir = _outside_guard.path().to_path_buf();
         let outside_s = outside_dir.display().to_string();
         let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
         let opts = McpOptions {
@@ -13775,9 +13716,8 @@ mod tests {
 
     #[test]
     fn mcp_edit_replace_text_word_diff_true_and_false_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_wd_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wd");
+        let dir = _dir_guard.path().to_path_buf();
         let src_path = dir.join("wd.docx");
         apply_new(
             &src_path,
@@ -13891,9 +13831,8 @@ mod tests {
     #[test]
     fn mcp_cite_audit_and_lint_naked_superscript_fenced_roundtrip() {
         assert_eq!(tool_definitions().len(), 50);
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_naked_sup_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_naked_sup");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("naked.docx");
         apply_new(&path, "nature", "a4", Some("Title"), Some("Author"), false).unwrap();
 
@@ -13969,9 +13908,8 @@ mod tests {
 
     #[test]
     fn mcp_cite_edit_merge_adjacent_fields_if_match_and_audit_duplicates() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_cite_merge_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cite_merge");
+        let dir = _dir_guard.path().to_path_buf();
 
         let doc_path = dir.join("merge.docx");
         apply_new(
@@ -14139,9 +14077,8 @@ mod tests {
 
     #[test]
     fn mcp_lint_acronym_plural_and_duplicate_symbol_fenced_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_acr_sym_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_acr_sym");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("nomenclature.docx");
         apply_new(
             &path,
@@ -14216,10 +14153,8 @@ mod tests {
 
     #[test]
     fn mcp_merge_feedback_three_way_comments_only_and_if_match() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_merge_feedback_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_merge_feedback");
+        let dir = _dir_guard.path().to_path_buf();
 
         let base_p = dir.join("base.docx");
         let into_p = dir.join("into.docx");
@@ -14427,10 +14362,8 @@ mod tests {
 
     #[test]
     fn mcp_cross_doc_renumber_and_sync_frontmatter_parity() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_mcp_cross_doc_fm_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_cross_doc_fm");
+        let dir = _dir_guard.path().to_path_buf();
 
         let main_path = dir.join("Main.docx");
         let ed_path = dir.join("Extended_Data.docx");
@@ -14617,9 +14550,8 @@ mod tests {
 
     #[test]
     fn mcp_format_line_number_style_and_review_export_clean() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_issue152_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_issue152");
+        let dir = _dir_guard.path().to_path_buf();
 
         let tracked = dir.join("tracked.docx");
         let clean = dir.join("clean.docx");
@@ -14819,9 +14751,8 @@ mod tests {
         assert!(!mcp_commit_opts(&json!({ "word_sync": false }), &cfg, false).word_sync);
         assert!(mcp_commit_opts(&json!({ "word_sync": true }), &cfg, false).word_sync);
 
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_word_sync_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_word_sync");
+        let dir = _dir_guard.path().to_path_buf();
         let doc = dir.join("doc.docx");
         apply_new(&doc, "nature", "a4", Some("Title"), Some("Author"), false).unwrap();
 
@@ -14860,9 +14791,8 @@ mod tests {
 
     #[test]
     fn mcp_table_tracked_delete_row_and_convert_to_text() {
-        let dir = std::env::temp_dir().join(format!("wordx_mcp_tbl_c6_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_tbl_c6");
+        let dir = _dir_guard.path().to_path_buf();
         let doc = dir.join("doc.docx");
         apply_new(
             &doc,
@@ -15003,16 +14933,8 @@ mod tests {
             &json!({ "action": "md", "output": "out.md" })
         ));
 
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_ro_guard_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_ro_guard");
+        let dir = _dir_guard.path().to_path_buf();
         let doc = dir.join("guard.docx");
         apply_new(&doc, "blank", "a4", Some("Draft"), Some("Tester"), false).unwrap();
         {
@@ -15223,16 +15145,8 @@ mod tests {
         assert_eq!(tool_definitions().len(), 50);
         assert!(tool_is_mutating("wordx_diff", &json!({})));
 
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_diff_guard_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_diff_guard");
+        let dir = _dir_guard.path().to_path_buf();
 
         let old_doc = dir.join("old.docx");
         let new_doc = dir.join("new.docx");
@@ -15333,16 +15247,8 @@ mod tests {
 
     #[test]
     fn mcp_bom_utf16_template_data_file_and_csv_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_bom_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_bom");
+        let dir = _dir_guard.path().to_path_buf();
 
         let doc = dir.join("tpl.docx");
         apply_new(&doc, "blank", "a4", Some("BOM"), Some("Tester"), false).unwrap();
@@ -15457,16 +15363,8 @@ mod tests {
     fn mcp_overwrite_false_and_no_overwrite_policy_guard() {
         assert_eq!(tool_definitions().len(), 50);
 
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_no_overwrite_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_no_overwrite");
+        let dir = _dir_guard.path().to_path_buf();
 
         let src = dir.join("src.docx");
         let existing_out = dir.join("existing.docx");
@@ -15666,16 +15564,8 @@ mod tests {
             );
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_mcp_link_update_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_link_update");
+        let dir = _dir_guard.path().to_path_buf();
 
         let doc_path = dir.join("links.docx");
         create_doc_with_para(&doc_path, "Links", "placeholder");
@@ -15929,5 +15819,275 @@ mod tests {
         assert_eq!(val_payload["ok"], true, "{val_payload}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_inspect_validate_single_open_parse_and_batch_targeted_invalidation() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_236_cache");
+        let dir = _dir_guard.path();
+        let doc_a = dir.join("doc_a.docx");
+        let doc_b = dir.join("doc_b.docx");
+        apply_new(
+            &doc_a,
+            "blank",
+            "a4",
+            Some("Alpha body"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        apply_new(
+            &doc_b,
+            "blank",
+            "a4",
+            Some("Beta body"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let a_s = doc_a.display().to_string();
+        let b_s = doc_b.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.to_path_buf()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // 1. Cold wordx_inspect + warm wordx_validate on doc_a must perform exactly 1 ZIP open & 1 DocumentIndex parse total.
+        crate::commands::reset_counted_io();
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "wordx_inspect", "arguments": { "file": &a_s } } }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "wordx_validate", "arguments": { "file": &a_s } } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "wordx_read", "arguments": { "file": &b_s } } }),
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "wordx/cache_stats" }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_batch",
+                    "arguments": {
+                        "file": &a_s,
+                        "ops": [{ "op": "replace_text", "para": "p0", "old": "Alpha", "new": "Gamma" }]
+                    }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": { "name": "wordx_read", "arguments": { "file": &b_s } } }),
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "wordx/cache_stats" }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let (opens, indexes) = crate::commands::counted_io_counts();
+        assert_eq!(
+            opens, 2,
+            "expected 1 open for doc_a + 1 open for doc_b (no double-open)"
+        );
+        assert_eq!(
+            indexes, 2,
+            "expected 1 DocumentIndex parse for doc_a + 1 for doc_b (no double-parse)"
+        );
+
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 7);
+        assert_eq!(resps[0]["result"]["isError"], false);
+        assert_eq!(resps[1]["result"]["isError"], false);
+        assert_eq!(resps[2]["result"]["isError"], false);
+
+        let inspect_json: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let validate_json: Value =
+            serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(inspect_json["paragraphs"], 1);
+        assert_eq!(validate_json["ok"], true);
+
+        // Before batch: 2 misses (doc_a, doc_b), 1 hit (doc_a validate), 2 entries.
+        assert_eq!(resps[3]["result"]["misses"], 2);
+        assert_eq!(resps[3]["result"]["hits"], 1);
+        assert_eq!(resps[3]["result"]["entries"], 2);
+
+        // After batch on doc_a + wordx_read on doc_b: doc_b stayed cached (hit!), doc_a was evicted (entries == 1, misses stayed 2, hits became 2).
+        assert_eq!(resps[4]["result"]["isError"], false);
+        assert_eq!(resps[5]["result"]["isError"], false);
+        assert_eq!(resps[6]["result"]["misses"], 2);
+        assert_eq!(resps[6]["result"]["hits"], 2);
+        assert_eq!(resps[6]["result"]["entries"], 1);
+
+        // Also test cold wordx_validate first -> warm wordx_inspect uses single open/parse.
+        crate::commands::reset_counted_io();
+        let reqs2 = format!(
+            "{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": { "name": "wordx_validate", "arguments": { "file": &a_s } } }),
+            json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": { "name": "wordx_inspect", "arguments": { "file": &a_s } } }),
+        );
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs2.as_bytes()),
+            &mut out2,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let (opens2, indexes2) = crate::commands::counted_io_counts();
+        assert_eq!(
+            opens2, 1,
+            "cold wordx_validate + warm wordx_inspect must open once"
+        );
+        assert_eq!(
+            indexes2, 1,
+            "cold wordx_validate + warm wordx_inspect must parse DocumentIndex once"
+        );
+    }
+
+    #[test]
+    fn mcp_search_part_all_scans_all_story_parts_and_tags_part() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_search_all");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("multi.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Search"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Token alpha in body</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header2.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:p><w:r><w:t>Token beta in header2</w:t></w:r></w:p>"#,
+                r#"</w:hdr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/footer1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:p><w:r><w:t>Token gamma in footer1</w:t></w:r></w:p>"#,
+                r#"</w:ftr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/footnotes.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:footnote w:id="1"><w:p><w:r><w:t>Token delta in footnote</w:t></w:r></w:p></w:footnote>"#,
+                r#"</w:footnotes>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/endnotes.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:endnote w:id="1"><w:p><w:r><w:t>Token epsilon in endnote</w:t></w:r></w:p></w:endnote>"#,
+                r#"</w:endnotes>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/comments.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:comment w:id="0" w:author="Rev" w:date="2026-01-01T00:00:00Z"><w:p><w:r><w:t>Token zeta in comment</w:t></w:r></w:p></w:comment>"#,
+                r#"</w:comments>"#,
+            ),
+        );
+        pkg.save_atomic(
+            &doc_path,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let doc_s = doc_path.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.to_path_buf()], true).unwrap();
+        let cfg = WordxConfig::default();
+
+        // Call cold wordx_search(part="all"), warm cache via wordx_read, then call warm wordx_search(part="all").
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_search", "arguments": { "file": &doc_s, "pattern": "Token", "part": "all" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_search", "arguments": { "file": &doc_s, "pattern": "Token", "part": "all" } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+        let cold: Value =
+            serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let warm: Value =
+            serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(cold["total"], 6);
+        assert_eq!(cold["items"], warm["items"]);
+        let parts: Vec<&str> = cold["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["part"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                "word/document.xml",
+                "word/header2.xml",
+                "word/footer1.xml",
+                "word/footnotes.xml",
+                "word/endnotes.xml",
+                "word/comments.xml",
+            ]
+        );
     }
 }

@@ -27,7 +27,6 @@ thiserror = "2"
 regex = "1"
 clap = { version = "4", features = ["derive"] }
 toml = "1.2"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 
 wordx-pkg = { path = "crates/wordx-pkg" }

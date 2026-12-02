@@ -30,7 +30,7 @@ use commands::{
     classify_error_exit_code, cmd_check_dir, cmd_cite_list, cmd_cite_unlink, cmd_comments_list,
     cmd_doctor, cmd_inspect, cmd_lint, cmd_locate, cmd_math_render, cmd_merge, cmd_new_with_opts,
     cmd_outline, cmd_read, cmd_stats, cmd_template_fill, cmd_template_inspect, cmd_textbox_list,
-    cmd_textbox_read, cmd_textbox_replace_text, cmd_validate, cmd_validate_with_opts,
+    cmd_textbox_read, cmd_textbox_replace_text, cmd_undo, cmd_validate, cmd_validate_with_opts,
 };
 use config::WordxConfig;
 use doc_cmds::{
@@ -194,6 +194,7 @@ enum Commands {
     Search {
         file: PathBuf,
         pattern: String,
+        /// Target part (`body`, `all`, `header1`, `footer1`, `footnotes`, `endnotes`, `comments`, or `word/...`)
         #[arg(long)]
         part: Option<String>,
         #[arg(long)]
@@ -378,6 +379,19 @@ enum Commands {
         dry_run: bool,
         #[arg(long)]
         if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a .docx file from its single rolling *.backup_session.docx backup
+    #[command(visible_alias = "restore-backup")]
+    Undo {
+        file: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        word_sync: bool,
         #[arg(long)]
         json: bool,
     },
@@ -5843,6 +5857,13 @@ fn run_main() -> u8 {
             json,
         ),
         Commands::Doctor { json } => cmd_doctor(json),
+        Commands::Undo {
+            file,
+            dry_run,
+            if_match,
+            word_sync,
+            json,
+        } => cmd_undo(&file, if_match.as_deref(), dry_run, word_sync, json),
         Commands::Completions { shell } => {
             let bytes = render_completions(shell.into());
             output::write_stdout_bytes(&bytes)
@@ -6037,6 +6058,64 @@ mod tests {
                         ..
                     }
                 ));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn undo_cli_parses_command_and_restore_backup_alias() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "wordx",
+                    "undo",
+                    "paper.docx",
+                    "--dry-run",
+                    "--if-match",
+                    "abc123",
+                    "--word-sync",
+                    "--json",
+                ])
+                .unwrap();
+                match cli.command {
+                    Commands::Undo {
+                        file,
+                        dry_run,
+                        if_match,
+                        word_sync,
+                        json,
+                    } => {
+                        assert_eq!(file, PathBuf::from("paper.docx"));
+                        assert!(dry_run);
+                        assert_eq!(if_match.as_deref(), Some("abc123"));
+                        assert!(word_sync);
+                        assert!(json);
+                    }
+                    _ => panic!("expected Commands::Undo"),
+                }
+
+                let alias_cli =
+                    Cli::try_parse_from(["wordx", "restore-backup", "paper.docx", "--word-sync"])
+                        .unwrap();
+                match alias_cli.command {
+                    Commands::Undo {
+                        file,
+                        dry_run,
+                        if_match,
+                        word_sync,
+                        json,
+                    } => {
+                        assert_eq!(file, PathBuf::from("paper.docx"));
+                        assert!(!dry_run);
+                        assert_eq!(if_match, None);
+                        assert!(word_sync);
+                        assert!(!json);
+                    }
+                    _ => panic!("expected Commands::Undo via restore-backup alias"),
+                }
             })
             .unwrap()
             .join()

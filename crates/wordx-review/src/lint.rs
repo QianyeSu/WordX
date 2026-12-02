@@ -1024,6 +1024,19 @@ pub fn lint_document_with_numbering(
         // FMT_STRAY_OUTLINE_LVL / FMT_HIDDEN_ALL_CAPS / CJK_LAYOUT_DRIFT (bib snapToGrid) /
         // LAY_LINENUM_SUPPRESSED / NUM_FONT_DESYNC / NUM_DUPLICATE_HEADING.
         check_format_numbering_and_layout_rules(xml, styles_xml, numbering_xml, index, &mut issues);
+
+        // PAG_RESTART_CONTINUITY / PAG_SECTION_LINK: multi-section page numbering & link-to-previous audit.
+        if let Ok(pag_findings) = crate::layout::audit_section_page_numbering(xml) {
+            for f in pag_findings {
+                issues.push(LintIssue {
+                    code: f.code,
+                    severity: LintSeverity::Warning,
+                    para_idx: f.para_idx,
+                    message: f.message,
+                    snippet: f.snippet,
+                });
+            }
+        }
     }
 
     // Cross-platform font drift check (using accumulated document + styles fonts).
@@ -5028,5 +5041,129 @@ mod tests {
                 .all(|w| !w.message.contains("Segoe UI")),
             "whitespace-only textbox run should stay ignored: {rep_tb:?}"
         );
+    }
+
+    #[test]
+    fn issue_241_multi_section_page_numbering_continuity_and_link_audit() {
+        // 1. Clean front-matter: Cover (no header/footer) -> Roman front-matter -> Arabic body start=1 -> Landscape continuation.
+        let clean_frontmatter = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr><w:r><w:t>Title Page</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="lowerRoman" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Abstract</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Chapter 1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Wide Table Appendix</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:footerReference w:type="default" r:id="rId3"/><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgNumType w:fmt="decimal"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let clean_idx = DocumentIndex::parse(clean_frontmatter).unwrap();
+        for prof in [
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            let issues = lint_document(clean_frontmatter, &clean_idx, prof);
+            assert!(
+                issues.iter().all(|i| !matches!(
+                    i.code.as_str(),
+                    "PAG_RESTART_CONTINUITY" | "PAG_SECTION_LINK"
+                )),
+                "unexpected pagination continuity issue in {prof:?}: {issues:?}"
+            );
+        }
+
+        // 1b. Clean Cover with titlePg + first-only header -> Arabic body start=1.
+        let clean_cover_title_pg = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:headerReference w:type="first" r:id="rId1"/><w:pgSz w:w="11906" w:h="16838"/><w:titlePg/></w:sectPr></w:pPr><w:r><w:t>Cover</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Main Body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_cover = DocumentIndex::parse(clean_cover_title_pg).unwrap();
+        let issues_cover = lint_document(clean_cover_title_pg, &idx_cover, LintProfile::Nature);
+        assert!(
+            issues_cover.iter().all(|i| !matches!(
+                i.code.as_str(),
+                "PAG_RESTART_CONTINUITY" | "PAG_SECTION_LINK"
+            )),
+            "{issues_cover:?}"
+        );
+
+        // 2. Broken mid-body Arabic restart (w:start="1" in Chapter 2 after numbered Chapter 1).
+        let mid_body_restart = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Chapter 1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Chapter 2</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Chapter 3</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:footerReference w:type="default" r:id="rId3"/><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_mid = DocumentIndex::parse(mid_body_restart).unwrap();
+        assert!(
+            lint_document(mid_body_restart, &idx_mid, LintProfile::General)
+                .iter()
+                .all(|i| !matches!(
+                    i.code.as_str(),
+                    "PAG_RESTART_CONTINUITY" | "PAG_SECTION_LINK"
+                ))
+        );
+        let mid_issues: Vec<_> = lint_document(mid_body_restart, &idx_mid, LintProfile::Academic)
+            .into_iter()
+            .filter(|i| i.code == "PAG_RESTART_CONTINUITY")
+            .collect();
+        assert_eq!(mid_issues.len(), 1, "{mid_issues:?}");
+        assert_eq!(mid_issues[0].para_idx, Some(1));
+
+        // 3. Roman -> decimal without w:start="1".
+        let roman_missing_start = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="lowerRoman" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Front Matter</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="decimal"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_rms = DocumentIndex::parse(roman_missing_start).unwrap();
+        let rms_issues: Vec<_> = lint_document(roman_missing_start, &idx_rms, LintProfile::Nature)
+            .into_iter()
+            .filter(|i| i.code == "PAG_RESTART_CONTINUITY")
+            .collect();
+        assert_eq!(rms_issues.len(), 1, "{rms_issues:?}");
+        assert!(rms_issues[0].message.contains("without w:start=\"1\""));
+
+        // 4. Roman -> w:start="1" without w:fmt="decimal".
+        let roman_missing_fmt = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="upperRoman" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Preface</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:start="1"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_rmf = DocumentIndex::parse(roman_missing_fmt).unwrap();
+        let rmf_issues: Vec<_> =
+            lint_document(roman_missing_fmt, &idx_rmf, LintProfile::Submission)
+                .into_iter()
+                .filter(|i| i.code == "PAG_RESTART_CONTINUITY")
+                .collect();
+        assert_eq!(rmf_issues.len(), 1, "{rmf_issues:?}");
+        assert!(rmf_issues[0].message.contains("without w:fmt=\"decimal\""));
+
+        // 5. Suspected unintentional link-to-previous (no header/footer override alongside pgNumType transition or orientation change).
+        let unlinked_missing_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="lowerRoman" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Front Matter</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Body Portrait</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Landscape Appendix</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_link = DocumentIndex::parse(unlinked_missing_doc).unwrap();
+        let link_issues: Vec<_> =
+            lint_document(unlinked_missing_doc, &idx_link, LintProfile::Nature)
+                .into_iter()
+                .filter(|i| i.code == "PAG_SECTION_LINK")
+                .collect();
+        assert_eq!(link_issues.len(), 2, "{link_issues:?}");
+        assert_eq!(link_issues[0].para_idx, Some(1));
+        assert_eq!(link_issues[1].para_idx, None);
     }
 }

@@ -1959,7 +1959,7 @@ pub fn apply_format_watermark(
     let part_names = pkg.part_names();
     let mut parts = BTreeMap::new();
     for p in &part_names {
-        if p.starts_with("word/header") && p.ends_with(".xml") {
+        if (p.starts_with("word/header") && p.ends_with(".xml")) || p == "word/settings.xml" {
             if let Ok(xml) = pkg.read_part_string(p) {
                 parts.insert(p.clone(), xml);
             }

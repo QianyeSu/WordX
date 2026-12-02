@@ -9,7 +9,6 @@ homepage.workspace = true
 description = "Comments parser, Track Changes builders, surgical editors, accept-all, and academic linter for wordx"
 
 [dependencies]
-chrono.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
 serde.workspace = true

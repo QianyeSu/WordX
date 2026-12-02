@@ -11,8 +11,8 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub use atomic::{
-    refresh_session_backup, session_backup_path, sha256_file_hex, sha256_hex, strip_quarantine,
-    write_bytes_atomic,
+    RestoreBackupReport, refresh_session_backup, restore_session_backup, session_backup_path,
+    sha256_file_hex, sha256_hex, strip_quarantine, write_bytes_atomic,
 };
 pub use scaffold::{
     DotxInstantiateOpts, NewDocOptions, NewDocPreset, NewDocReport, PaperPreset,
@@ -45,6 +45,9 @@ pub enum PkgError {
     #[error("invalid/unsafe ZIP part name: {0}")]
     InvalidPartName(String),
 }
+
+/// Convenience result alias for [`PkgError`].
+pub type PkgResult<T> = Result<T, PkgError>;
 
 /// Resource and ZIP-bomb protection limits enforced when opening or reading `.docx` archives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -658,6 +661,22 @@ fn open_archive_with_limits<R: Read + Seek>(
         original_order,
         entry_index,
     })
+}
+
+pub(crate) fn validate_docx_reader<R: Read + Seek>(
+    mut reader: R,
+    limits: &PackageLimits,
+) -> Result<(), PkgError> {
+    preflight_eocd_limits(&mut reader, limits)?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut archive = ZipArchive::new(reader)?;
+    let (_, entry_index, _) = build_entry_index(&mut archive, limits)?;
+    let Some(&doc_idx) = entry_index.get("word/document.xml") else {
+        return Err(PkgError::MissingPart("word/document.xml".to_string()));
+    };
+    let mut doc_entry = archive.by_index(doc_idx)?;
+    let _ = read_bounded_zip_entry(&mut doc_entry, "word/document.xml", limits.max_part_bytes)?;
+    Ok(())
 }
 
 fn canonical_same_existing_file(a: &Path, b: &Path) -> bool {
@@ -1325,9 +1344,8 @@ mod tests {
 
     #[test]
     fn single_rolling_session_backup_leaves_no_clutter() {
-        let base_dir = std::env::temp_dir().join(format!("wordx_pkg_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base_dir);
-        fs::create_dir_all(&base_dir).unwrap();
+        let _base_dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_test");
+        let base_dir = _base_dir_guard.path().to_path_buf();
 
         let target = base_dir.join("paper.docx");
         let v1 = build_sample_docx_bytes(&[("word/tag.txt", b"v1", CompressionMethod::Stored)]);
@@ -1370,10 +1388,8 @@ mod tests {
 
     #[test]
     fn enforces_expected_sha256_before_modifying_target() {
-        let base_dir =
-            std::env::temp_dir().join(format!("wordx_pkg_sha_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base_dir);
-        fs::create_dir_all(&base_dir).unwrap();
+        let _base_dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_sha_test");
+        let base_dir = _base_dir_guard.path().to_path_buf();
 
         let target = base_dir.join("paper.docx");
         let v1 = build_sample_docx_bytes(&[("word/tag.txt", b"v1", CompressionMethod::Stored)]);
@@ -1429,10 +1445,8 @@ mod tests {
 
     #[test]
     fn streams_large_binary_media_preserving_crc_with_o1_lookup_and_cross_path_save() {
-        let base_dir =
-            std::env::temp_dir().join(format!("wordx_pkg_stream_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base_dir);
-        fs::create_dir_all(&base_dir).unwrap();
+        let _base_dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_stream_test");
+        let base_dir = _base_dir_guard.path().to_path_buf();
 
         let src_path = base_dir.join("src.docx");
         let out_path = base_dir.join("out.docx");
@@ -1696,10 +1710,8 @@ mod tests {
         assert!(matches!(err_ratio, PkgError::ZipBombLimitExceeded(_)));
 
         // 5. Custom open_with_limits from disk succeeds when explicitly raised.
-        let base_dir =
-            std::env::temp_dir().join(format!("wordx_pkg_limits_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base_dir);
-        fs::create_dir_all(&base_dir).unwrap();
+        let _base_dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_limits_test");
+        let base_dir = _base_dir_guard.path().to_path_buf();
         let bomb_path = base_dir.join("high_ratio.docx");
         fs::write(&bomb_path, &bomb_bytes).unwrap();
         assert!(matches!(
@@ -1983,9 +1995,8 @@ mod tests {
         );
 
         // Verify save_atomic preserves Stored vs Deflated on disk too
-        let dir = std::env::temp_dir().join(format!("wordx_pkg_stored_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_stored");
+        let dir = _dir_guard.path().to_path_buf();
         let dest = dir.join("out.docx");
         pkg.save_atomic(
             &dest,
@@ -2014,9 +2025,8 @@ mod tests {
 
     #[test]
     fn read_parts_batch_handles_present_modified_removed_missing_duplicates_and_invalid() {
-        let dir = std::env::temp_dir().join(format!("wordx_pkg_batch_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_batch");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("batch.docx");
 
         let raw = build_sample_docx_bytes(&[
@@ -2187,9 +2197,8 @@ mod tests {
             vec![("word/media/slash.png".to_string(), 2)]
         );
 
-        let dir = std::env::temp_dir().join(format!("wordx_pkg_reuse_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_reuse");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("backslash_dup.docx");
         fs::write(&path, &raw_bytes).unwrap();
 
@@ -2216,9 +2225,8 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!("wordx_pkg_verbatim_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_verbatim");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("verbatim_dup.docx");
         fs::write(&path, &raw_bytes).unwrap();
 
@@ -2253,9 +2261,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err_count, PkgError::ZipBombLimitExceeded(_)));
 
-        let dir = std::env::temp_dir().join(format!("wordx_pkg_eocd_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_eocd");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("excess_entries.docx");
         fs::write(&path, &excess_entries).unwrap();
         let err_disk = DocxPackage::open_with_limits(
@@ -2328,16 +2335,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn save_atomic_with_session_backup_on_readonly_dest_leaks_zero_tmp_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_pkg_ro_backup_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_ro_backup");
+        let dir = _dir_guard.path().to_path_buf();
 
         let dest = dir.join("readonly.docx");
         let zip_bytes = build_sample_docx_bytes(&[]);
@@ -2382,16 +2381,8 @@ mod tests {
 
     #[test]
     fn zero_touch_short_circuit_skips_unchanged_in_place_save_but_preserves_dedup_and_cross_path() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_pkg_zero_touch_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_pkg_zero_touch");
+        let dir = _dir_guard.path().to_path_buf();
 
         let target = dir.join("paper.docx");
         let v1 = build_sample_docx_bytes(&[("word/tag.txt", b"v1", CompressionMethod::Stored)]);

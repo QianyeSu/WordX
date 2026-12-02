@@ -2681,9 +2681,36 @@ fn upsert_watermark_in_header_xml(
     Ok(Some(out))
 }
 
+fn sect_has_title_pg(children: &[SectChild]) -> bool {
+    children.iter().any(|c| {
+        c.name == "w:titlePg"
+            && match attr_str(&c.attrs, "w:val") {
+                Some(v) => !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "off"
+                ),
+                None => true,
+            }
+    })
+}
+
+fn find_sect_header_rid(children: &[SectChild], kind: HeaderFooterKind) -> Option<String> {
+    children
+        .iter()
+        .find(|c| {
+            c.name == "w:headerReference"
+                && (attr_str(&c.attrs, "w:type") == Some(kind.as_w_type())
+                    || (kind == HeaderFooterKind::Default
+                        && attr_str(&c.attrs, "w:type").is_none()))
+        })
+        .and_then(|c| attr_str(&c.attrs, "r:id").map(str::to_string))
+}
+
 /// Creates, updates, or clears VML `PowerPlusWaterMarkObject1` watermarks in section headers,
-/// registering `word/headerN.xml`, `word/_rels/document.xml.rels`, `[Content_Types].xml`, and
-/// `<w:headerReference>` in strict `CT_SectPr` rank order when needed.
+/// including `first` (when `<w:titlePg/>` or a `first` header reference is present) and `even`
+/// (when `word/settings.xml` enables `<w:evenAndOddHeaders/>` or an `even` header reference is
+/// present), registering `word/headerN.xml`, `word/_rels/document.xml.rels`, `[Content_Types].xml`,
+/// and `<w:headerReference>` in strict `CT_SectPr` rank order when needed.
 pub fn apply_watermark(
     doc_xml: &str,
     rels_xml: &str,
@@ -2718,6 +2745,8 @@ pub fn apply_watermark(
     };
 
     let wm_para_xml = (!spec.clear).then(|| build_watermark_paragraph_xml(spec, &norm_color));
+    let even_and_odd =
+        settings_has_even_and_odd(part_contents.get("word/settings.xml").map(String::as_str));
 
     let mut cur_rels_xml = rels_xml.to_string();
     let mut rels_changed = false;
@@ -2749,12 +2778,12 @@ pub fn apply_watermark(
                     continue;
                 };
                 let part_path = resolve_word_part_path(target);
-                let src = updated_parts
-                    .get(&part_path)
-                    .or_else(|| part_contents.get(&part_path))
-                    .cloned();
-                if let Some(prev_xml) = src {
-                    if let Some(cleaned) = upsert_watermark_in_header_xml(&prev_xml, None)? {
+                if updated_parts.contains_key(&part_path) {
+                    sec_touched = true;
+                    continue;
+                }
+                if let Some(prev_xml) = part_contents.get(&part_path) {
+                    if let Some(cleaned) = upsert_watermark_in_header_xml(prev_xml, None)? {
                         updated_parts.insert(part_path.clone(), cleaned);
                         if !updated_header_parts.contains(&part_path) {
                             updated_header_parts.push(part_path);
@@ -2769,79 +2798,93 @@ pub fn apply_watermark(
             continue;
         }
 
-        let existing_default_rid = children
-            .iter()
-            .find(|c| {
-                c.name == "w:headerReference" && attr_str(&c.attrs, "w:type") == Some("default")
-            })
-            .and_then(|c| attr_str(&c.attrs, "r:id").map(str::to_string));
-
         let wm = wm_para_xml.as_deref().expect("checked non-clear");
-        if let Some(ref rid) = existing_default_rid {
-            let part_path = rels_map
-                .get(rid)
-                .map(|t| resolve_word_part_path(t))
-                .ok_or_else(|| {
-                    ReviewError::Edit(format!(
-                        "section {sec_idx} references missing relationship '{rid}'"
-                    ))
-                })?;
-            if !updated_parts.contains_key(&part_path) {
-                let next_xml = if let Some(prev_xml) = part_contents.get(&part_path) {
-                    upsert_watermark_in_header_xml(prev_xml, Some(wm))?
-                        .unwrap_or_else(|| prev_xml.clone())
-                } else {
-                    wrap_new_watermark_header_xml(wm)?
-                };
-                updated_parts.insert(part_path.clone(), next_xml);
-                updated_header_parts.push(part_path.clone());
-            }
-            let (new_ct, changed) = ensure_hf_in_content_types(
-                &cur_ct_xml,
-                &part_path,
-                HeaderFooterSlot::Header.content_type(),
-            )?;
-            if changed {
-                cur_ct_xml = new_ct;
-                ct_changed = true;
-            }
-            sections_updated.push(sec_idx);
-        } else {
-            let (rel_target, full_path) =
-                allocate_next_hf_part_name(HeaderFooterSlot::Header, &all_parts, &rels_map);
-            let (next_rels, new_rid) = append_hf_relationship(
-                &cur_rels_xml,
-                HeaderFooterSlot::Header.rel_type(),
-                &rel_target,
-            )?;
-            cur_rels_xml = next_rels;
-            rels_changed = true;
-            rels_map.insert(new_rid.clone(), rel_target);
-            all_parts.push(full_path.clone());
+        let mut target_kinds = vec![HeaderFooterKind::Default];
+        if sect_has_title_pg(&children)
+            || find_sect_header_rid(&children, HeaderFooterKind::First).is_some()
+        {
+            target_kinds.push(HeaderFooterKind::First);
+        }
+        if even_and_odd || find_sect_header_rid(&children, HeaderFooterKind::Even).is_some() {
+            target_kinds.push(HeaderFooterKind::Even);
+        }
 
-            let (new_ct, changed) = ensure_hf_in_content_types(
-                &cur_ct_xml,
-                &full_path,
-                HeaderFooterSlot::Header.content_type(),
-            )?;
-            if changed {
-                cur_ct_xml = new_ct;
-                ct_changed = true;
+        let mut sect_changed = false;
+        let mut sec_touched = false;
+
+        for kind in target_kinds {
+            if let Some(rid) = find_sect_header_rid(&children, kind) {
+                let part_path = rels_map
+                    .get(&rid)
+                    .map(|t| resolve_word_part_path(t))
+                    .ok_or_else(|| {
+                        ReviewError::Edit(format!(
+                            "section {sec_idx} references missing relationship '{rid}'"
+                        ))
+                    })?;
+                if !updated_parts.contains_key(&part_path) {
+                    let next_xml = if let Some(prev_xml) = part_contents.get(&part_path) {
+                        upsert_watermark_in_header_xml(prev_xml, Some(wm))?
+                            .unwrap_or_else(|| prev_xml.clone())
+                    } else {
+                        wrap_new_watermark_header_xml(wm)?
+                    };
+                    updated_parts.insert(part_path.clone(), next_xml);
+                    if !updated_header_parts.contains(&part_path) {
+                        updated_header_parts.push(part_path.clone());
+                    }
+                }
+                let (new_ct, changed) = ensure_hf_in_content_types(
+                    &cur_ct_xml,
+                    &part_path,
+                    HeaderFooterSlot::Header.content_type(),
+                )?;
+                if changed {
+                    cur_ct_xml = new_ct;
+                    ct_changed = true;
+                }
+                sec_touched = true;
+            } else {
+                let (rel_target, full_path) =
+                    allocate_next_hf_part_name(HeaderFooterSlot::Header, &all_parts, &rels_map);
+                let (next_rels, new_rid) = append_hf_relationship(
+                    &cur_rels_xml,
+                    HeaderFooterSlot::Header.rel_type(),
+                    &rel_target,
+                )?;
+                cur_rels_xml = next_rels;
+                rels_changed = true;
+                rels_map.insert(new_rid.clone(), rel_target);
+                all_parts.push(full_path.clone());
+
+                let (new_ct, changed) = ensure_hf_in_content_types(
+                    &cur_ct_xml,
+                    &full_path,
+                    HeaderFooterSlot::Header.content_type(),
+                )?;
+                if changed {
+                    cur_ct_xml = new_ct;
+                    ct_changed = true;
+                }
+
+                let new_hdr_xml = wrap_new_watermark_header_xml(wm)?;
+                updated_parts.insert(full_path.clone(), new_hdr_xml);
+                if !updated_header_parts.contains(&full_path) {
+                    updated_header_parts.push(full_path.clone());
+                }
+                created_header_parts.push(full_path);
+
+                upsert_sect_hf_ref(&mut children, HeaderFooterSlot::Header, kind, &new_rid);
+                sect_changed = true;
+                sec_touched = true;
             }
+        }
 
-            let new_hdr_xml = wrap_new_watermark_header_xml(wm)?;
-            updated_parts.insert(full_path.clone(), new_hdr_xml);
-            updated_header_parts.push(full_path.clone());
-            created_header_parts.push(full_path);
-
-            upsert_sect_hf_ref(
-                &mut children,
-                HeaderFooterSlot::Header,
-                HeaderFooterKind::Default,
-                &new_rid,
-            );
+        if sect_changed {
             let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
             doc_patches.replace(sect_slot.span, format!("{open_tag}{inner}</w:sectPr>"));
+        }
+        if sec_touched {
             sections_updated.push(sec_idx);
         }
     }
@@ -2978,6 +3021,286 @@ pub fn set_page_border(
         sections_updated,
         updated_doc_xml,
     })
+}
+
+/// Per-section pagination and header/footer continuity metadata extracted from `<w:sectPr>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionContinuityInfo {
+    pub section_idx: usize,
+    pub is_body_trailing: bool,
+    pub para_idx: Option<usize>,
+    pub orientation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section_type: Option<String>,
+    pub title_pg: bool,
+    pub has_pg_num_type: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explicit_page_num_format: Option<String>,
+    pub effective_page_num_format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_num_start: Option<u32>,
+    pub header_kinds: Vec<HeaderFooterKind>,
+    pub footer_kinds: Vec<HeaderFooterKind>,
+}
+
+/// Multi-section page numbering continuity or link-to-previous finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageNumberContinuityIssue {
+    pub code: String,
+    pub section_idx: usize,
+    pub para_idx: Option<usize>,
+    pub message: String,
+    pub snippet: String,
+}
+
+fn is_roman_page_format(fmt: &str) -> bool {
+    fmt.eq_ignore_ascii_case("lowerRoman") || fmt.eq_ignore_ascii_case("upperRoman")
+}
+
+fn is_arabic_page_format(fmt: &str) -> bool {
+    fmt.eq_ignore_ascii_case("decimal")
+}
+
+fn has_inheritable_hf_ref(sec: &SectionContinuityInfo) -> bool {
+    sec.header_kinds
+        .iter()
+        .any(|k| *k != HeaderFooterKind::First)
+        || sec
+            .footer_kinds
+            .iter()
+            .any(|k| *k != HeaderFooterKind::First)
+}
+
+fn collect_section_continuity_with_snippets(
+    doc_xml: &str,
+) -> Result<Vec<(SectionContinuityInfo, String)>, ReviewError> {
+    let slots = find_body_section_slots(doc_xml)?;
+    let mut out = Vec::with_capacity(slots.len());
+    let mut prev_effective_fmt = "decimal".to_string();
+
+    for (section_idx, slot) in slots.iter().enumerate() {
+        let sect_xml = slot.span.slice(doc_xml);
+        let (_, children) = parse_sect_children(sect_xml)?;
+
+        let mut width_twips = None;
+        let mut height_twips = None;
+        let mut orient_attr: Option<String> = None;
+        let mut section_type = None;
+        let mut title_pg = false;
+        let mut has_pg_num_type = false;
+        let mut explicit_page_num_format = None;
+        let mut page_num_start = None;
+        let mut pg_num_raw: Option<String> = None;
+        let mut header_kinds = Vec::new();
+        let mut footer_kinds = Vec::new();
+
+        for child in &children {
+            match child.name.as_str() {
+                "w:type" => {
+                    section_type = attr_str(&child.attrs, "w:val").map(str::to_string);
+                }
+                "w:pgSz" => {
+                    width_twips = attr_u32(&child.attrs, "w:w");
+                    height_twips = attr_u32(&child.attrs, "w:h");
+                    orient_attr = attr_str(&child.attrs, "w:orient").map(str::to_string);
+                }
+                "w:titlePg" => {
+                    title_pg = match attr_str(&child.attrs, "w:val") {
+                        Some(v) => !matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "0" | "false" | "off"
+                        ),
+                        None => true,
+                    };
+                }
+                "w:pgNumType" => {
+                    has_pg_num_type = true;
+                    explicit_page_num_format = attr_str(&child.attrs, "w:fmt").map(str::to_string);
+                    page_num_start = attr_u32(&child.attrs, "w:start");
+                    pg_num_raw = Some(child.raw_xml.clone());
+                }
+                "w:headerReference" => {
+                    let kind = attr_str(&child.attrs, "w:type")
+                        .and_then(|t| HeaderFooterKind::parse(t).ok())
+                        .unwrap_or(HeaderFooterKind::Default);
+                    if !header_kinds.contains(&kind) {
+                        header_kinds.push(kind);
+                    }
+                }
+                "w:footerReference" => {
+                    let kind = attr_str(&child.attrs, "w:type")
+                        .and_then(|t| HeaderFooterKind::parse(t).ok())
+                        .unwrap_or(HeaderFooterKind::Default);
+                    if !footer_kinds.contains(&kind) {
+                        footer_kinds.push(kind);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let is_landscape = orient_attr
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("landscape"))
+            || matches!((width_twips, height_twips), (Some(w), Some(h)) if w > h);
+
+        let effective_page_num_format = explicit_page_num_format
+            .clone()
+            .unwrap_or_else(|| prev_effective_fmt.clone());
+        prev_effective_fmt = effective_page_num_format.clone();
+
+        let snippet = pg_num_raw.unwrap_or_else(|| sect_xml.chars().take(100).collect());
+
+        out.push((
+            SectionContinuityInfo {
+                section_idx,
+                is_body_trailing: slot.is_body_trailing,
+                para_idx: slot.para_idx,
+                orientation: if is_landscape {
+                    "landscape".to_string()
+                } else {
+                    "portrait".to_string()
+                },
+                section_type,
+                title_pg,
+                has_pg_num_type,
+                explicit_page_num_format,
+                effective_page_num_format,
+                page_num_start,
+                header_kinds,
+                footer_kinds,
+            },
+            snippet,
+        ));
+    }
+
+    Ok(out)
+}
+
+/// Inspects all body sections in document order with resolved page numbering formats
+/// and declared `<w:headerReference>` / `<w:footerReference>` variants.
+pub fn inspect_section_continuity(
+    doc_xml: &str,
+) -> Result<Vec<SectionContinuityInfo>, ReviewError> {
+    Ok(collect_section_continuity_with_snippets(doc_xml)?
+        .into_iter()
+        .map(|(info, _)| info)
+        .collect())
+}
+
+/// Audits multi-section `<w:pgNumType>` continuity and suspected unintentional
+/// `link-to-previous` header/footer inheritance across sections:
+///
+/// - **`PAG_RESTART_CONTINUITY`**:
+///   1. Switching from Roman front-matter (`lowerRoman`/`upperRoman`) to `w:fmt="decimal"`
+///      without `w:start="1"` (pages continue from front-matter instead of starting at 1).
+///   2. Setting `w:start="1"` immediately after Roman front-matter without `w:fmt="decimal"`
+///      (inherited format keeps numbering in Roman numerals).
+///   3. Restarting Arabic numbering at `w:start="1"` in a mid-body section after an earlier
+///      numbered Arabic body section (unnumbered cover pages at section 0 without
+///      default/even headers/footers or `w:start` are treated as front-matter).
+/// - **`PAG_SECTION_LINK`**:
+///   - After an earlier section defines an inheritable (`default`/`even`) header or footer,
+///     a subsequent section changes orientation or restarts/changes `<w:pgNumType>` while
+///     defining no `<w:headerReference>` or `<w:footerReference>` override (silently
+///     inheriting the prior section's headers/footers via `link-to-previous`).
+pub fn audit_section_page_numbering(
+    doc_xml: &str,
+) -> Result<Vec<PageNumberContinuityIssue>, ReviewError> {
+    let entries = collect_section_continuity_with_snippets(doc_xml)?;
+    if entries.len() <= 1 {
+        return Ok(Vec::new());
+    }
+
+    let mut findings = Vec::new();
+    let mut seen_numbered_arabic_body = false;
+    let mut chain_has_inheritable_hf = false;
+
+    for (idx, (sec, snippet)) in entries.iter().enumerate() {
+        if idx > 0 {
+            let prev = &entries[idx - 1].0;
+            let prev_is_roman = is_roman_page_format(&prev.effective_page_num_format);
+            let cur_is_arabic = is_arabic_page_format(&sec.effective_page_num_format);
+            let cur_explicit = sec.explicit_page_num_format.as_deref();
+
+            if prev_is_roman {
+                if cur_explicit.is_some_and(is_arabic_page_format) && sec.page_num_start.is_none() {
+                    findings.push(PageNumberContinuityIssue {
+                        code: "PAG_RESTART_CONTINUITY".to_string(),
+                        section_idx: idx,
+                        para_idx: sec.para_idx,
+                        message: format!(
+                            "section {idx} switches page numbering from {} to decimal without w:start=\"1\" (pages continue from front-matter instead of starting at 1)",
+                            prev.effective_page_num_format
+                        ),
+                        snippet: snippet.clone(),
+                    });
+                } else if sec.page_num_start == Some(1) && cur_explicit.is_none() {
+                    findings.push(PageNumberContinuityIssue {
+                        code: "PAG_RESTART_CONTINUITY".to_string(),
+                        section_idx: idx,
+                        para_idx: sec.para_idx,
+                        message: format!(
+                            "section {idx} sets w:start=\"1\" after {} front-matter without w:fmt=\"decimal\" (page numbers remain Roman numerals instead of switching to Arabic)",
+                            prev.effective_page_num_format
+                        ),
+                        snippet: snippet.clone(),
+                    });
+                }
+            } else if cur_is_arabic && sec.page_num_start == Some(1) && seen_numbered_arabic_body {
+                findings.push(PageNumberContinuityIssue {
+                    code: "PAG_RESTART_CONTINUITY".to_string(),
+                    section_idx: idx,
+                    para_idx: sec.para_idx,
+                    message: format!(
+                        "section {idx} restarts Arabic page numbering at 1 (w:start=\"1\") after an earlier numbered body section; omit w:start to continue numbering"
+                    ),
+                    snippet: snippet.clone(),
+                });
+            }
+
+            let defines_hf_override = !sec.header_kinds.is_empty() || !sec.footer_kinds.is_empty();
+            let orientation_changed = sec.orientation != prev.orientation;
+            let numbering_role_changed = sec.page_num_start.is_some()
+                || !sec
+                    .effective_page_num_format
+                    .eq_ignore_ascii_case(&prev.effective_page_num_format);
+
+            if chain_has_inheritable_hf
+                && !defines_hf_override
+                && (orientation_changed || numbering_role_changed)
+            {
+                let reason = if orientation_changed && numbering_role_changed {
+                    "changes orientation and <w:pgNumType> without overriding headers or footers (inherits previous section via link-to-previous)".to_string()
+                } else if orientation_changed {
+                    format!(
+                        "changes orientation ({} -> {}) without overriding headers or footers (inherits previous section via link-to-previous)",
+                        prev.orientation, sec.orientation
+                    )
+                } else {
+                    "restarts or changes <w:pgNumType> without overriding headers or footers (inherits previous section via link-to-previous)".to_string()
+                };
+                findings.push(PageNumberContinuityIssue {
+                    code: "PAG_SECTION_LINK".to_string(),
+                    section_idx: idx,
+                    para_idx: sec.para_idx,
+                    message: format!("section {idx} {reason}"),
+                    snippet: snippet.clone(),
+                });
+            }
+        }
+
+        if is_arabic_page_format(&sec.effective_page_num_format)
+            && (idx > 0 || has_inheritable_hf_ref(sec) || sec.page_num_start.is_some())
+        {
+            seen_numbered_arabic_body = true;
+        }
+        if has_inheritable_hf_ref(sec) {
+            chain_has_inheritable_hf = true;
+        }
+    }
+
+    Ok(findings)
 }
 
 #[cfg(test)]
@@ -3599,5 +3922,188 @@ mod tests {
         assert!(!xml.contains('\r'));
         assert!(xml.contains("<w:t>Top Line</w:t>"));
         assert!(xml.contains("<w:t>Bottom Line</w:t>"));
+    }
+
+    #[test]
+    fn watermark_injects_into_first_and_even_headers_and_clears_symmetrically() {
+        let doc_title_pg = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:r><w:t>Page 1</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:titlePg/><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+        let ct = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+        let settings_even = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:evenAndOddHeaders/></w:settings>"#;
+
+        let mut initial_parts = BTreeMap::new();
+        initial_parts.insert("word/settings.xml".to_string(), settings_even.to_string());
+
+        let wm1 = apply_watermark(
+            doc_title_pg,
+            rels,
+            ct,
+            &[
+                "word/document.xml".to_string(),
+                "word/settings.xml".to_string(),
+            ],
+            &initial_parts,
+            &WatermarkSpec {
+                text: "CONFIDENTIAL".to_string(),
+                color: "C0C0C0".to_string(),
+                angle: -45,
+                font: "Times New Roman".to_string(),
+                size_pt: 0,
+                clear: false,
+                section: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(wm1.sections_updated, vec![0]);
+        assert_eq!(
+            wm1.created_header_parts,
+            vec!["word/header1.xml", "word/header2.xml", "word/header3.xml"]
+        );
+        assert_eq!(wm1.updated_parts.len(), 3);
+        for part in &wm1.created_header_parts {
+            let hdr = wm1.updated_parts.get(part).unwrap();
+            assert_eq!(hdr.matches("PowerPlusWaterMarkObject1").count(), 1);
+            assert!(hdr.contains(r#"string="CONFIDENTIAL""#));
+        }
+        let doc1 = wm1.updated_doc_xml.as_deref().unwrap();
+        assert!(doc1.contains(r#"<w:headerReference w:type="default""#));
+        assert!(doc1.contains(r#"<w:headerReference w:type="first""#));
+        assert!(doc1.contains(r#"<w:headerReference w:type="even""#));
+        assert!(doc1.rfind("<w:headerReference").unwrap() < doc1.find("<w:pgSz").unwrap());
+
+        // Pre-existing first & even header text is preserved across updates, without duplicates,
+        // and cleared symmetrically even when settings.xml is omitted from part_contents.
+        let mut custom_parts = BTreeMap::new();
+        custom_parts.insert(
+            "word/header1.xml".to_string(),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Odd Running Head</w:t></w:r></w:p></w:hdr>"#.to_string(),
+        );
+        custom_parts.insert(
+            "word/header2.xml".to_string(),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>First Page Header</w:t></w:r></w:p></w:hdr>"#.to_string(),
+        );
+        custom_parts.insert(
+            "word/header3.xml".to_string(),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Even Running Head</w:t></w:r></w:p></w:hdr>"#.to_string(),
+        );
+        let rels1 = wm1.updated_rels_xml.as_deref().unwrap();
+        let ct1 = wm1.updated_content_types_xml.as_deref().unwrap();
+        let part_names1 = vec![
+            "word/document.xml".to_string(),
+            "word/header1.xml".to_string(),
+            "word/header2.xml".to_string(),
+            "word/header3.xml".to_string(),
+        ];
+
+        let wm2 = apply_watermark(
+            doc1,
+            rels1,
+            ct1,
+            &part_names1,
+            &custom_parts,
+            &WatermarkSpec {
+                text: "DRAFT".to_string(),
+                color: "808080".to_string(),
+                angle: -45,
+                font: "Georgia".to_string(),
+                size_pt: 48,
+                clear: false,
+                section: None,
+            },
+        )
+        .unwrap();
+        assert!(wm2.created_header_parts.is_empty());
+        assert_eq!(wm2.updated_parts.len(), 3);
+        assert!(wm2.updated_parts["word/header1.xml"].contains("Odd Running Head"));
+        assert!(wm2.updated_parts["word/header2.xml"].contains("First Page Header"));
+        assert!(wm2.updated_parts["word/header3.xml"].contains("Even Running Head"));
+
+        // Re-applying watermark updates without duplicating shapes.
+        let wm3 = apply_watermark(
+            doc1,
+            rels1,
+            ct1,
+            &part_names1,
+            &wm2.updated_parts,
+            &WatermarkSpec {
+                text: "FINAL".to_string(),
+                color: "A0A0A0".to_string(),
+                angle: 0,
+                font: "Times New Roman".to_string(),
+                size_pt: 40,
+                clear: false,
+                section: None,
+            },
+        )
+        .unwrap();
+        for p in ["word/header1.xml", "word/header2.xml", "word/header3.xml"] {
+            let xml = &wm3.updated_parts[p];
+            assert_eq!(xml.matches("PowerPlusWaterMarkObject1").count(), 1, "{p}");
+            assert!(xml.contains(r#"string="FINAL""#), "{p}");
+            assert!(!xml.contains(r#"string="DRAFT""#), "{p}");
+        }
+
+        // Clearing removes watermarks from all three header parts while preserving header text.
+        let wm_clear = apply_watermark(
+            doc1,
+            rels1,
+            ct1,
+            &part_names1,
+            &wm3.updated_parts,
+            &WatermarkSpec {
+                text: String::new(),
+                color: String::new(),
+                angle: -45,
+                font: String::new(),
+                size_pt: 0,
+                clear: true,
+                section: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(wm_clear.updated_parts.len(), 3);
+        assert!(!wm_clear.updated_parts["word/header1.xml"].contains("PowerPlusWaterMarkObject"));
+        assert!(!wm_clear.updated_parts["word/header2.xml"].contains("PowerPlusWaterMarkObject"));
+        assert!(!wm_clear.updated_parts["word/header3.xml"].contains("PowerPlusWaterMarkObject"));
+        assert!(wm_clear.updated_parts["word/header1.xml"].contains("Odd Running Head"));
+        assert!(wm_clear.updated_parts["word/header2.xml"].contains("First Page Header"));
+        assert!(wm_clear.updated_parts["word/header3.xml"].contains("Even Running Head"));
+    }
+
+    #[test]
+    fn section_continuity_inspector_and_audit_detect_restarts_and_links() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:pPr><w:r><w:t>Cover</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId1"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="lowerRoman" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Front</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/><w:pgNumType w:fmt="decimal" w:start="1"/></w:sectPr></w:pPr><w:r><w:t>Ch1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Ch2</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgNumType w:start="1"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let infos = inspect_section_continuity(doc).unwrap();
+        assert_eq!(infos.len(), 4);
+        assert_eq!(infos[0].effective_page_num_format, "decimal");
+        assert_eq!(infos[1].effective_page_num_format, "lowerRoman");
+        assert_eq!(infos[2].effective_page_num_format, "decimal");
+        assert_eq!(infos[3].effective_page_num_format, "decimal");
+        assert_eq!(infos[3].orientation, "landscape");
+        assert!(infos[3].header_kinds.is_empty());
+        assert!(infos[3].footer_kinds.is_empty());
+
+        let issues = audit_section_page_numbering(doc).unwrap();
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert_eq!(issues[0].code, "PAG_RESTART_CONTINUITY");
+        assert_eq!(issues[0].section_idx, 3);
+        assert_eq!(issues[1].code, "PAG_SECTION_LINK");
+        assert_eq!(issues[1].section_idx, 3);
     }
 }

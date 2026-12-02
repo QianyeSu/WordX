@@ -1511,9 +1511,8 @@ mod tests {
 
     #[test]
     fn table_style_presets_props_and_formula_create_settings_and_validate() {
-        let dir = std::env::temp_dir().join(format!("wordx_tbl_cmds_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_tbl_cmds");
+        let dir = _dir_guard.path();
         let path = dir.join("tbl.docx");
 
         apply_new(&path, "blank", "a4", None, None, true).unwrap();
@@ -1596,9 +1595,8 @@ mod tests {
 
     #[test]
     fn table_export_and_from_csv_cli_roundtrip_passes_validate() {
-        let dir = std::env::temp_dir().join(format!("wordx_tbl_csv_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_tbl_csv");
+        let dir = _dir_guard.path();
         let path = dir.join("doc.docx");
         let csv_path = dir.join("data.csv");
         let out_tsv = dir.join("exported.tsv");
@@ -1647,10 +1645,8 @@ mod tests {
 
     #[test]
     fn cli_tracked_delete_row_and_convert_to_text_validate_cleanly() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_table_track_unwrap_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_table_track_unwrap");
+        let dir = _dir_guard.path();
         let path = dir.join("tbl.docx");
         let csv_path = dir.join("tbl.csv");
         let converted_path = dir.join("converted.docx");
@@ -1719,9 +1715,8 @@ mod tests {
 
     #[test]
     fn cli_table_from_csv_handles_utf8_and_utf16le_bom_with_crlf() {
-        let dir = std::env::temp_dir().join(format!("wordx_table_csv_bom_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_table_csv_bom");
+        let dir = _dir_guard.path();
         let doc_path = dir.join("tbl.docx");
         let csv_u8_path = dir.join("u8.csv");
         let csv_le_path = dir.join("le.csv");

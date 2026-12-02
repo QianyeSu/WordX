@@ -3217,20 +3217,8 @@ pub fn cmd_cite_merge(
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cite_switch_{tag}_{}_{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp_dir(tag: &str) -> crate::config::TempDirGuard {
+        crate::config::TempDirGuard::create_unique(&format!("wordx_cite_switch_{tag}"))
     }
 
     fn sample_bib_entry(key: &str, family: &str, given: &str, year: &str) -> BibEntry {

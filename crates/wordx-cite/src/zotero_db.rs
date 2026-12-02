@@ -1983,16 +1983,9 @@ fn zotero_type_to_csl(type_name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!("wordx_cite_{label}_{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn make_temp_dir(label: &str) -> crate::TempDirGuard {
+        crate::TempDirGuard::create_unique(&format!("wordx_cite_{label}"))
     }
 
     fn create_sample_zotero_db(path: &Path) {
@@ -2298,9 +2291,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
 
     #[test]
     fn all_citable_and_collection_entries_filter_deleted_and_resolve_subcollections() {
-        let dir = env::temp_dir().join(format!("wordx_zotero_cols_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = make_temp_dir("zotero_cols");
         let db_file = dir.join("zotero.sqlite");
         create_sample_zotero_db(&db_file);
 
@@ -2388,9 +2379,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             vec!["See https://example.org/note for details".to_string()]
         );
 
-        let dir = env::temp_dir().join(format!("wordx_zotero7_extra_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = make_temp_dir("zotero7_extra");
         let db_file = dir.join("zotero.sqlite");
         create_sample_zotero_db(&db_file);
 
@@ -2582,9 +2571,7 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
 
     #[test]
     fn batch_hydration_and_audit_lookup_over_650_items_matches_full_library() {
-        let dir = std::env::temp_dir().join(format!("wordx_zdb_batch650_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = make_temp_dir("zdb_batch650");
         let db_file = dir.join("zotero.sqlite");
 
         {

@@ -1598,12 +1598,16 @@ pub fn apply_export_pages(
     let pdf_path = if is_pdf {
         input.to_path_buf()
     } else {
+        static EXPORT_PDF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = EXPORT_PDF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let tmp_pdf =
-            std::env::temp_dir().join(format!("wordx-export-{}-{nanos}.pdf", std::process::id()));
+        let tmp_pdf = std::env::temp_dir().join(format!(
+            "wordx-export-{}-{nanos}-{seq}.pdf",
+            std::process::id()
+        ));
         let bridge = select_bridge(true);
         bridge
             .export_pdf(input, &tmp_pdf)
@@ -2617,6 +2621,38 @@ pub fn parse_custom_kv_args(raw_pairs: &[String]) -> Result<Vec<(String, String)
         out.push((key.to_string(), v.to_string()));
     }
     Ok(out)
+}
+
+pub fn parse_custom_json_value(cval: &serde_json::Value) -> Result<Vec<(String, String)>, String> {
+    match cval {
+        serde_json::Value::Object(map) => {
+            let mut pairs = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let s = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    serde_json::Value::Null => String::new(),
+                    _ => {
+                        return Err(format!("custom property '{k}' must be scalar"));
+                    }
+                };
+                pairs.push((k.clone(), s));
+            }
+            Ok(pairs)
+        }
+        serde_json::Value::Array(arr) => {
+            let mut raw = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    "'custom' array entries must be 'key=value' strings".to_string()
+                })?;
+                raw.push(s.to_string());
+            }
+            parse_custom_kv_args(&raw)
+        }
+        _ => Err("'custom' must be an object or array of 'key=value' strings".to_string()),
+    }
 }
 
 pub fn cmd_meta_get(path: &Path, json_out: bool) -> Result<(), String> {
@@ -3848,9 +3884,8 @@ mod tests {
 
     #[test]
     fn sanitize_security_strips_macros_templates_tracking_links_and_validates_clean() {
-        let dir = std::env::temp_dir().join(format!("wordx_doc_sec_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_doc_sec");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("threat.docx");
 
         crate::commands::apply_new(&path, "blank", "a4", Some("Sec"), Some("Tester"), false)
@@ -3932,9 +3967,8 @@ mod tests {
 
     #[test]
     fn footnote_convert_and_props_roundtrip_passes_validate() {
-        let dir = std::env::temp_dir().join(format!("wordx_fn_conv_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fn_conv");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("notes.docx");
 
         crate::commands::apply_new(&path, "blank", "a4", None, None, true).unwrap();
@@ -3979,9 +4013,8 @@ mod tests {
 
     #[test]
     fn meta_get_set_preserves_zotero_prefs_and_style_import_passes_validate() {
-        let dir = std::env::temp_dir().join(format!("wordx_doc_meta_style_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_doc_meta_style");
+        let dir = _dir_guard.path().to_path_buf();
         let target_path = dir.join("target.docx");
         let ref_path = dir.join("ref.docx");
 
@@ -4100,14 +4133,8 @@ mod tests {
 
     #[test]
     fn split_by_heading1_section_and_ranges_validate_prune_media_preserve_zotero_and_dry_run() {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wordx_split_cli_test_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_split_cli_test");
+        let dir = _dir_guard.path().to_path_buf();
 
         let src_path = dir.join("manuscript.docx");
         crate::commands::apply_new(
@@ -4239,13 +4266,8 @@ mod tests {
 
     #[test]
     fn math_insert_numbered_and_suppress_line_numbers_roundtrip_passes_validate() {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("wordx_math_num_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_math_num");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("eq.docx");
         crate::commands::apply_new(&path, "nature", "a4", Some("Eq"), Some("Author"), false)
             .unwrap();
@@ -4324,14 +4346,8 @@ mod tests {
 
     #[test]
     fn chart_list_inspect_and_update_data_syncs_real_embedded_xlsx_and_validates() {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wordx_chart_cli_test_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_chart_cli_test");
+        let dir = _dir_guard.path().to_path_buf();
 
         let doc_path = dir.join("with_chart.docx");
         crate::commands::apply_new(
@@ -4494,14 +4510,8 @@ mod tests {
 
     #[test]
     fn sync_fields_creates_settings_syncs_xrefs_and_offline_cite_preview() {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wordx_sync_fields_cli_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_sync_fields_cli");
+        let dir = _dir_guard.path().to_path_buf();
         let doc_path = dir.join("sync_src.docx");
         crate::commands::apply_new(
             &doc_path,
@@ -4600,14 +4610,8 @@ mod tests {
         use std::net::TcpListener;
         use std::thread;
 
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wordx_sync_live_probe_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_sync_live_probe");
+        let dir = _dir_guard.path().to_path_buf();
         let doc_path = dir.join("probe.docx");
         crate::commands::apply_new(
             &doc_path,
@@ -4645,7 +4649,15 @@ mod tests {
 
         let dead = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_port = dead.local_addr().unwrap().port();
-        drop(dead);
+        let dead_handle = std::thread::spawn(move || {
+            let (mut stream, _) = dead.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        });
         let opts_closed = SyncFieldsOptions {
             zotero_refresh: true,
             zotero_port: Some(closed_port),
@@ -4654,6 +4666,7 @@ mod tests {
         let rep_closed =
             apply_sync_fields_full(&doc_path, &doc_path, &opts_closed, CommitOptions::default())
                 .unwrap();
+        dead_handle.join().unwrap();
         assert_eq!(rep_closed.zotero_running, Some(false));
         assert_eq!(rep_closed.zotero_port, Some(closed_port));
         assert!(!rep_closed.warnings.is_empty());
@@ -4737,14 +4750,8 @@ mod tests {
             }
         }
 
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("wordx_sync_word_coord_{}_{ts}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_sync_word_coord");
+        let dir = _dir_guard.path().to_path_buf();
         let doc_path = dir.join("coord.docx");
         let canonical_equiv_dest = dir.join(".").join("coord.docx");
         crate::commands::apply_new(
@@ -4878,10 +4885,8 @@ mod tests {
 
     #[test]
     fn sync_frontmatter_audits_and_syncs_two_sibling_docs_preserving_target_styles() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_sync_frontmatter_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_sync_frontmatter");
+        let dir = _dir_guard.path().to_path_buf();
         let src_path = dir.join("Main.docx");
         let ed_path = dir.join("Extended_Data.docx");
         let si_path = dir.join("SI.docx");
@@ -5033,10 +5038,8 @@ mod tests {
 
     #[test]
     fn apply_export_md_streams_media_matching_export_markdown() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_export_md_stream_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_export_md_stream");
+        let dir = _dir_guard.path().to_path_buf();
 
         let docx_path = dir.join("figures.docx");
         let md_path = dir.join("out.md");
@@ -5132,16 +5135,8 @@ mod tests {
 
     #[test]
     fn cmd_link_update_commits_atomically_across_body_and_footnotes_with_if_match() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cmd_link_update_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_link_update");
+        let dir = _dir_guard.path().to_path_buf();
 
         let docx_path = dir.join("manuscript.docx");
         let empty_zip =

@@ -1,9 +1,9 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::PkgError;
+use crate::{PackageLimits, PkgError, PkgResult, validate_docx_reader};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -138,6 +138,120 @@ pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
     }
     res?;
     Ok(backup)
+}
+
+/// Summary returned by [`restore_session_backup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreBackupReport {
+    pub target: PathBuf,
+    pub backup_path: PathBuf,
+    pub dry_run: bool,
+    pub backup_sha256: String,
+    pub backup_bytes: u64,
+    pub target_sha256_before: Option<String>,
+    pub target_bytes_before: Option<u64>,
+    pub target_sha256_after: Option<String>,
+    pub target_bytes_after: Option<u64>,
+}
+
+fn inspect_target_state(target: &Path) -> PkgResult<(Option<String>, Option<u64>)> {
+    if target.exists() {
+        let sha = sha256_file_hex(target)?;
+        let len = fs::metadata(target)?.len();
+        Ok((Some(sha), Some(len)))
+    } else {
+        Ok((None, None))
+    }
+}
+
+fn verify_expected_sha256(
+    expected_sha256: Option<&str>,
+    actual_sha256: Option<&str>,
+) -> PkgResult<()> {
+    if let Some(expected) = expected_sha256 {
+        let expected_norm = expected.trim().to_ascii_lowercase();
+        let actual = actual_sha256.unwrap_or("<missing>");
+        if actual != expected_norm {
+            return Err(PkgError::ConcurrentModification {
+                expected: expected_norm,
+                actual: actual.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Restores `target` from its single rolling session backup (`<stem>.backup_session.docx`).
+///
+/// Validates that the backup exists and is a valid `.docx` archive within [`PackageLimits::default`],
+/// optionally enforces `expected_sha256` against the current `target` on disk, and either reports
+/// the validated state without writing (`dry_run = true`) or atomically replaces `target` via
+/// [`write_bytes_atomic`] while leaving the session backup intact.
+pub fn restore_session_backup(
+    target: &Path,
+    expected_sha256: Option<&str>,
+    dry_run: bool,
+) -> PkgResult<RestoreBackupReport> {
+    let backup_path = session_backup_path(target);
+    if !backup_path.exists() {
+        return Err(PkgError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("session backup not found: {}", backup_path.display()),
+        )));
+    }
+    if !backup_path.is_file() {
+        return Err(PkgError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "session backup path is not a regular file: {}",
+                backup_path.display()
+            ),
+        )));
+    }
+
+    let limits = PackageLimits::default();
+    if dry_run {
+        let file = BufReader::new(fs::File::open(&backup_path)?);
+        validate_docx_reader(file, &limits)?;
+        let backup_sha256 = sha256_file_hex(&backup_path)?;
+        let backup_bytes = fs::metadata(&backup_path)?.len();
+        let (target_sha256_before, target_bytes_before) = inspect_target_state(target)?;
+        verify_expected_sha256(expected_sha256, target_sha256_before.as_deref())?;
+
+        return Ok(RestoreBackupReport {
+            target: target.to_path_buf(),
+            backup_path,
+            dry_run: true,
+            backup_sha256,
+            backup_bytes,
+            target_sha256_before,
+            target_bytes_before,
+            target_sha256_after: None,
+            target_bytes_after: None,
+        });
+    }
+
+    let backup_data = fs::read(&backup_path)?;
+    validate_docx_reader(Cursor::new(backup_data.as_slice()), &limits)?;
+    let backup_sha256 = sha256_hex(&backup_data);
+    let backup_bytes = backup_data.len() as u64;
+
+    let (target_sha256_before, target_bytes_before) = inspect_target_state(target)?;
+    verify_expected_sha256(expected_sha256, target_sha256_before.as_deref())?;
+
+    write_bytes_atomic(target, &backup_data, true)?;
+
+    Ok(RestoreBackupReport {
+        target: target.to_path_buf(),
+        backup_path,
+        dry_run: false,
+        backup_sha256: backup_sha256.clone(),
+        backup_bytes,
+        target_sha256_before,
+        target_bytes_before,
+        target_sha256_after: Some(backup_sha256),
+        target_bytes_after: Some(backup_bytes),
+    })
 }
 
 /// Atomically writes `bytes` to `dest` via a same-directory temp file.
@@ -549,10 +663,41 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, PkgError> {
 }
 
 #[cfg(test)]
+pub(crate) struct TempDirGuard(PathBuf);
+
+#[cfg(test)]
+impl TempDirGuard {
+    pub(crate) fn create_unique(prefix: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    #[cfg(windows)]
-    use super::PkgError;
-    use super::{sha256_file_hex, sha256_hex, temp_path_for, write_bytes_atomic};
+    use super::{
+        PkgError, refresh_session_backup, restore_session_backup, session_backup_path,
+        sha256_file_hex, sha256_hex, temp_path_for, write_bytes_atomic,
+    };
     use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -651,10 +796,10 @@ mod tests {
         chunked.update(&p130k[65536..]);
         assert_eq!(chunked.finalize_hex(), sha256_hex(&p130k));
 
-        let tmp = std::env::temp_dir().join(format!("wordx_sha_stream_{}.bin", std::process::id()));
+        let _tmp_guard = super::TempDirGuard::create_unique("wordx_sha_stream");
+        let tmp = _tmp_guard.path().join("payload.bin");
         fs::write(&tmp, &p130k).unwrap();
         assert_eq!(sha256_file_hex(&tmp).unwrap(), sha256_hex(&p130k));
-        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
@@ -903,6 +1048,207 @@ mod tests {
         assert!(!tmp2.exists());
         assert_eq!(fs::read(&dest).unwrap(), b"payload-v3");
         assert_eq!(fs::read(&backup).unwrap(), b"payload-v2");
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    fn build_minimal_docx(body_text: &str) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut w = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            w.start_file("word/document.xml", opts).unwrap();
+            w.write_all(
+                format!("<w:document><w:body><w:p><w:r><w:t>{body_text}</w:t></w:r></w:p></w:body></w:document>")
+                    .as_bytes(),
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn restore_session_backup_dry_run_validates_without_writing() {
+        let dir = TestDirGuard::new("restore_dry_run");
+        let target = dir.path().join("manuscript.docx");
+        let v1 = build_minimal_docx("v1-backup");
+        let v2 = build_minimal_docx("v2-current");
+
+        fs::write(&target, &v1).unwrap();
+        let backup = refresh_session_backup(&target).unwrap();
+        fs::write(&target, &v2).unwrap();
+
+        let v1_sha = sha256_hex(&v1);
+        let v2_sha = sha256_hex(&v2);
+
+        let report = restore_session_backup(&target, Some(&v2_sha), true).unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.target, target);
+        assert_eq!(report.backup_path, backup);
+        assert_eq!(report.backup_sha256, v1_sha);
+        assert_eq!(report.backup_bytes, v1.len() as u64);
+        assert_eq!(
+            report.target_sha256_before.as_deref(),
+            Some(v2_sha.as_str())
+        );
+        assert_eq!(report.target_bytes_before, Some(v2.len() as u64));
+        assert_eq!(report.target_sha256_after, None);
+        assert_eq!(report.target_bytes_after, None);
+
+        assert_eq!(fs::read(&target).unwrap(), v2);
+        assert_eq!(fs::read(&backup).unwrap(), v1);
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn restore_session_backup_live_rollback_replaces_target_and_keeps_backup() {
+        let dir = TestDirGuard::new("restore_live");
+        let target = dir.path().join("manuscript.docx");
+        let v1 = build_minimal_docx("v1-good");
+        let v2 = build_minimal_docx("v2-bad");
+
+        fs::write(&target, &v1).unwrap();
+        let backup = refresh_session_backup(&target).unwrap();
+        fs::write(&target, &v2).unwrap();
+
+        let v1_sha = sha256_hex(&v1);
+        let v2_sha = sha256_hex(&v2);
+
+        // Uppercase/whitespace-padded expected_sha256 should normalize and match.
+        let report = restore_session_backup(
+            &target,
+            Some(&format!("  {}  ", v2_sha.to_ascii_uppercase())),
+            false,
+        )
+        .unwrap();
+        assert!(!report.dry_run);
+        assert_eq!(report.target, target);
+        assert_eq!(report.backup_path, backup);
+        assert_eq!(report.backup_sha256, v1_sha);
+        assert_eq!(report.backup_bytes, v1.len() as u64);
+        assert_eq!(
+            report.target_sha256_before.as_deref(),
+            Some(v2_sha.as_str())
+        );
+        assert_eq!(report.target_bytes_before, Some(v2.len() as u64));
+        assert_eq!(report.target_sha256_after.as_deref(), Some(v1_sha.as_str()));
+        assert_eq!(report.target_bytes_after, Some(v1.len() as u64));
+
+        assert_eq!(fs::read(&target).unwrap(), v1);
+        assert_eq!(fs::read(&backup).unwrap(), v1);
+        let reopened = crate::DocxPackage::open(&target).unwrap();
+        assert!(
+            reopened
+                .read_part_string("word/document.xml")
+                .unwrap()
+                .contains("v1-good")
+        );
+        assert_eq!(count_tmp_files(dir.path()), 0);
+
+        // Restoring when target was deleted (with no expected_sha256) recreates target cleanly.
+        fs::remove_file(&target).unwrap();
+        let recreate = restore_session_backup(&target, None, false).unwrap();
+        assert_eq!(recreate.target_sha256_before, None);
+        assert_eq!(recreate.target_bytes_before, None);
+        assert_eq!(
+            recreate.target_sha256_after.as_deref(),
+            Some(v1_sha.as_str())
+        );
+        assert_eq!(fs::read(&target).unwrap(), v1);
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn restore_session_backup_rejects_if_match_mismatch_without_mutating() {
+        let dir = TestDirGuard::new("restore_if_match_mismatch");
+        let target = dir.path().join("manuscript.docx");
+        let v1 = build_minimal_docx("v1-backup");
+        let v2 = build_minimal_docx("v2-current");
+
+        fs::write(&target, &v1).unwrap();
+        let backup = refresh_session_backup(&target).unwrap();
+        fs::write(&target, &v2).unwrap();
+
+        let v2_sha = sha256_hex(&v2);
+        let stale_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+
+        for dry_run in [true, false] {
+            let err = restore_session_backup(&target, Some(stale_sha), dry_run).unwrap_err();
+            match err {
+                PkgError::ConcurrentModification { expected, actual } => {
+                    assert_eq!(expected, stale_sha);
+                    assert_eq!(actual, v2_sha);
+                }
+                other => panic!("expected ConcurrentModification, got {other:?}"),
+            }
+            assert_eq!(fs::read(&target).unwrap(), v2);
+            assert_eq!(fs::read(&backup).unwrap(), v1);
+        }
+
+        // Missing target with Some(expected_sha256) also reports ConcurrentModification("<missing>").
+        fs::remove_file(&target).unwrap();
+        let err = restore_session_backup(&target, Some(&v2_sha), false).unwrap_err();
+        assert!(matches!(
+            err,
+            PkgError::ConcurrentModification { ref actual, .. } if actual == "<missing>"
+        ));
+        assert!(!target.exists());
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn restore_session_backup_errors_when_missing_or_invalid_docx() {
+        let dir = TestDirGuard::new("restore_missing_invalid");
+        let target = dir.path().join("manuscript.docx");
+        let current = build_minimal_docx("current");
+        fs::write(&target, &current).unwrap();
+
+        // 1. Missing backup file -> NotFound with clear backup path in message.
+        let missing_err = restore_session_backup(&target, None, false).unwrap_err();
+        match &missing_err {
+            PkgError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+                let msg = io_err.to_string();
+                assert!(msg.contains("session backup not found"));
+                assert!(msg.contains("manuscript.backup_session.docx"));
+            }
+            other => panic!("expected Io NotFound, got {other:?}"),
+        }
+        assert_eq!(fs::read(&target).unwrap(), current);
+
+        // 2. Corrupt non-ZIP backup -> Zip error, target untouched.
+        let backup = session_backup_path(&target);
+        fs::write(&backup, b"not-a-valid-zip-docx").unwrap();
+        let corrupt_err = restore_session_backup(&target, None, false).unwrap_err();
+        assert!(matches!(corrupt_err, PkgError::Zip(_)));
+        assert_eq!(fs::read(&target).unwrap(), current);
+
+        // 3. Valid ZIP without word/document.xml -> MissingPart("word/document.xml"), target untouched.
+        {
+            use std::io::{Cursor, Write};
+            use zip::write::SimpleFileOptions;
+            use zip::{CompressionMethod, ZipWriter};
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut w = ZipWriter::new(&mut buf);
+                let opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                w.start_file("other/part.xml", opts).unwrap();
+                w.write_all(b"<ok/>").unwrap();
+                w.finish().unwrap();
+            }
+            fs::write(&backup, buf.into_inner()).unwrap();
+        }
+        let missing_part_err = restore_session_backup(&target, None, true).unwrap_err();
+        assert!(matches!(
+            missing_part_err,
+            PkgError::MissingPart(ref p) if p == "word/document.xml"
+        ));
+        assert_eq!(fs::read(&target).unwrap(), current);
         assert_eq!(count_tmp_files(dir.path()), 0);
     }
 }

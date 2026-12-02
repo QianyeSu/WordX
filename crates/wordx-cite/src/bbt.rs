@@ -719,12 +719,8 @@ mod tests {
 
     #[test]
     fn bbt_rpc_offline_closed_port_and_read_timeout_stay_bounded() {
-        // Closed ephemeral port fails fast
-        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_addr = closed_listener.local_addr().unwrap();
-        drop(closed_listener);
-
-        let offline = BbtClient::new(closed_addr.to_string(), Duration::from_millis(150));
+        // Unbindable port 0 fails fast without ephemeral drop/rebind TOCTOU
+        let offline = BbtClient::new("127.0.0.1:0", Duration::from_millis(150));
         assert!(offline.resolve_citekeys(&["Smith2024"]).is_err());
 
         // Slow server hits strict 150ms read timeout

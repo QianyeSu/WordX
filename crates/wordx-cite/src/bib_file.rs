@@ -1078,7 +1078,8 @@ ER  -
 
     #[test]
     fn bib_file_backend_searches_and_gets_by_keys() {
-        let dir = std::env::temp_dir();
+        let _dir_guard = crate::TempDirGuard::create_unique("wordx_bib_phase3");
+        let dir = _dir_guard.path();
         let path = dir.join("wordx_test_bib_phase3.bib");
         fs::write(
             &path,
@@ -1097,7 +1098,8 @@ ER  -
 
     #[test]
     fn bib_and_ris_search_parity_unicode_and_multi_token() {
-        let dir = std::env::temp_dir();
+        let _dir_guard = crate::TempDirGuard::create_unique("wordx_bib_ris_parity");
+        let dir = _dir_guard.path();
         let bib_path = dir.join("wordx_test_bib_parity_issue18.bib");
         let ris_path = dir.join("wordx_test_ris_parity_issue18.ris");
 
@@ -1187,7 +1189,8 @@ ER  -
         assert_eq!(parsed[1].year, "2023");
         assert_eq!(parsed[1].csl_json["DOI"], "10.1000/test.2023");
 
-        let dir = std::env::temp_dir();
+        let _dir_guard = crate::TempDirGuard::create_unique("wordx_csl_issue77");
+        let dir = _dir_guard.path();
         let json_path = dir.join("wordx_test_csl_issue77.json");
         fs::write(&json_path, format!(r#"{{ "items": {arr_json} }}"#)).unwrap();
         let backend = BibFileBackend::open(&json_path).unwrap();
@@ -1202,9 +1205,8 @@ ER  -
 
     #[test]
     fn bib_file_backend_opens_utf8_and_utf16le_bom_bib_ris_and_json() {
-        let dir = std::env::temp_dir().join(format!("wordx_bib_bom_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::TempDirGuard::create_unique("wordx_bib_bom");
+        let dir = _dir_guard.path();
 
         let encode_le = |s: &str| -> Vec<u8> {
             let mut out = vec![0xFF, 0xFE];

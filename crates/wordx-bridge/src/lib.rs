@@ -10,6 +10,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -81,7 +82,27 @@ pub fn select_bridge(live: bool) -> Box<dyn WordBridge> {
     }
 }
 
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
 struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn create_unique(prefix: &str) -> std::io::Result<Self> {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -417,13 +438,8 @@ pub(crate) fn export_pdf_libreoffice(doc_path: &Path, out_pdf: &Path) -> Result<
     }
 
     let clean_doc = normalize_external_tool_path(doc_path);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_dir = std::env::temp_dir().join(format!("wordx-lo-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&tmp_dir)?;
-    let _guard = TempDirGuard(tmp_dir.clone());
+    let _guard = TempDirGuard::create_unique("wordx-lo")?;
+    let tmp_dir = _guard.path().to_path_buf();
     let clean_tmp_dir = normalize_external_tool_path(&tmp_dir);
 
     let candidates = libreoffice_candidates();
@@ -664,14 +680,8 @@ fn render_pdf_pages_soffice_fallback(
     clean_pdf: &Path,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>, BridgeError> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_dir =
-        std::env::temp_dir().join(format!("wordx-pdf-png-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&tmp_dir)?;
-    let _guard = TempDirGuard(tmp_dir.clone());
+    let _guard = TempDirGuard::create_unique("wordx-pdf-png")?;
+    let tmp_dir = _guard.path().to_path_buf();
     let clean_tmp_dir = normalize_external_tool_path(&tmp_dir);
 
     let mut last_err: Option<String> = None;
@@ -900,66 +910,90 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn probes_mock_and_closed_zotero_connector_ports() {
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let live_port = listener.local_addr().unwrap().port();
+    fn spawn_mock_zotero_once(response: Option<&'static [u8]>) -> (u16, thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
             let mut buf = [0u8; 512];
-            let _ = stream.read(&mut buf);
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
-            let _ = stream.flush();
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&buf[..n]),
+                }
+            }
+            if let Some(bytes) = response {
+                let _ = stream.write_all(bytes);
+                let _ = stream.flush();
+            }
         });
-        probe_zotero_connector(live_port).unwrap();
-        handle.join().unwrap();
+        (port, handle)
+    }
 
-        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_port = dead.local_addr().unwrap().port();
-        drop(dead);
+    #[test]
+    fn probes_mock_and_closed_zotero_connector_ports() {
+        let (live_port, live_handle) = spawn_mock_zotero_once(Some(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        ));
+        probe_zotero_connector(live_port).unwrap();
+        live_handle.join().unwrap();
+
+        let (unavailable_port, unavailable_handle) = spawn_mock_zotero_once(Some(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ));
         assert!(matches!(
-            probe_zotero_connector(closed_port),
+            probe_zotero_connector(unavailable_port),
+            Err(BridgeError::NotAvailable(_))
+        ));
+        unavailable_handle.join().unwrap();
+
+        let (eof_port, eof_handle) = spawn_mock_zotero_once(None);
+        assert!(matches!(
+            probe_zotero_connector(eof_port),
+            Err(BridgeError::Automation(_))
+        ));
+        eof_handle.join().unwrap();
+
+        // Port 0 is never bindable as a listener, avoiding ephemeral-port drop/rebind TOCTOU.
+        assert!(matches!(
+            probe_zotero_connector(0),
             Err(BridgeError::NotAvailable(_))
         ));
     }
 
     #[test]
     fn export_pdf_and_render_pages_validate_missing_inputs_and_zero_dpi() {
+        let guard = TempDirGuard::create_unique("wordx-export-validate").unwrap();
         let bridge = select_bridge(false);
-        let missing = Path::new("/nonexistent/wordx_missing_doc.docx");
-        let out_pdf = std::env::temp_dir().join("wordx_unused_out.pdf");
+        let missing = guard.path().join("wordx_missing_doc.docx");
+        let out_pdf = guard.path().join("wordx_unused_out.pdf");
         assert!(matches!(
-            bridge.export_pdf(missing, &out_pdf),
+            bridge.export_pdf(&missing, &out_pdf),
             Err(BridgeError::InvalidPath(_))
         ));
 
-        let missing_pdf = Path::new("/nonexistent/wordx_missing.pdf");
-        let out_dir = std::env::temp_dir().join("wordx_unused_pages");
+        let missing_pdf = guard.path().join("wordx_missing.pdf");
+        let out_dir = guard.path().join("wordx_unused_pages");
         assert!(matches!(
-            render_pdf_pages(missing_pdf, &out_dir, 150),
+            render_pdf_pages(&missing_pdf, &out_dir, 150),
             Err(BridgeError::InvalidPath(_))
         ));
 
         // Zero DPI check with an existing dummy file.
-        let dummy = std::env::temp_dir().join(format!("wordx-dummy-{}.pdf", std::process::id()));
+        let dummy = guard.path().join("wordx-dummy.pdf");
         fs::write(&dummy, b"%PDF-1.4\n%%EOF\n").unwrap();
         let err = render_pdf_pages(&dummy, &out_dir, 0);
-        let _ = fs::remove_file(&dummy);
         assert!(matches!(err, Err(BridgeError::Automation(_))));
     }
 
     #[test]
     fn sorts_rendered_page_filenames_numerically() {
-        let dir = std::env::temp_dir().join(format!("wordx-sort-test-{}", std::process::id()));
-        let _guard = TempDirGuard(dir.clone());
-        fs::create_dir_all(&dir).unwrap();
+        let guard = TempDirGuard::create_unique("wordx-sort-test").unwrap();
         for n in [10, 2, 1] {
-            fs::write(dir.join(format!("page-{n}.png")), b"png").unwrap();
+            fs::write(guard.path().join(format!("page-{n}.png")), b"png").unwrap();
         }
-        let sorted = collect_sorted_page_pngs(&dir).unwrap();
+        let sorted = collect_sorted_page_pngs(guard.path()).unwrap();
         let names: Vec<String> = sorted
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -1080,10 +1114,8 @@ mod tests {
             PathBuf::from(r"\\srv\share\paper.docx")
         );
 
-        let dir = std::env::temp_dir().join(format!("wordx-norm-test-{}", std::process::id()));
-        let _guard = TempDirGuard(dir.clone());
-        fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("sample.pdf");
+        let guard = TempDirGuard::create_unique("wordx-norm-test").unwrap();
+        let file = guard.path().join("sample.pdf");
         fs::write(&file, b"%PDF-1.4\n%%EOF\n").unwrap();
         let normalized = normalize_external_tool_path(&file);
         assert!(normalized.is_absolute());
@@ -1142,13 +1174,20 @@ mod tests {
 
     #[test]
     fn rejects_empty_page_png_outputs() {
-        let dir = std::env::temp_dir().join(format!("wordx-empty-png-test-{}", std::process::id()));
-        let _guard = TempDirGuard(dir.clone());
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("page-1.png"), b"").unwrap();
-        assert!(collect_sorted_non_empty_page_pngs(&dir).unwrap().is_empty());
+        let guard = TempDirGuard::create_unique("wordx-empty-png-test").unwrap();
+        fs::write(guard.path().join("page-1.png"), b"").unwrap();
+        assert!(
+            collect_sorted_non_empty_page_pngs(guard.path())
+                .unwrap()
+                .is_empty()
+        );
 
-        fs::write(dir.join("page-1.png"), b"pngdata").unwrap();
-        assert_eq!(collect_sorted_non_empty_page_pngs(&dir).unwrap().len(), 1);
+        fs::write(guard.path().join("page-1.png"), b"pngdata").unwrap();
+        assert_eq!(
+            collect_sorted_non_empty_page_pngs(guard.path())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

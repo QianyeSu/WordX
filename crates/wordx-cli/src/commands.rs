@@ -14,9 +14,9 @@ use wordx_cite::{
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{
-    DocxPackage, DotxInstantiateOpts, NewDocOptions, NewDocPreset, PaperPreset, SaveOptions,
-    SaveReport, create_new_docx, decode_xml_bytes_to_string, instantiate_from_dotx,
-    resolve_rel_target_checked, sha256_file_hex,
+    DocxPackage, DotxInstantiateOpts, NewDocOptions, NewDocPreset, PaperPreset,
+    RestoreBackupReport, SaveOptions, SaveReport, create_new_docx, decode_xml_bytes_to_string,
+    instantiate_from_dotx, resolve_rel_target_checked, restore_session_backup, sha256_file_hex,
 };
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
@@ -378,6 +378,145 @@ fn commit_package_with_bridge(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct UndoReport {
+    pub target: String,
+    pub backup_path: String,
+    pub dry_run: bool,
+    pub backup_sha256: String,
+    pub backup_bytes: u64,
+    pub target_sha256_before: Option<String>,
+    pub target_bytes_before: Option<u64>,
+    pub target_sha256_after: Option<String>,
+    pub target_bytes_after: Option<u64>,
+    pub word_reopened: bool,
+}
+
+pub fn apply_undo_with_bridge(
+    file: &Path,
+    expected_sha256: Option<&str>,
+    dry_run: bool,
+    word_sync: bool,
+    test_bridge: Option<&dyn WordBridge>,
+) -> Result<UndoReport, String> {
+    if dry_run {
+        let rep = restore_session_backup(file, expected_sha256, true).map_err(|e| e.to_string())?;
+        return Ok(UndoReport {
+            target: rep.target.display().to_string(),
+            backup_path: rep.backup_path.display().to_string(),
+            dry_run: true,
+            backup_sha256: rep.backup_sha256,
+            backup_bytes: rep.backup_bytes,
+            target_sha256_before: rep.target_sha256_before,
+            target_bytes_before: rep.target_bytes_before,
+            target_sha256_after: rep.target_sha256_after,
+            target_bytes_after: rep.target_bytes_after,
+            word_reopened: false,
+        });
+    }
+
+    let owned_bridge = if word_sync && test_bridge.is_none() {
+        Some(select_bridge(true))
+    } else {
+        None
+    };
+    let bridge: Option<&dyn WordBridge> = if word_sync {
+        test_bridge.or(owned_bridge.as_deref())
+    } else {
+        None
+    };
+
+    let pre_close_sha256 = if bridge.is_some() && expected_sha256.is_some() && file.exists() {
+        Some(sha256_file_hex(file).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let was_open = if let Some(b) = bridge {
+        b.save_and_close(file).map_err(|e| e.to_string())?
+    } else {
+        false
+    };
+
+    let restore_res: Result<RestoreBackupReport, String> = (|| {
+        if let Some(pre_sha) = pre_close_sha256.as_deref() {
+            let post_sha = if file.exists() {
+                sha256_file_hex(file).map_err(|e| e.to_string())?
+            } else {
+                "<missing>".to_string()
+            };
+            if post_sha != pre_sha {
+                return Err(format!(
+                    "concurrent modification detected (CONFLICT_SHA256): Word save_and_close modified on-disk document (pre-close sha256 '{pre_sha}', post-close sha256 '{post_sha}')"
+                ));
+            }
+        }
+        restore_session_backup(file, expected_sha256, false).map_err(|e| e.to_string())
+    })();
+
+    match restore_res {
+        Ok(rep) => {
+            if was_open {
+                if let Some(b) = bridge {
+                    b.reopen(file).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(UndoReport {
+                target: rep.target.display().to_string(),
+                backup_path: rep.backup_path.display().to_string(),
+                dry_run: false,
+                backup_sha256: rep.backup_sha256,
+                backup_bytes: rep.backup_bytes,
+                target_sha256_before: rep.target_sha256_before,
+                target_bytes_before: rep.target_bytes_before,
+                target_sha256_after: rep.target_sha256_after,
+                target_bytes_after: rep.target_bytes_after,
+                word_reopened: was_open,
+            })
+        }
+        Err(err) => {
+            if was_open {
+                if let Some(b) = bridge {
+                    let _ = b.reopen(file);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+pub fn cmd_undo(
+    file: &Path,
+    expected_sha256: Option<&str>,
+    dry_run: bool,
+    word_sync: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let rep = apply_undo_with_bridge(file, expected_sha256, dry_run, word_sync, None)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
+    } else if rep.dry_run {
+        println!(
+            "[DRY-RUN] Would restore {} from {} ({} bytes, sha256={}).",
+            rep.target, rep.backup_path, rep.backup_bytes, rep.backup_sha256
+        );
+    } else {
+        let reopen_note = if rep.word_reopened {
+            " (reopened in Word)"
+        } else {
+            ""
+        };
+        println!(
+            "[OK] Restored {} from {} ({} bytes, sha256={}){}.",
+            rep.target, rep.backup_path, rep.backup_bytes, rep.backup_sha256, reopen_note
+        );
+    }
+    Ok(())
+}
+
 /// Strips comment anchors/references from all reviewable parts and removes
 /// comment parts/relationships/overrides from `pkg`.
 pub fn strip_comments_from_package(pkg: &mut DocxPackage) -> Result<usize, String> {
@@ -432,14 +571,14 @@ fn package_part_summary(pkg: &DocxPackage) -> (String, usize, usize, usize) {
     (sha256, parts.len(), media_count, headers_footers_count)
 }
 
-pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
-    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let (sha256, parts_count, media_count, headers_footers_count) = package_part_summary(&pkg);
-    let doc_xml = pkg
-        .read_part_string("word/document.xml")
-        .map_err(|e| e.to_string())?;
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
-    let cite_rep = validate_citations(&doc_xml, &idx);
+pub fn build_inspect_report_from_cached(
+    path: &Path,
+    pkg: &DocxPackage,
+    doc_xml: &str,
+    idx: &DocumentIndex,
+) -> Result<InspectReport, String> {
+    let (sha256, parts_count, media_count, headers_footers_count) = package_part_summary(pkg);
+    let cite_rep = validate_citations(doc_xml, idx);
     let comments_count = if pkg.has_part("word/comments.xml") {
         let cxml = pkg
             .read_part_string("word/comments.xml")
@@ -482,6 +621,15 @@ pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
         fields_count: idx.fields.len(),
         fast: false,
     })
+}
+
+pub fn build_inspect_report(path: &Path) -> Result<InspectReport, String> {
+    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    build_inspect_report_from_cached(path, &pkg, &doc_xml, &idx)
 }
 
 /// Fast single-pass streaming inspection bypassing full `DocumentIndex` construction
@@ -603,8 +751,10 @@ pub struct ParaView {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SearchHitItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     pub para_idx: usize,
     pub in_table: bool,
     pub style: Option<String>,
@@ -702,6 +852,7 @@ fn evaluate_search_para(
         }
         let rendered = render_paragraph_compact(para_xml, view);
         Some(SearchHitItem {
+            part: None,
             para_idx,
             in_table,
             style: style.map(str::to_string),
@@ -714,6 +865,7 @@ fn evaluate_search_para(
             None => rendered.contains(pattern),
         };
         matched.then(|| SearchHitItem {
+            part: None,
             para_idx,
             in_table,
             style: style.map(str::to_string),
@@ -797,6 +949,80 @@ pub fn search_paragraphs_streaming(
     hits.sort_by_key(|h| h.para_idx);
 
     Ok(hits)
+}
+
+/// Collects searchable OOXML story parts in deterministic document order:
+/// `word/document.xml`, `word/header*.xml`, `word/footer*.xml`,
+/// `word/footnotes.xml`, `word/endnotes.xml`, and `word/comments.xml`.
+pub fn collect_searchable_parts(pkg: &DocxPackage) -> Vec<String> {
+    let part_names = pkg.part_names();
+    let mut parts = Vec::new();
+    if pkg.has_part("word/document.xml") {
+        parts.push("word/document.xml".to_string());
+    }
+    let mut headers: Vec<String> = part_names
+        .iter()
+        .filter(|p| p.starts_with("word/header") && p.ends_with(".xml"))
+        .cloned()
+        .collect();
+    headers.sort();
+    parts.extend(headers);
+
+    let mut footers: Vec<String> = part_names
+        .iter()
+        .filter(|p| p.starts_with("word/footer") && p.ends_with(".xml"))
+        .cloned()
+        .collect();
+    footers.sort();
+    parts.extend(footers);
+
+    for tail in [
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+        "word/comments.xml",
+    ] {
+        if pkg.has_part(tail) {
+            parts.push(tail.to_string());
+        }
+    }
+    parts
+}
+
+/// Searches either a single resolved part or `--part all` across body, headers, footers,
+/// footnotes, endnotes, and comments, tagging `part` on every returned match.
+pub fn search_docx_parts(
+    pkg: &DocxPackage,
+    cached_doc: Option<(&str, &DocumentIndex)>,
+    part: Option<&str>,
+    pattern: &str,
+    use_regex: bool,
+    view: ReadView,
+) -> Result<Vec<SearchHitItem>, String> {
+    let is_all = part
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    let targets = if is_all {
+        collect_searchable_parts(pkg)
+    } else {
+        vec![resolve_part_path(part)]
+    };
+
+    let mut all_hits = Vec::new();
+    for target in targets {
+        let mut part_hits = if target == "word/document.xml"
+            && let Some((doc_xml, doc_idx)) = cached_doc
+        {
+            search_paragraphs(doc_xml, doc_idx, pattern, use_regex, view)?
+        } else {
+            let xml = pkg.read_part_string(&target).map_err(|e| e.to_string())?;
+            search_paragraphs_streaming(xml.as_bytes(), pattern, use_regex, view)?
+        };
+        for h in &mut part_hits {
+            h.part = Some(target.clone());
+        }
+        all_hits.extend(part_hits);
+    }
+    Ok(all_hits)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1938,16 +2164,29 @@ thread_local! {
     static CHECK_SINGLE_DOC_INDEX_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn open_docx_counted(path: &Path) -> Result<DocxPackage, String> {
+pub(crate) fn open_docx_counted(path: &Path) -> Result<DocxPackage, String> {
     #[cfg(test)]
     CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.set(c.get() + 1));
     DocxPackage::open(path).map_err(|e| e.to_string())
 }
 
-fn parse_doc_index_counted(doc_xml: &str) -> Result<DocumentIndex, String> {
+pub(crate) fn parse_doc_index_counted(doc_xml: &str) -> Result<DocumentIndex, String> {
     #[cfg(test)]
     CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.set(c.get() + 1));
     DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_counted_io() {
+    CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.set(0));
+    CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn counted_io_counts() -> (usize, usize) {
+    let opens = CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.get());
+    let indexes = CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.get());
+    (opens, indexes)
 }
 
 fn is_core_validate_part(part_name: &str) -> bool {
@@ -2062,22 +2301,54 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
     Ok(build_validate_report_from_pkg(&pkg)?.report)
 }
 
+pub fn build_validate_report_from_cached(
+    pkg: &DocxPackage,
+    doc_xml: &str,
+    idx: &DocumentIndex,
+) -> Result<ValidateOut, String> {
+    let (report, _, _, _) = build_validate_report_core(pkg, doc_xml, idx)?;
+    Ok(report)
+}
+
 fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let idx = parse_doc_index_counted(&doc_xml)?;
+    let (report, part_names, decoded_parts, decode_errors) =
+        build_validate_report_core(pkg, &doc_xml, &idx)?;
+    Ok(ValidateArtifacts {
+        report,
+        part_names,
+        doc_xml,
+        idx,
+        decoded_parts,
+        decode_errors,
+    })
+}
+
+fn build_validate_report_core(
+    pkg: &DocxPackage,
+    doc_xml: &str,
+    idx: &DocumentIndex,
+) -> Result<
+    (
+        ValidateOut,
+        Vec<String>,
+        BTreeMap<String, String>,
+        BTreeMap<String, String>,
+    ),
+    String,
+> {
     let part_names = pkg.part_names();
     let batch_targets: Vec<&str> = part_names
         .iter()
-        .filter(|p| is_core_validate_part(p))
+        .filter(|p| is_core_validate_part(p) && p.as_str() != "word/document.xml")
         .map(String::as_str)
         .collect();
-    let mut raw_parts = pkg
+    let raw_parts = pkg
         .read_parts_batch(&batch_targets)
         .map_err(|e| e.to_string())?;
-
-    let doc_bytes = raw_parts
-        .remove("word/document.xml")
-        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
-    let doc_xml =
-        decode_xml_bytes_to_string("word/document.xml", doc_bytes).map_err(|e| e.to_string())?;
 
     let mut decoded_parts: BTreeMap<String, String> = BTreeMap::new();
     let mut decode_errors: BTreeMap<String, String> = BTreeMap::new();
@@ -2092,9 +2363,8 @@ fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts
         decode_batch_into_maps(extra_raw, &mut decoded_parts, &mut decode_errors);
     }
 
-    let idx = parse_doc_index_counted(&doc_xml)?;
-    let mut cite_rep = validate_citations(&doc_xml, &idx);
-    let mut zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
+    let mut cite_rep = validate_citations(doc_xml, idx);
+    let mut zotero_track_changes_hazards = detect_zotero_track_changes_hazards(doc_xml, idx);
 
     let mut part_errors = Vec::new();
 
@@ -2120,12 +2390,12 @@ fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts
     };
 
     let mut broken_hyperlinks = if let Some(rels_xml) = doc_rels_xml {
-        validate_hyperlinks(&doc_xml, rels_xml)
+        validate_hyperlinks(doc_xml, rels_xml)
     } else {
         Vec::new()
     };
 
-    let mut bookmark_errors = validate_bookmarks(&doc_xml);
+    let mut bookmark_errors = validate_bookmarks(doc_xml);
 
     let declared_rels = match doc_rels_xml {
         Some(rels_xml) => {
@@ -2144,7 +2414,7 @@ fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts
     let empty_rels = std::collections::HashSet::new();
     validate_para_ids_and_doc_invariants(
         "word/document.xml",
-        &doc_xml,
+        doc_xml,
         Some((
             "word/_rels/document.xml.rels",
             declared_rels.as_ref().unwrap_or(&empty_rels),
@@ -2264,7 +2534,7 @@ fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts
 
     for issue in wordx_review::lint::lint_word_windows_refusal_parts(
         &part_names,
-        &doc_xml,
+        doc_xml,
         decoded_parts.get("word/settings.xml").map(String::as_str),
         decoded_parts.get("word/numbering.xml").map(String::as_str),
         decoded_parts.get("docProps/custom.xml").map(String::as_str),
@@ -2286,7 +2556,7 @@ fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts
         ));
     }
 
-    let mut docpr_refs: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml.as_str())];
+    let mut docpr_refs: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml)];
     for (part, xml) in &decoded_parts {
         let is_docpr_part = ((part.starts_with("word/header") || part.starts_with("word/footer"))
             && part.ends_with(".xml"))
@@ -2311,8 +2581,8 @@ fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts
         Err(_) => Vec::new(),
     };
 
-    let mut xml_refs_all: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml.as_str())];
-    let mut xml_refs_no_ct: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml.as_str())];
+    let mut xml_refs_all: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml)];
+    let mut xml_refs_no_ct: Vec<(&str, &str)> = vec![("word/document.xml", doc_xml)];
     let mut rels_refs: Vec<(&str, &str)> = Vec::new();
     for (name, xml) in &decoded_parts {
         if name.ends_with(".rels") {
@@ -2388,14 +2658,7 @@ fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts
         security_audit,
         warnings,
     };
-    Ok(ValidateArtifacts {
-        report,
-        part_names,
-        doc_xml,
-        idx,
-        decoded_parts,
-        decode_errors,
-    })
+    Ok((report, part_names, decoded_parts, decode_errors))
 }
 
 pub fn cmd_validate(path: &Path, json_out: bool) -> Result<(), String> {
@@ -3994,8 +4257,8 @@ mod tests {
 
     #[test]
     fn validate_catches_bad_rels_mime_invalid_para_id_missing_rid_and_dup_rev_id() {
-        let dir = std::env::temp_dir().join("wordx_cmd_validate_test");
-        let _ = std::fs::create_dir_all(&dir);
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_validate_test");
+        let dir = _dir_guard.path().to_path_buf();
         let p = dir.join("bad.docx");
         let empty_zip: Vec<u8> =
             b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -4148,10 +4411,8 @@ mod tests {
 
     #[test]
     fn validate_detects_duplicate_zip_entries_duplicate_docpr_and_unused_media_warning() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_cmd_validate_issue19_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_validate_issue19");
+        let dir = _dir_guard.path().to_path_buf();
 
         let empty_zip: Vec<u8> =
             b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -4249,10 +4510,8 @@ mod tests {
 
     #[test]
     fn validate_report_flags_broken_and_duplicate_bookmarks() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_validate_bookmarks_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_validate_bookmarks");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("broken_bookmarks.docx");
 
         let empty_zip: Vec<u8> =
@@ -4320,9 +4579,8 @@ mod tests {
 
     #[test]
     fn stats_command_counts_bilingual_and_syncs_app_xml() {
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_stats_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_stats");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("stats.docx");
 
         let empty_zip: Vec<u8> =
@@ -4402,9 +4660,8 @@ mod tests {
 
     #[test]
     fn validate_catches_escaping_and_unsafe_rels_targets() {
-        let dir = std::env::temp_dir().join(format!("wordx_rels_escape_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_rels_escape");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("escape.docx");
 
         let empty_zip: Vec<u8> =
@@ -4448,9 +4705,8 @@ mod tests {
 
     #[test]
     fn new_command_scaffolds_valid_docx_passing_validate_and_academic_lint() {
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_new_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_new");
+        let dir = _dir_guard.path().to_path_buf();
 
         for (preset, paper) in [
             ("blank", "a4"),
@@ -4492,9 +4748,8 @@ mod tests {
 
     #[test]
     fn textbox_replace_syncs_choice_and_fallback_and_passes_validate() {
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_textbox_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_textbox");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("tb.docx");
 
         apply_new(&path, "blank", "a4", Some("TB"), Some("Tester"), false).unwrap();
@@ -4626,9 +4881,8 @@ mod tests {
 
     #[test]
     fn inspect_fast_and_streaming_search_match_full_index_parity_on_large_doc() {
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_stream_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_stream");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("large.docx");
 
         apply_new(&path, "blank", "a4", Some("Perf"), Some("Tester"), false).unwrap();
@@ -4712,9 +4966,8 @@ mod tests {
 
     #[test]
     fn batch_validate_stats_and_lint_preserve_exact_multipart_parity() {
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_batch_val_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_batch_val");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("multipart.docx");
 
         apply_new(&path, "blank", "a4", Some("Batch"), Some("Tester"), false).unwrap();
@@ -4777,9 +5030,8 @@ mod tests {
 
     #[test]
     fn submission_lint_flags_pii_and_hidden_text_and_clears_after_sanitize() {
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_sub_lint_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_sub_lint");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("manuscript.docx");
         apply_new(
             &path,
@@ -4834,9 +5086,8 @@ mod tests {
 
     #[test]
     fn presets_have_zero_naked_superscripts_and_cli_lint_audit_catch_them() {
-        let dir = std::env::temp_dir().join(format!("wordx_cli_naked_sup_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cli_naked_sup");
+        let dir = _dir_guard.path().to_path_buf();
 
         for preset in ["nature", "academic-zh", "academic-en"] {
             let p = dir.join(format!("{preset}.docx"));
@@ -4894,9 +5145,8 @@ mod tests {
 
     #[test]
     fn presets_have_zero_acronym_or_symbol_lint_and_cli_catches_acr_sym() {
-        let dir = std::env::temp_dir().join(format!("wordx_cli_acr_sym_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cli_acr_sym");
+        let dir = _dir_guard.path().to_path_buf();
 
         for preset in ["nature", "academic-en", "academic-zh"] {
             let p = dir.join(format!("{preset}.docx"));
@@ -4999,8 +5249,8 @@ mod tests {
         assert!(!lint_exceeds_threshold(&warn_only, FailOn::Error));
         assert!(lint_exceeds_threshold(&warn_only, FailOn::Warning));
 
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_checkdir_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_checkdir");
+        let dir = _dir_guard.path().to_path_buf();
         let sub = dir.join("nested");
         std::fs::create_dir_all(&sub).unwrap();
 
@@ -5092,9 +5342,8 @@ mod tests {
 
     #[test]
     fn template_inspect_and_fill_across_body_header_and_table_rows() {
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_tpl_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_tpl");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("tpl.docx");
         let data_path = dir.join("vars.json");
 
@@ -5172,9 +5421,8 @@ mod tests {
 
     #[test]
     fn xref_sync_pageref_and_lint_xref_diagnostics_work() {
-        let dir = std::env::temp_dir().join(format!("wordx_cmd_xref_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_xref");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("xref_lint.docx");
 
         apply_new(&path, "blank", "a4", Some("Xref"), Some("Tester"), false).unwrap();
@@ -5228,10 +5476,8 @@ mod tests {
 
     #[test]
     fn dry_run_diff_preview_and_doctor_diagnostics_work() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_cmd_doctor_diff_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_doctor_diff");
+        let dir = _dir_guard.path().to_path_buf();
         let path = dir.join("sample.docx");
 
         apply_new(
@@ -5388,9 +5634,8 @@ mod tests {
         );
         assert_eq!(same_as_default, default_candidates);
 
-        let root =
-            std::env::temp_dir().join(format!("wordx_doctor_lo_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let _root_guard = crate::config::TempDirGuard::create_unique("wordx_doctor_lo_test");
+        let root = _root_guard.path().to_path_buf();
         let pf_dir = root.join("ProgramFiles");
         let pf86_dir = root.join("ProgramFilesX86");
         let pf_str = pf_dir.to_string_lossy().to_string();
@@ -5465,16 +5710,8 @@ mod tests {
             out
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cmd_validate_bom_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_validate_bom");
+        let dir = _dir_guard.path().to_path_buf();
 
         let valid_path = dir.join("bom_valid.docx");
         apply_new(
@@ -5666,14 +5903,8 @@ mod tests {
             }
         }
 
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cmd_commit_bridge_{}_{ts}",
-            std::process::id()
-        ));
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_commit_bridge");
+        let dir = _dir_guard.path().to_path_buf();
         let sub_dir = dir.join("sub");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&sub_dir).unwrap();
@@ -5859,16 +6090,8 @@ mod tests {
 
     #[test]
     fn validate_skips_unreferenced_extra_xml_and_keeps_media_security_audits_accurate() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cmd_selective_val_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_selective_val");
+        let dir = _dir_guard.path().to_path_buf();
 
         let path = dir.join("selective.docx");
         apply_new(
@@ -6021,16 +6244,8 @@ mod tests {
 
     #[test]
     fn check_single_docx_bounded_opens_and_indexes_once_with_identical_results() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cmd_single_pass_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_single_pass");
+        let dir = _dir_guard.path().to_path_buf();
 
         let clean_doc = dir.join("clean.docx");
         apply_new(
@@ -6183,16 +6398,8 @@ mod tests {
 
     #[test]
     fn validate_checks_rels_revs_para_ids_links_and_bookmarks_across_notes_headers_footers() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cmd_multipart_val_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_multipart_val");
+        let dir = _dir_guard.path().to_path_buf();
 
         let bad_path = dir.join("multipart_bad.docx");
         apply_new(
@@ -6480,16 +6687,8 @@ mod tests {
 
     #[test]
     fn validate_and_lint_detect_word_for_windows_refusal_triggers() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cmd_win_refusal_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_win_refusal");
+        let dir = _dir_guard.path().to_path_buf();
 
         let bad_path = dir.join("win_refusal.docx");
         apply_new(
@@ -6596,16 +6795,8 @@ mod tests {
 
     #[test]
     fn cmd_template_fill_decodes_bom_and_utf16_json_data() {
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_cmd_tmpl_bom_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_tmpl_bom");
+        let dir = _dir_guard.path().to_path_buf();
 
         let src_path = dir.join("tmpl.docx");
         apply_new(
@@ -6686,6 +6877,143 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_cli_restores_session_backup_with_dry_run_if_match_and_word_sync() {
+        use std::cell::RefCell;
+        use wordx_bridge::{BridgeError, FieldSyncBridgeReport, PageLine};
+
+        struct MockUndoBridge {
+            was_open: bool,
+            events: RefCell<Vec<String>>,
+        }
+
+        impl WordBridge for MockUndoBridge {
+            fn is_live(&self) -> bool {
+                true
+            }
+
+            fn save_and_close(&self, doc_path: &Path) -> Result<bool, BridgeError> {
+                self.events
+                    .borrow_mut()
+                    .push(format!("save_and_close:{}", doc_path.display()));
+                Ok(self.was_open)
+            }
+
+            fn reopen(&self, doc_path: &Path) -> Result<(), BridgeError> {
+                self.events
+                    .borrow_mut()
+                    .push(format!("reopen:{}", doc_path.display()));
+                Ok(())
+            }
+
+            fn locate_phrase(
+                &self,
+                _doc_path: &Path,
+                _phrase: &str,
+            ) -> Result<Option<PageLine>, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+
+            fn export_pdf(&self, _doc_path: &Path, _out_pdf: &Path) -> Result<(), BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+
+            fn sync_fields(&self, _doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+        }
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_undo");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("manuscript.docx");
+
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Version One"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        let v1_bytes = std::fs::read(&doc_path).unwrap();
+        let v1_sha = sha256_file_hex(&doc_path).unwrap();
+
+        // Commit an edit with session_backup = true so *.backup_session.docx is created.
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            &doc_xml.replace("Version One", "Version Two"),
+        );
+        let save_rep = commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions {
+                session_backup: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(save_rep.backup_path.is_some());
+        let v2_bytes = std::fs::read(&doc_path).unwrap();
+        let v2_sha = sha256_file_hex(&doc_path).unwrap();
+        assert_ne!(v1_bytes, v2_bytes);
+
+        // 1. Dry-run validates without mutating target or calling WordBridge.
+        let bridge_dry = MockUndoBridge {
+            was_open: true,
+            events: RefCell::new(Vec::new()),
+        };
+        let dry_rep =
+            apply_undo_with_bridge(&doc_path, Some(&v2_sha), true, true, Some(&bridge_dry))
+                .unwrap();
+        assert!(dry_rep.dry_run);
+        assert!(!dry_rep.word_reopened);
+        assert_eq!(dry_rep.backup_sha256, v1_sha);
+        assert_eq!(
+            dry_rep.target_sha256_before.as_deref(),
+            Some(v2_sha.as_str())
+        );
+        assert_eq!(dry_rep.target_sha256_after, None);
+        assert!(bridge_dry.events.borrow().is_empty());
+        assert_eq!(std::fs::read(&doc_path).unwrap(), v2_bytes);
+
+        // 2. Mismatched --if-match fails cleanly with exit code 3 and leaves target untouched.
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+        let err = apply_undo_with_bridge(&doc_path, Some(bad_sha), false, false, None).unwrap_err();
+        assert_eq!(classify_error_exit_code(&err), EXIT_SHA256_CONFLICT);
+        assert_eq!(std::fs::read(&doc_path).unwrap(), v2_bytes);
+
+        // 3. Live restore with --word-sync closes Word, restores v1, keeps backup, and reopens.
+        let bridge_live = MockUndoBridge {
+            was_open: true,
+            events: RefCell::new(Vec::new()),
+        };
+        let live_rep =
+            apply_undo_with_bridge(&doc_path, Some(&v2_sha), false, true, Some(&bridge_live))
+                .unwrap();
+        assert!(!live_rep.dry_run);
+        assert!(live_rep.word_reopened);
+        assert_eq!(
+            live_rep.target_sha256_after.as_deref(),
+            Some(v1_sha.as_str())
+        );
+        assert_eq!(std::fs::read(&doc_path).unwrap(), v1_bytes);
+        let backup_path = wordx_pkg::session_backup_path(&doc_path);
+        assert!(backup_path.exists());
+        assert_eq!(
+            *bridge_live.events.borrow(),
+            vec![
+                format!("save_and_close:{}", doc_path.display()),
+                format!("reopen:{}", doc_path.display()),
+            ]
+        );
     }
 }
 
@@ -7190,8 +7518,13 @@ pub fn run_doctor_report() -> DoctorReport {
     });
 
     // 4. Temp directory writability + RAM disk / CARGO_TARGET_DIR status
+    static DOCTOR_PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let tmp = std::env::temp_dir();
-    let probe = tmp.join(format!(".wordx_doctor_probe_{}", std::process::id()));
+    let probe_seq = DOCTOR_PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = tmp.join(format!(
+        ".wordx_doctor_probe_{}_{probe_seq}",
+        std::process::id()
+    ));
     let tmp_ok = std::fs::write(&probe, "ok").is_ok();
     let _ = std::fs::remove_file(&probe);
     checks.push(DoctorCheck {

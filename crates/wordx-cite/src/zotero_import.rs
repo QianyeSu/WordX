@@ -975,18 +975,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    fn make_temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_zotero_import_{tag}_{}_{nanos}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn make_temp_dir(tag: &str) -> crate::TempDirGuard {
+        crate::TempDirGuard::create_unique(&format!("wordx_zotero_import_{tag}"))
     }
 
     fn create_dedup_sqlite_db(path: &Path) {
@@ -1415,12 +1405,27 @@ mod tests {
         )
         .unwrap();
 
+        // Unbindable port 0 triggers deterministic connection-refused error without drop/rebind TOCTOU.
+        let unreach_err = connector_http_request(0, "GET", "/connector/ping", None, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(unreach_err.contains("127.0.0.1:0"));
+        assert!(unreach_err.contains("Zotero Desktop"));
+
+        // Held 503 listener exercises import_bib_files_to_zotero unavailable-port handling deterministically.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let unavailable_port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+        });
 
         let opts = ZoteroImportOptions {
-            port: Some(closed_port),
+            port: Some(unavailable_port),
             skip_duplicates: false,
             dry_run: false,
             ..Default::default()
@@ -1428,8 +1433,9 @@ mod tests {
         let err = import_bib_files_to_zotero(&[bib_path], &opts)
             .unwrap_err()
             .to_string();
-        assert!(err.contains(&closed_port.to_string()));
-        assert!(err.contains("Zotero Desktop"));
+        handle.join().unwrap();
+        assert!(err.contains(&unavailable_port.to_string()));
+        assert!(err.contains("Zotero Connector"));
 
         assert_eq!(
             redact_home_with("/home/alice/Zotero/zotero.sqlite", Some("/home/alice/")),

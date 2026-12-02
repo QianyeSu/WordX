@@ -2149,7 +2149,7 @@ fn append_markdown_core(
     let date_iso = opts
         .date_iso
         .clone()
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        .unwrap_or_else(crate::time_util::utc_now_iso8601);
     let mut tb = if opts.track_changes {
         Some(TrackChangeBuilder::new(
             &opts.author,

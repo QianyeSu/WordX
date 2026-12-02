@@ -350,14 +350,34 @@ mod tests {
         assert!(decode_text_bytes_to_string(&[0xFF, 0xFE, 0x41]).is_err());
         assert!(decode_text_bytes_to_string(&[0xFF, 0xFE, 0x00, 0xD8]).is_err());
 
-        let dir = std::env::temp_dir().join(format!("wordx_span_bom_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        struct TempDirGuard(std::path::PathBuf);
+        impl TempDirGuard {
+            fn create_unique(prefix: &str) -> Self {
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let dir = std::env::temp_dir()
+                    .join(format!("{prefix}_{}_{nanos}_{seq}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+        }
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _dir_guard = TempDirGuard::create_unique("wordx_span_bom");
+        let dir = &_dir_guard.0;
         let path_le = dir.join("utf16le.txt");
         let path_u8 = dir.join("utf8bom.txt");
         std::fs::write(&path_le, &utf16_le).unwrap();
         std::fs::write(&path_u8, &utf8_bom).unwrap();
         assert_eq!(read_text_file_bom_aware(&path_le).unwrap(), sample);
         assert_eq!(read_text_file_bom_aware(&path_u8).unwrap(), sample);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
