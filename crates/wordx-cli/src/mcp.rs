@@ -30,14 +30,16 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
-    CiteSwitchStyleOptions, apply_cite_audit, apply_cite_bib_init, apply_cite_edit_with_specs,
-    apply_cite_export_bib, apply_cite_import, apply_cite_inject_with_bbt, apply_cite_merge,
-    apply_cite_prefs_get, apply_cite_prefs_set, apply_cite_repair, apply_cite_styles_info,
-    apply_cite_styles_install, apply_cite_styles_list, apply_cite_styles_search,
-    apply_cite_switch_style, apply_cite_sync_preview_with_options, apply_cite_unformat_endnote,
-    apply_cite_upgrade_temp, build_inject_item_specs, parse_citation_mode,
-    parse_preview_cite_style, resolve_bib_export_format, resolve_inject_display_and_locator_label,
-    search_citations_data_filtered, search_citations_data_with_bbt,
+    CiteSwitchStyleOptions, apply_cite_audit_in_library, apply_cite_bib_init,
+    apply_cite_edit_with_specs_in_library, apply_cite_export_bib, apply_cite_import_with_opts,
+    apply_cite_inject_with_bbt_and_library, apply_cite_merge, apply_cite_prefs_get,
+    apply_cite_prefs_set, apply_cite_relink, apply_cite_repair_with_options,
+    apply_cite_styles_info, apply_cite_styles_install, apply_cite_styles_list,
+    apply_cite_styles_search, apply_cite_switch_style, apply_cite_sync_preview_with_options,
+    apply_cite_unformat_endnote, apply_cite_upgrade_temp_in_library, build_inject_item_specs,
+    list_zotero_libraries, parse_citation_mode, parse_preview_cite_style,
+    resolve_bib_export_format, resolve_inject_display_and_locator_label,
+    search_citations_data_with_bbt_and_library,
 };
 use crate::commands::{
     CommitOptions, PaginatedResult, ParaView, ReadView, StatsCliReport, apply_cite_unlink,
@@ -69,13 +71,13 @@ use crate::figure_cmds::{
     rule_to_old_new_pairs,
 };
 use crate::format_cmds::{
-    FormatTocOptions, apply_format_break, apply_format_clean_outline, apply_format_clear,
-    apply_format_fonts, apply_format_landscape, apply_format_math, apply_format_page_border,
-    apply_format_page_break, apply_format_page_num, apply_format_page_pkg,
-    apply_format_style_set_with_opts, apply_format_toc_styles, apply_format_toc_with_opts,
-    apply_format_watermark, apply_header_footer_list, apply_header_footer_set,
-    apply_header_footer_unlink, build_para_scope, parse_outline_level_opt, parse_tri_bool,
-    parse_twips_or_length,
+    FormatBibStyleOptions, FormatTocOptions, apply_format_bib_style, apply_format_break,
+    apply_format_clean_outline, apply_format_clear, apply_format_fonts, apply_format_landscape,
+    apply_format_math, apply_format_page_border, apply_format_page_break, apply_format_page_num,
+    apply_format_page_pkg, apply_format_style_set_with_opts, apply_format_toc_styles,
+    apply_format_toc_with_opts, apply_format_watermark, apply_header_footer_list,
+    apply_header_footer_set, apply_header_footer_unlink, build_para_scope, parse_outline_level_opt,
+    parse_tri_bool, parse_twips_or_length,
 };
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
@@ -1082,11 +1084,25 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         "wordx_list" => opt_str(args, "action") != Some("ls"),
         "wordx_sdt" => !matches!(opt_str(args, "action"), Some("list" | "get")),
         "wordx_link" => !matches!(opt_str(args, "action"), Some("list" | "check")),
+        "wordx_cite_edit" => {
+            matches!(opt_str(args, "action"), Some("relink" | "repair"))
+                && !opt_bool(args, "dry_run", false)
+                || !matches!(opt_str(args, "action"), Some("relink" | "repair"))
+        }
         "wordx_cite_sync_preview" => {
             !(matches!(
                 opt_str(args, "action"),
                 Some("prefs_get" | "styles_list" | "styles_search" | "styles_info")
-            ) || (opt_str(args, "action") == Some("import") && opt_bool(args, "dry_run", false)))
+            ) || (matches!(
+                opt_str(args, "action"),
+                Some("import" | "relink" | "repair")
+            ) && opt_bool(args, "dry_run", false)))
+        }
+        "wordx_format_apply" => {
+            !(matches!(
+                opt_str(args, "target"),
+                Some("harden_bib_style" | "bib_style")
+            ) && opt_bool(args, "dry_run", false))
         }
         "wordx_sanitize" => !opt_bool(args, "inspect_only", false),
         "wordx_export" => {
@@ -2059,22 +2075,34 @@ fn dispatch_tool(
             let tags = parse_str_list_arg(args, "tag");
             let item_types = parse_str_list_arg(args, "type");
             let collection = opt_str(args, "collection").map(str::to_string);
+            let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+            let list_libraries = opt_bool(args, "list_libraries", false);
             let recursive = opt_bool(args, "recursive", false);
             let export_arg = opt_str(args, "export");
             let output_arg = opt_str(args, "output");
             let has_lib_filters = opt_str(args, "db").is_some()
                 || opt_str(args, "bib").is_some()
+                || library.is_some()
                 || collection.is_some()
                 || recursive
                 || !tags.is_empty()
                 || !item_types.is_empty();
+            if list_libraries {
+                let explicit_db = match opt_str(args, "db") {
+                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                    None => None,
+                };
+                let (source, libs) =
+                    list_zotero_libraries(explicit_db.as_deref(), cfg.zotero_db_path.as_deref())?;
+                return Ok(json!({ "source": source, "libraries": libs }));
+            }
             if export_arg.is_none() && output_arg.is_some() {
                 return Err("'output' requires 'export' ('bib'|'ris'|'json')".to_string());
             }
             if let Some(file_raw) = opt_str(args, "file") {
                 if has_lib_filters {
                     return Err(
-                        "specify either 'file' or Zotero library filters ('db'/'bib'/'collection'/'tag'/'type'), not both"
+                        "specify either 'file' or Zotero library filters ('db'/'bib'/'library'/'collection'/'tag'/'type'), not both"
                             .to_string(),
                     );
                 }
@@ -2120,13 +2148,16 @@ fn dispatch_tool(
                     tags,
                     item_types,
                 };
-                let (_, hits) = search_citations_data_filtered(
+                let (_, hits) = search_citations_data_with_bbt_and_library(
                     "",
                     limit.max(50),
                     explicit_db.as_deref(),
                     cfg.zotero_db_path.as_deref(),
                     bib_file.as_deref(),
                     &filter,
+                    false,
+                    None,
+                    library,
                 )?;
                 let paged = paginate_items(hits, offset, limit, max_bytes);
                 serde_json::to_value(paged).map_err(|e| e.to_string())
@@ -2148,28 +2179,39 @@ fn dispatch_tool(
             )
             .map_err(|e| e.to_string())?;
             let info = backend.db_info().map_err(|e| e.to_string())?;
-            serde_json::to_value(info).map_err(|e| e.to_string())
+            if opt_bool(args, "list_libraries", false) {
+                let libraries = backend.list_libraries().map_err(|e| e.to_string())?;
+                Ok(json!({ "db_info": info, "libraries": libraries }))
+            } else {
+                serde_json::to_value(info).map_err(|e| e.to_string())
+            }
         }
         "wordx_cite_search" => {
-            let query = opt_str(args, "query").unwrap_or("");
-            let limit = opt_usize(args, "limit").unwrap_or(10);
             let explicit_db = match opt_str(args, "db") {
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                 None => None,
             };
+            if opt_bool(args, "list_libraries", false) {
+                let (source, libraries) =
+                    list_zotero_libraries(explicit_db.as_deref(), cfg.zotero_db_path.as_deref())?;
+                return Ok(json!({ "source": source, "libraries": libraries }));
+            }
+            let query = opt_str(args, "query").unwrap_or("");
+            let limit = opt_usize(args, "limit").unwrap_or(10);
             let bib_file = match opt_str(args, "bib") {
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                 None => None,
             };
             let use_bbt = opt_bool(args, "bbt", false);
             let bbt_url = opt_str(args, "bbt_url");
+            let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
             let filter = ZoteroSearchFilter {
                 collection: opt_str(args, "collection").map(str::to_string),
                 recursive: opt_bool(args, "recursive", false),
                 tags: parse_str_list_arg(args, "tag"),
                 item_types: parse_str_list_arg(args, "type"),
             };
-            let (source, hits) = search_citations_data_with_bbt(
+            let (source, hits) = search_citations_data_with_bbt_and_library(
                 query,
                 limit,
                 explicit_db.as_deref(),
@@ -2178,6 +2220,7 @@ fn dispatch_tool(
                 &filter,
                 use_bbt,
                 bbt_url,
+                library,
             )?;
             Ok(json!({ "source": source, "hits": hits }))
         }
@@ -2192,13 +2235,15 @@ fn dispatch_tool(
                 None => None,
             };
             let collection = opt_str(args, "collection");
+            let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
             let cached = doc_cache.get_or_load(&file)?;
-            let rep = apply_cite_audit(
+            let rep = apply_cite_audit_in_library(
                 &cached.pkg,
                 explicit_db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib_file.as_deref(),
                 collection,
+                library,
             )?;
             serde_json::to_value(rep).map_err(|e| e.to_string())
         }
@@ -3101,7 +3146,8 @@ fn dispatch_tool(
             };
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let mut rep = apply_cite_inject_with_bbt(
+            let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+            let mut rep = apply_cite_inject_with_bbt_and_library(
                 &mut pkg,
                 opt_str(args, "part"),
                 args.get("note_id").and_then(|v| v.as_u64()),
@@ -3120,6 +3166,7 @@ fn dispatch_tool(
                 bib_file.as_deref(),
                 opt_bool(args, "bbt", false),
                 opt_str(args, "bbt_url"),
+                library,
                 opt_str(args, "style"),
                 opt_bool(args, "superscript", true),
                 track,
@@ -3412,11 +3459,75 @@ fn dispatch_tool(
             let dest_raw = opt_str(args, "output")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
             let target = req_str(args, "target")?;
+            let dest = if dry_run && matches!(target, "harden_bib_style" | "bib_style") {
+                dest_raw
+            } else {
+                sandbox.check_write_path(&dest_raw)?
+            };
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            if matches!(target, "harden_bib_style" | "bib_style") {
+                let hanging_indent = match args.get("hanging_indent") {
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(Value::Null) | None => None,
+                    Some(_) => {
+                        return Err(
+                            "invalid 'hanging_indent' (expected integer twips or length string)"
+                                .to_string(),
+                        );
+                    }
+                };
+                let space_before_twips = args
+                    .get("space_before_twips")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| {
+                        u32::try_from(n).map_err(|_| "space_before_twips overflow".to_string())
+                    })
+                    .transpose()?;
+                let space_after_twips = args
+                    .get("space_after_twips")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| u32::try_from(n).map_err(|_| "space_after_twips overflow".to_string()))
+                    .transpose()?;
+                let opts = FormatBibStyleOptions {
+                    latin_font: opt_str(args, "latin_font")
+                        .or_else(|| opt_str(args, "font"))
+                        .map(str::to_string),
+                    cjk_font: opt_str(args, "cjk_font")
+                        .or_else(|| opt_str(args, "east_asia"))
+                        .map(str::to_string),
+                    hanging_indent,
+                    space_before_twips,
+                    space_after_twips,
+                    line_spacing: opt_str(args, "line_spacing").map(str::to_string),
+                    create_if_missing: args.get("create_if_missing").and_then(|v| v.as_bool()),
+                    create_zotero_bibliography: opt_bool(args, "create_zotero_bibliography", false),
+                    dry_run,
+                };
+                let rep = apply_format_bib_style(&mut pkg, &opts)?;
+                let total_changed = rep.styles_updated + rep.styles_created;
+                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                let has_if_match = commit_opts.expected_sha256.is_some();
+                let sr = if (!dry_run && (total_changed > 0 || opt_str(args, "output").is_some()))
+                    || (has_if_match
+                        && (dry_run || total_changed > 0 || opt_str(args, "output").is_some()))
+                {
+                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                } else {
+                    None
+                };
+                return Ok(json!({
+                    "action": target,
+                    "styles_updated": rep.styles_updated,
+                    "styles_created": rep.styles_created,
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": sr.map(|r| r.destination.display().to_string())
+                }));
+            }
             let doc_xml = pkg
                 .read_part_string("word/document.xml")
                 .map_err(|e| e.to_string())?;
@@ -4983,8 +5094,102 @@ fn dispatch_tool(
             let dest_raw = opt_str(args, "output")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| input.clone());
-            let dest = sandbox.check_write_path(&dest_raw)?;
             let dry_run = opt_bool(args, "dry_run", false);
+            let action = opt_str(args, "action");
+            let dest = if dry_run && matches!(action, Some("relink" | "repair")) {
+                dest_raw
+            } else {
+                sandbox.check_write_path(&dest_raw)?
+            };
+
+            if action == Some("relink") {
+                let explicit_db = match opt_str(args, "db") {
+                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                    None => None,
+                };
+                let bib_file = match opt_str(args, "bib") {
+                    Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                    None => None,
+                };
+                let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+                let style = opt_str(args, "style");
+                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                let has_if_match = commit_opts.expected_sha256.is_some();
+                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let (rep, custom_props_updated) = apply_cite_relink(
+                    &mut pkg,
+                    explicit_db.as_deref(),
+                    cfg.zotero_db_path.as_deref(),
+                    bib_file.as_deref(),
+                    library,
+                    style,
+                    dry_run,
+                )?;
+                let sr = if (!dry_run
+                    && (rep.markers_relinked > 0 || opt_str(args, "output").is_some()))
+                    || (has_if_match
+                        && (dry_run
+                            || rep.markers_relinked > 0
+                            || opt_str(args, "output").is_some()))
+                {
+                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                } else {
+                    None
+                };
+                return Ok(json!({
+                    "action": "relink",
+                    "report": rep,
+                    "custom_props_updated": custom_props_updated,
+                    "dry_run": dry_run,
+                    "destination": sr.map(|r| r.destination.display().to_string())
+                }));
+            }
+
+            if action == Some("repair") {
+                let unwrap_track_hazards = opt_bool(args, "unwrap_track_hazards", false);
+                let harden_bib_style = opt_bool(args, "harden_bib_style", false);
+                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                let has_if_match = commit_opts.expected_sha256.is_some();
+                let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                let rep = apply_cite_repair_with_options(
+                    &mut pkg,
+                    wordx_cite::RepairOptions {
+                        unwrap_track_hazards,
+                    },
+                )?;
+                let bib_style = if harden_bib_style {
+                    Some(apply_format_bib_style(
+                        &mut pkg,
+                        &FormatBibStyleOptions {
+                            dry_run,
+                            ..Default::default()
+                        },
+                    )?)
+                } else {
+                    None
+                };
+                let bib_changes = bib_style
+                    .as_ref()
+                    .map(|b| b.styles_updated + b.styles_created)
+                    .unwrap_or(0);
+                let sr = if rep.repairs_applied > 0
+                    || bib_changes > 0
+                    || opt_str(args, "output").is_some()
+                    || has_if_match
+                {
+                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                } else {
+                    None
+                };
+                return Ok(json!({
+                    "action": "repair",
+                    "report": rep,
+                    "bib_style": bib_style,
+                    "dry_run": dry_run,
+                    "destination": sr.map(|r| r.destination.display().to_string())
+                }));
+            }
+
             let merge_adjacent = opt_bool(args, "merge_adjacent", false);
             let merge_fields: Vec<String> = args
                 .get("merge_fields")
@@ -4996,7 +5201,7 @@ fn dispatch_tool(
                 })
                 .unwrap_or_default();
 
-            if merge_adjacent || !merge_fields.is_empty() {
+            if action == Some("merge") || merge_adjacent || !merge_fields.is_empty() {
                 let style_mode = opt_str(args, "style_mode");
                 let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
                 let rep = apply_cite_merge(&mut pkg, &merge_fields, merge_adjacent, style_mode)?;
@@ -5007,6 +5212,12 @@ fn dispatch_tool(
                     "dry_run": dry_run,
                     "destination": sr.map(|r| wordx_cite::redact_home_path(&r.destination.display().to_string()))
                 }));
+            }
+
+            if let Some(other) = action.filter(|a| *a != "edit") {
+                return Err(format!(
+                    "unknown wordx_cite_edit action '{other}' (expected edit|merge|repair|relink)"
+                ));
             }
 
             let field = req_str(args, "field")?;
@@ -5036,6 +5247,7 @@ fn dispatch_tool(
                 Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                 None => None,
             };
+            let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
             let item_specs_str = args.get("item_specs").and_then(|v| match v {
                 Value::String(s) => Some(s.clone()),
                 Value::Null => None,
@@ -5047,7 +5259,7 @@ fn dispatch_tool(
                 other => serde_json::to_string(other).ok(),
             });
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-            let rep = apply_cite_edit_with_specs(
+            let rep = apply_cite_edit_with_specs_in_library(
                 &mut pkg,
                 field,
                 &append_keys,
@@ -5063,6 +5275,7 @@ fn dispatch_tool(
                 explicit_db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib_file.as_deref(),
+                library,
             )?;
             let sr = commit_package(
                 &mut pkg,
@@ -5187,16 +5400,24 @@ fn dispatch_tool(
                     };
                     let skip_duplicates = opt_bool(args, "skip_duplicates", true);
                     let split_cjk_names = opt_bool(args, "split_cjk_names", false);
-                    let report = apply_cite_import(
+                    let auto_language = opt_bool(args, "auto_language", false);
+                    let library = opt_str(args, "library")
+                        .or_else(|| opt_str(args, "group"))
+                        .map(str::to_string);
+                    let report = apply_cite_import_with_opts(
                         &files,
-                        collection,
-                        &tags,
-                        explicit_db.as_deref(),
-                        cfg.zotero_db_path.as_deref(),
-                        port,
-                        skip_duplicates,
-                        split_cjk_names,
-                        dry_run,
+                        &wordx_cite::CiteImportOptions {
+                            collection: collection.map(str::to_string),
+                            tags,
+                            db: explicit_db,
+                            config_db: cfg.zotero_db_path.clone(),
+                            port,
+                            skip_duplicates,
+                            split_cjk_names,
+                            auto_language,
+                            library,
+                            dry_run,
+                        },
                     )?;
                     return serde_json::to_value(report).map_err(|e| e.to_string());
                 }
@@ -5284,13 +5505,40 @@ fn dispatch_tool(
                     let dest_raw = opt_str(args, "output")
                         .map(PathBuf::from)
                         .unwrap_or_else(|| input.clone());
-                    let dest = sandbox.check_write_path(&dest_raw)?;
                     let dry_run = opt_bool(args, "dry_run", false);
+                    let dest = if dry_run {
+                        dest_raw
+                    } else {
+                        sandbox.check_write_path(&dest_raw)?
+                    };
+                    let unwrap_track_hazards = opt_bool(args, "unwrap_track_hazards", false);
+                    let harden_bib_style = opt_bool(args, "harden_bib_style", false);
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                     let has_if_match = commit_opts.expected_sha256.is_some();
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_cite_repair(&mut pkg)?;
+                    let rep = apply_cite_repair_with_options(
+                        &mut pkg,
+                        wordx_cite::RepairOptions {
+                            unwrap_track_hazards,
+                        },
+                    )?;
+                    let bib_style = if harden_bib_style {
+                        Some(apply_format_bib_style(
+                            &mut pkg,
+                            &FormatBibStyleOptions {
+                                dry_run,
+                                ..Default::default()
+                            },
+                        )?)
+                    } else {
+                        None
+                    };
+                    let bib_changes = bib_style
+                        .as_ref()
+                        .map(|b| b.styles_updated + b.styles_created)
+                        .unwrap_or(0);
                     let sr = if rep.repairs_applied > 0
+                        || bib_changes > 0
                         || opt_str(args, "output").is_some()
                         || has_if_match
                     {
@@ -5298,11 +5546,18 @@ fn dispatch_tool(
                     } else {
                         None
                     };
-                    Ok(json!({
+                    let mut obj = json!({
                         "report": rep,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
-                    }))
+                    });
+                    if let (Some(bs), Value::Object(map)) = (bib_style, &mut obj) {
+                        map.insert(
+                            "bib_style".to_string(),
+                            serde_json::to_value(bs).map_err(|e| e.to_string())?,
+                        );
+                    }
+                    Ok(obj)
                 }
                 "upgrade_temp" => {
                     let dest_raw = opt_str(args, "output")
@@ -5318,19 +5573,71 @@ fn dispatch_tool(
                         Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
                         None => None,
                     };
+                    let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
                     let superscript = opt_bool(args, "superscript", false);
                     let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
-                    let rep = apply_cite_upgrade_temp(
+                    let rep = apply_cite_upgrade_temp_in_library(
                         &mut pkg,
                         explicit_db.as_deref(),
                         cfg.zotero_db_path.as_deref(),
                         bib_file.as_deref(),
+                        library,
                         superscript,
                     )?;
                     let sr = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
                     Ok(json!({
                         "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "relink" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let dest = if dry_run {
+                        dest_raw
+                    } else {
+                        sandbox.check_write_path(&dest_raw)?
+                    };
+                    let explicit_db = match opt_str(args, "db") {
+                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                        None => None,
+                    };
+                    let bib_file = match opt_str(args, "bib") {
+                        Some(p) => Some(sandbox.check_read_path(Path::new(p))?),
+                        None => None,
+                    };
+                    let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+                    let style = opt_str(args, "style");
+                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    let has_if_match = commit_opts.expected_sha256.is_some();
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let (rep, custom_props_updated) = apply_cite_relink(
+                        &mut pkg,
+                        explicit_db.as_deref(),
+                        cfg.zotero_db_path.as_deref(),
+                        bib_file.as_deref(),
+                        library,
+                        style,
+                        dry_run,
+                    )?;
+                    let sr = if (!dry_run
+                        && (rep.markers_relinked > 0 || opt_str(args, "output").is_some()))
+                        || (has_if_match
+                            && (dry_run
+                                || rep.markers_relinked > 0
+                                || opt_str(args, "output").is_some()))
+                    {
+                        commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                    } else {
+                        None
+                    };
+                    Ok(json!({
+                        "report": rep,
+                        "custom_props_updated": custom_props_updated,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
                     }))
@@ -5389,7 +5696,7 @@ fn dispatch_tool(
                     serde_json::to_value(rep).map_err(|e| e.to_string())
                 }
                 other => Err(format!(
-                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair|upgrade_temp|unformat_endnote|styles_list|styles_search|styles_info|styles_install|import|switch_style)"
+                    "unknown wordx_cite_sync_preview action '{other}' (expected sync|prefs_get|prefs_set|repair|upgrade_temp|relink|unformat_endnote|styles_list|styles_search|styles_info|styles_install|import|switch_style)"
                 )),
             }
         }
@@ -6116,13 +6423,16 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_list",
-            "List detected citation and bibliography fields in a .docx file, export embedded Zotero/EndNote references (export=bib|ris|json), or list filtered Zotero/bib library entries with pagination.",
+            "List detected citation and bibliography fields in a .docx file, export embedded Zotero/EndNote references (export=bib|ris|json), list personal/group Zotero libraries (list_libraries=true), or list filtered Zotero/bib library entries with pagination.",
             json!({
                 "file": { "type": "string" },
                 "export": { "type": "string", "enum": ["bib", "ris", "json"] },
                 "output": { "type": "string" },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
+                "library": { "type": "string" },
+                "group": { "type": "string" },
+                "list_libraries": { "type": "boolean" },
                 "collection": { "type": "string" },
                 "recursive": { "type": "boolean" },
                 "tag": { "description": "Filter by tag name or array of tag names" },
@@ -6136,13 +6446,16 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_db_info",
-            "Inspect local Zotero SQLite database discovery path, userID, and item counts (read-only).",
-            json!({ "db": { "type": "string" } }),
+            "Inspect local Zotero SQLite database discovery path, userID, item counts, and optionally personal/group libraries (list_libraries=true) (read-only).",
+            json!({
+                "db": { "type": "string" },
+                "list_libraries": { "type": "boolean" }
+            }),
             &[],
         ),
         tool_def(
             "wordx_cite_search",
-            "Search local Zotero SQLite (including extra field DOI/PMID/PMCID/arXiv/Citation Key, recursive collection, tag, and item type filters), Better BibTeX JSON-RPC (bbt=true), or an external .bib/.ris/.json file (read-only).",
+            "Search local Zotero SQLite (including extra field DOI/PMID/PMCID/arXiv/Citation Key, personal/group library filter, recursive collection, tag, and item type filters), Better BibTeX JSON-RPC (bbt=true), or an external .bib/.ris/.json file (read-only).",
             json!({
                 "query": { "type": "string" },
                 "limit": { "type": "integer", "minimum": 1 },
@@ -6150,6 +6463,9 @@ fn build_tool_definitions() -> Vec<Value> {
                 "bib": { "type": "string" },
                 "bbt": { "type": "boolean" },
                 "bbt_url": { "type": "string" },
+                "library": { "type": "string" },
+                "group": { "type": "string" },
+                "list_libraries": { "type": "boolean" },
                 "collection": { "type": "string" },
                 "recursive": { "type": "boolean" },
                 "tag": { "description": "Filter by Zotero tag name or array of tag names" },
@@ -6159,11 +6475,13 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_audit",
-            "Deep cross-part citation integrity audit: duplicate citationIDs, orphan fldChars, Track Changes hazards, ZOTERO_PREF_* checks, and missing/stale/uncited reference items (read-only).",
+            "Deep cross-part citation integrity audit: duplicate citationIDs, orphan fldChars, Track Changes hazards, ZOTERO_PREF_* checks, BCP-47 language tags, modified citation lock states, in-text vs bibliography cross-checks, and missing/stale/uncited reference items (read-only).",
             json!({
                 "file": { "type": "string" },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
+                "library": { "type": "string" },
+                "group": { "type": "string" },
                 "collection": { "type": "string" }
             }),
             &["file"],
@@ -6377,6 +6695,8 @@ fn build_tool_definitions() -> Vec<Value> {
                 "bib": { "type": "string" },
                 "bbt": { "type": "boolean" },
                 "bbt_url": { "type": "string" },
+                "library": { "type": "string" },
+                "group": { "type": "string" },
                 "style": { "type": "string" },
                 "superscript": { "type": "boolean" },
                 "track": { "type": "boolean" },
@@ -6471,12 +6791,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_apply",
-            "Apply text/para/page/math formatting, presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC style hardening, or stray outline-level cleanup.",
+            "Apply text/para/page/math formatting, presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC/Bibliography style hardening, or stray outline-level cleanup.",
             {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "toc_styles", "clean_outline", "math", "watermark", "page_border"] },
+                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "toc_styles", "bib_style", "harden_bib_style", "clean_outline", "math", "watermark", "page_border"] },
                     "all": { "type": "boolean" },
                     "include_tables": { "type": "boolean" },
                     "range": { "type": "string" },
@@ -6565,6 +6885,15 @@ fn build_tool_definitions() -> Vec<Value> {
                     "word_sync": { "type": "boolean" },
                     "if_match": { "type": "string" },
                     "dry_run": { "type": "boolean" }
+                }) {
+                    m.extend(extra);
+                }
+                if let Value::Object(extra) = json!({
+                    "hanging_indent": { "type": ["integer", "string"] },
+                    "space_before_twips": { "type": "integer", "minimum": 0 },
+                    "space_after_twips": { "type": "integer", "minimum": 0 },
+                    "create_if_missing": { "type": "boolean" },
+                    "create_zotero_bibliography": { "type": "boolean" }
                 }) {
                     m.extend(extra);
                 }
@@ -6857,10 +7186,11 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_edit",
-            "Append, remove, or update per-item CSL attributes (locator/label/prefix/suffix/suppress_author/update_attrs) inside an existing Zotero CSL citation field, or merge multiple/adjacent Zotero fields via merge_fields/merge_adjacent.",
+            "Append, remove, or update per-item CSL attributes (locator/label/prefix/suffix/suppress_author/update_attrs) inside an existing Zotero CSL citation field, merge multiple/adjacent Zotero fields via merge_fields/merge_adjacent, repair fields/Track Changes hazards (action=repair), or conservatively relink plain-text citations to live Zotero fields (action=relink).",
             json!({
                 "file": { "type": "string" },
                 "output": { "type": "string" },
+                "action": { "type": "string", "enum": ["edit", "merge", "repair", "relink"] },
                 "field": { "type": "string" },
                 "merge_fields": { "type": "array", "items": { "type": "string" } },
                 "merge_adjacent": { "type": "boolean" },
@@ -6876,6 +7206,11 @@ fn build_tool_definitions() -> Vec<Value> {
                 "update_attrs": { "type": "array", "items": { "type": "object" } },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
+                "library": { "type": "string" },
+                "group": { "type": "string" },
+                "style": { "type": "string" },
+                "unwrap_track_hazards": { "type": "boolean" },
+                "harden_bib_style": { "type": "boolean" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
                 "dry_run": { "type": "boolean" }
@@ -6884,11 +7219,11 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_sync_preview",
-            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), switch journal citation style one-shot (action=switch_style), repair broken Zotero fields (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), list/search/inspect/install CSL journal styles (action=styles_list|styles_search|styles_info|styles_install), or import .bib/.ris/CSL-JSON files into Zotero Desktop (action=import).",
+            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), switch journal citation style one-shot (action=switch_style), repair broken Zotero fields and Track Changes hazards (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), relink plain-text citations to live Zotero fields (action=relink), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), list/search/inspect/install CSL journal styles (action=styles_list|styles_search|styles_info|styles_install), or import .bib/.ris/CSL-JSON files into Zotero Desktop (action=import).",
             json!({
                 "file": { "type": "string" },
                 "files": { "type": "array", "items": { "type": "string" } },
-                "action": { "type": "string", "enum": ["sync", "switch_style", "prefs_get", "prefs_set", "repair", "upgrade_temp", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install", "import"] },
+                "action": { "type": "string", "enum": ["sync", "switch_style", "prefs_get", "prefs_set", "repair", "upgrade_temp", "relink", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install", "import"] },
                 "output": { "type": "string" },
                 "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
                 "sync_preview": { "type": "boolean" },
@@ -6898,11 +7233,16 @@ fn build_tool_definitions() -> Vec<Value> {
                 "word_sync": { "type": "boolean" },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
+                "library": { "type": "string" },
+                "group": { "type": "string" },
                 "collection": { "type": "string" },
                 "tags": { "type": "array", "items": { "type": "string" } },
                 "port": { "type": "integer" },
                 "skip_duplicates": { "type": "boolean" },
                 "split_cjk_names": { "type": "boolean" },
+                "auto_language": { "type": "boolean" },
+                "unwrap_track_hazards": { "type": "boolean" },
+                "harden_bib_style": { "type": "boolean" },
                 "superscript": { "type": "boolean" },
                 "style": { "type": "string" },
                 "style_ref": { "type": "string" },
@@ -16323,6 +16663,241 @@ mod tests {
                 .read_part_string("word/settings.xml")
                 .unwrap()
                 .contains("updateFields")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_wave3_citation_and_bib_style_suite_preserves_50_tools() {
+        assert_eq!(tool_definitions().len(), 50);
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_wave3_cite");
+        let dir = _dir_guard.path().to_path_buf();
+        let path = dir.join("manuscript.docx");
+        let bib_path = dir.join("refs.bib");
+        let db_path = dir.join("zotero.sqlite");
+
+        fs::write(
+            &bib_path,
+            concat!(
+                "@article{wang2024,\n",
+                "  author = {王明},\n",
+                "  title = {中文文档排版与索引方法},\n",
+                "  journal = {软件学报},\n",
+                "  year = {2024},\n",
+                "  language = {中文}\n",
+                "}\n"
+            ),
+        )
+        .unwrap();
+
+        let sql = concat!(
+            "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
+            "INSERT INTO settings VALUES ('account', 'userID', '12345678');",
+            "CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL, editable INTEGER, filesEditable INTEGER, archived INTEGER);",
+            "INSERT INTO libraries VALUES (1, 'user', 1, 1, 0), (2, 'group', 1, 1, 0);",
+            "CREATE TABLE groups (groupID INTEGER PRIMARY KEY, libraryID INTEGER NOT NULL, name TEXT NOT NULL, description TEXT);",
+            "INSERT INTO groups VALUES (987654, 2, 'Shared Lab', '');",
+            "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);",
+            "INSERT INTO itemTypes VALUES (1, 'journalArticle');",
+            "CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);",
+            "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, key TEXT, libraryID INT, dateModified TEXT);",
+            "INSERT INTO items VALUES (10, 1, 'USER0010', 1, '2026-01-01'), (20, 1, 'GRP00020', 2, '2026-01-02'), (21, 1, 'GRP00021', 2, '2026-01-03');",
+            "CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);",
+            "INSERT INTO fieldsCombined VALUES (1, 'title'), (2, 'date'), (3, 'publicationTitle');",
+            "CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);",
+            "INSERT INTO itemDataValues VALUES (1, 'Personal Study'), (2, '2020'), (3, 'Group Graph Algorithms'), (4, '2022'), (5, 'Group Matrix Solvers'), (6, '2023'), (7, 'Journal of Systems Engineering');",
+            "CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);",
+            "INSERT INTO itemData VALUES (10, 1, 1), (10, 2, 2), (20, 1, 3), (20, 2, 4), (20, 3, 7), (21, 1, 5), (21, 2, 6), (21, 3, 7);",
+            "CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);",
+            "INSERT INTO creatorTypes VALUES (1, 'author');",
+            "CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);",
+            "INSERT INTO creators VALUES (1, 'Ada', 'Lovelace', 0), (2, 'Alice', 'Smith', 0), (3, 'Bob', 'Zhang', 0);",
+            "CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);",
+            "INSERT INTO itemCreators VALUES (10, 1, 1, 0), (20, 2, 1, 0), (21, 3, 1, 0);"
+        );
+        let conn = rusqlite::Connection::open(&db_path).expect("open MCP test group sqlite db");
+        conn.execute_batch(sql)
+            .expect("seed MCP test group sqlite fixture");
+
+        apply_new(&path, "blank", "a4", Some("Wave3"), Some("Tester"), false).unwrap();
+        {
+            let entry = wordx_cite::BibEntry {
+                key: "BADLANG1".to_string(),
+                uri: "http://zotero.org/users/100/items/BADLANG1".to_string(),
+                title: "中文排版方法".to_string(),
+                first_author: "王".to_string(),
+                year: "2024".to_string(),
+                csl_json: serde_json::json!({
+                    "id": "BADLANG1",
+                    "type": "article-journal",
+                    "title": "中文排版方法",
+                    "author": [{ "family": "王", "given": "明" }],
+                    "issued": { "date-parts": [[2024]] },
+                    "language": "chinese"
+                }),
+            };
+            let z_field =
+                wordx_cite::ZoteroLiveBuilder::build_field_xml("cidW3", &[entry], "[1]", true)
+                    .unwrap()
+                    .replace("><w:t>[1]</w:t>", "><w:t>[99]</w:t>");
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                &format!(
+                    concat!(
+                        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                        r#"<w:p><w:r><w:t>Claim </w:t></w:r><w:ins w:id="1" w:author="Ed" w:date="2026-12-01T00:00:00Z">{z_field}</w:ins><w:r><w:t> and (Smith, 2022).</w:t></w:r></w:p>"#,
+                        r#"<w:p><w:r><w:t>Target</w:t></w:r></w:p>"#,
+                        r#"<w:p><w:r><w:t>References</w:t></w:r></w:p>"#,
+                        r#"<w:p><w:r><w:t>[1] 王明. 中文排版方法, 2024.</w:t></w:r></w:p>"#,
+                        r#"<w:sectPr/></w:body></w:document>"#,
+                    ),
+                    z_field = z_field
+                ),
+            );
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        let p = path.display().to_string();
+        let db_s = db_path.display().to_string();
+        let bib_s = bib_path.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_cite_db_info", "arguments": { "db": &db_s, "list_libraries": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_cite_search", "arguments": { "query": "Graph", "db": &db_s, "library": "Shared Lab" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_cite_audit", "arguments": { "file": &p } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "action": "import", "files": [&bib_s], "auto_language": true, "dry_run": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": &p, "action": "repair", "unwrap_track_hazards": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_cite_inject", "arguments": { "file": &p, "para": "p1", "keys": ["GRP00020"], "db": &db_s, "group": "987654" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "wordx_cite_edit", "arguments": { "file": &p, "field": "1", "append_keys": ["GRP00021"], "db": &db_s, "library": "Shared Lab" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "wordx_cite_edit", "arguments": { "file": &p, "action": "relink", "db": &db_s, "library": "Shared Lab", "style": "nature" } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p, "target": "harden_bib_style", "latin_font": "Times New Roman", "cjk_font": "SimSun", "hanging_indent": 420 } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p, "target": "harden_bib_style", "latin_font": "Times New Roman", "cjk_font": "SimSun", "hanging_indent": 420 } }
+            }),
+        );
+
+        let mut out_buf = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out_buf,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out_buf)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 11);
+        assert_eq!(resps[0]["result"]["tools"].as_array().unwrap().len(), 50);
+
+        let parse_text = |idx: usize| -> Value {
+            serde_json::from_str(resps[idx]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        let db_val = parse_text(1);
+        assert_eq!(db_val["libraries"].as_array().unwrap().len(), 2);
+
+        let search_val = parse_text(2);
+        assert_eq!(
+            search_val["hits"][0]["uri"],
+            "http://zotero.org/groups/987654/items/GRP00020"
+        );
+
+        let audit_val = parse_text(3);
+        assert!(audit_val["modified_lock_count"].as_u64().unwrap() >= 1);
+        let finding_codes: Vec<&str> = audit_val["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["code"].as_str())
+            .collect();
+        assert!(finding_codes.contains(&"ZOTERO_LANGUAGE_NON_BCP47"));
+        assert!(finding_codes.contains(&"ZOTERO_MODIFIED_LOCK"));
+
+        let imp_val = parse_text(4);
+        assert_eq!(imp_val["total_parsed"], 1);
+        assert_eq!(imp_val["dry_run"], true);
+
+        let rep_val = parse_text(5);
+        assert_eq!(
+            rep_val["report"]["unwrapped_track_hazards"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let inj_val = parse_text(6);
+        assert_eq!(
+            inj_val["uris"][0],
+            "http://zotero.org/groups/987654/items/GRP00020"
+        );
+
+        let edit_val = parse_text(7);
+        assert_eq!(edit_val["report"]["item_keys"].as_array().unwrap().len(), 2);
+
+        let relink_val = parse_text(8);
+        assert_eq!(relink_val["report"]["markers_relinked"], 1);
+
+        let bib1 = parse_text(9);
+        assert_eq!(
+            bib1["styles_updated"].as_u64().unwrap() + bib1["styles_created"].as_u64().unwrap(),
+            1
+        );
+
+        let bib2 = parse_text(10);
+        assert_eq!(bib2["styles_updated"], 0);
+        assert_eq!(bib2["styles_created"], 0);
+
+        let after_pkg = DocxPackage::open(&path).unwrap();
+        let doc_xml = after_pkg.read_part_string("word/document.xml").unwrap();
+        assert!(doc_xml.contains("http://zotero.org/groups/987654/items/GRP00020"));
+        assert!(doc_xml.contains("http://zotero.org/groups/987654/items/GRP00021"));
+        assert!(
+            !after_pkg.has_part("word/settings.xml")
+                || !after_pkg
+                    .read_part_string("word/settings.xml")
+                    .unwrap()
+                    .contains("updateFields")
         );
 
         let _ = fs::remove_dir_all(&dir);

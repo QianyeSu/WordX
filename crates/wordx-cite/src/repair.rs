@@ -9,6 +9,7 @@ use wordx_span::{
 };
 
 use crate::CiteError;
+use crate::audit::detect_zotero_modified_lock;
 use crate::backend::generate_citation_id;
 use crate::bib_sync::{
     build_field_xml_from_payload, contains_revision_tag, extract_field_run_style,
@@ -63,6 +64,70 @@ pub struct RepairedEndNoteField {
     pub display_text: String,
 }
 
+/// Options controlling `repair_citations_in_parts_with_options`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairOptions {
+    /// Safely lift intact `ADDIN ZOTERO_ITEM` / `ADDIN ZOTERO_BIBL` fields out of
+    /// `<w:ins ...>...</w:ins>` Track Changes markup via `PatchSet`.
+    #[serde(default)]
+    pub unwrap_track_hazards: bool,
+}
+
+/// Record of an intact Zotero field safely lifted out of `<w:ins>` Track Changes markup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnwrappedTrackHazard {
+    pub part: String,
+    pub field_index: usize,
+    pub kind: CitationKind,
+    pub para_idx: Option<usize>,
+    pub citation_id: Option<String>,
+    pub snippet: String,
+}
+
+/// Record of a Zotero field overlapping `<w:del>` (or unbalanced/unparseable) Track Changes
+/// that cannot be safely unwrapped without silently deleting or corrupting user text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnrecoverableTrackHazard {
+    pub part: String,
+    pub field_index: usize,
+    pub kind: CitationKind,
+    pub para_idx: Option<usize>,
+    pub citation_id: Option<String>,
+    pub reason: String,
+    pub snippet: String,
+}
+
+/// Record of a manually-modified or desynced Zotero citation lock state detected during repair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModifiedLockCitation {
+    pub part: String,
+    pub field_index: usize,
+    pub para_idx: Option<usize>,
+    pub citation_id: Option<String>,
+    pub reason: String,
+    pub display_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_text: Option<String>,
+}
+
+/// Summary returned by `unwrap_zotero_track_hazards` and `unwrap_zotero_track_hazards_in_parts`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnwrapTrackHazardsReport {
+    pub modified: bool,
+    pub parts_modified: Vec<String>,
+    pub unwrapped: Vec<UnwrappedTrackHazard>,
+    pub unrecoverable: Vec<UnrecoverableTrackHazard>,
+    pub warnings: Vec<String>,
+}
+
+/// Output returned by `unwrap_zotero_track_hazards` on a single XML part.
+#[derive(Debug, Clone)]
+pub struct UnwrapTrackHazardsResult {
+    pub modified: bool,
+    pub updated_doc_xml: String,
+    pub report: UnwrapTrackHazardsReport,
+}
+
 /// Summary of `ZOTERO_PREF_*` chunk and `hasBibliography` repairs in `docProps/custom.xml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairedZoteroPrefs {
@@ -83,6 +148,14 @@ pub struct CiteRepairReport {
     pub display_runs_normalized: Vec<NormalizedDisplayRun>,
     #[serde(default)]
     pub endnote_fields_repaired: Vec<RepairedEndNoteField>,
+    #[serde(default)]
+    pub unwrapped_track_hazards: Vec<UnwrappedTrackHazard>,
+    #[serde(default)]
+    pub unrecoverable_track_hazards: Vec<UnrecoverableTrackHazard>,
+    #[serde(default)]
+    pub modified_lock_citations: Vec<ModifiedLockCitation>,
+    #[serde(default)]
+    pub modified_lock_count: usize,
     pub prefs_repaired: Option<RepairedZoteroPrefs>,
     pub warnings: Vec<String>,
     pub repairs_applied: usize,
@@ -111,6 +184,7 @@ struct ParsedZoteroField {
     rtf_fixed_count: usize,
     payload: Value,
     citation_id: Option<String>,
+    in_revision: bool,
 }
 
 /// Surgically repairs corrupted Zotero RTF JSON escapes, colliding `citationID`s,
@@ -120,8 +194,36 @@ pub fn repair_citations_in_parts(
     parts: &[(&str, &str)],
     custom_xml: Option<&str>,
 ) -> Result<CiteRepairResult, CiteError> {
+    repair_citations_in_parts_with_options(parts, custom_xml, RepairOptions::default())
+}
+
+/// Same as `repair_citations_in_parts`, with explicit `RepairOptions` (such as
+/// `unwrap_track_hazards` to lift intact Zotero fields out of `<w:ins>`).
+pub fn repair_citations_in_parts_with_options(
+    parts: &[(&str, &str)],
+    custom_xml: Option<&str>,
+    options: RepairOptions,
+) -> Result<CiteRepairResult, CiteError> {
     let mut report = CiteRepairReport::default();
-    let mut part_outputs: Vec<String> = parts.iter().map(|&(_, xml)| xml.to_string()).collect();
+    let mut working_xmls: Vec<String> = parts.iter().map(|&(_, xml)| xml.to_string()).collect();
+    let mut modified_flags = vec![false; parts.len()];
+
+    if options.unwrap_track_hazards {
+        for (part_idx, &(part_name, xml)) in parts.iter().enumerate() {
+            let (updated_opt, unwrap_rep) = unwrap_zotero_track_hazards_in_part(part_name, xml)?;
+            report.unwrapped_track_hazards.extend(unwrap_rep.unwrapped);
+            report
+                .unrecoverable_track_hazards
+                .extend(unwrap_rep.unrecoverable);
+            report.warnings.extend(unwrap_rep.warnings);
+            if let Some(updated) = updated_opt {
+                working_xmls[part_idx] = updated;
+                modified_flags[part_idx] = true;
+            }
+        }
+    }
+
+    let mut part_outputs: Vec<String> = working_xmls.clone();
     let mut part_patches: Vec<PatchSet> = (0..parts.len()).map(|_| PatchSet::new()).collect();
 
     let mut has_zotero_fields = false;
@@ -130,7 +232,8 @@ pub fn repair_citations_in_parts(
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
 
-    for (part_idx, &(part_name, xml)) in parts.iter().enumerate() {
+    for (part_idx, &(part_name, _)) in parts.iter().enumerate() {
+        let xml = working_xmls[part_idx].as_str();
         report.parts_scanned.push(part_name.to_string());
         let index = DocumentIndex::parse(xml)?;
 
@@ -195,6 +298,21 @@ pub fn repair_citations_in_parts(
                 used_ids.insert(cid.clone());
             }
 
+            if let Some((lock_reason, cached_text)) =
+                detect_zotero_modified_lock(field, part_name, &payload)
+            {
+                report.modified_lock_count += 1;
+                report.modified_lock_citations.push(ModifiedLockCitation {
+                    part: part_name.to_string(),
+                    field_index: field.index,
+                    para_idx: field.para_idx,
+                    citation_id: citation_id.clone(),
+                    reason: lock_reason,
+                    display_text: field.display_text.clone(),
+                    cached_text,
+                });
+            }
+
             zotero_fields.push(ParsedZoteroField {
                 part_idx,
                 field_index: field.index,
@@ -209,13 +327,14 @@ pub fn repair_citations_in_parts(
                 rtf_fixed_count,
                 payload,
                 citation_id,
+                in_revision: field.in_revision,
             });
         }
     }
 
     for mut pf in zotero_fields {
         let part_name = parts[pf.part_idx].0;
-        let xml = parts[pf.part_idx].1;
+        let xml = working_xmls[pf.part_idx].as_str();
 
         let mut need_id_reassign = false;
         let old_id = pf.citation_id.clone().unwrap_or_default();
@@ -264,7 +383,7 @@ pub fn repair_citations_in_parts(
         let mut patched_this_field = false;
 
         if props_need_backfill || pf.separate_run_span.is_none() {
-            if contains_revision_tag(field_slice) {
+            if pf.in_revision || contains_revision_tag(field_slice) {
                 report.warnings.push(format!(
                     "{}: field {} overlaps Track Changes; skipped structural field rebuild",
                     part_name, pf.field_index
@@ -288,7 +407,7 @@ pub fn repair_citations_in_parts(
                     end: sep_span.start,
                 };
                 let instr_slice = instr_span.slice(xml);
-                if contains_revision_tag(instr_slice) {
+                if pf.in_revision || contains_revision_tag(instr_slice) {
                     report.warnings.push(format!(
                         "{}: field {} instruction runs overlap Track Changes; skipped instruction rewrite",
                         part_name, pf.field_index
@@ -312,7 +431,7 @@ pub fn repair_citations_in_parts(
                     end: end_span.start,
                 };
                 let disp_slice = disp_span.slice(xml);
-                if contains_revision_tag(disp_slice) {
+                if pf.in_revision || contains_revision_tag(disp_slice) {
                     report.warnings.push(format!(
                         "{}: field {} display runs overlap Track Changes; skipped display normalization",
                         part_name, pf.field_index
@@ -370,9 +489,12 @@ pub fn repair_citations_in_parts(
 
     for (idx, patches) in part_patches.into_iter().enumerate() {
         if !patches.is_empty() {
-            let updated = patches.apply(parts[idx].1)?;
+            let updated = patches.apply(&working_xmls[idx])?;
             verify_well_formed_xml(&updated)?;
             part_outputs[idx] = updated;
+            modified_flags[idx] = true;
+        }
+        if modified_flags[idx] {
             report.parts_modified.push(parts[idx].0.to_string());
         }
     }
@@ -388,7 +510,7 @@ pub fn repair_citations_in_parts(
     let updated_parts: Vec<(String, String)> = parts
         .iter()
         .enumerate()
-        .filter(|(idx, _)| report.parts_modified.iter().any(|m| m == parts[*idx].0))
+        .filter(|(idx, _)| modified_flags[*idx])
         .map(|(idx, &(name, _))| (name.to_string(), part_outputs[idx].clone()))
         .collect();
 
@@ -396,6 +518,7 @@ pub fn repair_citations_in_parts(
         + report.citation_ids_reassigned.len()
         + report.display_runs_normalized.len()
         + report.endnote_fields_repaired.len()
+        + report.unwrapped_track_hazards.len()
         + usize::from(report.prefs_repaired.is_some());
 
     Ok(CiteRepairResult {
@@ -1204,6 +1327,478 @@ fn find_unbalanced_endnote_display_end(xml: &str, from: usize, para_end: usize) 
     last_end
 }
 
+/// Safely lifts intact `ADDIN ZOTERO_ITEM` / `ADDIN ZOTERO_BIBL` fields out of
+/// `<w:ins ...>...</w:ins>` Track Changes markup via `PatchSet` while leaving
+/// CSL JSON payloads 100% byte-identical and reporting `<w:del>` hazards without
+/// silently deleting user text. Zero-touch (`modified == false`) when no wrappable
+/// hazards exist.
+pub fn unwrap_zotero_track_hazards(doc_xml: &str) -> Result<UnwrapTrackHazardsResult, CiteError> {
+    let (updated_opt, report) = unwrap_zotero_track_hazards_in_part("word/document.xml", doc_xml)?;
+    let modified = report.modified;
+    let updated_doc_xml = updated_opt.unwrap_or_else(|| doc_xml.to_string());
+    Ok(UnwrapTrackHazardsResult {
+        modified,
+        updated_doc_xml,
+        report,
+    })
+}
+
+/// Multi-part variant of `unwrap_zotero_track_hazards` across `word/document.xml`,
+/// `footnotes.xml`, `endnotes.xml`, etc. Returns only modified parts in the output Vec.
+pub fn unwrap_zotero_track_hazards_in_parts(
+    parts: &[(&str, &str)],
+) -> Result<(Vec<(String, String)>, UnwrapTrackHazardsReport), CiteError> {
+    let mut agg = UnwrapTrackHazardsReport::default();
+    let mut updated_parts = Vec::new();
+    for &(part_name, xml) in parts {
+        let (updated_opt, part_rep) = unwrap_zotero_track_hazards_in_part(part_name, xml)?;
+        agg.unwrapped.extend(part_rep.unwrapped);
+        agg.unrecoverable.extend(part_rep.unrecoverable);
+        agg.warnings.extend(part_rep.warnings);
+        if let Some(updated) = updated_opt {
+            agg.modified = true;
+            agg.parts_modified.push(part_name.to_string());
+            updated_parts.push((part_name.to_string(), updated));
+        }
+    }
+    Ok((updated_parts, agg))
+}
+
+#[derive(Debug, Clone)]
+struct RevisionElemSpan {
+    is_del: bool,
+    is_empty: bool,
+    open_span: ByteSpan,
+    close_span: ByteSpan,
+    outer_span: ByteSpan,
+    inner_span: ByteSpan,
+    open_tag: String,
+    close_tag: String,
+    depth: usize,
+}
+
+#[derive(Debug, Clone)]
+struct WrappableZoteroField {
+    field_index: usize,
+    kind: CitationKind,
+    para_idx: Option<usize>,
+    end_para_idx: Option<usize>,
+    full_span: ByteSpan,
+    citation_id: Option<String>,
+    snippet: String,
+}
+
+fn collect_revision_elements(xml: &str) -> Result<Vec<RevisionElemSpan>, CiteError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<(bool, ByteSpan, String, String, usize)> = Vec::new();
+    let mut out = Vec::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| wordx_span::SpanError::XmlParse {
+                offset: ev_start,
+                detail: e.to_string(),
+            })?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let name = qn.as_ref();
+                if matches!(name, "w:ins" | "w:moveTo" | "w:del" | "w:moveFrom") {
+                    let is_del = matches!(name, "w:del" | "w:moveFrom");
+                    let open_span = ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    };
+                    let open_tag = open_span.slice(xml).to_string();
+                    let close_tag = format!("</{name}>");
+                    let depth = stack.len();
+                    stack.push((is_del, open_span, open_tag, close_tag, depth));
+                }
+            }
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                let name = qn.as_ref();
+                if matches!(name, "w:ins" | "w:moveTo" | "w:del" | "w:moveFrom") {
+                    let is_del = matches!(name, "w:del" | "w:moveFrom");
+                    let span = ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    };
+                    out.push(RevisionElemSpan {
+                        is_del,
+                        is_empty: true,
+                        open_span: span,
+                        close_span: span,
+                        outer_span: span,
+                        inner_span: ByteSpan {
+                            start: ev_end,
+                            end: ev_end,
+                        },
+                        open_tag: span.slice(xml).to_string(),
+                        close_tag: format!("</{name}>"),
+                        depth: stack.len(),
+                    });
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                let name = qn.as_ref();
+                if matches!(name, "w:ins" | "w:moveTo" | "w:del" | "w:moveFrom") {
+                    if let Some((is_del, open_span, open_tag, close_tag, depth)) = stack.pop() {
+                        let close_span = ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        };
+                        out.push(RevisionElemSpan {
+                            is_del,
+                            is_empty: false,
+                            open_span,
+                            close_span,
+                            outer_span: ByteSpan {
+                                start: open_span.start,
+                                end: close_span.end,
+                            },
+                            inner_span: ByteSpan {
+                                start: open_span.end,
+                                end: close_span.start,
+                            },
+                            open_tag,
+                            close_tag,
+                            depth,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out.sort_by_key(|r| (r.outer_span.start, r.depth));
+    Ok(out)
+}
+
+fn spans_overlap(a: ByteSpan, b: ByteSpan) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn zotero_field_payload_info(kind: CitationKind, instr: &str) -> (bool, Option<String>) {
+    match kind {
+        CitationKind::ZoteroItem => {
+            let Some(raw_json) = extract_zotero_json_slice(instr) else {
+                return (false, None);
+            };
+            let parsed = serde_json::from_str::<Value>(raw_json).ok().or_else(|| {
+                let (san, _) = sanitize_zotero_json_rtf_escapes(raw_json);
+                serde_json::from_str::<Value>(&san).ok()
+            });
+            match parsed {
+                Some(val) => {
+                    let cid = val
+                        .get("citationID")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    (true, cid)
+                }
+                None => (false, None),
+            }
+        }
+        CitationKind::ZoteroBibl => {
+            let trimmed = instr.trim();
+            if let Some(rest) = trimmed.strip_prefix("ADDIN ZOTERO_BIBL") {
+                let rest = rest.trim();
+                let cand = rest
+                    .strip_suffix("CSL_BIBLIOGRAPHY")
+                    .map(str::trim)
+                    .unwrap_or(rest);
+                if cand.starts_with('{') && serde_json::from_str::<Value>(cand).is_err() {
+                    return (false, None);
+                }
+            }
+            (true, None)
+        }
+        _ => (false, None),
+    }
+}
+
+fn unwrap_zotero_track_hazards_in_part(
+    part_name: &str,
+    xml: &str,
+) -> Result<(Option<String>, UnwrapTrackHazardsReport), CiteError> {
+    let index = DocumentIndex::parse(xml)?;
+    let mut report = UnwrapTrackHazardsReport::default();
+
+    let mut hazard_fields = Vec::new();
+    for field in &index.fields {
+        let kind = classify_instr(&field.instr_text);
+        if !matches!(kind, CitationKind::ZoteroItem | CitationKind::ZoteroBibl) {
+            continue;
+        }
+        let touches_internal = contains_revision_tag(field.full_span.slice(xml));
+        if field.in_revision || touches_internal {
+            hazard_fields.push((field, kind));
+        }
+    }
+
+    if hazard_fields.is_empty() {
+        return Ok((None, report));
+    }
+
+    let rev_elems = collect_revision_elements(xml)?;
+    let del_elems: Vec<&RevisionElemSpan> = rev_elems.iter().filter(|r| r.is_del).collect();
+    let ins_elems: Vec<&RevisionElemSpan> = rev_elems.iter().filter(|r| !r.is_del).collect();
+
+    let mut blocked_spans: Vec<ByteSpan> = Vec::new();
+    let mut wrappable_fields: Vec<WrappableZoteroField> = Vec::new();
+
+    for (field, kind) in hazard_fields {
+        let snippet: String = field.display_text.chars().take(80).collect();
+        let (payload_ok, citation_id) = zotero_field_payload_info(kind, &field.instr_text);
+
+        if !field.balanced {
+            let reason =
+                "unbalanced field (<w:fldChar end/> missing); cannot safely unwrap Track Changes"
+                    .to_string();
+            report.warnings.push(format!(
+                "{part_name}: {} field {} {reason}",
+                kind.manager_name(),
+                field.index
+            ));
+            report.unrecoverable.push(UnrecoverableTrackHazard {
+                part: part_name.to_string(),
+                field_index: field.index,
+                kind,
+                para_idx: field.para_idx,
+                citation_id,
+                reason,
+                snippet,
+            });
+            blocked_spans.push(field.full_span);
+            continue;
+        }
+
+        if del_elems
+            .iter()
+            .any(|del| spans_overlap(del.outer_span, field.full_span))
+        {
+            let reason =
+                "citation overlaps <w:del> Track Changes; preserved untouched to avoid silently deleting user text"
+                    .to_string();
+            report.warnings.push(format!(
+                "{part_name}: {} field {} {reason}",
+                kind.manager_name(),
+                field.index
+            ));
+            report.unrecoverable.push(UnrecoverableTrackHazard {
+                part: part_name.to_string(),
+                field_index: field.index,
+                kind,
+                para_idx: field.para_idx,
+                citation_id,
+                reason,
+                snippet,
+            });
+            blocked_spans.push(field.full_span);
+            continue;
+        }
+
+        if !payload_ok {
+            let reason =
+                "Zotero field JSON payload is corrupted/unparseable; skipped Track Changes unwrap"
+                    .to_string();
+            report.warnings.push(format!(
+                "{part_name}: {} field {} {reason}",
+                kind.manager_name(),
+                field.index
+            ));
+            report.unrecoverable.push(UnrecoverableTrackHazard {
+                part: part_name.to_string(),
+                field_index: field.index,
+                kind,
+                para_idx: field.para_idx,
+                citation_id,
+                reason,
+                snippet,
+            });
+            blocked_spans.push(field.full_span);
+            continue;
+        }
+
+        wrappable_fields.push(WrappableZoteroField {
+            field_index: field.index,
+            kind,
+            para_idx: field.para_idx,
+            end_para_idx: field.end_para_idx,
+            full_span: field.full_span,
+            citation_id,
+            snippet,
+        });
+    }
+
+    if wrappable_fields.is_empty() {
+        return Ok((None, report));
+    }
+
+    let mut patches = PatchSet::new();
+    let mut unwrapped_field_indices: HashSet<usize> = HashSet::new();
+
+    for ins in &ins_elems {
+        if blocked_spans
+            .iter()
+            .any(|&b| spans_overlap(ins.outer_span, b))
+        {
+            continue;
+        }
+
+        let mut overlapping: Vec<&WrappableZoteroField> = wrappable_fields
+            .iter()
+            .filter(|f| spans_overlap(ins.outer_span, f.full_span))
+            .collect();
+        if overlapping.is_empty() {
+            continue;
+        }
+        overlapping.sort_by_key(|f| f.full_span.start);
+
+        if ins.is_empty {
+            // Self-closing <w:ins .../> inside a run's <w:rPr> within a wrappable field.
+            if overlapping.iter().any(|f| {
+                f.full_span.start <= ins.outer_span.start && ins.outer_span.end <= f.full_span.end
+            }) {
+                patches.delete(ins.outer_span);
+                for f in &overlapping {
+                    unwrapped_field_indices.insert(f.field_index);
+                }
+            }
+            continue;
+        }
+
+        // Case 1: <w:ins>...</w:ins> sits completely inside a single wrappable field.
+        if overlapping.len() == 1 {
+            let f = overlapping[0];
+            if f.full_span.start <= ins.outer_span.start && ins.outer_span.end <= f.full_span.end {
+                patches.delete(ins.open_span);
+                patches.delete(ins.close_span);
+                unwrapped_field_indices.insert(f.field_index);
+                continue;
+            }
+        }
+
+        // Case 2: Outermost <w:ins> encloses one or more wrappable fields cleanly.
+        let all_enclosed = overlapping.iter().all(|f| {
+            ins.inner_span.start <= f.full_span.start && f.full_span.end <= ins.inner_span.end
+        });
+        if all_enclosed {
+            if ins.depth > 0 {
+                // Nested <w:ins> inside an outer <w:ins> that will also be split: strip inner wrapper.
+                patches.delete(ins.open_span);
+                patches.delete(ins.close_span);
+                for f in &overlapping {
+                    unwrapped_field_indices.insert(f.field_index);
+                }
+                continue;
+            }
+
+            let mut cursor = ins.inner_span.start;
+            for (idx, f) in overlapping.iter().enumerate() {
+                let before = &xml[cursor..f.full_span.start];
+                if idx == 0 {
+                    if before.trim().is_empty() {
+                        patches.delete(ins.open_span);
+                    } else {
+                        patches.insert_at(f.full_span.start, &ins.close_tag);
+                    }
+                } else if !before.trim().is_empty() {
+                    patches.insert_at(cursor, &ins.open_tag);
+                    patches.insert_at(f.full_span.start, &ins.close_tag);
+                }
+                cursor = f.full_span.end;
+                unwrapped_field_indices.insert(f.field_index);
+            }
+            let after = &xml[cursor..ins.inner_span.end];
+            if after.trim().is_empty() {
+                patches.delete(ins.close_span);
+            } else {
+                patches.insert_at(cursor, &ins.open_tag);
+            }
+            continue;
+        }
+
+        // Case 3: <w:ins> straddles the start or end boundary of a single-paragraph field.
+        if overlapping.len() == 1 {
+            let f = overlapping[0];
+            if f.para_idx == f.end_para_idx {
+                if ins.outer_span.start < f.full_span.start
+                    && f.full_span.start < ins.inner_span.end
+                    && ins.inner_span.end <= f.full_span.end
+                {
+                    let before = &xml[ins.inner_span.start..f.full_span.start];
+                    if before.trim().is_empty() {
+                        patches.delete(ins.open_span);
+                    } else {
+                        patches.insert_at(f.full_span.start, &ins.close_tag);
+                    }
+                    patches.delete(ins.close_span);
+                    unwrapped_field_indices.insert(f.field_index);
+                    continue;
+                }
+                if f.full_span.start <= ins.inner_span.start
+                    && ins.inner_span.start < f.full_span.end
+                    && f.full_span.end < ins.outer_span.end
+                {
+                    patches.delete(ins.open_span);
+                    let after = &xml[f.full_span.end..ins.inner_span.end];
+                    if after.trim().is_empty() {
+                        patches.delete(ins.close_span);
+                    } else {
+                        patches.insert_at(f.full_span.end, &ins.open_tag);
+                    }
+                    unwrapped_field_indices.insert(f.field_index);
+                    continue;
+                }
+            }
+        }
+
+        for f in overlapping {
+            report.warnings.push(format!(
+                "{part_name}: {} field {} crosses <w:ins> boundary across containers; skipped automatic unwrap",
+                f.kind.manager_name(),
+                f.field_index
+            ));
+        }
+    }
+
+    if patches.is_empty() {
+        return Ok((None, report));
+    }
+
+    let updated = patches.apply(xml)?;
+    verify_well_formed_xml(&updated)?;
+
+    for f in wrappable_fields {
+        if unwrapped_field_indices.contains(&f.field_index) {
+            report.unwrapped.push(UnwrappedTrackHazard {
+                part: part_name.to_string(),
+                field_index: f.field_index,
+                kind: f.kind,
+                para_idx: f.para_idx,
+                citation_id: f.citation_id,
+                snippet: f.snippet,
+            });
+        }
+    }
+
+    report.modified = true;
+    report.parts_modified.push(part_name.to_string());
+    Ok((Some(updated), report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1394,5 +1989,157 @@ mod tests {
         assert_eq!(idx_after.fields[0].display_text, "(Smith, 2020)");
         assert_eq!(idx_after.fields[1].display_text, "(Taylor, 2022)");
         assert!(crate::validate::validate_citations(repaired_doc, &idx_after).is_ok());
+    }
+
+    #[test]
+    fn unwraps_zotero_item_and_bibl_out_of_ins_preserving_json_bytes_and_tracked_prose() {
+        let e1 = sample_entry("K1", "Smith", "2020");
+        let f1 =
+            ZoteroLiveBuilder::build_field_xml("cidWrap1", &[e1], "(Smith, 2020)", false).unwrap();
+        let bib = build_zotero_bib_field_xml(&RunStyle::default());
+
+        // f1 wrapped in <w:ins> with surrounding tracked prose; bib wrapped alone in <w:ins>
+        let doc = wrap_doc(&format!(
+            concat!(
+                r#"<w:p><w:ins w:id="10" w:author="Reviewer" w:date="2026-01-01T00:00:00Z">"#,
+                r#"<w:r><w:t xml:space="preserve">Tracked lead </w:t></w:r>"#,
+                r#"{f1}"#,
+                r#"<w:r><w:t xml:space="preserve"> tracked tail.</w:t></w:r>"#,
+                r#"</w:ins></w:p>"#,
+                r#"<w:p><w:ins w:id="11" w:author="Reviewer" w:date="2026-01-01T00:00:00Z">{bib}</w:ins></w:p>"#,
+            ),
+            f1 = f1,
+            bib = bib,
+        ));
+
+        let res = unwrap_zotero_track_hazards(&doc).unwrap();
+        assert!(res.modified);
+        assert_eq!(res.report.unwrapped.len(), 2);
+        assert!(res.report.unrecoverable.is_empty());
+
+        // CSL JSON and exact field XML bytes must be preserved 100% verbatim
+        assert!(res.updated_doc_xml.contains(&f1));
+        assert!(res.updated_doc_xml.contains(&bib));
+        // User's tracked prose must still remain inside <w:ins>
+        assert!(res.updated_doc_xml.contains("Tracked lead "));
+        assert!(res.updated_doc_xml.contains(" tracked tail."));
+
+        let idx_after = DocumentIndex::parse(&res.updated_doc_xml).unwrap();
+        assert!(validate_citations(&res.updated_doc_xml, &idx_after).is_ok());
+        assert!(idx_after.fields.iter().all(|f| !f.in_revision));
+        assert!(
+            idx_after
+                .fields
+                .iter()
+                .all(|f| !contains_revision_tag(f.full_span.slice(&res.updated_doc_xml)))
+        );
+        // Zero remaining Zotero Track Changes hazards in audit!
+        let (custom, _) = ensure_zotero_prefs(None, None, "sess_unwrap").unwrap();
+        let custom_bib = custom
+            .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
+        let audit = audit_citations_in_parts(
+            &[("word/document.xml", &res.updated_doc_xml)],
+            Some(&custom_bib),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            audit.track_changes_hazards.is_empty(),
+            "unexpected track hazards after unwrap: {:?}",
+            audit.track_changes_hazards
+        );
+
+        // Idempotent zero-touch on second run
+        let res2 = unwrap_zotero_track_hazards(&res.updated_doc_xml).unwrap();
+        assert!(!res2.modified);
+        assert_eq!(res2.updated_doc_xml, res.updated_doc_xml);
+    }
+
+    #[test]
+    fn reports_unrecoverable_del_citations_without_deleting_and_is_zero_touch() {
+        let e1 = sample_entry("KDEL", "Lee", "2021");
+        let f_del =
+            ZoteroLiveBuilder::build_field_xml("cidDel1", &[e1], "(Lee, 2021)", false).unwrap();
+        let doc = wrap_doc(&format!(
+            r#"<w:p><w:r><w:t>Keep me </w:t></w:r><w:del w:id="20" w:author="Ed" w:date="2026-01-01T00:00:00Z">{f_del}</w:del></w:p>"#
+        ));
+
+        let res = unwrap_zotero_track_hazards(&doc).unwrap();
+        assert!(!res.modified);
+        assert_eq!(res.updated_doc_xml, doc);
+        assert!(res.report.unwrapped.is_empty());
+        assert_eq!(res.report.unrecoverable.len(), 1);
+        assert_eq!(
+            res.report.unrecoverable[0].citation_id.as_deref(),
+            Some("cidDel1")
+        );
+
+        // repair_citations_in_parts_with_options with unwrap_track_hazards=true must also stay zero-touch
+        let (custom, _) = ensure_zotero_prefs(None, None, "sess_del").unwrap();
+        let rep_res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            RepairOptions {
+                unwrap_track_hazards: true,
+            },
+        )
+        .unwrap();
+        assert!(rep_res.updated_parts.is_empty());
+        assert_eq!(rep_res.report.unrecoverable_track_hazards.len(), 1);
+    }
+
+    #[test]
+    fn repair_with_options_unwraps_ins_nested_inside_field_and_reports_modified_locks() {
+        let e1 = sample_entry("KINS", "Chen", "2022");
+        let f_clean =
+            ZoteroLiveBuilder::build_field_xml("cidInsIn", &[e1], "(Chen, 2022)", false).unwrap();
+        let clean_doc = wrap_doc(&format!("<w:p>{f_clean}</w:p>"));
+        let idx_clean = DocumentIndex::parse(&clean_doc).unwrap();
+        let sep_end = idx_clean.fields[0].separate_run_span.unwrap().end;
+        let end_start = idx_clean.fields[0].end_run_span.unwrap().start;
+        let doc = format!(
+            r#"{}<w:ins w:id="30" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:t>(Chen, 2022, manually edited)</w:t></w:r></w:ins>{}"#,
+            &clean_doc[..sep_end],
+            &clean_doc[end_start..]
+        );
+        assert!(doc.contains("manually edited"));
+        let (custom, _) = ensure_zotero_prefs(None, None, "sess_opt").unwrap();
+
+        // Default options: unwrap_track_hazards == false -> does NOT unwrap <w:ins>
+        let default_res =
+            repair_citations_in_parts(&[("word/document.xml", &doc)], Some(&custom)).unwrap();
+        assert!(default_res.report.unwrapped_track_hazards.is_empty());
+        assert_eq!(default_res.report.modified_lock_count, 1);
+        assert_eq!(default_res.report.modified_lock_citations.len(), 1);
+
+        // With unwrap_track_hazards == true -> lifts field out of <w:ins>, then normalizes display run
+        let opt_res = repair_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            RepairOptions {
+                unwrap_track_hazards: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(opt_res.report.unwrapped_track_hazards.len(), 1);
+        assert_eq!(opt_res.report.modified_lock_count, 1);
+        assert_eq!(opt_res.report.display_runs_normalized.len(), 1);
+        assert_eq!(opt_res.report.parts_modified, vec!["word/document.xml"]);
+
+        let repaired_doc = &opt_res.updated_parts[0].1;
+        let idx_after = DocumentIndex::parse(repaired_doc).unwrap();
+        assert!(validate_citations(repaired_doc, &idx_after).is_ok());
+        assert!(idx_after.fields.iter().all(|f| !f.in_revision));
+        assert!(
+            idx_after
+                .fields
+                .iter()
+                .all(|f| !contains_revision_tag(f.full_span.slice(repaired_doc)))
+        );
     }
 }

@@ -7,16 +7,17 @@ use wordx_review::format::resolve_scope;
 use wordx_review::numbering::sync_heading_numbering_fonts;
 use wordx_review::{
     AlignKind, CleanOutlineReport, DocGridKind, FontTableAuditReport, FormatPreset, FormatReport,
-    HardenTocStylesOptions, HardenTocStylesReport, HeaderFooterKind, HeaderFooterListReport,
-    HeaderFooterSlot, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec,
-    MathFormatOptions, MathFormatReport, OrientationKind, PageBorderResult, PageBorderSpec,
-    PageBorderStyle, PageLayoutSpec, PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope,
-    ParaSelector, SectionBreakKind, SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef,
-    StyleSpec, TextFormatSpec, TocInsertOptions, TocKind, UnlinkHeaderFooterResult,
-    WatermarkResult, WatermarkSpec, apply_paragraph_style, apply_watermark, audit_font_table,
-    clean_stray_outline_levels, clear_direct_formatting, create_or_update_style,
-    default_minimal_styles_xml, ensure_styles_in_content_types, ensure_styles_in_rels, format_math,
-    format_para, format_preset, format_text, harden_toc_styles, insert_section_break,
+    HardenBibliographyStyleOptions, HardenBibliographyStyleReport, HardenTocStylesOptions,
+    HardenTocStylesReport, HeaderFooterKind, HeaderFooterListReport, HeaderFooterSlot, IndentSpec,
+    LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, MathFormatOptions, MathFormatReport,
+    OrientationKind, PageBorderResult, PageBorderSpec, PageBorderStyle, PageLayoutSpec,
+    PageNumberFormat, PaperKind, ParaFormatSpec, ParaScope, ParaSelector, SectionBreakKind,
+    SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec, TextFormatSpec,
+    TocInsertOptions, TocKind, UnlinkHeaderFooterResult, WatermarkResult, WatermarkSpec,
+    apply_paragraph_style, apply_watermark, audit_font_table, clean_stray_outline_levels,
+    clear_direct_formatting, create_or_update_style, default_minimal_styles_xml,
+    ensure_styles_in_content_types, ensure_styles_in_rels, format_math, format_para, format_preset,
+    format_text, harden_bibliography_styles, harden_toc_styles, insert_section_break,
     insert_toc_field_with_opts, inspect_formatting, list_headers_footers, list_sections,
     list_styles, normalize_color, parse_font_size_pt, parse_length_twips, parse_toc_level_range,
     resolve_style_id, set_header_footer, set_page_border, set_section_page_numbers,
@@ -1686,6 +1687,117 @@ pub fn apply_format_toc_styles(
     Ok(rep)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct FormatBibStyleOptions {
+    pub latin_font: Option<String>,
+    pub cjk_font: Option<String>,
+    pub hanging_indent: Option<String>,
+    pub space_before_twips: Option<u32>,
+    pub space_after_twips: Option<u32>,
+    pub line_spacing: Option<String>,
+    pub create_if_missing: Option<bool>,
+    pub create_zotero_bibliography: bool,
+    pub dry_run: bool,
+}
+
+pub fn apply_format_bib_style(
+    pkg: &mut DocxPackage,
+    opts: &FormatBibStyleOptions,
+) -> Result<HardenBibliographyStyleReport, String> {
+    let mut harden_opts = HardenBibliographyStyleOptions {
+        font: opts.latin_font.clone(),
+        east_asia_font: opts.cjk_font.clone(),
+        space_before_twips: opts.space_before_twips,
+        space_after_twips: opts.space_after_twips,
+        create_zotero_bibliography: opts.create_zotero_bibliography,
+        dry_run: opts.dry_run,
+        ..Default::default()
+    };
+    if let Some(ref hi) = opts.hanging_indent {
+        harden_opts.hanging_twips = parse_twips_or_length(hi)?;
+    }
+    if let Some(ref ls) = opts.line_spacing {
+        harden_opts.line_spacing = Some(LineSpacingSpec::parse(ls).map_err(|e| e.to_string())?);
+    }
+    if let Some(create) = opts.create_if_missing {
+        harden_opts.create_if_missing = create;
+    }
+
+    let styles_existed = pkg.has_part("word/styles.xml");
+    let base_styles = if styles_existed {
+        pkg.read_part_string("word/styles.xml")
+            .map_err(|e| e.to_string())?
+    } else {
+        default_minimal_styles_xml().to_string()
+    };
+    let (updated_styles, rep) =
+        harden_bibliography_styles(&base_styles, &harden_opts).map_err(|e| e.to_string())?;
+    let total_changed = rep.styles_updated + rep.styles_created;
+    if !opts.dry_run && total_changed > 0 && updated_styles != base_styles {
+        pkg.set_part_string("word/styles.xml", &updated_styles);
+        if !styles_existed {
+            ensure_styles_part_registered(pkg)?;
+        }
+    }
+    Ok(rep)
+}
+
+pub fn cmd_format_bib_style(
+    input: &Path,
+    output: Option<&Path>,
+    opts: &FormatBibStyleOptions,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let has_if_match = commit.expected_sha256.is_some();
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_format_bib_style(&mut pkg, opts)?;
+    let total_changed = rep.styles_updated + rep.styles_created;
+    let save_rep = if total_changed > 0 || output.is_some() || has_if_match {
+        commit_package(&mut pkg, input, dest, false, commit)?
+    } else {
+        None
+    };
+
+    #[derive(Serialize)]
+    struct BibStyleCliReport {
+        #[serde(flatten)]
+        report: HardenBibliographyStyleReport,
+        destination: Option<String>,
+    }
+    let out = BibStyleCliReport {
+        report: rep,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if out.report.dry_run {
+            "[DRY-RUN]"
+        } else {
+            "[OK]"
+        };
+        println!(
+            "{prefix} Hardened bibliography styles (updated={}, created={}, unchanged={}, hanging={}tw, fonts={}/{}){}",
+            out.report.styles_updated,
+            out.report.styles_created,
+            out.report.unchanged_styles.len(),
+            out.report.hanging_twips,
+            out.report.latin_font,
+            out.report.east_asia_font,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_format_toc_styles(
     input: &Path,
@@ -2560,6 +2672,62 @@ mod tests {
             assert!(rep.update_fields_enabled);
             let settings_xml = pkg.read_part_string("word/settings.xml").unwrap();
             assert!(settings_xml.contains(r#"<w:updateFields w:val="true"/>"#));
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn format_bib_style_hardens_and_is_zero_touch_when_unchanged() {
+        let dir = std::env::temp_dir().join(format!("wordx_bib_style_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bib.docx");
+
+        crate::commands::apply_new(
+            &path,
+            "blank",
+            "a4",
+            Some("BibStyle"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            let opts = FormatBibStyleOptions {
+                latin_font: Some("Times New Roman".to_string()),
+                cjk_font: Some("SimSun".to_string()),
+                hanging_indent: Some("420".to_string()),
+                ..Default::default()
+            };
+            let rep = apply_format_bib_style(&mut pkg, &opts).unwrap();
+            assert_eq!(rep.styles_updated + rep.styles_created, 1);
+            assert_eq!(rep.hanging_twips, 420);
+            assert!(
+                !pkg.has_part("word/settings.xml")
+                    || !pkg
+                        .read_part_string("word/settings.xml")
+                        .unwrap()
+                        .contains("updateFields")
+            );
+            commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+        }
+
+        // Second pass must be zero-touch
+        {
+            let mut pkg2 = DocxPackage::open(&path).unwrap();
+            let opts = FormatBibStyleOptions {
+                latin_font: Some("Times New Roman".to_string()),
+                cjk_font: Some("SimSun".to_string()),
+                hanging_indent: Some("420".to_string()),
+                ..Default::default()
+            };
+            let rep2 = apply_format_bib_style(&mut pkg2, &opts).unwrap();
+            assert_eq!(rep2.styles_updated, 0);
+            assert_eq!(rep2.styles_created, 0);
+            assert!(pkg2.modified_part_names().is_empty());
         }
 
         let _ = std::fs::remove_dir_all(dir);

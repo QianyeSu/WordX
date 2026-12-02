@@ -56,6 +56,21 @@ pub struct ZoteroSearchFilter {
     pub item_types: Vec<String>,
 }
 
+/// Summary metadata for a personal or group library in `zotero.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoteroLibraryInfo {
+    pub library_id: i64,
+    pub lib_type: String,
+    pub name: String,
+    pub group_id: Option<i64>,
+    pub item_count: usize,
+}
+
+pub use crate::zotero_import::{
+    apply_auto_language_normalization, infer_entry_language, infer_language_from_entry,
+    normalize_bcp47_language,
+};
+
 const CJK_INSTITUTIONAL_SUFFIXES: &[&str] = &[
     "大学",
     "学院",
@@ -114,7 +129,7 @@ const CJK_COMPOUND_SURNAMES: &[&str] = &[
     "季孫",
 ];
 
-fn is_cjk_han(c: char) -> bool {
+pub(crate) fn is_cjk_han(c: char) -> bool {
     matches!(
         c as u32,
         0x4E00..=0x9FFF
@@ -124,6 +139,9 @@ fn is_cjk_han(c: char) -> bool {
             | 0x2A700..=0x2B73F
             | 0x2B740..=0x2B81F
             | 0x2B820..=0x2CEAF
+            | 0x2CEB0..=0x2EBEF
+            | 0x2F800..=0x2FA1F
+            | 0x30000..=0x323AF
     )
 }
 
@@ -578,6 +596,14 @@ pub fn open_zotero_readonly(path: &Path) -> Result<(Connection, bool), CiteError
     Ok((conn, true))
 }
 
+#[derive(Debug, Clone)]
+struct LibraryMeta {
+    library_id: i64,
+    lib_type: String,
+    name: String,
+    group_id: Option<i64>,
+}
+
 /// Read-only Zotero SQLite citation backend supporting Zotero 6, 7, and 10 schemas.
 pub struct ZoteroSqliteBackend {
     db_path: PathBuf,
@@ -586,6 +612,10 @@ pub struct ZoteroSqliteBackend {
     immutable_fallback: bool,
     user_id: Option<String>,
     local_user_key: Option<String>,
+    has_libraries_table: bool,
+    has_items_library_id: bool,
+    has_collections_library_id: bool,
+    libraries_by_id: HashMap<i64, LibraryMeta>,
 }
 
 impl ZoteroSqliteBackend {
@@ -594,6 +624,11 @@ impl ZoteroSqliteBackend {
         let db_path = resolve_db_candidate(path);
         let (conn, immutable_fallback) = open_zotero_readonly(&db_path)?;
         let (user_id, local_user_key) = read_account_settings(&conn);
+        let has_libraries_table = table_exists(&conn, "libraries");
+        let has_groups_table = table_exists(&conn, "groups");
+        let has_items_library_id = table_has_column(&conn, "items", "libraryID");
+        let has_collections_library_id = table_has_column(&conn, "collections", "libraryID");
+        let libraries_by_id = load_library_metadata(&conn, has_libraries_table, has_groups_table);
         Ok(Self {
             db_path,
             source: source.into(),
@@ -601,6 +636,10 @@ impl ZoteroSqliteBackend {
             immutable_fallback,
             user_id,
             local_user_key,
+            has_libraries_table,
+            has_items_library_id,
+            has_collections_library_id,
+            libraries_by_id,
         })
     }
 
@@ -660,9 +699,174 @@ impl ZoteroSqliteBackend {
         })
     }
 
+    /// Lists personal and group libraries in `zotero.sqlite`, gracefully falling back to
+    /// a single personal `"My Library"` when `libraries`/`groups` tables are absent.
+    pub fn list_libraries(&self) -> Result<Vec<ZoteroLibraryInfo>, CiteError> {
+        if !self.has_libraries_table {
+            let citable_items: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM items i
+                     JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                     LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                     WHERE di.itemID IS NULL
+                       AND it.typeName NOT IN ('attachment', 'note', 'annotation')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            return Ok(vec![ZoteroLibraryInfo {
+                library_id: 1,
+                lib_type: "user".to_string(),
+                name: "My Library".to_string(),
+                group_id: None,
+                item_count: citable_items.max(0) as usize,
+            }]);
+        }
+
+        let mut counts_by_lib: HashMap<i64, usize> = HashMap::new();
+        if self.has_items_library_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.libraryID, COUNT(*)
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                 WHERE di.itemID IS NULL
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                 GROUP BY i.libraryID",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (lid, cnt) = row?;
+                counts_by_lib.insert(lid, cnt.max(0) as usize);
+            }
+        } else {
+            let total: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM items i
+                     JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                     LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                     WHERE di.itemID IS NULL
+                       AND it.typeName NOT IN ('attachment', 'note', 'annotation')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            counts_by_lib.insert(1, total.max(0) as usize);
+        }
+
+        let mut metas: Vec<&LibraryMeta> = self
+            .libraries_by_id
+            .values()
+            .filter(|m| !m.lib_type.eq_ignore_ascii_case("feed"))
+            .collect();
+        metas.sort_by_key(|m| {
+            let rank = if m.lib_type.eq_ignore_ascii_case("user") {
+                0u8
+            } else {
+                1u8
+            };
+            (rank, m.library_id)
+        });
+
+        Ok(metas
+            .into_iter()
+            .map(|m| ZoteroLibraryInfo {
+                library_id: m.library_id,
+                lib_type: m.lib_type.clone(),
+                name: m.name.clone(),
+                group_id: m.group_id,
+                item_count: *counts_by_lib.get(&m.library_id).unwrap_or(&0),
+            })
+            .collect())
+    }
+
+    /// Resolves a library filter (`libraryID`, `groupID`, group name, or `"user"`/`"personal"`).
+    pub fn resolve_library(&self, library: &str) -> Result<ZoteroLibraryInfo, CiteError> {
+        let needle = library.trim();
+        if needle.is_empty() {
+            return Err(CiteError::BibParse(
+                "library filter cannot be empty".to_string(),
+            ));
+        }
+
+        let libs = self.list_libraries()?;
+        let lower = needle.to_ascii_lowercase();
+
+        if matches!(lower.as_str(), "user" | "personal" | "my library") {
+            if let Some(lib) = libs
+                .iter()
+                .find(|l| l.lib_type.eq_ignore_ascii_case("user"))
+            {
+                return Ok(lib.clone());
+            }
+        }
+
+        if let Some(lib) = libs
+            .iter()
+            .find(|l| l.name.trim().eq_ignore_ascii_case(needle))
+        {
+            return Ok(lib.clone());
+        }
+
+        if let Some(rest) = lower
+            .strip_prefix("group:")
+            .or_else(|| lower.strip_prefix("groups/"))
+        {
+            if let Ok(gid) = rest.trim().parse::<i64>() {
+                if let Some(lib) = libs.iter().find(|l| l.group_id == Some(gid)) {
+                    return Ok(lib.clone());
+                }
+            }
+        }
+
+        if let Some(rest) = lower
+            .strip_prefix("library:")
+            .or_else(|| lower.strip_prefix("lib:"))
+        {
+            if let Ok(lid) = rest.trim().parse::<i64>() {
+                if let Some(lib) = libs.iter().find(|l| l.library_id == lid) {
+                    return Ok(lib.clone());
+                }
+            }
+        }
+
+        if let Ok(num) = needle.parse::<i64>() {
+            if let Some(lib) = libs.iter().find(|l| l.library_id == num) {
+                return Ok(lib.clone());
+            }
+            if let Some(lib) = libs.iter().find(|l| l.group_id == Some(num)) {
+                return Ok(lib.clone());
+            }
+        }
+
+        Err(CiteError::BibParse(format!(
+            "Zotero library not found: {needle}"
+        )))
+    }
+
+    fn resolve_optional_library_id(&self, library: Option<&str>) -> Result<Option<i64>, CiteError> {
+        let Some(raw) = library.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(Some(self.resolve_library(raw)?.library_id))
+    }
+
     /// Resolves exact Zotero item keys (e.g., `ABCD1234`) or Better BibTeX
     /// `@citekey` / `extra` `Citation Key:` values, preserving caller order.
     pub fn get_by_keys(&self, keys: &[&str]) -> Result<Vec<BibEntry>, CiteError> {
+        self.get_by_keys_in_library(keys, None)
+    }
+
+    /// Resolves exact Zotero item keys or Better BibTeX `@citekey` values,
+    /// optionally scoped to a personal/group library (`libraryID`, `groupID`, name, or `"user"`).
+    pub fn get_by_keys_in_library(
+        &self,
+        keys: &[&str],
+        library: Option<&str>,
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        let lib_id = self.resolve_optional_library_id(library)?;
         let mut entries = Vec::with_capacity(keys.len());
         for &key in keys {
             let trimmed = key.trim();
@@ -670,21 +874,45 @@ impl ZoteroSqliteBackend {
             if clean_citekey.is_empty() {
                 continue;
             }
+            if let Some(lid) = lib_id {
+                if !self.has_items_library_id && lid != 1 {
+                    return Err(CiteError::ItemKeyNotFound(clean_citekey.to_string()));
+                }
+            }
             let item_id = if !trimmed.starts_with('@') {
-                self.conn
-                    .query_row(
-                        "SELECT i.itemID FROM items i
-                         LEFT JOIN deletedItems di ON i.itemID = di.itemID
-                         WHERE i.key = ?1 AND di.itemID IS NULL
-                         LIMIT 1",
-                        params![trimmed],
-                        |r| r.get(0),
-                    )
-                    .ok()
+                match lib_id.filter(|_| self.has_items_library_id) {
+                    Some(lid) => self
+                        .conn
+                        .query_row(
+                            "SELECT i.itemID FROM items i
+                             LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                             WHERE i.key = ?1 AND i.libraryID = ?2 AND di.itemID IS NULL
+                             LIMIT 1",
+                            params![trimmed, lid],
+                            |r| r.get(0),
+                        )
+                        .ok(),
+                    None => self
+                        .conn
+                        .query_row(
+                            "SELECT i.itemID FROM items i
+                             LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                             WHERE i.key = ?1 AND di.itemID IS NULL
+                             LIMIT 1",
+                            params![trimmed],
+                            |r| r.get(0),
+                        )
+                        .ok(),
+                }
             } else {
                 None
             }
-            .or_else(|| self.find_item_id_by_extra_citekey(clean_citekey));
+            .or_else(|| {
+                self.find_item_id_by_extra_citekey(
+                    clean_citekey,
+                    lib_id.filter(|_| self.has_items_library_id),
+                )
+            });
 
             let id =
                 item_id.ok_or_else(|| CiteError::ItemKeyNotFound(clean_citekey.to_string()))?;
@@ -696,10 +924,40 @@ impl ZoteroSqliteBackend {
         Ok(entries)
     }
 
-    fn find_item_id_by_extra_citekey(&self, citekey: &str) -> Option<i64> {
-        let mut stmt = self
-            .conn
-            .prepare(
+    /// Resolves keys (optionally scoped to a library) and normalizes/infers BCP-47 `language`
+    /// metadata when `auto_language` is enabled.
+    pub fn resolve_entries_with_auto_language(
+        &self,
+        keys: &[&str],
+        library: Option<&str>,
+        auto_language: bool,
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        let mut entries = self.get_by_keys_in_library(keys, library)?;
+        if auto_language {
+            apply_auto_language_normalization(&mut entries);
+        }
+        Ok(entries)
+    }
+
+    fn find_item_id_by_extra_citekey(&self, citekey: &str, library_id: Option<i64>) -> Option<i64> {
+        let (sql, lib_param) = if let Some(lid) = library_id {
+            (
+                "SELECT i.itemID, CAST(v.value AS TEXT)
+                 FROM items i
+                 JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                 LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                 JOIN itemData idata ON idata.itemID = i.itemID
+                 JOIN fieldsCombined fc ON idata.fieldID = fc.fieldID
+                 JOIN itemDataValues v ON idata.valueID = v.valueID
+                 WHERE di.itemID IS NULL
+                   AND i.libraryID = ?2
+                   AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                   AND fc.fieldName = 'extra'
+                   AND INSTR(LOWER(CAST(v.value AS TEXT)), LOWER(?1)) > 0",
+                Some(lid),
+            )
+        } else {
+            (
                 "SELECT i.itemID, CAST(v.value AS TEXT)
                  FROM items i
                  JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
@@ -711,10 +969,16 @@ impl ZoteroSqliteBackend {
                    AND it.typeName NOT IN ('attachment', 'note', 'annotation')
                    AND fc.fieldName = 'extra'
                    AND INSTR(LOWER(CAST(v.value AS TEXT)), LOWER(?1)) > 0",
+                None,
             )
-            .ok()?;
+        };
+        let mut stmt = self.conn.prepare(sql).ok()?;
+        let mut param_vals = vec![rusqlite::types::Value::Text(citekey.to_string())];
+        if let Some(lid) = lib_param {
+            param_vals.push(rusqlite::types::Value::Integer(lid));
+        }
         let rows = stmt
-            .query_map(params![citekey], |r| {
+            .query_map(params_from_iter(param_vals.iter()), |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })
             .ok()?;
@@ -730,34 +994,58 @@ impl ZoteroSqliteBackend {
 
     /// Returns all non-deleted citable items (excluding attachments, notes, and annotations).
     pub fn all_citable_entries(&self) -> Result<Vec<BibEntry>, CiteError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT i.itemID, i.key, it.typeName
-             FROM items i
-             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
-             LEFT JOIN deletedItems di ON i.itemID = di.itemID
-             WHERE di.itemID IS NULL
-               AND it.typeName NOT IN ('attachment', 'note', 'annotation')
-             ORDER BY i.dateModified DESC, i.itemID ASC",
-        )?;
-        let rows: Vec<(i64, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
+        self.all_citable_entries_in_library(None)
+    }
+
+    /// Returns all non-deleted citable items, optionally scoped to a personal/group library.
+    pub fn all_citable_entries_in_library(
+        &self,
+        library: Option<&str>,
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        let lib_id = self.resolve_optional_library_id(library)?;
+        if let Some(lid) = lib_id {
+            if !self.has_items_library_id && lid != 1 {
+                return Ok(Vec::new());
+            }
+        }
+
+        let rows: Vec<(i64, String, String)> = match lib_id.filter(|_| self.has_items_library_id) {
+            Some(lid) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT i.itemID, i.key, it.typeName
+                     FROM items i
+                     JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                     LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                     WHERE di.itemID IS NULL
+                       AND i.libraryID = ?1
+                       AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                     ORDER BY i.dateModified DESC, i.itemID ASC",
+                )?;
+                stmt.query_map(params![lid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT i.itemID, i.key, it.typeName
+                     FROM items i
+                     JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
+                     LEFT JOIN deletedItems di ON i.itemID = di.itemID
+                     WHERE di.itemID IS NULL
+                       AND it.typeName NOT IN ('attachment', 'note', 'annotation')
+                     ORDER BY i.dateModified DESC, i.itemID ASC",
+                )?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
         self.hydrate_entries_batch(&self.conn, &rows)
     }
 
-    /// Returns all non-deleted citable items belonging to a Zotero collection
-    /// (matched by collection key or case-insensitive name, including subcollections).
-    pub fn collection_entries(
+    fn validate_collection_exists(
         &self,
-        collection_name_or_key: &str,
-    ) -> Result<Vec<BibEntry>, CiteError> {
-        let needle = collection_name_or_key.trim();
-        if needle.is_empty() {
-            return Err(CiteError::BibParse(
-                "collection name or key cannot be empty".to_string(),
-            ));
-        }
-
+        needle: &str,
+        lib_id: Option<i64>,
+    ) -> Result<bool, CiteError> {
         let has_collections: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collections')
              AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collectionItems')",
@@ -770,11 +1058,92 @@ impl ZoteroSqliteBackend {
             )));
         }
 
+        if let Some(lid) = lib_id {
+            if !self.has_collections_library_id && lid != 1 {
+                return Err(CiteError::BibParse(format!(
+                    "Zotero collection not found: {needle}"
+                )));
+            }
+        }
+
         let has_deleted_cols: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='deletedCollections')",
             [],
             |r| r.get(0),
         )?;
+        let deleted_root_clause = if has_deleted_cols {
+            " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = c.collectionID)"
+        } else {
+            ""
+        };
+
+        let has_match = match lib_id.filter(|_| self.has_collections_library_id) {
+            Some(lid) => {
+                let root_sql = format!(
+                    "SELECT c.collectionID
+                     FROM collections c
+                     WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1))
+                       AND c.libraryID = ?2{deleted_root_clause}"
+                );
+                let mut root_stmt = self.conn.prepare(&root_sql)?;
+                root_stmt.exists(params![needle, lid])?
+            }
+            None => {
+                let root_sql = format!(
+                    "SELECT c.collectionID
+                     FROM collections c
+                     WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){deleted_root_clause}"
+                );
+                let mut root_stmt = self.conn.prepare(&root_sql)?;
+                root_stmt.exists(params![needle])?
+            }
+        };
+
+        if !has_match {
+            return Err(CiteError::BibParse(format!(
+                "Zotero collection not found: {needle}"
+            )));
+        }
+
+        Ok(has_deleted_cols)
+    }
+
+    /// Returns all non-deleted citable items belonging to a Zotero collection
+    /// (matched by collection key or case-insensitive name, including subcollections).
+    pub fn collection_entries(
+        &self,
+        collection_name_or_key: &str,
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        self.collection_entries_with_library(collection_name_or_key, None)
+    }
+
+    /// Alias for [`ZoteroSqliteBackend::collection_entries_with_library`].
+    pub fn collection_entries_filtered(
+        &self,
+        collection_name_or_key: &str,
+        library: Option<&str>,
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        self.collection_entries_with_library(collection_name_or_key, library)
+    }
+
+    /// Returns all non-deleted citable items belonging to a Zotero collection
+    /// (matched by collection key or case-insensitive name, including subcollections),
+    /// optionally scoped by `library` (`libraryID`, `groupID`, group name, or `"user"`/`"personal"`)
+    /// so same-named collections across libraries do not collide.
+    pub fn collection_entries_with_library(
+        &self,
+        collection_name_or_key: &str,
+        library: Option<&str>,
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        let needle = collection_name_or_key.trim();
+        if needle.is_empty() {
+            return Err(CiteError::BibParse(
+                "collection name or key cannot be empty".to_string(),
+            ));
+        }
+
+        let lib_id = self.resolve_optional_library_id(library)?;
+        let has_deleted_cols = self.validate_collection_exists(needle, lib_id)?;
 
         let deleted_root_clause = if has_deleted_cols {
             " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = c.collectionID)"
@@ -782,33 +1151,68 @@ impl ZoteroSqliteBackend {
             ""
         };
         let deleted_child_clause = if has_deleted_cols {
-            " WHERE NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = child.collectionID)"
+            " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = child.collectionID)"
         } else {
             ""
         };
 
-        let root_sql = format!(
-            "SELECT c.collectionID
-             FROM collections c
-             WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){deleted_root_clause}"
-        );
-        let mut root_stmt = self.conn.prepare(&root_sql)?;
-        let has_match = root_stmt.exists(params![needle])?;
-        if !has_match {
-            return Err(CiteError::BibParse(format!(
-                "Zotero collection not found: {needle}"
-            )));
-        }
+        let mut sql_params: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(needle.to_string())];
+
+        let col_lib_scope = match lib_id.filter(|_| self.has_collections_library_id) {
+            Some(lid) => {
+                let p_idx = sql_params.len() + 1;
+                sql_params.push(rusqlite::types::Value::Integer(lid));
+                format!(" AND c.libraryID = ?{p_idx}")
+            }
+            None => String::new(),
+        };
+        let child_lib_scope = if self.has_collections_library_id {
+            if let Some(lid) = lib_id {
+                let p_idx = sql_params.len() + 1;
+                sql_params.push(rusqlite::types::Value::Integer(lid));
+                format!(" AND child.libraryID = ?{p_idx}")
+            } else {
+                " AND child.libraryID = parent.libraryID".to_string()
+            }
+        } else {
+            String::new()
+        };
+        let item_lib_scope = match lib_id.filter(|_| self.has_items_library_id) {
+            Some(lid) => {
+                let p_idx = sql_params.len() + 1;
+                sql_params.push(rusqlite::types::Value::Integer(lid));
+                format!(" AND i.libraryID = ?{p_idx}")
+            }
+            None => String::new(),
+        };
+
+        let cte_cols = if self.has_collections_library_id {
+            "target_cols(collectionID, libraryID)"
+        } else {
+            "target_cols(collectionID)"
+        };
+        let cte_select_root = if self.has_collections_library_id {
+            "SELECT c.collectionID, c.libraryID"
+        } else {
+            "SELECT c.collectionID"
+        };
+        let cte_select_child = if self.has_collections_library_id {
+            "SELECT child.collectionID, child.libraryID"
+        } else {
+            "SELECT child.collectionID"
+        };
 
         let items_sql = format!(
-            "WITH RECURSIVE target_cols(collectionID) AS (
-                 SELECT c.collectionID
+            "WITH RECURSIVE {cte_cols} AS (
+                 {cte_select_root}
                  FROM collections c
-                 WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){deleted_root_clause}
+                 WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){col_lib_scope}{deleted_root_clause}
                  UNION
-                 SELECT child.collectionID
+                 {cte_select_child}
                  FROM collections child
-                 JOIN target_cols parent ON child.parentCollectionID = parent.collectionID{deleted_child_clause}
+                 JOIN target_cols parent ON child.parentCollectionID = parent.collectionID
+                 WHERE 1=1{child_lib_scope}{deleted_child_clause}
              )
              SELECT i.itemID, i.key, it.typeName
              FROM items i
@@ -819,13 +1223,15 @@ impl ZoteroSqliteBackend {
                  FROM collectionItems ci
                  JOIN target_cols tc ON ci.collectionID = tc.collectionID
              )
-               AND di.itemID IS NULL
+               AND di.itemID IS NULL{item_lib_scope}
                AND it.typeName NOT IN ('attachment', 'note', 'annotation')
              ORDER BY i.dateModified DESC, i.itemID ASC"
         );
         let mut stmt = self.conn.prepare(&items_sql)?;
         let rows: Vec<(i64, String, String)> = stmt
-            .query_map(params![needle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params_from_iter(sql_params.iter()), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         self.hydrate_entries_batch(&self.conn, &rows)
     }
@@ -1040,6 +1446,42 @@ impl ZoteroSqliteBackend {
         limit: usize,
         filter: &ZoteroSearchFilter,
     ) -> Result<Vec<BibEntry>, CiteError> {
+        self.search_entries_in_library(query, limit, filter, None)
+    }
+
+    /// Searches Zotero items across key, title, creators, date, journal, DOI, and `extra`,
+    /// with optional collection (direct or recursive CTE), tag, item-type, and library/group
+    /// filtering (`libraryID`, `groupID`, group name, or `"user"`/`"personal"`).
+    pub fn search_entries_in_library(
+        &self,
+        query: &str,
+        limit: usize,
+        filter: &ZoteroSearchFilter,
+        library: Option<&str>,
+    ) -> Result<Vec<BibEntry>, CiteError> {
+        let lib_id = self.resolve_optional_library_id(library)?;
+        let col_needle = filter
+            .collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut col_deleted_root = "";
+        let mut col_deleted_child = "";
+        if let Some(needle) = col_needle {
+            let has_deleted_cols = self.validate_collection_exists(needle, lib_id)?;
+            if has_deleted_cols {
+                col_deleted_root = " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = c.collectionID)";
+                col_deleted_child = " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = child.collectionID)";
+            }
+        }
+
+        if let Some(lid) = lib_id {
+            if !self.has_items_library_id && lid != 1 {
+                return Ok(Vec::new());
+            }
+        }
+
         let tokens: Vec<String> = query
             .split_whitespace()
             .map(|t| t.to_lowercase())
@@ -1058,69 +1500,55 @@ impl ZoteroSqliteBackend {
         }
 
         let mut sql = String::new();
-        let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(sql_tokens.len() + 6);
-
-        let col_needle = filter
-            .collection
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let mut col_deleted_root = "";
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::with_capacity(sql_tokens.len() + 8);
 
         if let Some(needle) = col_needle {
-            let has_collections: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collections')
-                 AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='collectionItems')",
-                [],
-                |r| r.get(0),
-            )?;
-            if !has_collections {
-                return Err(CiteError::BibParse(format!(
-                    "Zotero database does not contain collections tables (cannot resolve '{needle}')"
-                )));
-            }
-
-            let has_deleted_cols: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='deletedCollections')",
-                [],
-                |r| r.get(0),
-            )?;
-            col_deleted_root = if has_deleted_cols {
-                " AND NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = c.collectionID)"
-            } else {
-                ""
-            };
-            let col_deleted_child = if has_deleted_cols {
-                " WHERE NOT EXISTS (SELECT 1 FROM deletedCollections dc WHERE dc.collectionID = child.collectionID)"
-            } else {
-                ""
-            };
-
-            let root_sql = format!(
-                "SELECT c.collectionID
-                 FROM collections c
-                 WHERE (c.key = ?1 OR LOWER(c.collectionName) = LOWER(?1)){col_deleted_root}"
-            );
-            let mut root_stmt = self.conn.prepare(&root_sql)?;
-            if !root_stmt.exists(params![needle])? {
-                return Err(CiteError::BibParse(format!(
-                    "Zotero collection not found: {needle}"
-                )));
-            }
-
             if filter.recursive {
                 let p_idx = sql_params.len() + 1;
                 sql_params.push(rusqlite::types::Value::Text(needle.to_string()));
+                let col_lib_scope = match lib_id.filter(|_| self.has_collections_library_id) {
+                    Some(lid) => {
+                        let lib_idx = sql_params.len() + 1;
+                        sql_params.push(rusqlite::types::Value::Integer(lid));
+                        format!(" AND c.libraryID = ?{lib_idx}")
+                    }
+                    None => String::new(),
+                };
+                let child_lib_scope = if self.has_collections_library_id {
+                    if let Some(lid) = lib_id {
+                        let lib_idx = sql_params.len() + 1;
+                        sql_params.push(rusqlite::types::Value::Integer(lid));
+                        format!(" AND child.libraryID = ?{lib_idx}")
+                    } else {
+                        " AND child.libraryID = parent.libraryID".to_string()
+                    }
+                } else {
+                    String::new()
+                };
+                let (cte_cols, cte_root, cte_child) = if self.has_collections_library_id {
+                    (
+                        "target_cols(collectionID, libraryID)",
+                        "SELECT c.collectionID, c.libraryID",
+                        "SELECT child.collectionID, child.libraryID",
+                    )
+                } else {
+                    (
+                        "target_cols(collectionID)",
+                        "SELECT c.collectionID",
+                        "SELECT child.collectionID",
+                    )
+                };
                 let _ = write!(
                     sql,
-                    "WITH RECURSIVE target_cols(collectionID) AS (
-                         SELECT c.collectionID
+                    "WITH RECURSIVE {cte_cols} AS (
+                         {cte_root}
                          FROM collections c
-                         WHERE (c.key = ?{p_idx} OR LOWER(c.collectionName) = LOWER(?{p_idx})){col_deleted_root}
+                         WHERE (c.key = ?{p_idx} OR LOWER(c.collectionName) = LOWER(?{p_idx})){col_lib_scope}{col_deleted_root}
                          UNION
-                         SELECT child.collectionID
+                         {cte_child}
                          FROM collections child
-                         JOIN target_cols parent ON child.parentCollectionID = parent.collectionID{col_deleted_child}
+                         JOIN target_cols parent ON child.parentCollectionID = parent.collectionID
+                         WHERE 1=1{child_lib_scope}{col_deleted_child}
                      ) "
                 );
             }
@@ -1135,6 +1563,12 @@ impl ZoteroSqliteBackend {
                AND it.typeName NOT IN ('attachment', 'note', 'annotation')",
         );
 
+        if let Some(lid) = lib_id.filter(|_| self.has_items_library_id) {
+            let p_idx = sql_params.len() + 1;
+            sql_params.push(rusqlite::types::Value::Integer(lid));
+            let _ = write!(sql, " AND i.libraryID = ?{p_idx}");
+        }
+
         if let Some(needle) = col_needle {
             if filter.recursive {
                 sql.push_str(
@@ -1147,13 +1581,21 @@ impl ZoteroSqliteBackend {
             } else {
                 let p_idx = sql_params.len() + 1;
                 sql_params.push(rusqlite::types::Value::Text(needle.to_string()));
+                let col_lib_scope = match lib_id.filter(|_| self.has_collections_library_id) {
+                    Some(lid) => {
+                        let lib_idx = sql_params.len() + 1;
+                        sql_params.push(rusqlite::types::Value::Integer(lid));
+                        format!(" AND c.libraryID = ?{lib_idx}")
+                    }
+                    None => String::new(),
+                };
                 let _ = write!(
                     sql,
                     " AND i.itemID IN (
                          SELECT ci.itemID
                          FROM collectionItems ci
                          JOIN collections c ON ci.collectionID = c.collectionID
-                         WHERE (c.key = ?{p_idx} OR LOWER(c.collectionName) = LOWER(?{p_idx})){col_deleted_root}
+                         WHERE (c.key = ?{p_idx} OR LOWER(c.collectionName) = LOWER(?{p_idx})){col_lib_scope}{col_deleted_root}
                      )"
                 );
             }
@@ -1413,17 +1855,36 @@ impl ZoteroSqliteBackend {
                 }
             }
 
+            let lib_ids_by_item: HashMap<i64, i64> = if self.has_items_library_id {
+                let mut map = HashMap::with_capacity(chunk.len());
+                let sql =
+                    format!("SELECT itemID, libraryID FROM items WHERE itemID IN ({placeholders})");
+                let mut stmt = conn.prepare(&sql)?;
+                let lib_rows = stmt.query_map(params_from_iter(id_params.iter()), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })?;
+                for row in lib_rows {
+                    let (item_id, lib_id) = row?;
+                    map.insert(item_id, lib_id);
+                }
+                map
+            } else {
+                HashMap::new()
+            };
+
             let empty_fields = HashMap::new();
             let empty_creators: Vec<(String, String, String, i64)> = Vec::new();
             for (item_id, key, type_name) in chunk {
                 let fields = fields_by_id.get(item_id).unwrap_or(&empty_fields);
                 let creators = creators_by_id.get(item_id).unwrap_or(&empty_creators);
+                let library_id = lib_ids_by_item.get(item_id).copied();
                 out.push(self.assemble_bib_entry(
                     *item_id,
                     key.clone(),
                     type_name,
                     fields,
                     creators,
+                    library_id,
                 ));
             }
         }
@@ -1451,6 +1912,7 @@ impl ZoteroSqliteBackend {
         type_name: &str,
         fields: &HashMap<String, String>,
         creators: &[(String, String, String, i64)],
+        library_id: Option<i64>,
     ) -> BibEntry {
         let mut authors: Vec<Value> = Vec::new();
         let mut editors: Vec<Value> = Vec::new();
@@ -1539,6 +2001,7 @@ impl ZoteroSqliteBackend {
         insert_opt_str(&mut csl, "publisher-place", fields.get("place"));
         insert_opt_str(&mut csl, "ISBN", fields.get("ISBN"));
         insert_opt_str(&mut csl, "ISSN", fields.get("ISSN"));
+        insert_opt_str(&mut csl, "language", fields.get("language"));
 
         apply_extra_metadata_to_csl(&mut csl, &extra_meta);
 
@@ -1557,10 +2020,7 @@ impl ZoteroSqliteBackend {
             csl.insert("issued".to_string(), json!({ "literal": raw_date }));
         }
 
-        let uri = format!(
-            "http://zotero.org/users/{}/items/{key}",
-            self.uri_account_segment()
-        );
+        let uri = self.build_item_uri(&key, library_id);
 
         BibEntry {
             key,
@@ -1570,6 +2030,21 @@ impl ZoteroSqliteBackend {
             year,
             csl_json: Value::Object(csl),
         }
+    }
+
+    fn build_item_uri(&self, key: &str, library_id: Option<i64>) -> String {
+        if let Some(lid) = library_id {
+            if let Some(meta) = self.libraries_by_id.get(&lid) {
+                if meta.lib_type.eq_ignore_ascii_case("group") {
+                    let gid = meta.group_id.unwrap_or(lid);
+                    return format!("http://zotero.org/groups/{gid}/items/{key}");
+                }
+            }
+        }
+        format!(
+            "http://zotero.org/users/{}/items/{key}",
+            self.uri_account_segment()
+        )
     }
 
     fn uri_account_segment(&self) -> String {
@@ -1908,6 +2383,114 @@ fn item_matches_unicode_tokens(
     }
 
     Ok(matched.iter().all(|&m| m))
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        params![table],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    if !table
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return false;
+    }
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return false;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return false;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        if let Ok(name) = row.get::<_, String>(1) {
+            if name.eq_ignore_ascii_case(col) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn load_library_metadata(
+    conn: &Connection,
+    has_libraries_table: bool,
+    has_groups_table: bool,
+) -> HashMap<i64, LibraryMeta> {
+    let mut map = HashMap::new();
+    if !has_libraries_table {
+        return map;
+    }
+    if has_groups_table {
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT l.libraryID, l.type, g.groupID, g.name
+             FROM libraries l
+             LEFT JOIN groups g ON g.libraryID = l.libraryID",
+        ) else {
+            return map;
+        };
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (library_id, lib_type, group_id, group_name) = row;
+                let name = if lib_type.eq_ignore_ascii_case("user") {
+                    "My Library".to_string()
+                } else if let Some(gname) = group_name.filter(|s| !s.trim().is_empty()) {
+                    gname
+                } else if let Some(gid) = group_id {
+                    format!("Group {gid}")
+                } else {
+                    format!("Library {library_id}")
+                };
+                map.insert(
+                    library_id,
+                    LibraryMeta {
+                        library_id,
+                        lib_type,
+                        name,
+                        group_id,
+                    },
+                );
+            }
+        }
+    } else {
+        let Ok(mut stmt) = conn.prepare("SELECT libraryID, type FROM libraries") else {
+            return map;
+        };
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+        {
+            for row in rows.flatten() {
+                let (library_id, lib_type) = row;
+                let name = if lib_type.eq_ignore_ascii_case("user") {
+                    "My Library".to_string()
+                } else {
+                    format!("Library {library_id}")
+                };
+                map.insert(
+                    library_id,
+                    LibraryMeta {
+                        library_id,
+                        lib_type,
+                        name,
+                        group_id: None,
+                    },
+                );
+            }
+        }
+    }
+    map
 }
 
 fn read_account_settings(conn: &Connection) -> (Option<String>, Option<String>) {
@@ -2880,5 +3463,266 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             csl.get("original-author").and_then(Value::as_str),
             Some("Zhang || San; Li || Si; Wang || Wu; Zhao || Liu")
         );
+    }
+
+    fn create_group_libraries_zotero_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE version (schema TEXT PRIMARY KEY, version INT NOT NULL);
+            INSERT INTO version VALUES ('userdata', 120);
+            CREATE TABLE settings (setting TEXT NOT NULL, key TEXT NOT NULL, value);
+            INSERT INTO settings VALUES ('account', 'userID', 12345678);
+
+            CREATE TABLE libraries (
+                libraryID INTEGER PRIMARY KEY,
+                type TEXT NOT NULL
+            );
+            INSERT INTO libraries VALUES (1, 'user'), (2, 'group'), (3, 'group');
+
+            CREATE TABLE groups (
+                groupID INTEGER PRIMARY KEY,
+                libraryID INTEGER NOT NULL UNIQUE,
+                name TEXT NOT NULL
+            );
+            INSERT INTO groups VALUES (987654, 2, 'Climate Lab'), (246810, 3, 'Ocean Team');
+
+            CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);
+            INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment');
+
+            CREATE TABLE items (
+                itemID INTEGER PRIMARY KEY,
+                itemTypeID INT NOT NULL,
+                dateAdded TEXT,
+                dateModified TEXT,
+                libraryID INT NOT NULL,
+                key TEXT NOT NULL
+            );
+            INSERT INTO items VALUES
+                (10, 1, '2026-01-01', '2026-01-05', 1, 'USER0010'),
+                (20, 1, '2026-01-01', '2026-01-06', 2, 'GRP00020'),
+                (21, 1, '2026-01-01', '2026-01-07', 2, 'GRPSUB21'),
+                (30, 1, '2026-01-01', '2026-01-08', 3, 'OCN00030'),
+                (31, 2, '2026-01-01', '2026-01-09', 2, 'ATTACH22'),
+                (32, 1, '2026-01-01', '2026-01-10', 2, 'TRASH032');
+
+            CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+            INSERT INTO deletedItems VALUES (32);
+
+            CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);
+            INSERT INTO fieldsCombined VALUES
+                (1, 'title'), (2, 'date'), (3, 'DOI'), (4, 'language');
+
+            CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value);
+            INSERT INTO itemDataValues VALUES
+                (101, 'Personal Atmospheric Study'), (102, '2024'), (103, '10.1000/user.10'), (104, 'English'),
+                (201, 'Group Tropical Mesh Paper'), (202, '2025'), (203, '10.1000/group.20'),
+                (211, '中国季风降尺度模拟研究'), (212, '2025'),
+                (301, 'Ocean Eddy Transport'), (302, '2023'),
+                (321, 'Deleted Group Item'), (322, '2020');
+
+            CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);
+            INSERT INTO itemData VALUES
+                (10, 1, 101), (10, 2, 102), (10, 3, 103), (10, 4, 104),
+                (20, 1, 201), (20, 2, 202), (20, 3, 203),
+                (21, 1, 211), (21, 2, 212),
+                (30, 1, 301), (30, 2, 302),
+                (32, 1, 321), (32, 2, 322);
+
+            CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);
+            INSERT INTO creatorTypes VALUES (1, 'author');
+            CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);
+            INSERT INTO creators VALUES
+                (1, 'Alice', 'Smith', 0),
+                (2, 'Bob', 'Chen', 0),
+                (3, '', '张三', 0),
+                (4, 'Cara', 'Lee', 0);
+            CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);
+            INSERT INTO itemCreators VALUES (10, 1, 1, 0), (20, 2, 1, 0), (21, 3, 1, 0), (30, 4, 1, 0);
+
+            CREATE TABLE collections (
+                collectionID INTEGER PRIMARY KEY,
+                collectionName TEXT NOT NULL,
+                parentCollectionID INTEGER,
+                libraryID INTEGER NOT NULL,
+                key TEXT NOT NULL
+            );
+            CREATE TABLE collectionItems (
+                collectionID INTEGER NOT NULL,
+                itemID INTEGER NOT NULL
+            );
+            INSERT INTO collections VALUES
+                (1, 'Shared Topic', NULL, 1, 'COLUSER1'),
+                (2, 'Shared Topic', NULL, 2, 'COLGRP02'),
+                (3, 'Subgroup', 2, 2, 'COLGSUB3'),
+                (4, 'Personal Only', NULL, 1, 'COLPERS4');
+            INSERT INTO collectionItems VALUES (1, 10), (2, 20), (3, 21), (4, 10);
+            ",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn group_libraries_list_hydrate_group_uris_and_scope_same_named_collections() {
+        let dir = make_temp_dir("group_libs");
+        let db_file = dir.join("zotero.sqlite");
+        create_group_libraries_zotero_db(&db_file);
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "group-test").unwrap();
+
+        let libs = backend.list_libraries().unwrap();
+        assert_eq!(libs.len(), 3);
+        assert_eq!(libs[0].library_id, 1);
+        assert_eq!(libs[0].lib_type, "user");
+        assert_eq!(libs[0].name, "My Library");
+        assert_eq!(libs[0].group_id, None);
+        assert_eq!(libs[0].item_count, 1);
+
+        assert_eq!(libs[1].library_id, 2);
+        assert_eq!(libs[1].lib_type, "group");
+        assert_eq!(libs[1].name, "Climate Lab");
+        assert_eq!(libs[1].group_id, Some(987654));
+        assert_eq!(libs[1].item_count, 2);
+
+        assert_eq!(libs[2].library_id, 3);
+        assert_eq!(libs[2].lib_type, "group");
+        assert_eq!(libs[2].name, "Ocean Team");
+        assert_eq!(libs[2].group_id, Some(246810));
+        assert_eq!(libs[2].item_count, 1);
+
+        // User vs group URI hydration across all_citable_entries & lookup_entries_by_keys_and_dois
+        let all = backend.all_citable_entries().unwrap();
+        let by_key: HashMap<&str, &BibEntry> = all.iter().map(|e| (e.key.as_str(), e)).collect();
+        assert_eq!(
+            by_key["USER0010"].uri,
+            "http://zotero.org/users/12345678/items/USER0010"
+        );
+        assert_eq!(
+            by_key["GRP00020"].uri,
+            "http://zotero.org/groups/987654/items/GRP00020"
+        );
+        assert_eq!(
+            by_key["GRPSUB21"].uri,
+            "http://zotero.org/groups/987654/items/GRPSUB21"
+        );
+        assert_eq!(
+            by_key["OCN00030"].uri,
+            "http://zotero.org/groups/246810/items/OCN00030"
+        );
+
+        let looked_up = backend
+            .lookup_entries_by_keys_and_dois(
+                &["GRP00020".to_string()],
+                &["10.1000/user.10".to_string()],
+            )
+            .unwrap();
+        assert_eq!(looked_up.len(), 2);
+        assert!(looked_up.iter().any(|e| {
+            e.key == "GRP00020" && e.uri == "http://zotero.org/groups/987654/items/GRP00020"
+        }));
+        assert!(looked_up.iter().any(|e| {
+            e.key == "USER0010" && e.uri == "http://zotero.org/users/12345678/items/USER0010"
+        }));
+
+        // Same-named collections scoped by libraryID across group name, groupID, libraryID, and "user"
+        let grp_col = backend
+            .collection_entries_with_library("Shared Topic", Some("climate lab"))
+            .unwrap();
+        assert_eq!(
+            grp_col.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            vec!["GRPSUB21", "GRP00020"]
+        );
+        assert_eq!(
+            grp_col[0].uri,
+            "http://zotero.org/groups/987654/items/GRPSUB21"
+        );
+
+        let usr_col = backend
+            .collection_entries_filtered("Shared Topic", Some("user"))
+            .unwrap();
+        assert_eq!(
+            usr_col.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            vec!["USER0010"]
+        );
+
+        // Collection belonging only to personal library is rejected when scoped to group library
+        let missing_in_group = backend
+            .collection_entries_with_library("Personal Only", Some("987654"))
+            .unwrap_err();
+        assert!(missing_in_group.to_string().contains("not found"));
+
+        // Search scoped by group name, groupID, libraryID, and recursive/non-recursive collection
+        let search_grp_non_rec = backend
+            .search_entries_in_library(
+                "",
+                10,
+                &ZoteroSearchFilter {
+                    collection: Some("Shared Topic".to_string()),
+                    recursive: false,
+                    ..Default::default()
+                },
+                Some("987654"),
+            )
+            .unwrap();
+        assert_eq!(
+            search_grp_non_rec
+                .iter()
+                .map(|e| e.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["GRP00020"]
+        );
+
+        let search_ocean = backend
+            .search_entries_in_library("", 10, &ZoteroSearchFilter::default(), Some("3"))
+            .unwrap();
+        assert_eq!(
+            search_ocean
+                .iter()
+                .map(|e| e.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["OCN00030"]
+        );
+
+        // Auto-language resolution on DB items
+        let resolved = backend
+            .resolve_entries_with_auto_language(&["USER0010", "GRPSUB21", "GRP00020"], None, true)
+            .unwrap();
+        assert_eq!(resolved[0].csl_json["language"], "en");
+        assert_eq!(resolved[1].csl_json["language"], "zh-CN");
+        assert_eq!(resolved[2].csl_json["language"], "en");
+    }
+
+    #[test]
+    fn legacy_schema_without_libraries_or_groups_falls_back_gracefully() {
+        let dir = make_temp_dir("legacy_no_groups");
+        let db_file = dir.join("zotero.sqlite");
+        create_sample_zotero_db(&db_file);
+
+        let backend = ZoteroSqliteBackend::open(&db_file, "legacy").unwrap();
+        let libs = backend.list_libraries().unwrap();
+        assert_eq!(
+            libs,
+            vec![ZoteroLibraryInfo {
+                library_id: 1,
+                lib_type: "user".to_string(),
+                name: "My Library".to_string(),
+                group_id: None,
+                item_count: 1,
+            }]
+        );
+
+        let user_entries = backend
+            .all_citable_entries_in_library(Some("personal"))
+            .unwrap();
+        assert_eq!(user_entries.len(), 1);
+        assert_eq!(
+            user_entries[0].uri,
+            "http://zotero.org/users/12345678/items/ABCD1234"
+        );
+
+        let err = backend
+            .all_citable_entries_in_library(Some("Nonexistent Group"))
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"));
     }
 }

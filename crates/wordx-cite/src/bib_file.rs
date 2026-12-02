@@ -158,34 +158,31 @@ fn entry_matches_single_token(entry: &BibEntry, tok_lower: &str) -> bool {
         return true;
     }
 
-    if let Some(journal) = entry
-        .csl_json
-        .get("container-title")
-        .and_then(|v| v.as_str())
-    {
-        if contains_ci(journal, tok_lower) {
-            return true;
+    for field in [
+        "container-title",
+        "DOI",
+        "citation-key",
+        "publisher-place",
+        "ISBN",
+        "ISSN",
+        "eprint",
+        "arXiv",
+    ] {
+        if let Some(val) = entry.csl_json.get(field).and_then(|v| v.as_str()) {
+            if contains_ci(val, tok_lower) {
+                return true;
+            }
         }
     }
 
-    if let Some(doi) = entry.csl_json.get("DOI").and_then(|v| v.as_str()) {
-        if contains_ci(doi, tok_lower) {
-            return true;
-        }
-    }
-
-    if let Some(ck) = entry.csl_json.get("citation-key").and_then(|v| v.as_str()) {
-        if contains_ci(ck, tok_lower) {
-            return true;
-        }
-    }
-
-    if let Some(authors) = entry.csl_json.get("author").and_then(|v| v.as_array()) {
-        for p in authors {
-            for field in ["family", "given", "literal"] {
-                if let Some(s) = p.get(field).and_then(|x| x.as_str()) {
-                    if contains_ci(s, tok_lower) {
-                        return true;
+    for role in ["author", "editor", "translator"] {
+        if let Some(people) = entry.csl_json.get(role).and_then(|v| v.as_array()) {
+            for p in people {
+                for field in ["family", "given", "literal"] {
+                    if let Some(s) = p.get(field).and_then(|x| x.as_str()) {
+                        if contains_ci(s, tok_lower) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -254,7 +251,8 @@ pub fn parse_bibtex(input: &str) -> Result<Vec<BibEntry>, CiteError> {
         while i < bytes.len() && depth > 0 {
             let b = bytes[i];
             if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+                let adv = text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                i += 1 + adv;
                 continue;
             }
             if b == b'"' && depth == 1 {
@@ -300,7 +298,9 @@ fn parse_bibtex_body(entry_type: &str, body: &str) -> Result<Option<BibEntry>, C
     }
 
     let mut rest = &body[comma_idx + 1..];
+    let mut raw_fields: HashMap<String, String> = HashMap::new();
     let mut fields: HashMap<String, String> = HashMap::new();
+    let mut protected_title_tokens: Vec<String> = Vec::new();
 
     loop {
         rest = rest.trim_start();
@@ -317,11 +317,25 @@ fn parse_bibtex_body(entry_type: &str, body: &str) -> Result<Option<BibEntry>, C
         let fname = rest[..eq_idx].trim().to_ascii_lowercase();
         rest = rest[eq_idx + 1..].trim_start();
         let (raw_val, after_val) = read_bibtex_value(rest)?;
-        fields.insert(fname, collapse_whitespace(&strip_latex_braces(&raw_val)));
+        let is_raw_identifier = matches!(
+            fname.as_str(),
+            "url" | "doi" | "eprint" | "isbn" | "issn" | "urldate" | "date"
+        );
+        let cleaned = if fname == "title" {
+            let (unescaped, protected) = unescape_latex_with_case_tokens(&raw_val, false);
+            protected_title_tokens = protected;
+            collapse_whitespace(&unescaped)
+        } else {
+            let (unescaped, _) = unescape_latex_with_case_tokens(&raw_val, is_raw_identifier);
+            collapse_whitespace(&unescaped)
+        };
+        raw_fields.insert(fname.clone(), raw_val);
+        fields.insert(fname, cleaned);
         rest = after_val;
     }
 
     let title = fields.get("title").cloned().unwrap_or_default();
+    let date_str = fields.get("date").or_else(|| fields.get("year"));
     let year = fields
         .get("year")
         .or_else(|| fields.get("date"))
@@ -329,28 +343,47 @@ fn parse_bibtex_body(entry_type: &str, body: &str) -> Result<Option<BibEntry>, C
         .unwrap_or_default();
 
     let (authors, mut first_author) =
-        parse_bibtex_authors(fields.get("author").map(String::as_str).unwrap_or(""));
+        parse_bibtex_authors(raw_fields.get("author").map(String::as_str).unwrap_or(""));
+    let (editors, first_editor) =
+        parse_bibtex_authors(raw_fields.get("editor").map(String::as_str).unwrap_or(""));
+    let (translators, _) = parse_bibtex_authors(
+        raw_fields
+            .get("translator")
+            .map(String::as_str)
+            .unwrap_or(""),
+    );
     if first_author.is_empty() {
-        first_author = "Unknown".to_string();
+        first_author = if !first_editor.is_empty() {
+            first_editor
+        } else {
+            "Unknown".to_string()
+        };
     }
 
     let uri = format!("urn:wordx:bibtex:{key}");
     let mut csl = Map::new();
     csl.insert("id".to_string(), json!(uri));
+    csl.insert("citation-key".to_string(), json!(key));
     csl.insert("type".to_string(), json!(bibtex_type_to_csl(entry_type)));
     if !title.is_empty() {
         csl.insert("title".to_string(), json!(title));
     }
+    insert_opt(&mut csl, "title-short", fields.get("shorttitle"));
     insert_opt(
         &mut csl,
         "container-title",
-        fields.get("journal").or_else(|| fields.get("booktitle")),
+        fields
+            .get("journaltitle")
+            .or_else(|| fields.get("journal"))
+            .or_else(|| fields.get("booktitle"))
+            .or_else(|| fields.get("maintitle")),
     );
     insert_opt(
         &mut csl,
         "container-title-short",
         fields.get("shortjournal"),
     );
+    insert_opt(&mut csl, "collection-title", fields.get("series"));
     insert_opt(&mut csl, "volume", fields.get("volume"));
     insert_opt(
         &mut csl,
@@ -358,9 +391,69 @@ fn parse_bibtex_body(entry_type: &str, body: &str) -> Result<Option<BibEntry>, C
         fields.get("number").or_else(|| fields.get("issue")),
     );
     insert_opt(&mut csl, "page", fields.get("pages"));
+    insert_opt(&mut csl, "edition", fields.get("edition"));
+    insert_opt(&mut csl, "chapter-number", fields.get("chapter"));
     insert_opt(&mut csl, "DOI", fields.get("doi"));
     insert_opt(&mut csl, "URL", fields.get("url"));
-    insert_opt(&mut csl, "publisher", fields.get("publisher"));
+    insert_opt(&mut csl, "ISBN", fields.get("isbn"));
+    insert_opt(&mut csl, "ISSN", fields.get("issn"));
+    insert_opt(
+        &mut csl,
+        "publisher",
+        fields
+            .get("publisher")
+            .or_else(|| fields.get("institution"))
+            .or_else(|| fields.get("school"))
+            .or_else(|| fields.get("organization")),
+    );
+    insert_opt(
+        &mut csl,
+        "publisher-place",
+        fields.get("location").or_else(|| fields.get("address")),
+    );
+    insert_opt(&mut csl, "abstract", fields.get("abstract"));
+    insert_opt(&mut csl, "keyword", fields.get("keywords"));
+    insert_opt(
+        &mut csl,
+        "language",
+        fields.get("language").or_else(|| fields.get("langid")),
+    );
+    insert_opt(&mut csl, "genre", fields.get("type"));
+
+    let eprint_type = fields
+        .get("eprinttype")
+        .or_else(|| fields.get("archiveprefix"));
+    insert_opt(&mut csl, "eprint", fields.get("eprint"));
+    insert_opt(&mut csl, "eprinttype", eprint_type);
+    if let Some(ep) = fields
+        .get("eprint")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ep_ty_lower = eprint_type.map(|s| s.trim().to_ascii_lowercase());
+        match ep_ty_lower.as_deref() {
+            Some("arxiv") => {
+                csl.insert("arXiv".to_string(), json!(ep));
+            }
+            Some("pmid") | Some("pubmed") => {
+                csl.insert("PMID".to_string(), json!(ep));
+            }
+            Some("pmcid") => {
+                csl.insert("PMCID".to_string(), json!(ep));
+            }
+            None if looks_like_arxiv_id(ep) => {
+                csl.insert("arXiv".to_string(), json!(ep));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(urldate) = fields.get("urldate") {
+        if let Some(csl_date) = parse_date_to_csl_value(urldate) {
+            csl.insert("accessed".to_string(), csl_date);
+        }
+    }
     insert_opt(
         &mut csl,
         "_record_number",
@@ -370,11 +463,31 @@ fn parse_bibtex_body(entry_type: &str, body: &str) -> Result<Option<BibEntry>, C
             .map(|n| n.trim_start_matches('#').to_string())
             .as_ref(),
     );
+    if !protected_title_tokens.is_empty() {
+        csl.insert(
+            "_case_protected_tokens".to_string(),
+            json!(protected_title_tokens),
+        );
+    }
+    if matches!(
+        entry_type,
+        "phdthesis" | "mastersthesis" | "techreport" | "thesis" | "report" | "dataset" | "software"
+    ) {
+        csl.insert("_bibtex_type".to_string(), json!(entry_type));
+    }
 
     if !authors.is_empty() {
         csl.insert("author".to_string(), Value::Array(authors));
     }
-    if let Ok(y) = year.parse::<i64>() {
+    if !editors.is_empty() {
+        csl.insert("editor".to_string(), Value::Array(editors));
+    }
+    if !translators.is_empty() {
+        csl.insert("translator".to_string(), Value::Array(translators));
+    }
+    if let Some(csl_issued) = date_str.and_then(|d| parse_date_to_csl_value(d)) {
+        csl.insert("issued".to_string(), csl_issued);
+    } else if let Ok(y) = year.parse::<i64>() {
         csl.insert("issued".to_string(), json!({ "date-parts": [[y]] }));
     }
 
@@ -399,7 +512,8 @@ fn read_bibtex_value(input: &str) -> Result<(String, &str), CiteError> {
             let mut depth = 1usize;
             while i < bytes.len() && depth > 0 {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    let adv = rest[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + adv;
                     continue;
                 }
                 if bytes[i] == b'{' {
@@ -423,7 +537,8 @@ fn read_bibtex_value(input: &str) -> Result<(String, &str), CiteError> {
             let mut depth = 0usize;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    let adv = rest[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + adv;
                     continue;
                 }
                 if bytes[i] == b'{' {
@@ -464,7 +579,7 @@ fn parse_bibtex_authors(raw: &str) -> (Vec<Value>, String) {
     let mut first_family = String::new();
 
     for part in split_authors_and(raw) {
-        let trimmed = strip_latex_braces(part.trim());
+        let trimmed = collapse_whitespace(&unescape_latex(part.trim()));
         if trimmed.is_empty() {
             continue;
         }
@@ -720,14 +835,621 @@ fn parse_ris_line(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn strip_latex_braces(s: &str) -> String {
+/// Unescapes LaTeX protection braces, accents (`{\'e}`, `\"o`, `{\u00e9}`), and
+/// text macros (`\&`, `\%`, `\aa`, `\emph{...}`) into clean UTF-8 text.
+pub fn unescape_latex(s: &str) -> String {
+    unescape_latex_with_case_tokens(s, false).0
+}
+
+fn unescape_latex_with_case_tokens(s: &str, preserve_tilde: bool) -> (String, Vec<String>) {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch != '{' && ch != '}' {
-            out.push(ch);
+    let mut protected = Vec::new();
+    unescape_latex_inner(s, preserve_tilde, 0, &mut out, &mut protected);
+    (out, protected)
+}
+
+fn find_matching_brace(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let adv = s[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + adv;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unescape_latex_inner(
+    s: &str,
+    preserve_tilde: bool,
+    depth: usize,
+    out: &mut String,
+    protected: &mut Vec<String>,
+) {
+    if depth > 64 {
+        out.push_str(s);
+        return;
+    }
+    let mut i = 0usize;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        match ch {
+            '{' => {
+                if let Some(rel_close) = find_matching_brace(&s[i..]) {
+                    let group = &s[i + 1..i + rel_close];
+                    let is_macro_group = group.trim_start().starts_with('\\');
+                    let start_len = out.len();
+                    unescape_latex_inner(group, preserve_tilde, depth + 1, out, protected);
+                    if !is_macro_group {
+                        let rendered = out[start_len..].trim();
+                        if !rendered.is_empty()
+                            && rendered.chars().any(|c| c.is_ascii_uppercase())
+                            && !protected.iter().any(|t| t == rendered)
+                        {
+                            protected.push(rendered.to_string());
+                        }
+                    }
+                    i += rel_close + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            '}' => {
+                i += 1;
+            }
+            '~' => {
+                out.push(if preserve_tilde { '~' } else { ' ' });
+                i += 1;
+            }
+            '\\' => {
+                let rest = &s[i + 1..];
+                if rest.is_empty() {
+                    break;
+                }
+                let next_ch = rest.chars().next().unwrap();
+                match next_ch {
+                    '&' | '%' | '$' | '#' | '_' | '{' | '}' => {
+                        out.push(next_ch);
+                        i += 1 + next_ch.len_utf8();
+                    }
+                    '\\' => {
+                        out.push(' ');
+                        i += 2;
+                    }
+                    ' ' | '\t' | ',' | ';' | ':' => {
+                        out.push(' ');
+                        i += 2;
+                    }
+                    '!' | '-' | '/' => {
+                        i += 2;
+                    }
+                    '\'' | '`' | '^' | '"' | '~' | '=' | '.' => {
+                        let after_cmd = &rest[next_ch.len_utf8()..];
+                        let (accented, consumed) = apply_latex_accent(next_ch, after_cmd);
+                        out.push_str(&accented);
+                        i += 1 + next_ch.len_utf8() + consumed;
+                    }
+                    'u' if is_unicode_hex_escape(rest) => {
+                        let after_u = &rest[1..];
+                        if let Some(after_brace) = after_u.strip_prefix('{') {
+                            let end = after_brace.find('}').unwrap_or(0);
+                            let hex = &after_brace[..end];
+                            if let Ok(code) = u32::from_str_radix(hex, 16) {
+                                if let Some(c) = char::from_u32(code) {
+                                    out.push(c);
+                                }
+                            }
+                            i += 1 + 1 + 1 + end + 1;
+                        } else {
+                            let hex = &after_u[..4];
+                            if let Ok(code) = u32::from_str_radix(hex, 16) {
+                                if let Some(c) = char::from_u32(code) {
+                                    out.push(c);
+                                }
+                            }
+                            i += 1 + 1 + 4;
+                        }
+                    }
+                    c if is_alpha_accent_cmd(c, &rest[c.len_utf8()..]) => {
+                        let after_cmd = &rest[c.len_utf8()..];
+                        let (accented, consumed) = apply_latex_accent(c, after_cmd);
+                        out.push_str(&accented);
+                        i += 1 + c.len_utf8() + consumed;
+                    }
+                    c if c.is_ascii_alphabetic() => {
+                        let cmd_len = rest.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+                        let cmd = &rest[..cmd_len];
+                        let mut after_cmd = &rest[cmd_len..];
+                        let ws_len = after_cmd.len() - after_cmd.trim_start().len();
+                        let mut consumed = cmd_len;
+                        if let Some(mapped) = lookup_latex_macro(cmd) {
+                            out.push_str(mapped);
+                            if after_cmd.starts_with("{}") {
+                                consumed += 2;
+                            } else if ws_len > 0 && after_cmd[ws_len..].starts_with('{') {
+                                // keep separating space only if needed; empty braces consumed above
+                            } else if ws_len > 0 && !after_cmd.starts_with('{') {
+                                // consume trailing whitespace after control word (TeX rule)
+                                out.push(' ');
+                                consumed += ws_len;
+                            }
+                        } else if is_wrapper_macro(cmd) {
+                            after_cmd = &after_cmd[ws_len..];
+                            if after_cmd.starts_with('{') {
+                                if let Some(rel_close) = find_matching_brace(after_cmd) {
+                                    let inner = &after_cmd[1..rel_close];
+                                    unescape_latex_inner(
+                                        inner,
+                                        preserve_tilde,
+                                        depth + 1,
+                                        out,
+                                        protected,
+                                    );
+                                    consumed += ws_len + rel_close + 1;
+                                    if cmd == "href" {
+                                        let tail = &after_cmd[rel_close + 1..];
+                                        let tail_ws = tail.len() - tail.trim_start().len();
+                                        let tail_trim = &tail[tail_ws..];
+                                        if tail_trim.starts_with('{') {
+                                            if let Some(c2) = find_matching_brace(tail_trim) {
+                                                // Replace URL with link label
+                                                out.clear();
+                                                unescape_latex_inner(
+                                                    &tail_trim[1..c2],
+                                                    preserve_tilde,
+                                                    depth + 1,
+                                                    out,
+                                                    protected,
+                                                );
+                                                consumed += tail_ws + c2 + 1;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    out.push_str(cmd);
+                                }
+                            } else {
+                                out.push_str(cmd);
+                            }
+                        } else {
+                            // Unknown macro: unwrap braced arg if present, else emit command text.
+                            let trimmed = &after_cmd[ws_len..];
+                            if trimmed.starts_with('{') {
+                                if let Some(rel_close) = find_matching_brace(trimmed) {
+                                    unescape_latex_inner(
+                                        &trimmed[1..rel_close],
+                                        preserve_tilde,
+                                        depth + 1,
+                                        out,
+                                        protected,
+                                    );
+                                    consumed += ws_len + rel_close + 1;
+                                } else {
+                                    out.push_str(cmd);
+                                }
+                            } else {
+                                out.push_str(cmd);
+                            }
+                        }
+                        i += 1 + consumed;
+                    }
+                    other => {
+                        out.push(other);
+                        i += 1 + other.len_utf8();
+                    }
+                }
+            }
+            _ => {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
         }
     }
-    out
+}
+
+fn is_unicode_hex_escape(rest_after_backslash: &str) -> bool {
+    let Some(after_u) = rest_after_backslash.strip_prefix('u') else {
+        return false;
+    };
+    if let Some(after_brace) = after_u.strip_prefix('{') {
+        if let Some(end) = after_brace.find('}') {
+            let hex = &after_brace[..end];
+            return (2..=6).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        }
+        return false;
+    }
+    after_u.len() >= 4 && after_u[..4].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_alpha_accent_cmd(c: char, after_c: &str) -> bool {
+    if !matches!(c, 'u' | 'v' | 'H' | 'c' | 'k' | 'r' | 'd' | 'b') {
+        return false;
+    }
+    match after_c.chars().next() {
+        None => false,
+        Some(n) => !n.is_ascii_alphabetic(),
+    }
+}
+
+fn apply_latex_accent(cmd: char, after_cmd: &str) -> (String, usize) {
+    let trimmed = after_cmd.trim_start();
+    let ws = after_cmd.len() - trimmed.len();
+    if trimmed.is_empty() {
+        return (standalone_accent(cmd).to_string(), 0);
+    }
+    if trimmed.starts_with('{') {
+        if let Some(rel_close) = find_matching_brace(trimmed) {
+            let inner = trimmed[1..rel_close].trim();
+            if inner.is_empty() {
+                return (standalone_accent(cmd).to_string(), ws + rel_close + 1);
+            }
+            let base_ch = match inner {
+                "\\i" | "i" => 'i',
+                "\\j" | "j" => 'j',
+                _ => {
+                    let unesc = unescape_latex(inner);
+                    unesc.chars().next().unwrap_or(' ')
+                }
+            };
+            return (compose_accent(cmd, base_ch), ws + rel_close + 1);
+        }
+    }
+    if let Some(after_i) = trimmed.strip_prefix("\\i") {
+        if !after_i
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return (compose_accent(cmd, 'i'), ws + 2);
+        }
+    }
+    if let Some(after_j) = trimmed.strip_prefix("\\j") {
+        if !after_j
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        {
+            return (compose_accent(cmd, 'j'), ws + 2);
+        }
+    }
+    let ch = trimmed.chars().next().unwrap();
+    (compose_accent(cmd, ch), ws + ch.len_utf8())
+}
+
+fn standalone_accent(cmd: char) -> &'static str {
+    match cmd {
+        '~' => "~",
+        '^' => "^",
+        '\'' => "´",
+        '`' => "`",
+        '"' => "¨",
+        '=' => "¯",
+        '.' => "˙",
+        _ => "",
+    }
+}
+
+fn compose_accent(cmd: char, base: char) -> String {
+    let precomposed = match (cmd, base) {
+        ('\'', 'a') => Some('á'),
+        ('\'', 'e') => Some('é'),
+        ('\'', 'i') => Some('í'),
+        ('\'', 'o') => Some('ó'),
+        ('\'', 'u') => Some('ú'),
+        ('\'', 'y') => Some('ý'),
+        ('\'', 'c') => Some('ć'),
+        ('\'', 'n') => Some('ń'),
+        ('\'', 'r') => Some('ŕ'),
+        ('\'', 's') => Some('ś'),
+        ('\'', 'z') => Some('ź'),
+        ('\'', 'A') => Some('Á'),
+        ('\'', 'E') => Some('É'),
+        ('\'', 'I') => Some('Í'),
+        ('\'', 'O') => Some('Ó'),
+        ('\'', 'U') => Some('Ú'),
+        ('\'', 'Y') => Some('Ý'),
+        ('\'', 'C') => Some('Ć'),
+        ('\'', 'N') => Some('Ń'),
+        ('\'', 'R') => Some('Ŕ'),
+        ('\'', 'S') => Some('Ś'),
+        ('\'', 'Z') => Some('Ź'),
+        ('`', 'a') => Some('à'),
+        ('`', 'e') => Some('è'),
+        ('`', 'i') => Some('ì'),
+        ('`', 'o') => Some('ò'),
+        ('`', 'u') => Some('ù'),
+        ('`', 'A') => Some('À'),
+        ('`', 'E') => Some('È'),
+        ('`', 'I') => Some('Ì'),
+        ('`', 'O') => Some('Ò'),
+        ('`', 'U') => Some('Ù'),
+        ('^', 'a') => Some('â'),
+        ('^', 'e') => Some('ê'),
+        ('^', 'i') => Some('î'),
+        ('^', 'o') => Some('ô'),
+        ('^', 'u') => Some('û'),
+        ('^', 'A') => Some('Â'),
+        ('^', 'E') => Some('Ê'),
+        ('^', 'I') => Some('Î'),
+        ('^', 'O') => Some('Ô'),
+        ('^', 'U') => Some('Û'),
+        ('"', 'a') => Some('ä'),
+        ('"', 'e') => Some('ë'),
+        ('"', 'i') => Some('ï'),
+        ('"', 'o') => Some('ö'),
+        ('"', 'u') => Some('ü'),
+        ('"', 'y') => Some('ÿ'),
+        ('"', 'A') => Some('Ä'),
+        ('"', 'E') => Some('Ë'),
+        ('"', 'I') => Some('Ï'),
+        ('"', 'O') => Some('Ö'),
+        ('"', 'U') => Some('Ü'),
+        ('"', 'Y') => Some('Ÿ'),
+        ('~', 'a') => Some('ã'),
+        ('~', 'n') => Some('ñ'),
+        ('~', 'o') => Some('õ'),
+        ('~', 'A') => Some('Ã'),
+        ('~', 'N') => Some('Ñ'),
+        ('~', 'O') => Some('Õ'),
+        ('=', 'a') => Some('ā'),
+        ('=', 'e') => Some('ē'),
+        ('=', 'i') => Some('ī'),
+        ('=', 'o') => Some('ō'),
+        ('=', 'u') => Some('ū'),
+        ('=', 'A') => Some('Ā'),
+        ('=', 'E') => Some('Ē'),
+        ('=', 'I') => Some('Ī'),
+        ('=', 'O') => Some('Ō'),
+        ('=', 'U') => Some('Ū'),
+        ('.', 'c') => Some('ċ'),
+        ('.', 'e') => Some('ė'),
+        ('.', 'g') => Some('ġ'),
+        ('.', 'z') => Some('ż'),
+        ('.', 'C') => Some('Ċ'),
+        ('.', 'E') => Some('Ė'),
+        ('.', 'G') => Some('Ġ'),
+        ('.', 'I') => Some('İ'),
+        ('.', 'Z') => Some('Ż'),
+        ('u', 'a') => Some('ă'),
+        ('u', 'g') => Some('ğ'),
+        ('u', 'A') => Some('Ă'),
+        ('u', 'G') => Some('Ğ'),
+        ('v', 'c') => Some('č'),
+        ('v', 'd') => Some('ď'),
+        ('v', 'e') => Some('ě'),
+        ('v', 'n') => Some('ň'),
+        ('v', 'r') => Some('ř'),
+        ('v', 's') => Some('š'),
+        ('v', 't') => Some('ť'),
+        ('v', 'z') => Some('ž'),
+        ('v', 'C') => Some('Č'),
+        ('v', 'D') => Some('Ď'),
+        ('v', 'E') => Some('Ě'),
+        ('v', 'N') => Some('Ň'),
+        ('v', 'R') => Some('Ř'),
+        ('v', 'S') => Some('Š'),
+        ('v', 'T') => Some('Ť'),
+        ('v', 'Z') => Some('Ž'),
+        ('H', 'o') => Some('ő'),
+        ('H', 'u') => Some('ű'),
+        ('H', 'O') => Some('Ő'),
+        ('H', 'U') => Some('Ű'),
+        ('c', 'c') => Some('ç'),
+        ('c', 's') => Some('ş'),
+        ('c', 't') => Some('ţ'),
+        ('c', 'C') => Some('Ç'),
+        ('c', 'S') => Some('Ş'),
+        ('c', 'T') => Some('Ţ'),
+        ('k', 'a') => Some('ą'),
+        ('k', 'e') => Some('ę'),
+        ('k', 'A') => Some('Ą'),
+        ('k', 'E') => Some('Ę'),
+        ('r', 'a') => Some('å'),
+        ('r', 'u') => Some('ů'),
+        ('r', 'A') => Some('Å'),
+        ('r', 'U') => Some('Ů'),
+        ('d', 'a') => Some('ạ'),
+        ('d', 'e') => Some('ẹ'),
+        ('d', 'i') => Some('ị'),
+        ('d', 'o') => Some('ọ'),
+        ('d', 'u') => Some('ụ'),
+        _ => None,
+    };
+    if let Some(ch) = precomposed {
+        return ch.to_string();
+    }
+    let combining = match cmd {
+        '\'' => Some('\u{0301}'),
+        '`' => Some('\u{0300}'),
+        '^' => Some('\u{0302}'),
+        '"' => Some('\u{0308}'),
+        '~' => Some('\u{0303}'),
+        '=' => Some('\u{0304}'),
+        '.' => Some('\u{0307}'),
+        'u' => Some('\u{0306}'),
+        'v' => Some('\u{030C}'),
+        'H' => Some('\u{030B}'),
+        'c' => Some('\u{0327}'),
+        'k' => Some('\u{0328}'),
+        'r' => Some('\u{030A}'),
+        'd' => Some('\u{0323}'),
+        'b' => Some('\u{0331}'),
+        _ => None,
+    };
+    match combining {
+        Some(m) => format!("{base}{m}"),
+        None => base.to_string(),
+    }
+}
+
+fn lookup_latex_macro(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "aa" => Some("å"),
+        "AA" => Some("Å"),
+        "ae" => Some("æ"),
+        "AE" => Some("Æ"),
+        "oe" => Some("œ"),
+        "OE" => Some("Œ"),
+        "o" => Some("ø"),
+        "O" => Some("Ø"),
+        "ss" => Some("ß"),
+        "SS" => Some("ẞ"),
+        "l" => Some("ł"),
+        "L" => Some("Ł"),
+        "i" => Some("ı"),
+        "j" => Some("ȷ"),
+        "dh" => Some("ð"),
+        "DH" => Some("Ð"),
+        "th" => Some("þ"),
+        "TH" => Some("Þ"),
+        "ng" => Some("ŋ"),
+        "NG" => Some("Ŋ"),
+        "textbackslash" => Some("\\"),
+        "textasciitilde" => Some("~"),
+        "textasciicircum" => Some("^"),
+        "textendash" => Some("–"),
+        "textemdash" => Some("—"),
+        "textquoteleft" => Some("‘"),
+        "textquoteright" => Some("’"),
+        "textquotedblleft" => Some("“"),
+        "textquotedblright" => Some("”"),
+        "guillemotleft" => Some("«"),
+        "guillemotright" => Some("»"),
+        "dag" => Some("†"),
+        "ddag" => Some("‡"),
+        "S" => Some("§"),
+        "P" => Some("¶"),
+        "copyright" => Some("©"),
+        "textregistered" => Some("®"),
+        "texttrademark" => Some("™"),
+        "textdegree" | "deg" => Some("°"),
+        "pm" => Some("±"),
+        "times" => Some("×"),
+        "div" => Some("÷"),
+        "le" | "leq" => Some("≤"),
+        "ge" | "geq" => Some("≥"),
+        "neq" => Some("≠"),
+        "approx" => Some("≈"),
+        "sim" => Some("~"),
+        "cdot" => Some("·"),
+        "ldots" | "dots" => Some("…"),
+        "space" | "nbsp" => Some(" "),
+        "alpha" => Some("α"),
+        "beta" => Some("β"),
+        "gamma" => Some("γ"),
+        "delta" => Some("δ"),
+        "epsilon" => Some("ε"),
+        "zeta" => Some("ζ"),
+        "eta" => Some("η"),
+        "theta" => Some("θ"),
+        "iota" => Some("ι"),
+        "kappa" => Some("κ"),
+        "lambda" => Some("λ"),
+        "mu" => Some("μ"),
+        "nu" => Some("ν"),
+        "xi" => Some("ξ"),
+        "pi" => Some("π"),
+        "rho" => Some("ρ"),
+        "sigma" => Some("σ"),
+        "tau" => Some("τ"),
+        "upsilon" => Some("υ"),
+        "phi" => Some("φ"),
+        "chi" => Some("χ"),
+        "psi" => Some("ψ"),
+        "omega" => Some("ω"),
+        "Gamma" => Some("Γ"),
+        "Delta" => Some("Δ"),
+        "Theta" => Some("Θ"),
+        "Lambda" => Some("Λ"),
+        "Xi" => Some("Ξ"),
+        "Pi" => Some("Π"),
+        "Sigma" => Some("Σ"),
+        "Upsilon" => Some("Υ"),
+        "Phi" => Some("Φ"),
+        "Psi" => Some("Ψ"),
+        "Omega" => Some("Ω"),
+        _ => None,
+    }
+}
+
+fn is_wrapper_macro(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "emph"
+            | "textit"
+            | "textbf"
+            | "textrm"
+            | "textsf"
+            | "texttt"
+            | "textsc"
+            | "textup"
+            | "textsl"
+            | "text"
+            | "mbox"
+            | "enquote"
+            | "url"
+            | "href"
+    )
+}
+
+fn looks_like_arxiv_id(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.len() >= 9 {
+        let bytes = t.as_bytes();
+        if bytes[0..4].iter().all(|b| b.is_ascii_digit()) && bytes[4] == b'.' {
+            return true;
+        }
+    }
+    t.contains('/') && t.chars().any(|c| c.is_ascii_digit())
+}
+
+fn parse_date_to_csl_value(raw: &str) -> Option<Value> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let primary = t.split('/').next().unwrap_or(t).trim();
+    let segs: Vec<&str> = primary.split('-').collect();
+    if !segs.is_empty() && segs[0].len() == 4 {
+        if let Ok(y) = segs[0].parse::<i64>() {
+            if (1800..=2100).contains(&y) {
+                let mut parts = vec![y];
+                if let Some(m_str) = segs.get(1) {
+                    if let Ok(m) = m_str.trim().parse::<i64>() {
+                        if (1..=12).contains(&m) {
+                            parts.push(m);
+                            if let Some(d_str) = segs.get(2) {
+                                let d_clean: String =
+                                    d_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+                                if let Ok(d) = d_clean.parse::<i64>() {
+                                    if (1..=31).contains(&d) {
+                                        parts.push(d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Some(json!({ "date-parts": [parts] }));
+            }
+        }
+    }
+    if let Some(yr) = extract_year(t).and_then(|s| s.parse::<i64>().ok()) {
+        return Some(json!({ "date-parts": [[yr]] }));
+    }
+    Some(json!({ "literal": t }))
 }
 
 fn collapse_whitespace(s: &str) -> String {
@@ -759,15 +1481,360 @@ fn extract_year(raw: &str) -> Option<String> {
 
 fn bibtex_type_to_csl(ty: &str) -> &'static str {
     match ty {
-        "article" => "article-journal",
-        "book" => "book",
-        "incollection" | "inbook" => "chapter",
+        "article" | "periodical" => "article-journal",
+        "book" | "collection" | "proceedings" | "mvbook" | "mvcollection" | "mvproceedings" => {
+            "book"
+        }
+        "incollection" | "inbook" | "suppbook" | "suppcollection" => "chapter",
         "inproceedings" | "conference" => "paper-conference",
-        "phdthesis" | "mastersthesis" => "thesis",
-        "techreport" => "report",
-        "misc" | "online" => "webpage",
+        "thesis" | "phdthesis" | "mastersthesis" => "thesis",
+        "report" | "techreport" | "manual" | "booklet" => "report",
+        "dataset" => "dataset",
+        "software" => "software",
+        "unpublished" => "manuscript",
+        "patent" => "patent",
+        "misc" | "online" | "electronic" | "www" => "webpage",
         _ => "article-journal",
     }
+}
+
+fn csl_type_to_biblatex(csl: &Map<String, Value>) -> &'static str {
+    if let Some(raw_bt) = csl.get("_bibtex_type").and_then(|v| v.as_str()) {
+        match raw_bt {
+            "phdthesis" => return "phdthesis",
+            "mastersthesis" => return "mastersthesis",
+            "thesis" => return "thesis",
+            "techreport" => return "techreport",
+            "report" => return "report",
+            "dataset" => return "dataset",
+            "software" => return "software",
+            _ => {}
+        }
+    }
+    match csl
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("article-journal")
+        .trim()
+    {
+        "article-journal" | "article" | "article-magazine" | "article-newspaper" => "article",
+        "book" => "book",
+        "chapter" => "incollection",
+        "paper-conference" => "inproceedings",
+        "thesis" => "thesis",
+        "report" => "report",
+        "dataset" => "dataset",
+        "software" => "software",
+        "manuscript" => "unpublished",
+        "patent" => "patent",
+        "webpage" | "post-weblog" => "online",
+        _ => "article",
+    }
+}
+
+fn format_csl_people_bibtex(csl: &Map<String, Value>, field: &str) -> Option<String> {
+    let arr = csl.get(field)?.as_array()?;
+    let list: Vec<String> = arr
+        .iter()
+        .filter_map(|p| {
+            let fam = p.get("family").and_then(|v| v.as_str()).map(str::trim);
+            let giv = p.get("given").and_then(|v| v.as_str()).map(str::trim);
+            match (fam, giv) {
+                (Some(f), Some(g)) if !f.is_empty() && !g.is_empty() => Some(format!("{f}, {g}")),
+                (Some(f), _) if !f.is_empty() => Some(f.to_string()),
+                _ => p
+                    .get("literal")
+                    .or_else(|| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            }
+        })
+        .collect();
+    if list.is_empty() {
+        None
+    } else {
+        Some(list.join(" and "))
+    }
+}
+
+fn format_csl_date_iso(val: &Value) -> Option<String> {
+    if let Some(parts) = val
+        .get("date-parts")
+        .and_then(|v| v.as_array())
+        .and_then(|outer| outer.first())
+        .and_then(|inner| inner.as_array())
+    {
+        let nums: Vec<String> = parts
+            .iter()
+            .filter_map(|p| match p {
+                Value::Number(n) => Some(n.to_string()),
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            })
+            .collect();
+        return match nums.len() {
+            0 => None,
+            1 => Some(nums[0].clone()),
+            2 => Some(format!("{}-{:0>2}", nums[0], nums[1])),
+            _ => Some(format!("{}-{:0>2}-{:0>2}", nums[0], nums[1], nums[2])),
+        };
+    }
+    val.get("literal")
+        .or_else(|| val.get("raw"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn escape_bibtex_text(s: &str, escape_braces: bool) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' | '%' | '$' | '#' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '{' | '}' if escape_braces => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_bibtex_title_with_case_protection(title: &str, protected_tokens: &[String]) -> String {
+    let mut result = escape_bibtex_text(title, true);
+
+    // 1. Re-apply explicit case-protected phrases recorded on parse (longest first).
+    let mut sorted_tokens: Vec<String> = protected_tokens
+        .iter()
+        .map(|t| escape_bibtex_text(t, true))
+        .filter(|t| !t.is_empty())
+        .collect();
+    sorted_tokens.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    for tok in sorted_tokens {
+        result = wrap_token_if_unbraced(&result, &tok);
+    }
+
+    // 2. Also auto-protect uppercase acronyms / mixed-case tokens (e.g. DNA, CO2, LaTeX, pH).
+    let mut final_out = result.clone();
+    for w in result.split_whitespace() {
+        let trimmed = w.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | '(' | ')'));
+        if !trimmed.is_empty()
+            && !trimmed.contains('{')
+            && !trimmed.contains('}')
+            && needs_case_protection(trimmed)
+        {
+            final_out = wrap_token_if_unbraced(&final_out, trimmed);
+        }
+    }
+    final_out
+}
+
+fn needs_case_protection(tok: &str) -> bool {
+    let upper_count = tok.chars().filter(|c| c.is_ascii_uppercase()).count();
+    let has_internal_upper = tok.chars().skip(1).any(|c| c.is_ascii_uppercase());
+    upper_count >= 2 || has_internal_upper
+}
+
+fn wrap_token_if_unbraced(haystack: &str, tok: &str) -> String {
+    if tok.is_empty() {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len() + 4);
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let bytes = haystack.as_bytes();
+    while i < haystack.len() {
+        if bytes[i] == b'\\' && i + 1 < haystack.len() {
+            let adv = haystack[i + 1..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&haystack[i..i + 1 + adv]);
+            i += 1 + adv;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+            out.push('{');
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            depth = depth.saturating_sub(1);
+            out.push('}');
+            i += 1;
+            continue;
+        }
+        if depth == 0 && haystack[i..].starts_with(tok) {
+            let before_ok = i == 0
+                || !haystack[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric());
+            let after_idx = i + tok.len();
+            let after_ok = after_idx == haystack.len()
+                || !haystack[after_idx..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric());
+            if before_ok && after_ok {
+                out.push('{');
+                out.push_str(tok);
+                out.push('}');
+                i += tok.len();
+                continue;
+            }
+        }
+        let ch = haystack[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Serializes a single [`BibEntry`] to a BibLaTeX/BibTeX entry string, preserving
+/// BibLaTeX fields (`journaltitle`, `location`, `date`, `editor`, `translator`, `edition`,
+/// `eprint`, `eprinttype`, `isbn`, `issn`, `urldate`) and case-protected tokens.
+pub fn entry_to_bibtex(entry: &BibEntry) -> String {
+    let empty_map = Map::new();
+    let csl = entry.csl_json.as_object().unwrap_or(&empty_map);
+    let bib_type = csl_type_to_biblatex(csl);
+    let mut fields: Vec<(&str, String)> = Vec::new();
+
+    if let Some(authors) = format_csl_people_bibtex(csl, "author") {
+        fields.push(("author", escape_bibtex_text(&authors, false)));
+    } else if !entry.first_author.trim().is_empty() && entry.first_author != "Unknown" {
+        fields.push(("author", escape_bibtex_text(&entry.first_author, false)));
+    }
+    if let Some(editors) = format_csl_people_bibtex(csl, "editor") {
+        fields.push(("editor", escape_bibtex_text(&editors, false)));
+    }
+    if let Some(translators) = format_csl_people_bibtex(csl, "translator") {
+        fields.push(("translator", escape_bibtex_text(&translators, false)));
+    }
+
+    let protected_tokens: Vec<String> = csl
+        .get("_case_protected_tokens")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let title = if !entry.title.trim().is_empty() {
+        entry.title.trim()
+    } else {
+        csl.get("title").and_then(|v| v.as_str()).unwrap_or("")
+    };
+    if !title.is_empty() {
+        fields.push((
+            "title",
+            format_bibtex_title_with_case_protection(title, &protected_tokens),
+        ));
+    }
+
+    let csl_type = csl
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("article-journal");
+    if let Some(container) = csl
+        .get("container-title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let fname = if matches!(csl_type, "paper-conference" | "chapter") {
+            "booktitle"
+        } else {
+            "journaltitle"
+        };
+        fields.push((fname, escape_bibtex_text(container, false)));
+    }
+    if let Some(sj) = csl
+        .get("container-title-short")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        fields.push(("shortjournal", escape_bibtex_text(sj, false)));
+    }
+
+    if let Some(date_iso) = csl.get("issued").and_then(format_csl_date_iso) {
+        if date_iso.contains('-') {
+            fields.push(("date", date_iso));
+        } else {
+            fields.push(("year", date_iso));
+        }
+    } else if !entry.year.trim().is_empty() {
+        fields.push(("year", entry.year.trim().to_string()));
+    }
+
+    for (csl_key, bib_key) in [
+        ("volume", "volume"),
+        ("issue", "number"),
+        ("page", "pages"),
+        ("edition", "edition"),
+        ("publisher", "publisher"),
+        ("publisher-place", "location"),
+        ("ISBN", "isbn"),
+        ("ISSN", "issn"),
+        ("DOI", "doi"),
+        ("URL", "url"),
+        ("eprint", "eprint"),
+        ("eprinttype", "eprinttype"),
+        ("genre", "type"),
+    ] {
+        if let Some(val) = csl.get(csl_key).and_then(|v| match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }) {
+            let clean = if matches!(bib_key, "url" | "doi" | "eprint" | "isbn" | "issn") {
+                val
+            } else {
+                escape_bibtex_text(&val, false)
+            };
+            fields.push((bib_key, clean));
+        }
+    }
+    if !csl.contains_key("eprint") {
+        if let Some(arxiv) = csl
+            .get("arXiv")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            fields.push(("eprint", arxiv.to_string()));
+            fields.push(("eprinttype", "arxiv".to_string()));
+        }
+    }
+    if let Some(urldate) = csl.get("accessed").and_then(format_csl_date_iso) {
+        fields.push(("urldate", urldate));
+    }
+
+    let mut out = format!("@{bib_type}{{{},\n", entry.key);
+    for (idx, (fname, val)) in fields.iter().enumerate() {
+        let comma = if idx + 1 < fields.len() { "," } else { "" };
+        out.push_str(&format!("  {fname} = {{{val}}}{comma}\n"));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Serializes a slice of [`BibEntry`] records into a BibLaTeX/BibTeX `.bib` document.
+pub fn export_bibtex(entries: &[BibEntry]) -> String {
+    let mut out = String::new();
+    for (idx, e) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&entry_to_bibtex(e));
+    }
+    out
 }
 
 fn ris_type_to_csl(ty: &str) -> &'static str {
@@ -1139,10 +2206,17 @@ ER  -
         assert_eq!(bib_hits[0].key, "MuellerReal2024");
         assert_eq!(ris_hits[0].key, "R1");
 
+        // Unescaped LaTeX umlaut + percent in Mueller2024 should now match Müller Nature 2024
+        let mueller_nature = bib_backend.search_entries("Müller Nature 2024", 10);
+        assert_eq!(mueller_nature.len(), 1);
+        assert_eq!(mueller_nature[0].key, "Mueller2024");
+        assert_eq!(mueller_nature[0].first_author, "Müller");
+        assert_eq!(mueller_nature[0].title, "50%_growth in climate models");
+
         // Non-matching multi-token AND must return empty
         assert!(
             bib_backend
-                .search_entries("Müller Nature 2024", 10)
+                .search_entries("Müller Lancet 2024", 10)
                 .is_empty()
         );
         // DOI + journal + given name multi-token matching
@@ -1257,5 +2331,143 @@ ER  -
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_and_roundtrips_biblatex_fields_and_entry_types() {
+        let biblatex = r#"
+@thesis{Chen2024Thesis,
+  author = {Chen, Wei},
+  title = {Boundary Layer Dynamics in {CMIP6} Models},
+  type = {phdthesis},
+  institution = {Ocean University},
+  location = {Qingdao},
+  date = {2024-06-15},
+  urldate = {2025-01-10},
+  isbn = {978-0-12-345678-9},
+  url = {https://example.org/thesis}
+}
+
+@report{Who2023Report,
+  editor = {Garcia, Maria and Doe, Jane},
+  translator = {Li, Ming},
+  title = {Global Climate Indicators},
+  institution = {World Meteorological Body},
+  location = {Geneva},
+  date = {2023-11},
+  edition = {2nd},
+  issn = {1234-5678}
+}
+
+@dataset{Data2025,
+  author = {Patel, Priya},
+  title = {Hourly {SST} Reanalysis},
+  date = {2025},
+  eprint = {2501.01234},
+  eprinttype = {arxiv},
+  doi = {10.5281/zenodo.123456}
+}
+
+@software{Tool2026,
+  author = {O'Connor, Liam},
+  title = {Fast {OOXML} Span Engine},
+  journaltitle = {Journal of Open Research Software},
+  date = {2026-02-01},
+  urldate = {2026-03-01},
+  url = {https://example.org/tool}
+}
+"#;
+        let entries = parse_bibtex(biblatex).unwrap();
+        assert_eq!(entries.len(), 4);
+
+        let t = &entries[0];
+        assert_eq!(t.csl_json["type"], "thesis");
+        assert_eq!(t.csl_json["genre"], "phdthesis");
+        assert_eq!(t.csl_json["publisher"], "Ocean University");
+        assert_eq!(t.csl_json["publisher-place"], "Qingdao");
+        assert_eq!(t.csl_json["ISBN"], "978-0-12-345678-9");
+        assert_eq!(t.csl_json["issued"]["date-parts"], json!([[2024, 6, 15]]));
+        assert_eq!(t.csl_json["accessed"]["date-parts"], json!([[2025, 1, 10]]));
+
+        let r = &entries[1];
+        assert_eq!(r.csl_json["type"], "report");
+        assert_eq!(r.first_author, "Garcia");
+        assert_eq!(r.csl_json["editor"].as_array().unwrap().len(), 2);
+        assert_eq!(r.csl_json["translator"][0]["family"], "Li");
+        assert_eq!(r.csl_json["edition"], "2nd");
+        assert_eq!(r.csl_json["ISSN"], "1234-5678");
+        assert_eq!(r.csl_json["publisher-place"], "Geneva");
+        assert_eq!(r.csl_json["issued"]["date-parts"], json!([[2023, 11]]));
+
+        let d = &entries[2];
+        assert_eq!(d.csl_json["type"], "dataset");
+        assert_eq!(d.csl_json["eprint"], "2501.01234");
+        assert_eq!(d.csl_json["eprinttype"], "arxiv");
+        assert_eq!(d.csl_json["arXiv"], "2501.01234");
+
+        let s = &entries[3];
+        assert_eq!(s.csl_json["type"], "software");
+        assert_eq!(
+            s.csl_json["container-title"],
+            "Journal of Open Research Software"
+        );
+        assert_eq!(s.csl_json["issued"]["date-parts"], json!([[2026, 2, 1]]));
+        assert_eq!(s.csl_json["accessed"]["date-parts"], json!([[2026, 3, 1]]));
+
+        // Round-trip export and re-parse
+        let exported = export_bibtex(&entries);
+        assert!(exported.contains("@thesis{Chen2024Thesis,"));
+        assert!(exported.contains("@report{Who2023Report,"));
+        assert!(exported.contains("@dataset{Data2025,"));
+        assert!(exported.contains("@software{Tool2026,"));
+        assert!(exported.contains("journaltitle = {Journal of Open Research Software}"));
+        assert!(exported.contains("location = {Qingdao}"));
+        assert!(exported.contains("urldate = {2025-01-10}"));
+        assert!(exported.contains("{CMIP6}"));
+        assert!(exported.contains("{SST}"));
+        assert!(exported.contains("{OOXML}"));
+
+        let reparsed = parse_bibtex(&exported).unwrap();
+        assert_eq!(reparsed.len(), 4);
+        assert_eq!(reparsed[0].csl_json["publisher-place"], "Qingdao");
+        assert_eq!(reparsed[1].csl_json["edition"], "2nd");
+        assert_eq!(reparsed[2].csl_json["arXiv"], "2501.01234");
+        assert_eq!(
+            reparsed[3].csl_json["container-title"],
+            "Journal of Open Research Software"
+        );
+    }
+
+    #[test]
+    fn unescapes_nested_latex_braces_accents_and_preserves_case_tokens_on_roundtrip() {
+        let bib = r#"
+@article{Accents2025,
+  author = {Schr\"odinger, Erwin and Garc{\'\i}a, Ana and {\O}stergaard, Bo},
+  title = {Effects of {DNA} and {CO2} on {\'e}tude, {\u00e9}lan, M{\"o}bius, R\&D, and 50\% {\emph{Yield}}},
+  journaltitle = {Proc. {IEEE} Trans.},
+  date = {2025-04-01}
+}
+"#;
+        let entries = parse_bibtex(bib).unwrap();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.first_author, "Schrödinger");
+        assert_eq!(e.csl_json["author"][1]["family"], "García");
+        assert_eq!(e.csl_json["author"][2]["family"], "Østergaard");
+        assert_eq!(
+            e.title,
+            "Effects of DNA and CO2 on étude, élan, Möbius, R&D, and 50% Yield"
+        );
+        assert_eq!(e.csl_json["container-title"], "Proc. IEEE Trans.");
+
+        let exported = entry_to_bibtex(e);
+        assert!(exported.contains("{DNA}"));
+        assert!(exported.contains("{CO2}"));
+        assert!(exported.contains(r"R\&D"));
+        assert!(exported.contains(r"50\%"));
+
+        let reparsed = parse_bibtex(&exported).unwrap();
+        assert_eq!(reparsed[0].title, e.title);
+        assert_eq!(reparsed[0].first_author, "Schrödinger");
     }
 }

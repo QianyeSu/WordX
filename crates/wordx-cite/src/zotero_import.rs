@@ -12,7 +12,7 @@ pub use crate::bbt::MAX_HTTP_RESPONSE_BYTES;
 use crate::bbt::read_bounded_http_response;
 use crate::endnote::{extract_4digit_year, strip_doi_prefix};
 use crate::zotero_db::{
-    is_cjk_institutional_name, is_unsplit_cjk_personal_name, split_cjk_personal_name,
+    is_cjk_han, is_cjk_institutional_name, is_unsplit_cjk_personal_name, split_cjk_personal_name,
 };
 use crate::{BibEntry, BibFileBackend, CiteError, ZoteroSqliteBackend};
 
@@ -49,6 +49,389 @@ impl Default for ZoteroImportOptions {
             split_cjk_names: false,
         }
     }
+}
+
+/// Extended options for `cite import` supporting `--auto-language` normalization
+/// and `--library` scoping without breaking existing [`ZoteroImportOptions`] literals.
+#[derive(Debug, Clone)]
+pub struct CiteImportOptions {
+    pub collection: Option<String>,
+    pub tags: Vec<String>,
+    pub db: Option<PathBuf>,
+    pub config_db: Option<PathBuf>,
+    pub port: Option<u16>,
+    pub skip_duplicates: bool,
+    pub dry_run: bool,
+    /// Split 2–4 character unsplit CJK personal names into `(lastName, firstName)` instead
+    /// of emitting single-field `{"name": full}` creators. Institutional names are excluded.
+    pub split_cjk_names: bool,
+    /// Normalize free-text `language` values to BCP-47 tags and infer missing `language`
+    /// (`"zh-CN"` vs `"en"`) from entry metadata before importing.
+    pub auto_language: bool,
+    /// Optional library filter (`libraryID`, `groupID`, group name, or `"user"`/`"personal"`)
+    /// used when deduplicating against `zotero.sqlite`.
+    pub library: Option<String>,
+}
+
+impl Default for CiteImportOptions {
+    fn default() -> Self {
+        Self {
+            collection: None,
+            tags: Vec::new(),
+            db: None,
+            config_db: None,
+            port: None,
+            skip_duplicates: true,
+            dry_run: false,
+            split_cjk_names: false,
+            auto_language: false,
+            library: None,
+        }
+    }
+}
+
+impl From<&ZoteroImportOptions> for CiteImportOptions {
+    fn from(opts: &ZoteroImportOptions) -> Self {
+        Self {
+            collection: opts.collection.clone(),
+            tags: opts.tags.clone(),
+            db: opts.db.clone(),
+            config_db: opts.config_db.clone(),
+            port: opts.port,
+            skip_duplicates: opts.skip_duplicates,
+            dry_run: opts.dry_run,
+            split_cjk_names: opts.split_cjk_names,
+            auto_language: false,
+            library: None,
+        }
+    }
+}
+
+impl From<ZoteroImportOptions> for CiteImportOptions {
+    fn from(opts: ZoteroImportOptions) -> Self {
+        Self::from(&opts)
+    }
+}
+
+fn map_iso639_2_to_bcp47_primary(code: &str) -> Option<&'static str> {
+    match code {
+        "eng" => Some("en"),
+        "zho" | "chi" => Some("zh"),
+        "jpn" => Some("ja"),
+        "kor" => Some("ko"),
+        "fra" | "fre" => Some("fr"),
+        "deu" | "ger" => Some("de"),
+        "spa" => Some("es"),
+        "rus" => Some("ru"),
+        "ita" => Some("it"),
+        "por" => Some("pt"),
+        "nld" | "dut" => Some("nl"),
+        "ara" => Some("ar"),
+        "lat" => Some("la"),
+        "pol" => Some("pl"),
+        "swe" => Some("sv"),
+        "nor" => Some("no"),
+        "dan" => Some("da"),
+        "fin" => Some("fi"),
+        "tur" => Some("tr"),
+        "ell" | "gre" => Some("el"),
+        "hin" => Some("hi"),
+        "vie" => Some("vi"),
+        "tha" => Some("th"),
+        "ind" => Some("id"),
+        "msa" | "may" => Some("ms"),
+        "ukr" => Some("uk"),
+        "ces" | "cze" => Some("cs"),
+        "hun" => Some("hu"),
+        "ron" | "rum" => Some("ro"),
+        "heb" => Some("he"),
+        "fas" | "per" => Some("fa"),
+        _ => None,
+    }
+}
+
+/// Normalizes common free-text, locale, and ISO 639-2 language names into canonical
+/// BCP-47 tags (e.g. `"English"` -> `"en"`, `"en_US"` -> `"en-US"`, `"中文"` / `"zho"`
+/// -> `"zh-CN"`, `"繁体中文"` / `"zh_TW"` -> `"zh-TW"`), while preserving valid BCP-47 tags.
+pub fn normalize_bcp47_language(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let lower = trimmed.to_lowercase();
+    match lower.as_str() {
+        "unknown" | "none" | "null" | "na" | "n/a" | "und" | "unspecified" => return None,
+        "english" | "eng" | "英文" | "英语" | "英語" => return Some("en".to_string()),
+        "american english"
+        | "us english"
+        | "english (us)"
+        | "english (united states)"
+        | "en_us"
+        | "en-us" => return Some("en-US".to_string()),
+        "british english"
+        | "uk english"
+        | "english (uk)"
+        | "english (united kingdom)"
+        | "en_gb"
+        | "en-gb" => return Some("en-GB".to_string()),
+        "australian english" | "en_au" | "en-au" => return Some("en-AU".to_string()),
+        "canadian english" | "en_ca" | "en-ca" => return Some("en-CA".to_string()),
+        "chinese"
+        | "zho"
+        | "chi"
+        | "cmn"
+        | "中文"
+        | "汉语"
+        | "漢語"
+        | "简体中文"
+        | "简中"
+        | "中文(简体)"
+        | "中文（简体）"
+        | "chinese (simplified)"
+        | "simplified chinese"
+        | "chs"
+        | "zh_cn"
+        | "zh-cn" => return Some("zh-CN".to_string()),
+        "繁体中文"
+        | "繁體中文"
+        | "正體中文"
+        | "繁中"
+        | "中文(繁体)"
+        | "中文（繁體）"
+        | "chinese (traditional)"
+        | "traditional chinese"
+        | "cht"
+        | "zh_tw"
+        | "zh-tw" => return Some("zh-TW".to_string()),
+        "zh_hk" | "zh-hk" | "香港中文" => return Some("zh-HK".to_string()),
+        "zh_sg" | "zh-sg" => return Some("zh-SG".to_string()),
+        "zh_hans" | "zh-hans" => return Some("zh-Hans".to_string()),
+        "zh_hant" | "zh-hant" => return Some("zh-Hant".to_string()),
+        "japanese" | "jpn" | "日本語" | "日语" | "日文" => return Some("ja".to_string()),
+        "korean" | "kor" | "한국어" | "韩语" | "韩文" | "朝鮮語" => {
+            return Some("ko".to_string());
+        }
+        "french" | "fra" | "fre" | "français" | "francais" | "法语" | "法文" => {
+            return Some("fr".to_string());
+        }
+        "german" | "deu" | "ger" | "deutsch" | "德语" | "德文" => {
+            return Some("de".to_string());
+        }
+        "spanish" | "spa" | "español" | "espanol" | "castellano" | "西班牙语" => {
+            return Some("es".to_string());
+        }
+        "russian" | "rus" | "русский" | "俄语" | "俄文" => {
+            return Some("ru".to_string());
+        }
+        "italian" | "ita" | "italiano" | "意大利语" => return Some("it".to_string()),
+        "portuguese" | "por" | "português" | "portugues" | "葡萄牙语" => {
+            return Some("pt".to_string());
+        }
+        "dutch" | "nld" | "dut" | "nederlands" | "荷兰语" => {
+            return Some("nl".to_string());
+        }
+        "arabic" | "ara" | "العربية" | "阿拉伯语" => return Some("ar".to_string()),
+        "latin" | "lat" | "拉丁语" => return Some("la".to_string()),
+        "polish" | "pol" | "polski" => return Some("pl".to_string()),
+        "swedish" | "swe" | "svenska" => return Some("sv".to_string()),
+        "norwegian" | "nor" | "norsk" => return Some("no".to_string()),
+        "danish" | "dan" | "dansk" => return Some("da".to_string()),
+        "finnish" | "fin" | "suomi" => return Some("fi".to_string()),
+        "turkish" | "tur" | "türkçe" | "turkce" => return Some("tr".to_string()),
+        "greek" | "ell" | "gre" | "ελληνικά" => return Some("el".to_string()),
+        "hindi" | "hin" | "हिन्दी" => return Some("hi".to_string()),
+        "vietnamese" | "vie" | "tiếng việt" => return Some("vi".to_string()),
+        "thai" | "tha" | "ไทย" => return Some("th".to_string()),
+        "indonesian" | "ind" | "bahasa indonesia" => return Some("id".to_string()),
+        "malay" | "msa" | "may" | "bahasa melayu" => return Some("ms".to_string()),
+        "ukrainian" | "ukr" | "українська" => return Some("uk".to_string()),
+        "czech" | "ces" | "cze" | "čeština" => return Some("cs".to_string()),
+        "hungarian" | "hun" | "magyar" => return Some("hu".to_string()),
+        "romanian" | "ron" | "rum" | "română" => return Some("ro".to_string()),
+        "hebrew" | "heb" | "עברית" => return Some("he".to_string()),
+        "persian" | "fas" | "per" | "فارسی" => return Some("fa".to_string()),
+        _ => {}
+    }
+
+    if !trimmed.is_ascii()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+
+    let normalized_sep = trimmed.replace('_', "-");
+    let parts: Vec<&str> = normalized_sep.split('-').collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+
+    let primary_raw = parts[0];
+    if !(2..=3).contains(&primary_raw.len())
+        || !primary_raw.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let primary_lower = primary_raw.to_ascii_lowercase();
+    let primary = map_iso639_2_to_bcp47_primary(&primary_lower)
+        .unwrap_or(&primary_lower)
+        .to_string();
+
+    let mut out = Vec::with_capacity(parts.len());
+    out.push(primary);
+
+    let mut in_extension = false;
+    for (idx, &sub) in parts.iter().enumerate().skip(1) {
+        if sub.len() > 8 || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        if in_extension {
+            out.push(sub.to_ascii_lowercase());
+            continue;
+        }
+        if sub.len() == 1 {
+            in_extension = true;
+            out.push(sub.to_ascii_lowercase());
+        } else if idx == 1 && sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let mut chars = sub.chars();
+            let mut title = String::with_capacity(4);
+            if let Some(first) = chars.next() {
+                title.push(first.to_ascii_uppercase());
+            }
+            for ch in chars {
+                title.push(ch.to_ascii_lowercase());
+            }
+            out.push(title);
+        } else if (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit()))
+        {
+            out.push(sub.to_ascii_uppercase());
+        } else {
+            out.push(sub.to_ascii_lowercase());
+        }
+    }
+
+    Some(out.join("-"))
+}
+
+fn is_japanese_kana(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9D
+    )
+}
+
+fn is_korean_hangul(c: char) -> bool {
+    matches!(
+        c as u32,
+        0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F
+    )
+}
+
+#[derive(Default)]
+struct ScriptHints {
+    has_kana: bool,
+    has_hangul: bool,
+    has_han: bool,
+}
+
+impl ScriptHints {
+    fn scan(&mut self, text: &str) {
+        for ch in text.chars() {
+            if is_japanese_kana(ch) {
+                self.has_kana = true;
+            } else if is_korean_hangul(ch) {
+                self.has_hangul = true;
+            } else if is_cjk_han(ch) {
+                self.has_han = true;
+            }
+        }
+    }
+}
+
+/// Infers a canonical BCP-47 language tag for a [`BibEntry`]:
+/// 1. Normalizes existing `csl_json["language"]` (or `"langid"`) via [`normalize_bcp47_language`].
+/// 2. When missing/unrecognized, detects CJK characters across title, authors, and container
+///    (`"zh-CN"`, or `"ja"`/`"ko"` if Kana/Hangul are present) vs ASCII/Latin (`"en"`).
+pub fn infer_entry_language(entry: &BibEntry) -> String {
+    if let Some(norm) = csl_field_str(&entry.csl_json, &["language", "langid"])
+        .and_then(|raw| normalize_bcp47_language(&raw))
+    {
+        return norm;
+    }
+
+    let mut hints = ScriptHints::default();
+    if !entry.title.trim().is_empty() {
+        hints.scan(&entry.title);
+    } else if let Some(t) = csl_field_str(&entry.csl_json, &["title"]) {
+        hints.scan(&t);
+    }
+
+    let fa = entry.first_author.trim();
+    if !fa.is_empty() && fa != "Unknown" {
+        hints.scan(fa);
+    }
+    for key in ["author", "editor"] {
+        if let Some(arr) = entry.csl_json.get(key).and_then(Value::as_array) {
+            for creator in arr {
+                for field in ["family", "given", "literal", "name"] {
+                    if let Some(s) = creator.get(field).and_then(csl_scalar_string) {
+                        hints.scan(&s);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(container) = csl_field_str(
+        &entry.csl_json,
+        &[
+            "container-title",
+            "publicationTitle",
+            "bookTitle",
+            "publisher",
+        ],
+    ) {
+        hints.scan(&container);
+    }
+
+    if hints.has_kana {
+        "ja".to_string()
+    } else if hints.has_hangul {
+        "ko".to_string()
+    } else if hints.has_han {
+        "zh-CN".to_string()
+    } else {
+        "en".to_string()
+    }
+}
+
+/// Alias for [`infer_entry_language`].
+pub fn infer_language_from_entry(entry: &BibEntry) -> String {
+    infer_entry_language(entry)
+}
+
+/// Normalizes and/or infers `csl_json["language"]` across `entries`, returning how many
+/// entries had their `language` field populated or updated.
+pub fn apply_auto_language_normalization(entries: &mut [BibEntry]) -> usize {
+    let mut updated = 0usize;
+    for entry in entries {
+        let inferred = infer_entry_language(entry);
+        let current = entry
+            .csl_json
+            .get("language")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if current != Some(inferred.as_str()) {
+            if let Some(obj) = entry.csl_json.as_object_mut() {
+                obj.insert("language".to_string(), json!(inferred));
+                updated += 1;
+            }
+        }
+    }
+    updated
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -406,6 +789,9 @@ pub fn bib_entry_to_connector_item_with_options(
     }
     if let Some(publisher) = csl_field_str(csl, &["publisher"]) {
         obj.insert("publisher".to_string(), json!(publisher));
+    }
+    if let Some(lang) = csl_field_str(csl, &["language", "langid"]) {
+        obj.insert("language".to_string(), json!(lang));
     }
 
     // Merge tags from CSL keyword/tags and CLI/MCP extra_tags.
@@ -831,18 +1217,16 @@ fn connector_update_session(
     }
 }
 
-/// Imports entries from `.bib`, `.ris`, or CSL-JSON `.json` files into a running
-/// local Zotero Desktop instance via its HTTP Connector API (`127.0.0.1:<port>`),
-/// deduplicating against `zotero.sqlite` (when available) and within the batch.
-pub fn import_bib_files_to_zotero(
+/// Parses `.bib`, `.ris`, or CSL-JSON `.json` files into [`BibEntry`] records,
+/// optionally normalizing/inferring `language` (`"zh-CN"` vs `"en"`) when `auto_language` is set.
+pub fn parse_cite_import_with_opts(
     files: &[PathBuf],
-    opts: &ZoteroImportOptions,
-) -> Result<ZoteroImportReport, CiteError> {
+    auto_language: bool,
+) -> Result<Vec<BibEntry>, CiteError> {
     if files.is_empty() {
         return Err(CiteError::EmptyEntries);
     }
 
-    let port = resolve_zotero_port(opts.port);
     let mut parsed_entries = Vec::new();
     for path in files {
         let backend = BibFileBackend::open(path).map_err(|e| match e {
@@ -854,6 +1238,44 @@ pub fn import_bib_files_to_zotero(
         })?;
         parsed_entries.extend(backend.entries().iter().cloned());
     }
+    if auto_language {
+        apply_auto_language_normalization(&mut parsed_entries);
+    }
+    Ok(parsed_entries)
+}
+
+/// Imports entries from `.bib`, `.ris`, or CSL-JSON `.json` files into a running
+/// local Zotero Desktop instance via its HTTP Connector API (`127.0.0.1:<port>`),
+/// deduplicating against `zotero.sqlite` (when available) and within the batch.
+pub fn import_bib_files_to_zotero(
+    files: &[PathBuf],
+    opts: &ZoteroImportOptions,
+) -> Result<ZoteroImportReport, CiteError> {
+    let ext_opts = CiteImportOptions::from(opts);
+    import_bib_files_to_zotero_with_opts(files, &ext_opts)
+}
+
+/// Imports entries from `.bib`, `.ris`, or CSL-JSON `.json` files into Zotero
+/// using extended [`CiteImportOptions`] (`auto_language`, `library` dedup scoping).
+pub fn import_bib_files_to_zotero_with_opts(
+    files: &[PathBuf],
+    opts: &CiteImportOptions,
+) -> Result<ZoteroImportReport, CiteError> {
+    let parsed_entries = parse_cite_import_with_opts(files, opts.auto_language)?;
+    import_bib_entries_with_opts(&parsed_entries, opts)
+}
+
+/// Imports pre-parsed [`BibEntry`] items into Zotero using extended [`CiteImportOptions`].
+pub fn import_bib_entries_with_opts(
+    entries: &[BibEntry],
+    opts: &CiteImportOptions,
+) -> Result<ZoteroImportReport, CiteError> {
+    let mut parsed_entries = entries.to_vec();
+    if opts.auto_language {
+        apply_auto_language_normalization(&mut parsed_entries);
+    }
+
+    let port = resolve_zotero_port(opts.port);
     let total_parsed = parsed_entries.len();
 
     let mut warnings = Vec::new();
@@ -865,7 +1287,8 @@ pub fn import_bib_files_to_zotero(
         {
             Ok(backend) => {
                 sqlite_db = Some(redact_path_display(backend.db_path()));
-                existing_entries = backend.all_citable_entries()?;
+                existing_entries =
+                    backend.all_citable_entries_in_library(opts.library.as_deref())?;
             }
             Err(e) => {
                 let redacted_err = redact_home_path(&e.to_string());
@@ -1730,5 +2153,207 @@ mod tests {
                 "unexpected error message: {err}"
             );
         }
+    }
+
+    #[test]
+    fn normalizes_bcp47_language_tags_and_preserves_valid_tags() {
+        assert_eq!(normalize_bcp47_language("English").as_deref(), Some("en"));
+        assert_eq!(normalize_bcp47_language("eng").as_deref(), Some("en"));
+        assert_eq!(normalize_bcp47_language("en_US").as_deref(), Some("en-US"));
+        assert_eq!(
+            normalize_bcp47_language("Chinese").as_deref(),
+            Some("zh-CN")
+        );
+        assert_eq!(normalize_bcp47_language("中文").as_deref(), Some("zh-CN"));
+        assert_eq!(
+            normalize_bcp47_language("简体中文").as_deref(),
+            Some("zh-CN")
+        );
+        assert_eq!(normalize_bcp47_language("zh_CN").as_deref(), Some("zh-CN"));
+        assert_eq!(normalize_bcp47_language("zho").as_deref(), Some("zh-CN"));
+        assert_eq!(
+            normalize_bcp47_language("繁体中文").as_deref(),
+            Some("zh-TW")
+        );
+        assert_eq!(normalize_bcp47_language("zh_TW").as_deref(), Some("zh-TW"));
+        assert_eq!(normalize_bcp47_language("eng-US").as_deref(), Some("en-US"));
+
+        // Existing valid BCP-47 tags preserved and canonicalized
+        assert_eq!(normalize_bcp47_language("en").as_deref(), Some("en"));
+        assert_eq!(normalize_bcp47_language("en-US").as_deref(), Some("en-US"));
+        assert_eq!(normalize_bcp47_language("en-gb").as_deref(), Some("en-GB"));
+        assert_eq!(normalize_bcp47_language("zh-CN").as_deref(), Some("zh-CN"));
+        assert_eq!(normalize_bcp47_language("zh-TW").as_deref(), Some("zh-TW"));
+        assert_eq!(
+            normalize_bcp47_language("zh-Hans").as_deref(),
+            Some("zh-Hans")
+        );
+        assert_eq!(
+            normalize_bcp47_language("zh-hant-tw").as_deref(),
+            Some("zh-Hant-TW")
+        );
+        assert_eq!(normalize_bcp47_language("fr-FR").as_deref(), Some("fr-FR"));
+        assert_eq!(normalize_bcp47_language("de").as_deref(), Some("de"));
+
+        // Empty / unknown / invalid
+        assert_eq!(normalize_bcp47_language(""), None);
+        assert_eq!(normalize_bcp47_language("   "), None);
+        assert_eq!(normalize_bcp47_language("unknown"), None);
+        assert_eq!(normalize_bcp47_language("not a language!"), None);
+    }
+
+    #[test]
+    fn infers_entry_language_from_existing_or_cjk_vs_latin_metadata() {
+        let zh_missing = BibEntry {
+            key: "ZH1".to_string(),
+            uri: "urn:wordx:test:ZH1".to_string(),
+            title: "热带大气环流演变特征分析".to_string(),
+            first_author: "Zhang".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "type": "article-journal",
+                "title": "热带大气环流演变特征分析",
+                "container-title": "气象学报"
+            }),
+        };
+        assert_eq!(infer_entry_language(&zh_missing), "zh-CN");
+
+        let en_missing = BibEntry {
+            key: "EN1".to_string(),
+            uri: "urn:wordx:test:EN1".to_string(),
+            title: "Atmospheric Circulation Trends in CMIP6".to_string(),
+            first_author: "Smith".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "type": "article-journal",
+                "title": "Atmospheric Circulation Trends in CMIP6",
+                "container-title": "Journal of Climate"
+            }),
+        };
+        assert_eq!(infer_entry_language(&en_missing), "en");
+
+        let free_text = BibEntry {
+            key: "EN2".to_string(),
+            uri: "urn:wordx:test:EN2".to_string(),
+            title: "Ocean Heat Uptake".to_string(),
+            first_author: "Doe".to_string(),
+            year: "2023".to_string(),
+            csl_json: json!({
+                "type": "article-journal",
+                "title": "Ocean Heat Uptake",
+                "language": "English"
+            }),
+        };
+        assert_eq!(infer_entry_language(&free_text), "en");
+
+        let valid_bcp = BibEntry {
+            key: "FR1".to_string(),
+            uri: "urn:wordx:test:FR1".to_string(),
+            title: "Dynamique climatique".to_string(),
+            first_author: "Dupont".to_string(),
+            year: "2022".to_string(),
+            csl_json: json!({
+                "type": "article-journal",
+                "title": "Dynamique climatique",
+                "language": "fr-FR"
+            }),
+        };
+        assert_eq!(infer_entry_language(&valid_bcp), "fr-FR");
+    }
+
+    #[test]
+    fn import_with_auto_language_normalizes_and_emits_connector_language() {
+        let dir = make_temp_dir("auto_lang");
+        let csl_path = dir.join("bilingual.json");
+        fs::write(
+            &csl_path,
+            r#"[
+                {
+                    "id": "ZH2025",
+                    "type": "article-journal",
+                    "title": "全球变暖背景下的季风响应",
+                    "author": [{"literal": "张三"}, {"literal": "李四"}],
+                    "container-title": "科学通报",
+                    "issued": {"date-parts": [[2025]]}
+                },
+                {
+                    "id": "EN2025",
+                    "type": "article-journal",
+                    "title": "Monsoon Response Under Global Warming",
+                    "author": [{"family": "Smith", "given": "Alice"}],
+                    "container-title": "Nature",
+                    "language": "English",
+                    "issued": {"date-parts": [[2025]]}
+                },
+                {
+                    "id": "TW2025",
+                    "type": "article-journal",
+                    "title": "東亞季風變率研究",
+                    "author": [{"literal": "王五"}],
+                    "language": "zh-TW",
+                    "issued": {"date-parts": [[2025]]}
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let parsed = parse_cite_import_with_opts(std::slice::from_ref(&csl_path), true).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].csl_json["language"], "zh-CN");
+        assert_eq!(parsed[1].csl_json["language"], "en");
+        assert_eq!(parsed[2].csl_json["language"], "zh-TW");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/connector/ping") => (
+                        "HTTP/1.1 200 OK",
+                        r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
+                    ),
+                    ("POST", "/connector/getSelectedCollection") => (
+                        "HTTP/1.1 200 OK",
+                        json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] })
+                            .to_string(),
+                    ),
+                    ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
+                    other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
+                };
+                recorded_srv.lock().unwrap().push(req);
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let opts = CiteImportOptions {
+            port: Some(port),
+            skip_duplicates: false,
+            dry_run: false,
+            auto_language: true,
+            ..Default::default()
+        };
+        let rep = import_bib_files_to_zotero_with_opts(&[csl_path], &opts).unwrap();
+        handle.join().unwrap();
+        assert_eq!(rep.imported_count, 3);
+
+        let reqs = recorded.lock().unwrap();
+        let save_req = reqs
+            .iter()
+            .find(|r| r.path == "/connector/saveItems")
+            .unwrap();
+        let body: Value = serde_json::from_str(&save_req.body).unwrap();
+        assert_eq!(body["items"][0]["language"], "zh-CN");
+        assert_eq!(body["items"][1]["language"], "en");
+        assert_eq!(body["items"][2]["language"], "zh-TW");
     }
 }

@@ -65,11 +65,11 @@ impl Drop for TempDirGuard {
 use thiserror::Error;
 
 pub use audit::{
-    AuditFieldError, AuditOrphanFldChar, AuditPrefIssue, AuditTrackHazard, CitationLocation,
-    CiteAuditReport, DuplicateBibliographyWork, DuplicateCitationId, MissingCitedItem,
-    NakedSuperscriptItem, StaleCitedItem, SuperscriptFinding, SuperscriptIssueKind,
-    UncitedLibraryItem, audit_citations_in_parts, collect_cited_keys_and_dois,
-    scan_superscript_findings_in_part,
+    AuditFieldError, AuditFinding, AuditOrphanFldChar, AuditPrefIssue, AuditTrackHazard,
+    CitationLocation, CiteAuditReport, DuplicateBibliographyWork, DuplicateCitationId,
+    MissingCitedItem, NakedSuperscriptItem, StaleCitedItem, SuperscriptFinding,
+    SuperscriptIssueKind, UncitedLibraryItem, audit_citations_in_parts,
+    collect_cited_keys_and_dois, scan_superscript_findings_in_part,
 };
 pub use backend::{
     BibEntry, CitationBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,
@@ -77,7 +77,10 @@ pub use backend::{
     generate_citation_id, resolved_item_to_citation_item,
 };
 pub use bbt::{BbtClient, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS};
-pub use bib_file::{BibFileBackend, parse_bibtex, parse_csl_json, parse_ris};
+pub use bib_file::{
+    BibFileBackend, entry_to_bibtex, export_bibtex, parse_bibtex, parse_csl_json, parse_ris,
+    unescape_latex,
+};
 pub use bib_sync::{
     CiteMergeOptions, CiteMergeReport, CiteMergedGroup, MutateCitationResult, PreviewCiteStyle,
     SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport, ZoteroTrackChangeHazard,
@@ -115,27 +118,33 @@ pub use export::{
     export_embedded_citations_in_parts, parse_bib_export_format,
 };
 pub use repair::{
-    CiteRepairReport, CiteRepairResult, NormalizedDisplayRun, ReassignedCitationId,
-    RepairedEndNoteField, RepairedRtfEscape, RepairedZoteroPrefs, repair_citations_in_parts,
-    sanitize_zotero_json_rtf_escapes,
+    CiteRepairReport, CiteRepairResult, ModifiedLockCitation, NormalizedDisplayRun,
+    ReassignedCitationId, RepairOptions, RepairedEndNoteField, RepairedRtfEscape,
+    RepairedZoteroPrefs, UnrecoverableTrackHazard, UnwrapTrackHazardsReport,
+    UnwrapTrackHazardsResult, UnwrappedTrackHazard, repair_citations_in_parts,
+    repair_citations_in_parts_with_options, sanitize_zotero_json_rtf_escapes,
+    unwrap_zotero_track_hazards, unwrap_zotero_track_hazards_in_parts,
 };
 pub use unlink::{UnlinkReport, UnlinkScope, unlink_citations};
 pub use upgrade::{
-    UpgradeTempReport, UpgradedTempCitation, upgrade_temp_citations,
+    RelinkConfidence, RelinkMatchItem, RelinkPlainReport, UpgradeTempReport, UpgradedTempCitation,
+    relink_plain_citations, relink_plain_citations_in_parts, upgrade_temp_citations,
     upgrade_temp_citations_in_parts,
 };
 pub use validate::{CitationErrorItem, CitationValidationReport, validate_citations};
 pub use word_sources::{WordSourceEntry, parse_word_sources_xml, scan_word_sources_in_parts};
 pub use zotero_db::{
-    ZoteroDbDiscovery, ZoteroDbInfo, ZoteroExtraMetadata, ZoteroSearchFilter, ZoteroSqliteBackend,
-    discover_zotero_data_dir, discover_zotero_db, discover_zotero_db_with_roots,
-    discover_zotero_styles_dir, open_zotero_readonly, parse_profiles_ini,
+    ZoteroDbDiscovery, ZoteroDbInfo, ZoteroExtraMetadata, ZoteroLibraryInfo, ZoteroSearchFilter,
+    ZoteroSqliteBackend, apply_auto_language_normalization, discover_zotero_data_dir,
+    discover_zotero_db, discover_zotero_db_with_roots, discover_zotero_styles_dir,
+    infer_entry_language, normalize_bcp47_language, open_zotero_readonly, parse_profiles_ini,
     parse_zotero_data_dir_from_prefs, parse_zotero_extra, resolve_db_candidate,
 };
 pub use zotero_import::{
-    DEFAULT_CONNECTOR_BATCH_SIZE, DEFAULT_ZOTERO_PORT, SkippedImportItem,
+    CiteImportOptions, DEFAULT_CONNECTOR_BATCH_SIZE, DEFAULT_ZOTERO_PORT, SkippedImportItem,
     ZoteroConnectorCollection, ZoteroImportOptions, ZoteroImportReport,
-    bib_entry_to_connector_item, import_bib_files_to_zotero, redact_path_display,
+    bib_entry_to_connector_item, import_bib_entries_with_opts, import_bib_files_to_zotero,
+    import_bib_files_to_zotero_with_opts, parse_cite_import_with_opts, redact_path_display,
     resolve_zotero_port,
 };
 

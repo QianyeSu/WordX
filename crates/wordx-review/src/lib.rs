@@ -147,12 +147,14 @@ pub use stats::{
     parse_styles_heading_levels, sync_app_xml_stats,
 };
 pub use styles::{
-    HardenTocStylesOptions, HardenTocStylesReport, StyleDef, StyleImportOptions, StyleImportReport,
-    StyleSpec, TocInsertOptions, TocKind, apply_paragraph_style, clear_direct_formatting,
+    HardenBibliographyStyleOptions, HardenBibliographyStyleReport, HardenTocStylesOptions,
+    HardenTocStylesReport, StyleDef, StyleImportOptions, StyleImportReport, StyleSpec,
+    TocInsertOptions, TocKind, apply_paragraph_style, clear_direct_formatting,
     create_or_update_style, default_minimal_styles_xml, ensure_styles_in_content_types,
-    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels, harden_toc_styles,
-    import_styles_xml, insert_toc_field, insert_toc_field_with_opts, list_styles,
-    parse_toc_level_range, resolve_style_id, sync_line_number_character_style,
+    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels,
+    harden_bibliography_styles, harden_toc_styles, import_styles_xml, insert_toc_field,
+    insert_toc_field_with_opts, list_styles, parse_toc_level_range, resolve_style_id,
+    sync_line_number_character_style,
 };
 pub use table_edit::{
     CellMarginsSpec, CellVAlign, TableExportFormat, TableExportReport, TableFormulaReport,
