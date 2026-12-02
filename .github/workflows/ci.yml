@@ -301,12 +301,14 @@ jobs:
         with:
           node-version: "24"
 
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: actionlint
-
       - name: Lint GitHub Actions workflows
-        run: actionlint
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint"
 
       - name: Check JS syntax
         run: |

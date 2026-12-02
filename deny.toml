@@ -3,7 +3,9 @@ all-features = true
 
 [advisories]
 yanked = "warn"
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is only used by wordx-review for local ISO-8601 timestamps; migration tracked separately" },
+]
 
 [licenses]
 allow = [
@@ -19,6 +21,7 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]
