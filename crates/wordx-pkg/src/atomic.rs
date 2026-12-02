@@ -38,10 +38,29 @@ pub(crate) fn temp_path_for(dest: &Path) -> PathBuf {
     parent.join(format!(".{file_name}.{pid}.{seq}.wordx.tmp"))
 }
 
-/// Refreshes the single rolling session backup from `src` by streaming through a
-/// same-directory writable temp file (`File::open` + `create_new` + `io::copy` +
-/// `sync_all` + atomic replace) without copying Windows `FILE_ATTRIBUTE_READONLY`
-/// onto the temp file and with zero full-file RAM buffering.
+#[cfg(target_os = "macos")]
+fn try_clonefile_cow(src: &Path, dst: &Path) -> bool {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+    }
+
+    let (Ok(src_c), Ok(dst_c)) = (
+        CString::new(src.as_os_str().as_bytes()),
+        CString::new(dst.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) == 0 }
+}
+
+/// Refreshes the single rolling session backup from `src` by using APFS
+/// copy-on-write (`clonefile`) on macOS when available and otherwise streaming
+/// through a same-directory writable temp file (`File::open` + `create_new` +
+/// `io::copy` + `sync_all` + atomic replace) without copying Windows
+/// `FILE_ATTRIBUTE_READONLY` onto the temp file and with zero full-file RAM buffering.
 pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
     let backup = session_backup_path(src);
     let parent = backup
@@ -53,6 +72,20 @@ pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
     }
 
     let tmp_path = temp_path_for(&backup);
+    #[cfg(target_os = "macos")]
+    if try_clonefile_cow(src, &tmp_path) {
+        let rep = replace_file_cross_platform(&tmp_path, &backup);
+        if rep.is_err() && tmp_path.exists() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        rep?;
+        return Ok(backup);
+    }
+    #[cfg(target_os = "macos")]
+    if tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
     let res = (|| -> Result<(), PkgError> {
         let mut src_f = fs::File::open(src)?;
         let mut dst_f = fs::OpenOptions::new()
@@ -262,42 +295,17 @@ pub(crate) fn replace_file_cross_platform(tmp: &Path, dest: &Path) -> Result<(),
 pub fn strip_quarantine(path: &Path) {
     #[cfg(target_os = "macos")]
     {
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
+        use std::ffi::{CString, c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
 
-        const XATTR_TIMEOUT: Duration = Duration::from_secs(2);
-        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+        unsafe extern "C" {
+            fn removexattr(path: *const c_char, name: *const c_char, options: c_int) -> c_int;
+        }
 
-        let Ok(mut child) = Command::new("/usr/bin/xattr")
-            .args(["-d", "com.apple.quarantine"])
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+        let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) else {
             return;
         };
-
-        let deadline = Instant::now() + XATTR_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return;
-                    }
-                    std::thread::sleep(POLL_INTERVAL);
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return;
-                }
-            }
-        }
+        let _ = unsafe { removexattr(path_c.as_ptr(), c"com.apple.quarantine".as_ptr(), 0) };
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -701,5 +709,97 @@ mod tests {
         );
         assert_eq!(fs::read(&dest).unwrap(), b"original-readonly");
         assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn refresh_session_backup_preserves_bytes_isolates_cow_and_overwrites_cleanly() {
+        let dir = TestDirGuard::new("session_backup_cow");
+        let src = dir.path().join("paper.docx");
+        let payload_v1 = vec![0x4Au8; 256 * 1024 + 19];
+        fs::write(&src, &payload_v1).unwrap();
+
+        let backup = super::refresh_session_backup(&src).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), payload_v1);
+        assert_eq!(count_tmp_files(dir.path()), 0);
+
+        // Mutating `src` after creating the backup must never affect the backup (CoW isolation).
+        let payload_v2 = vec![0x7Bu8; 128 * 1024 + 7];
+        fs::write(&src, &payload_v2).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), payload_v1);
+
+        let backup2 = super::refresh_session_backup(&src).unwrap();
+        assert_eq!(backup2, backup);
+        assert_eq!(fs::read(&backup).unwrap(), payload_v2);
+        assert_eq!(count_tmp_files(dir.path()), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn strip_quarantine_removes_quarantine_xattr_and_noops_when_absent() {
+        use std::ffi::{CString, c_char, c_int, c_void};
+        use std::os::unix::ffi::OsStrExt;
+
+        unsafe extern "C" {
+            fn setxattr(
+                path: *const c_char,
+                name: *const c_char,
+                value: *const c_void,
+                size: usize,
+                position: u32,
+                options: c_int,
+            ) -> c_int;
+            fn getxattr(
+                path: *const c_char,
+                name: *const c_char,
+                value: *mut c_void,
+                size: usize,
+                position: u32,
+                options: c_int,
+            ) -> isize;
+        }
+
+        let dir = TestDirGuard::new("macos_xattr");
+        let target = dir.path().join("quarantined.docx");
+        fs::write(&target, b"docx").unwrap();
+        let target_c = CString::new(target.as_os_str().as_bytes()).unwrap();
+        let val = b"0081;00000000;Safari;";
+        let rc = unsafe {
+            setxattr(
+                target_c.as_ptr(),
+                c"com.apple.quarantine".as_ptr(),
+                val.as_ptr().cast::<c_void>(),
+                val.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+        let len_before = unsafe {
+            getxattr(
+                target_c.as_ptr(),
+                c"com.apple.quarantine".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+            )
+        };
+        assert!(len_before > 0);
+
+        super::strip_quarantine(&target);
+        let len_after = unsafe {
+            getxattr(
+                target_c.as_ptr(),
+                c"com.apple.quarantine".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+            )
+        };
+        assert!(len_after < 0);
+
+        // Idempotent when attribute is already absent.
+        super::strip_quarantine(&target);
     }
 }

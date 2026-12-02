@@ -5688,8 +5688,16 @@ mod tests {
             assert!(is_same_target_path(&doc_path, &verbatim));
         }
 
-        // 2. Non-raw-equal in-place path triggers word_sync + session_backup.
+        // 2. Non-raw-equal in-place path with an actual edit triggers word_sync + session_backup.
         let mut pkg_inplace = DocxPackage::open(&doc_path).unwrap();
+        let doc_xml = pkg_inplace.read_part_string("word/document.xml").unwrap();
+        pkg_inplace.set_part_string(
+            "word/document.xml",
+            &doc_xml.replace(
+                "</w:body>",
+                "<w:p><w:r><w:t>edited</w:t></w:r></w:p></w:body>",
+            ),
+        );
         let sync_bridge = MockCommitBridge {
             was_open: true,
             flush_edit_on_close: None,

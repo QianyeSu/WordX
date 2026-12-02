@@ -169,6 +169,7 @@ enum PackageSource {
 pub struct DocxPackage {
     source: PackageSource,
     raw_entry_names: Option<Vec<String>>,
+    has_non_normalized_names: bool,
     original_order: Vec<String>,
     entry_index: HashMap<String, usize>,
     modified_parts: BTreeMap<String, Vec<u8>>,
@@ -528,7 +529,7 @@ fn read_raw_cd_entry_names<R: Read + Seek>(
 fn build_entry_index<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     limits: &PackageLimits,
-) -> Result<(Vec<String>, HashMap<String, usize>), PkgError> {
+) -> Result<(Vec<String>, HashMap<String, usize>, bool), PkgError> {
     const RATIO_MIN_BYTES: u64 = 1024 * 1024;
     let len = archive.len();
     if len > limits.max_entries {
@@ -539,6 +540,7 @@ fn build_entry_index<R: Read + Seek>(
     }
     let mut original_order = Vec::with_capacity(len);
     let mut entry_index = HashMap::with_capacity(len);
+    let mut has_non_normalized_names = false;
     let mut total_uncompressed = 0u64;
     for i in 0..len {
         let raw_file = archive.by_index_raw(i)?;
@@ -547,6 +549,9 @@ fn build_entry_index<R: Read + Seek>(
         let raw_name = raw_file.name()?;
         let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
         let norm = validate_archive_entry_name(&raw_name, is_dir)?;
+        if raw_name != norm {
+            has_non_normalized_names = true;
+        }
 
         if uncompressed > limits.max_part_bytes {
             return Err(PkgError::ZipBombLimitExceeded(format!(
@@ -573,7 +578,7 @@ fn build_entry_index<R: Read + Seek>(
         entry_index.entry(norm.clone()).or_insert(i);
         original_order.push(norm);
     }
-    Ok((original_order, entry_index))
+    Ok((original_order, entry_index, has_non_normalized_names))
 }
 
 fn read_bounded_zip_entry<R: Read>(
@@ -626,6 +631,7 @@ fn read_batch_from_archive<R: Read + Seek>(
 
 struct IndexedArchive {
     raw_entry_names: Option<Vec<String>>,
+    has_non_normalized_names: bool,
     original_order: Vec<String>,
     entry_index: HashMap<String, usize>,
 }
@@ -638,7 +644,8 @@ fn open_archive_with_limits<R: Read + Seek>(
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = ZipArchive::new(reader)?;
     let has_duplicate_names = archive.metadata().has_duplicate_names();
-    let (original_order, entry_index) = build_entry_index(&mut archive, limits)?;
+    let (original_order, entry_index, has_non_normalized_names) =
+        build_entry_index(&mut archive, limits)?;
     let raw_entry_names = if has_duplicate_names {
         let mut inner = archive.into_inner();
         Some(read_raw_cd_entry_names(&mut inner, limits)?)
@@ -647,9 +654,17 @@ fn open_archive_with_limits<R: Read + Seek>(
     };
     Ok(IndexedArchive {
         raw_entry_names,
+        has_non_normalized_names,
         original_order,
         entry_index,
     })
+}
+
+fn canonical_same_existing_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 impl DocxPackage {
@@ -670,6 +685,7 @@ impl DocxPackage {
         Ok(Self {
             source: PackageSource::File(path),
             raw_entry_names: indexed.raw_entry_names,
+            has_non_normalized_names: indexed.has_non_normalized_names,
             original_order: indexed.original_order,
             entry_index: indexed.entry_index,
             modified_parts: BTreeMap::new(),
@@ -689,6 +705,7 @@ impl DocxPackage {
         Ok(Self {
             source: PackageSource::Bytes(bytes),
             raw_entry_names: indexed.raw_entry_names,
+            has_non_normalized_names: indexed.has_non_normalized_names,
             original_order: indexed.original_order,
             entry_index: indexed.entry_index,
             modified_parts: BTreeMap::new(),
@@ -1048,10 +1065,65 @@ impl DocxPackage {
         }
     }
 
+    /// Returns `true` if saving this package would alter archive bytes or
+    /// repair duplicate/non-normalized ZIP entries.
+    pub fn has_effective_changes(&self) -> Result<bool, PkgError> {
+        if !self.removed_parts.is_empty()
+            || self.raw_entry_names.is_some()
+            || self.entry_index.len() != self.original_order.len()
+            || self.has_non_normalized_names
+        {
+            return Ok(true);
+        }
+        if self.modified_parts.is_empty() {
+            return Ok(false);
+        }
+        let mut from_archive: Vec<(String, usize)> = Vec::with_capacity(self.modified_parts.len());
+        for name in self.modified_parts.keys() {
+            let Some(&idx) = self.entry_index.get(name) else {
+                return Ok(true);
+            };
+            from_archive.push((name.clone(), idx));
+        }
+        from_archive.sort_unstable_by_key(|(_, idx)| *idx);
+
+        let mut originals = BTreeMap::new();
+        match &self.source {
+            PackageSource::File(path) => {
+                let mut archive = ZipArchive::new(BufReader::new(fs::File::open(path)?))?;
+                read_batch_from_archive(
+                    &mut archive,
+                    &from_archive,
+                    self.limits.max_part_bytes,
+                    &mut originals,
+                )?;
+            }
+            PackageSource::Bytes(bytes) => {
+                let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+                read_batch_from_archive(
+                    &mut archive,
+                    &from_archive,
+                    self.limits.max_part_bytes,
+                    &mut originals,
+                )?;
+            }
+        }
+
+        for (name, new_bytes) in &self.modified_parts {
+            if originals.get(name) != Some(new_bytes) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Saves the package atomically by streaming directly to a same-directory temp file
     /// via `ZipWriter::new(BufWriter::new(tmp_file))` (`raw_copy_file` for untouched parts),
     /// refreshing the single rolling `*.backup_session.docx` when enabled, and clearing
     /// macOS quarantine.
+    ///
+    /// When saving in place with zero effective changes (and no duplicate or backslash-laden
+    /// ZIP entries to normalize), short-circuits with zero disk writes and preserves `mtime`.
     pub fn save_atomic(
         &self,
         dest: impl AsRef<Path>,
@@ -1069,6 +1141,21 @@ impl DocxPackage {
                 return Err(PkgError::ConcurrentModification {
                     expected: expected_norm,
                     actual,
+                });
+            }
+        }
+
+        if let PackageSource::File(ref src) = self.source {
+            if dest.exists()
+                && canonical_same_existing_file(src, dest)
+                && !self.has_effective_changes()?
+            {
+                return Ok(SaveReport {
+                    destination: dest.to_path_buf(),
+                    backup_path: None,
+                    bytes_written: 0,
+                    raw_copied_entries: 0,
+                    rewritten_entries: 0,
                 });
             }
         }
@@ -2260,6 +2347,74 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         rw_perms.set_readonly(false);
         let _ = fs::set_permissions(&dest, rw_perms);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_touch_short_circuit_skips_unchanged_in_place_save_but_preserves_dedup_and_cross_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_pkg_zero_touch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("paper.docx");
+        let v1 = build_sample_docx_bytes(&[("word/tag.txt", b"v1", CompressionMethod::Stored)]);
+        fs::write(&target, &v1).unwrap();
+        let mtime_before = fs::metadata(&target).unwrap().modified().unwrap();
+
+        // 1. Unmodified in-place save short-circuits with zero disk writes.
+        let mut pkg = DocxPackage::open(&target).unwrap();
+        assert!(!pkg.has_effective_changes().unwrap());
+        let rep0 = pkg.save_atomic(&target, SaveOptions::default()).unwrap();
+        assert_eq!(rep0.bytes_written, 0);
+        assert!(rep0.backup_path.is_none());
+        assert!(!session_backup_path(&target).exists());
+        assert_eq!(
+            fs::metadata(&target).unwrap().modified().unwrap(),
+            mtime_before
+        );
+
+        // 2. Setting a part to byte-identical contents also short-circuits.
+        pkg.set_part_bytes("word/tag.txt", b"v1".to_vec());
+        assert!(!pkg.has_effective_changes().unwrap());
+        let rep_same = pkg.save_atomic(&target, SaveOptions::default()).unwrap();
+        assert_eq!(rep_same.bytes_written, 0);
+        assert!(rep_same.backup_path.is_none());
+        assert!(!session_backup_path(&target).exists());
+
+        // 3. Saving an unmodified package to a DIFFERENT path writes the new file normally.
+        let other_out = dir.join("copy.docx");
+        let rep_other = pkg.save_atomic(&other_out, SaveOptions::default()).unwrap();
+        assert!(rep_other.bytes_written > 0);
+        assert!(other_out.exists());
+
+        // 4. Duplicate ZIP entries trigger rewrite & deduplication even without part mutations.
+        let dup_target = dir.join("dup.docx");
+        let dup_bytes = build_sample_docx_bytes(&[
+            ("word/dup.txt", b"first", CompressionMethod::Stored),
+            (r"word\dup.txt", b"second", CompressionMethod::Stored),
+        ]);
+        fs::write(&dup_target, &dup_bytes).unwrap();
+        let pkg_dup = DocxPackage::open(&dup_target).unwrap();
+        assert!(pkg_dup.has_effective_changes().unwrap());
+        let rep_dup = pkg_dup
+            .save_atomic(&dup_target, SaveOptions::default())
+            .unwrap();
+        assert!(rep_dup.bytes_written > 0);
+        assert!(rep_dup.backup_path.is_some());
+        assert!(
+            DocxPackage::open(&dup_target)
+                .unwrap()
+                .duplicate_zip_entries()
+                .is_empty()
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

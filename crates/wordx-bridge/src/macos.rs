@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -304,12 +305,13 @@ fn is_word_story_xml(norm_path: &str) -> bool {
         || file_name.starts_with("comments")
 }
 
-/// Copies `src_path` into a `TempDirGuard`-managed staged `.docx` with `w:dirty="true"`/`"1"`
-/// stripped from `<w:fldChar>`/`<w:fldSimple>` and `<w:updateFields .../>` stripped from
-/// `word/settings.xml`, raw-copying all untouched ZIP entries without mutating `src_path`.
+/// Preflights `src_path` in read-only mode; returns `Ok(None)` with zero temp-disk
+/// writes when no `w:dirty` or `<w:updateFields .../>` attributes exist. Otherwise
+/// copies `src_path` into a `TempDirGuard`-managed staged `.docx` with those triggers
+/// stripped, raw-copying all untouched ZIP entries without mutating `src_path`.
 fn stage_docx_without_dirty_fields(
     src_path: &Path,
-) -> Result<(TempDirGuard, PathBuf), BridgeError> {
+) -> Result<Option<(TempDirGuard, PathBuf)>, BridgeError> {
     let file = fs::File::open(src_path)?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|e| {
         BridgeError::Automation(format!(
@@ -317,6 +319,49 @@ fn stage_docx_without_dirty_fields(
             src_path.display()
         ))
     })?;
+    let zip_err = |e: zip::result::ZipError| {
+        BridgeError::Automation(format!(
+            "failed to stage docx archive '{}': {e}",
+            src_path.display()
+        ))
+    };
+
+    let mut rewritten: HashMap<usize, (String, CompressionMethod, String)> = HashMap::new();
+    for i in 0..archive.len() {
+        let raw_file = archive.by_index_raw(i).map_err(zip_err)?;
+        let raw_name = raw_file.name().map_err(zip_err)?.to_string();
+        let norm = raw_name.replace('\\', "/");
+        let norm_trimmed = norm.trim_start_matches('/');
+        let is_settings = norm_trimmed == "word/settings.xml";
+        let is_story = !is_settings && is_word_story_xml(norm_trimmed);
+        if !(is_settings || is_story) {
+            continue;
+        }
+        let orig_compression = raw_file.compression();
+        drop(raw_file);
+
+        let mut entry = archive.by_index(i).map_err(zip_err)?;
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes)?;
+        drop(entry);
+
+        let updated = if let Ok(text) = std::str::from_utf8(&bytes) {
+            if is_settings {
+                strip_update_fields_xml(text)
+            } else {
+                strip_dirty_fields_xml(text)
+            }
+        } else {
+            None
+        };
+        if let Some(updated_xml) = updated {
+            rewritten.insert(i, (raw_name, orig_compression, updated_xml));
+        }
+    }
+
+    if rewritten.is_empty() {
+        return Ok(None);
+    }
 
     let seq = STAGED_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -339,59 +384,24 @@ fn stage_docx_without_dirty_fields(
 
     let out_file = fs::File::create(&staged_path)?;
     let mut writer = ZipWriter::new(BufWriter::new(out_file));
-    let zip_err = |e: zip::result::ZipError| {
-        BridgeError::Automation(format!(
-            "failed to stage docx archive '{}': {e}",
-            src_path.display()
-        ))
-    };
 
     for i in 0..archive.len() {
-        let raw_file = archive.by_index_raw(i).map_err(zip_err)?;
-        let raw_name = raw_file.name().map_err(zip_err)?.to_string();
-        let norm = raw_name.replace('\\', "/");
-        let norm_trimmed = norm.trim_start_matches('/');
-        let is_settings = norm_trimmed == "word/settings.xml";
-        let is_story = !is_settings && is_word_story_xml(norm_trimmed);
-
-        if is_settings || is_story {
-            let orig_compression = raw_file.compression();
-            drop(raw_file);
-
-            let mut entry = archive.by_index(i).map_err(zip_err)?;
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            drop(entry);
-
-            let rewritten = if let Ok(text) = std::str::from_utf8(&bytes) {
-                if is_settings {
-                    strip_update_fields_xml(text)
-                } else {
-                    strip_dirty_fields_xml(text)
-                }
-            } else {
-                None
+        if let Some((raw_name, orig_compression, updated_xml)) = rewritten.remove(&i) {
+            let method = match orig_compression {
+                CompressionMethod::Stored => CompressionMethod::Stored,
+                _ => CompressionMethod::Deflated,
             };
-
-            if let Some(updated_xml) = rewritten {
-                let method = match orig_compression {
-                    CompressionMethod::Stored => CompressionMethod::Stored,
-                    _ => CompressionMethod::Deflated,
-                };
-                let opts = SimpleFileOptions::default().compression_method(method);
-                writer.start_file(&raw_name, opts).map_err(zip_err)?;
-                writer.write_all(updated_xml.as_bytes())?;
-            } else {
-                let raw_file = archive.by_index_raw(i).map_err(zip_err)?;
-                writer.raw_copy_file(raw_file).map_err(zip_err)?;
-            }
+            let opts = SimpleFileOptions::default().compression_method(method);
+            writer.start_file(&raw_name, opts).map_err(zip_err)?;
+            writer.write_all(updated_xml.as_bytes())?;
         } else {
+            let raw_file = archive.by_index_raw(i).map_err(zip_err)?;
             writer.raw_copy_file(raw_file).map_err(zip_err)?;
         }
     }
 
     writer.finish().map_err(zip_err)?;
-    Ok((guard, staged_path))
+    Ok(Some((guard, staged_path)))
 }
 
 fn run_osascript(script: &str) -> Result<Output, BridgeError> {
@@ -647,22 +657,31 @@ end timeout"#
             if !abs.exists() {
                 return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
             }
-            let (guard, staged_path) = stage_docx_without_dirty_fields(&abs)?;
-            _staged_guard = Some(guard);
-            let staged_abs = fs::canonicalize(&staged_path).unwrap_or_else(|_| staged_path.clone());
-            let staged_name = staged_abs
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(doc_name)
-                .to_string();
-            launch_services_open(&staged_abs)?;
-            let _ = wait_until_doc_open(
-                &staged_abs,
-                &staged_path,
-                &staged_name,
-                Duration::from_secs(4),
-            );
-            (staged_abs, staged_path, staged_name)
+            match stage_docx_without_dirty_fields(&abs)? {
+                Some((guard, staged_path)) => {
+                    _staged_guard = Some(guard);
+                    let staged_abs =
+                        fs::canonicalize(&staged_path).unwrap_or_else(|_| staged_path.clone());
+                    let staged_name = staged_abs
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(doc_name)
+                        .to_string();
+                    launch_services_open(&staged_abs)?;
+                    let _ = wait_until_doc_open(
+                        &staged_abs,
+                        &staged_path,
+                        &staged_name,
+                        Duration::from_secs(4),
+                    );
+                    (staged_abs, staged_path, staged_name)
+                }
+                None => {
+                    launch_services_open(&abs)?;
+                    let _ = wait_until_doc_open(&abs, &raw_abs, doc_name, Duration::from_secs(4));
+                    (abs.clone(), raw_abs.clone(), doc_name.to_string())
+                }
+            }
         };
 
         let find_block = applescript_find_doc_block(&target_abs, &target_raw, &target_name);
@@ -760,7 +779,7 @@ end timeout"#
                     (abs_doc.clone(), raw_abs.clone(), doc_name.to_string())
                 } else {
                     match stage_docx_without_dirty_fields(&abs_doc) {
-                        Ok((guard, staged_path)) => {
+                        Ok(Some((guard, staged_path))) => {
                             _staged_guard = Some(guard);
                             let staged_abs = fs::canonicalize(&staged_path)
                                 .unwrap_or_else(|_| staged_path.clone());
@@ -780,6 +799,19 @@ end timeout"#
                                 );
                             }
                             (staged_abs, staged_path, staged_name)
+                        }
+                        Ok(None) => {
+                            if let Err(e) = launch_services_open(&abs_doc) {
+                                word_err = Some(e.to_string());
+                            } else {
+                                let _ = wait_until_doc_open(
+                                    &abs_doc,
+                                    &raw_abs,
+                                    doc_name,
+                                    Duration::from_secs(4),
+                                );
+                            }
+                            (abs_doc.clone(), raw_abs.clone(), doc_name.to_string())
                         }
                         Err(e) => {
                             word_err = Some(e.to_string());
@@ -1138,7 +1170,9 @@ mod tests {
             (sc, mc)
         };
 
-        let (stage_guard, staged_docx) = stage_docx_without_dirty_fields(&src_docx).unwrap();
+        let (stage_guard, staged_docx) = stage_docx_without_dirty_fields(&src_docx)
+            .unwrap()
+            .expect("expected staged copy when dirty/updateFields present");
         let stage_dir = stage_guard.0.clone();
         assert_ne!(staged_docx, src_docx);
         assert!(staged_docx.exists());
@@ -1175,5 +1209,41 @@ mod tests {
         drop(stage_guard);
         assert!(!stage_dir.exists());
         assert!(!staged_docx.exists());
+    }
+
+    #[test]
+    fn skips_staging_when_no_dirty_or_update_fields_present() {
+        let src_dir = std::env::temp_dir().join(format!(
+            "wordx-macos-stage-clean-{}",
+            STAGED_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&src_dir).unwrap();
+        let _src_guard = TempDirGuard(src_dir.clone());
+        let src_docx = src_dir.join("clean.docx");
+
+        {
+            let file = fs::File::create(&src_docx).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("word/document.xml", deflated).unwrap();
+            writer
+                .write_all(br#"<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"#)
+                .unwrap();
+            writer.start_file("word/settings.xml", deflated).unwrap();
+            writer
+                .write_all(br#"<w:settings><w:zoom w:percent="100"/></w:settings>"#)
+                .unwrap();
+            writer.start_file("word/media/image1.png", stored).unwrap();
+            writer.write_all(b"\x89PNG\r\n\x1a\nCLEAN").unwrap();
+            writer.finish().unwrap();
+        }
+
+        assert!(
+            stage_docx_without_dirty_fields(&src_docx)
+                .unwrap()
+                .is_none()
+        );
     }
 }
