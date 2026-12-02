@@ -26,19 +26,20 @@ use wordx_review::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, BookmarkIssue,
     BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, FilteredStatsReport, LintIssue,
     LintProfile, LintSeverity, MergeBreakKind, MergeOptions, MergePackageRead, MergePackageWrite,
-    MergeReport, NoteKind, ReviewError, RichMode, SecurityAuditReport, StatsFilterOptions,
-    StatsOptions, StatsView, TemplateFillOptions, TemplateFillReport, TemplateInspectReport,
-    TemplateValue, TextboxReplaceReport, TextboxSelector, append_markdown_to_pkg_ext,
-    audit_media_references, audit_package_security, compute_document_stats,
-    compute_document_stats_filtered, extract_inline_outline_lvl, fill_templates_in_parts,
-    find_duplicate_docpr_ids, infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
-    lint_font_table_parts, lint_submission_package_parts, list_notes, list_textboxes,
-    merge_packages, parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
-    replace_textbox_text, resolve_rel_target, resolve_section_para_range, source_part_for_rels,
-    sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
+    MergeReport, NoteKind, ParaSelector, ReviewError, RichMode, SecurityAuditReport,
+    StatsFilterOptions, StatsOptions, StatsView, TemplateFillOptions, TemplateFillReport,
+    TemplateInspectReport, TemplateValue, TextboxReplaceReport, TextboxSelector,
+    append_markdown_to_pkg_ext, audit_media_references, audit_package_security,
+    compute_document_stats, compute_document_stats_filtered, extract_inline_outline_lvl,
+    fill_templates_in_parts, find_duplicate_docpr_ids, infer_heading_level_from_name,
+    inspect_templates_in_parts_with_opts, lint_font_table_parts, lint_submission_package_parts,
+    list_notes, list_textboxes, merge_packages, parse_comments, parse_comments_full,
+    parse_styles_heading_levels, read_textbox, replace_textbox_text, resolve_paragraph,
+    resolve_rel_target, resolve_section_para_range, source_part_for_rels, sync_app_xml_stats,
+    validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
-    DocumentIndex, DocumentStats, ensure_track_revisions, index::decode_w_sym_elem,
+    DocumentIndex, DocumentStats, ParagraphSpan, ensure_track_revisions, index::decode_w_sym_elem,
     scan_paragraphs_streaming,
 };
 
@@ -240,6 +241,51 @@ fn is_same_target_path(input: &Path, output: &Path) -> bool {
     }
 }
 
+pub(crate) fn detect_legacy_compatibility_mode(settings_xml: &str) -> Option<u32> {
+    let mut reader = Reader::from_str(settings_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() == "compatSetting" {
+                    let mut is_compat_mode = false;
+                    let mut val_num: Option<u32> = None;
+                    for attr in e.attributes().flatten() {
+                        let local = attr.key.local_name();
+                        match local.as_ref() {
+                            "name" => {
+                                if attr.value.trim() == "compatibilityMode" {
+                                    is_compat_mode = true;
+                                }
+                            }
+                            "val" => {
+                                val_num = attr.value.trim().parse::<u32>().ok();
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_compat_mode && val_num.is_some_and(|mode| mode <= 11) {
+                        return val_num;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) fn legacy_word_sync_compat_warning(pkg: &DocxPackage) -> Option<String> {
+    if !pkg.has_part("word/settings.xml") {
+        return None;
+    }
+    let settings_xml = pkg.read_part_string("word/settings.xml").ok()?;
+    let mode = detect_legacy_compatibility_mode(&settings_xml)?;
+    Some(format!(
+        "[wordx WARNING] word/settings.xml declares legacy compatibilityMode={mode} (<=11, Word 2003 mode); if this document has unsaved edits in Word, --word-sync dirty Save() may rewrite newer OOXML features (unmodified open docs skip Save())."
+    ))
+}
+
 /// Runs the Triple Pre-Write Gate (`DocumentIndex::parse` + `mc:Ignorable` +
 /// `validate_citations`) and atomically saves `pkg` (with optional `--word-sync`).
 pub fn commit_package(
@@ -385,6 +431,12 @@ fn commit_package_with_bridge(
                 println!("{diff_preview}");
             }
         }
+    }
+
+    if opts.word_sync
+        && let Some(warn) = legacy_word_sync_compat_warning(pkg)
+    {
+        eprintln!("{warn}");
     }
 
     if opts.dry_run {
@@ -1615,11 +1667,60 @@ pub fn cmd_outline(path: &Path, part: Option<&str>, json_out: bool) -> Result<()
 
 #[derive(Debug, Clone, Default)]
 pub struct ReadSliceOptions<'a> {
+    pub para: Option<&'a str>,
     pub range: Option<&'a str>,
     pub section: Option<&'a str>,
     pub inline_tables: bool,
     pub include_notes: bool,
     pub include_comments: bool,
+}
+
+/// Parses `--para` specifications for `wordx read` (`p10`, `p10,p14`, `p20-p22`, `p20..p22`,
+/// `id:<paraId>`, `bm:<bookmark>`, or comma-separated combinations) and returns sorted,
+/// deduplicated paragraph indices in document order.
+pub fn parse_para_scope(raw: &str, idx: &DocumentIndex) -> Result<Vec<usize>, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err(
+            "invalid --para '' (expected pN, pA,pB, pA-pB, pA..pB, id:HEX, or bm:NAME)".to_string(),
+        );
+    }
+
+    let mut indices = BTreeSet::new();
+    for part in clean.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return Err(format!("invalid empty selector in --para '{raw}'"));
+        }
+        if tok.starts_with("id:") || tok.starts_with("bm:") {
+            let sel = ParaSelector::from_args(Some(tok), None).map_err(|e| e.to_string())?;
+            let p = resolve_paragraph(idx, &sel).map_err(|e| e.to_string())?;
+            indices.insert(p.index);
+        } else if tok.contains("..") || tok.contains('-') {
+            let (s, e) = parse_range(Some(tok), idx.paragraphs.len())?;
+            if s >= e {
+                return Err(format!(
+                    "paragraph range '{tok}' out of range (0..{})",
+                    idx.paragraphs.len()
+                ));
+            }
+            for i in s..e {
+                indices.insert(i);
+            }
+        } else {
+            let normalized = if tok.starts_with('P') && tok.len() > 1 {
+                format!("p{}", &tok[1..])
+            } else {
+                tok.to_string()
+            };
+            let sel =
+                ParaSelector::from_args(Some(&normalized), None).map_err(|e| e.to_string())?;
+            let p = resolve_paragraph(idx, &sel).map_err(|e| e.to_string())?;
+            indices.insert(p.index);
+        }
+    }
+
+    Ok(indices.into_iter().collect())
 }
 
 fn resolve_read_para_bounds(
@@ -1757,8 +1858,32 @@ pub fn build_read_page(
     max_chars: Option<usize>,
     max_json_bytes: Option<usize>,
 ) -> Result<(PaginatedResult<ParaView>, usize, usize), String> {
-    let (start_p, end_p) =
-        resolve_read_para_bounds(pkg, doc_xml, idx, slice_opts.range, slice_opts.section)?;
+    let (selected_paras, start_p, end_p, is_discrete): (Vec<&ParagraphSpan>, usize, usize, bool) =
+        if let Some(para_spec) = slice_opts.para {
+            if slice_opts.range.is_some() || slice_opts.section.is_some() {
+                return Err("cannot combine --para with --range or --section".to_string());
+            }
+            let selected_indices = parse_para_scope(para_spec, idx)?;
+            let sp = selected_indices.first().copied().unwrap_or(0);
+            let ep = selected_indices
+                .last()
+                .map(|last| last.saturating_add(1))
+                .unwrap_or(0);
+            let paras = selected_indices
+                .into_iter()
+                .map(|i| &idx.paragraphs[i])
+                .collect();
+            (paras, sp, ep, true)
+        } else {
+            let (sp, ep) =
+                resolve_read_para_bounds(pkg, doc_xml, idx, slice_opts.range, slice_opts.section)?;
+            let paras = if sp < ep {
+                idx.paragraphs[sp..ep].iter().collect()
+            } else {
+                Vec::new()
+            };
+            (paras, sp, ep, false)
+        };
     let (notes_by_para, comments_by_para) = collect_read_annotations(
         pkg,
         doc_xml,
@@ -1775,18 +1900,13 @@ pub fn build_read_page(
     let reported_max_bytes = max_json_bytes.or(max_chars).unwrap_or(0);
 
     if !slice_opts.inline_tables {
-        let slice_total = end_p.saturating_sub(start_p);
+        let slice_total = selected_paras.len();
         let mut out_items = Vec::new();
         let mut chars_used = 0usize;
         let mut bytes_used = 0usize;
         let mut has_more = false;
 
-        for p in idx
-            .paragraphs
-            .iter()
-            .skip(start_p + eff_offset)
-            .take(slice_total.saturating_sub(eff_offset))
-        {
+        for p in selected_paras.into_iter().skip(eff_offset) {
             let p_xml = p.span.slice(doc_xml);
             let rendered = render_paragraph_compact(p_xml, view);
             let item_chars = rendered.chars().count();
@@ -1831,15 +1951,19 @@ pub fn build_read_page(
         } else {
             None
         };
-        let next_range = next_offset.and_then(|no| {
-            let abs_start = start_p + no;
-            let abs_last = end_p.saturating_sub(1);
-            if abs_start <= abs_last {
-                Some(format!("p{abs_start}..p{abs_last}"))
-            } else {
-                None
-            }
-        });
+        let next_range = if is_discrete {
+            None
+        } else {
+            next_offset.and_then(|no| {
+                let abs_start = start_p + no;
+                let abs_last = end_p.saturating_sub(1);
+                if abs_start <= abs_last {
+                    Some(format!("p{abs_start}..p{abs_last}"))
+                } else {
+                    None
+                }
+            })
+        };
         let page = PaginatedResult {
             total: slice_total,
             returned: out_items.len(),
@@ -1857,21 +1981,17 @@ pub fn build_read_page(
 
     // Inline-tables mode: collapse each (table_idx, row_idx) group into a single row entry.
     let mut logical_items: Vec<ParaView> = Vec::new();
-    let slice = if start_p < end_p {
-        &idx.paragraphs[start_p..end_p]
-    } else {
-        &[]
-    };
+    let slice = selected_paras.as_slice();
     let mut i = 0usize;
     while i < slice.len() {
-        let p = &slice[i];
+        let p = slice[i];
         if p.in_table
             && let (Some(t_idx), Some(r_idx)) = (p.table_idx, p.row_idx)
         {
             let group_start = i;
             let mut j = i + 1;
             while j < slice.len() {
-                let q = &slice[j];
+                let q = slice[j];
                 if q.in_table && q.table_idx == Some(t_idx) && q.row_idx == Some(r_idx) {
                     j += 1;
                 } else {
@@ -1980,15 +2100,19 @@ pub fn build_read_page(
     } else {
         None
     };
-    let next_range = next_offset.and_then(|no| {
-        let next_p = next_para_at_offset.get(no).copied()?;
-        let abs_last = end_p.saturating_sub(1);
-        if next_p <= abs_last {
-            Some(format!("p{next_p}..p{abs_last}"))
-        } else {
-            None
-        }
-    });
+    let next_range = if is_discrete {
+        None
+    } else {
+        next_offset.and_then(|no| {
+            let next_p = next_para_at_offset.get(no).copied()?;
+            let abs_last = end_p.saturating_sub(1);
+            if next_p <= abs_last {
+                Some(format!("p{next_p}..p{abs_last}"))
+            } else {
+                None
+            }
+        })
+    };
     let page = PaginatedResult {
         total: logical_total,
         returned: out_items.len(),
@@ -2041,7 +2165,10 @@ pub fn cmd_read_with_opts(
         }
         ReadFormat::Md => {
             for item in &resp.items {
-                if item.text.trim().is_empty() && item.notes.is_empty() && item.comments.is_empty()
+                if slice_opts.para.is_none()
+                    && item.text.trim().is_empty()
+                    && item.notes.is_empty()
+                    && item.comments.is_empty()
                 {
                     continue;
                 }
@@ -4920,6 +5047,7 @@ pub fn cmd_textbox_replace_text(
         },
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
 
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
@@ -8334,6 +8462,201 @@ mod tests {
                 "expected syntax hint for '{bad}', got '{err}'"
             );
         }
+    }
+
+    #[test]
+    fn issue_274_legacy_compatibility_mode_warning_is_non_blocking_on_word_sync() {
+        use wordx_bridge::{BridgeError, FieldSyncBridgeReport, PageLine, WordBridge};
+
+        struct OkBridge;
+        impl WordBridge for OkBridge {
+            fn is_live(&self) -> bool {
+                true
+            }
+            fn save_and_close(&self, _doc_path: &Path) -> Result<bool, BridgeError> {
+                Ok(false)
+            }
+            fn reopen(&self, _doc_path: &Path) -> Result<(), BridgeError> {
+                Ok(())
+            }
+            fn locate_phrase(
+                &self,
+                _doc_path: &Path,
+                _phrase: &str,
+            ) -> Result<Option<PageLine>, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+            fn export_pdf(&self, _doc_path: &Path, _out_pdf: &Path) -> Result<(), BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+            fn sync_fields(&self, _doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+        }
+
+        let legacy_11 = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="11"/></w:compat></w:settings>"#;
+        let modern_15 = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>"#;
+        let modern_12 = r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="12"/></w:compat></w:settings>"#;
+        assert_eq!(detect_legacy_compatibility_mode(legacy_11), Some(11));
+        assert_eq!(detect_legacy_compatibility_mode(modern_12), None);
+        assert_eq!(detect_legacy_compatibility_mode(modern_15), None);
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_274_compat");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("legacy.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("LegacyCompat"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/settings.xml",
+            &format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>{legacy_11}"#),
+        );
+        let warn = legacy_word_sync_compat_warning(&pkg).expect("expected legacy compat warning");
+        assert!(warn.contains("compatibilityMode=11"), "{warn}");
+        assert!(warn.contains("Word 2003"), "{warn}");
+
+        let bridge = OkBridge;
+        let saved = commit_package_with_bridge(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions {
+                word_sync: true,
+                ..Default::default()
+            },
+            Some(&bridge),
+        )
+        .unwrap();
+        assert!(saved.is_some());
+    }
+
+    #[test]
+    fn issue_275_parse_para_scope_and_read_with_para_part_and_pagination() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_cmd_275_para");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("para_read.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("ParaRead"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+                r#"xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" "#,
+                r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14"><w:body>"#,
+                r#"<w:p w14:paraId="11111111"><w:r><w:t>Alpha</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="22222222"><w:r><w:t>Beta</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="33333333"><w:bookmarkStart w:id="1" w:name="sec_gamma"/><w:r><w:t>Gamma</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+                r#"<w:p w14:paraId="44444444"><w:r><w:t>Delta</w:t></w:r></w:p>"#,
+                r#"<w:p w14:paraId="55555555"><w:r><w:t>Epsilon</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:p><w:r><w:t>HdrZero</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>HdrOne</w:t></w:r></w:p>"#,
+                r#"</w:hdr>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let disk_pkg = DocxPackage::open(&doc_path).unwrap();
+        let doc_xml = disk_pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+
+        // Single, list, hyphen range, dotdot range, paraId, bookmark, deduplicated & sorted
+        assert_eq!(parse_para_scope("p3", &idx).unwrap(), vec![3]);
+        assert_eq!(parse_para_scope("p4,p1,p4", &idx).unwrap(), vec![1, 4]);
+        assert_eq!(parse_para_scope("p1-p3", &idx).unwrap(), vec![1, 2, 3]);
+        assert_eq!(parse_para_scope("p2..p4", &idx).unwrap(), vec![2, 3, 4]);
+        assert_eq!(
+            parse_para_scope("bm:sec_gamma,id:11111111,p3..p4,p2", &idx).unwrap(),
+            vec![0, 2, 3, 4]
+        );
+        assert!(parse_para_scope("", &idx).is_err());
+        assert!(parse_para_scope("p99", &idx).is_err());
+
+        // Pagination (--limit / --offset / --max-chars) works over discrete --para selection
+        let (page, _, _) = build_read_page(
+            &disk_pkg,
+            &doc_xml,
+            &idx,
+            ReadView::Final,
+            &ReadSliceOptions {
+                para: Some("p4,p0,p2"),
+                ..Default::default()
+            },
+            Some(1),
+            Some(1),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.returned, 1);
+        assert!(page.has_more);
+        assert_eq!(page.next_offset, Some(2));
+        assert_eq!(page.items[0].index, 2);
+        assert_eq!(page.items[0].text, "Gamma");
+
+        // cmd_read_with_opts runs cleanly under both Md and Json and respects --part
+        cmd_read_with_opts(
+            &doc_path,
+            &ReadSliceOptions {
+                para: Some("p0,p2-p3"),
+                ..Default::default()
+            },
+            None,
+            ReadFormat::Md,
+            ReadView::Final,
+            None,
+            None,
+            Some(100),
+        )
+        .unwrap();
+        cmd_read_with_opts(
+            &doc_path,
+            &ReadSliceOptions {
+                para: Some("p1"),
+                ..Default::default()
+            },
+            Some("header1"),
+            ReadFormat::Json,
+            ReadView::Final,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
     }
 }
 

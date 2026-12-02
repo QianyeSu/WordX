@@ -16,14 +16,14 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cite_cmds::{
-    CiteSwitchStyleOptions, cmd_cite_audit_in_library, cmd_cite_bib_init,
+    CiteSwitchStyleOptions, cmd_cite_audit_in_library_with_options, cmd_cite_bib_init,
     cmd_cite_db_info_with_opts, cmd_cite_edit_in_library, cmd_cite_export_bib,
     cmd_cite_import_with_opts, cmd_cite_inject_with_bbt_and_library, cmd_cite_list_libraries,
     cmd_cite_merge, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_relink,
     cmd_cite_repair_with_options, cmd_cite_search_with_bbt_and_library, cmd_cite_styles_info,
     cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_switch_style,
-    cmd_cite_sync_preview, cmd_cite_unformat_endnote, cmd_cite_upgrade_temp_in_library,
-    parse_citation_mode,
+    cmd_cite_sync_itemdata, cmd_cite_sync_preview, cmd_cite_unformat_endnote,
+    cmd_cite_upgrade_temp_in_library, parse_citation_mode,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -58,10 +58,10 @@ use figure_cmds::{
 };
 use format_cmds::{
     FormatBibStyleOptions, FormatTocOptions, cmd_format_bib_style, cmd_format_break,
-    cmd_format_clean_outline, cmd_format_clear, cmd_format_fonts, cmd_format_inspect,
-    cmd_format_landscape, cmd_format_math, cmd_format_page, cmd_format_page_border,
-    cmd_format_page_break, cmd_format_page_num, cmd_format_para_with_opts, cmd_format_preset,
-    cmd_format_sections, cmd_format_style_set_with_opts, cmd_format_styles,
+    cmd_format_clean_outline, cmd_format_clear, cmd_format_fonts, cmd_format_fonts_clean,
+    cmd_format_inspect, cmd_format_landscape, cmd_format_math, cmd_format_page,
+    cmd_format_page_border, cmd_format_page_break, cmd_format_page_num, cmd_format_para_with_opts,
+    cmd_format_preset, cmd_format_sections, cmd_format_style_set_with_opts, cmd_format_styles,
     cmd_format_text_with_opts, cmd_format_toc_styles, cmd_format_toc_with_opts,
     cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
 };
@@ -77,7 +77,7 @@ use table_cmds::{
     cmd_table_props, cmd_table_reorder, cmd_table_set_formula, cmd_table_split, cmd_table_style,
     cmd_table_sync, cmd_table_widths,
 };
-use wordx_cite::ZoteroSearchFilter;
+use wordx_cite::{CitationAuditOptions, ZoteroSearchFilter};
 use wordx_review::{HeaderFooterSlot, StatsFilterOptions};
 
 use crate::batch::cmd_batch;
@@ -193,6 +193,9 @@ enum Commands {
     /// Read paragraphs with compact folded math and citation markers
     Read {
         file: PathBuf,
+        /// Select specific paragraphs (`p10`, `p10,p14`, `p20-p22`, `p20..p22`, `id:<paraId>`, `bm:<name>`)
+        #[arg(long, conflicts_with_all = ["range", "section"])]
+        para: Option<String>,
         #[arg(long)]
         range: Option<String>,
         #[arg(long)]
@@ -649,6 +652,9 @@ enum EditCmd {
         plain: bool,
         #[arg(long)]
         track: bool,
+        /// Preserve cloned heading layout properties (<w:keepNext/> and <w:outlineLvl>) from the anchor paragraph
+        #[arg(long)]
+        preserve_heading_props: bool,
         #[arg(long)]
         author: Option<String>,
         #[arg(long)]
@@ -675,6 +681,9 @@ enum EditCmd {
         plain: bool,
         #[arg(long)]
         track: bool,
+        /// Preserve cloned heading layout properties (<w:keepNext/> and <w:outlineLvl>) from the anchor paragraph
+        #[arg(long)]
+        preserve_heading_props: bool,
         #[arg(long)]
         author: Option<String>,
         #[arg(long)]
@@ -1455,6 +1464,9 @@ enum CiteCmd {
         /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
         #[arg(long, alias = "group")]
         library: Option<String>,
+        /// Check live Zotero DB URIs against embedded itemData for language/original-*/author drift (`ZOTERO_DB_URI_DRIFT`)
+        #[arg(long)]
+        check_db_uri_drift: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1668,6 +1680,32 @@ enum CiteCmd {
         with_bib: bool,
         #[arg(long)]
         bilingual: bool,
+        /// Author surname casing in bibliography previews (`upper` or `title`)
+        #[arg(long, default_value = "upper")]
+        author_case: String,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Surgically sync embedded Zotero itemData fields from CSL-JSON and optionally detach stale live DB URIs
+    SyncItemdata {
+        file: PathBuf,
+        /// Path to CSL-JSON file (top-level array `[...]` or `{"items": [...]}` object, BOM-aware)
+        #[arg(long)]
+        from_json: Option<PathBuf>,
+        /// Rewrite live Zotero DB URIs on synced items to local detached URIs (`users/local/0/items/<KEY>`)
+        #[arg(long)]
+        detach_stale_uris: bool,
+        /// Specific item IDs, keys, or full URIs to detach (comma-separated or repeated)
+        #[arg(long, value_delimiter = ',')]
+        detach_uris: Vec<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2504,6 +2542,9 @@ enum FormatCmd {
         clear_char_spacing: bool,
         #[arg(long)]
         sync_numbering: bool,
+        /// Package-wide exact font rename (`FROM=TO`) across body, styles, headers/footers, notes, and word/fontTable.xml
+        #[arg(long)]
+        replace_font: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2539,9 +2580,9 @@ enum FormatCmd {
         space_before: Option<String>,
         #[arg(long)]
         space_after: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "hanging")]
         first_line: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "first_line")]
         hanging: Option<String>,
         #[arg(long)]
         left_indent: Option<String>,
@@ -2848,6 +2889,12 @@ enum FormatCmd {
         space_after_twips: Option<u32>,
         #[arg(long)]
         line_spacing: Option<String>,
+        /// Target bibliography font size (e.g. `7.5pt`, `六号`, `10.5pt`) synchronized onto styles and bibliography runs
+        #[arg(long)]
+        size: Option<String>,
+        /// Insert <w:keepNext/> on numbered CJK bibliography entries followed by unnumbered parallel English entries
+        #[arg(long)]
+        keep_next_bilingual: bool,
         #[arg(long)]
         create_zotero_bib: bool,
         #[arg(short, long)]
@@ -2951,9 +2998,20 @@ enum FormatCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect word/fontTable.xml declarations, embedded font targets, and unembedded non-standard fonts
+    /// Inspect word/fontTable.xml declarations, embedded font targets, and unembedded non-standard fonts (or clean unused entries)
     Fonts {
         file: PathBuf,
+        /// Remove unused <w:font> entries from word/fontTable.xml and orphaned font embeds from fontTable.xml.rels
+        #[arg(long)]
+        clean_unused: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -3540,6 +3598,7 @@ fn run_main() -> u8 {
             }),
         Commands::Read {
             file,
+            para,
             range,
             section,
             part,
@@ -3554,6 +3613,7 @@ fn run_main() -> u8 {
         } => cmd_read_with_opts(
             &file,
             &ReadSliceOptions {
+                para: para.as_deref(),
                 range: range.as_deref(),
                 section: section.as_deref(),
                 inline_tables,
@@ -3655,6 +3715,7 @@ fn run_main() -> u8 {
                 output,
                 plain,
                 track,
+                preserve_heading_props,
                 author,
                 dry_run,
                 word_sync,
@@ -3669,6 +3730,7 @@ fn run_main() -> u8 {
                 &text,
                 plain,
                 track,
+                preserve_heading_props,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
@@ -3681,6 +3743,7 @@ fn run_main() -> u8 {
                 output,
                 plain,
                 track,
+                preserve_heading_props,
                 author,
                 dry_run,
                 word_sync,
@@ -3695,6 +3758,7 @@ fn run_main() -> u8 {
                 &text,
                 plain,
                 track,
+                preserve_heading_props,
                 author.as_deref().unwrap_or(&cfg.author),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
@@ -3769,6 +3833,7 @@ fn run_main() -> u8 {
                 highlight,
                 clear_char_spacing,
                 sync_numbering,
+                replace_font,
                 output,
                 dry_run,
                 word_sync,
@@ -3794,6 +3859,7 @@ fn run_main() -> u8 {
                 highlight.as_deref(),
                 clear_char_spacing,
                 sync_numbering,
+                replace_font.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -4107,6 +4173,8 @@ fn run_main() -> u8 {
                 space_before_twips,
                 space_after_twips,
                 line_spacing,
+                size,
+                keep_next_bilingual,
                 create_zotero_bib,
                 output,
                 dry_run,
@@ -4123,6 +4191,8 @@ fn run_main() -> u8 {
                     space_before_twips,
                     space_after_twips,
                     line_spacing,
+                    size,
+                    keep_next_bilingual,
                     create_if_missing: None,
                     create_zotero_bibliography: create_zotero_bib,
                     dry_run,
@@ -4216,7 +4286,26 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
-            FormatCmd::Fonts { file, json } => cmd_format_fonts(&file, json),
+            FormatCmd::Fonts {
+                file,
+                clean_unused,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => {
+                if clean_unused {
+                    cmd_format_fonts_clean(
+                        &file,
+                        output.as_deref(),
+                        make_commit(dry_run, word_sync, &cfg, if_match),
+                        json,
+                    )
+                } else {
+                    cmd_format_fonts(&file, json)
+                }
+            }
         },
         Commands::Table { action } => match action {
             TableCmd::List { file, json } => cmd_table_list(&file, json),
@@ -4955,14 +5044,16 @@ fn run_main() -> u8 {
                 bib,
                 collection,
                 library,
+                check_db_uri_drift,
                 json,
-            } => cmd_cite_audit_in_library(
+            } => cmd_cite_audit_in_library_with_options(
                 &file,
                 db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib.as_deref(),
                 collection.as_deref(),
                 library.as_deref(),
+                CitationAuditOptions { check_db_uri_drift },
                 json,
             ),
             CiteCmd::Repair {
@@ -5178,6 +5269,7 @@ fn run_main() -> u8 {
                 style_mode,
                 with_bib,
                 bilingual,
+                author_case,
                 output,
                 dry_run,
                 word_sync,
@@ -5189,6 +5281,26 @@ fn run_main() -> u8 {
                 &style_mode,
                 with_bib,
                 bilingual,
+                &author_case,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            CiteCmd::SyncItemdata {
+                file,
+                from_json,
+                detach_stale_uris,
+                detach_uris,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_sync_itemdata(
+                &file,
+                output.as_deref(),
+                from_json.as_deref(),
+                detach_stale_uris,
+                detach_uris,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -6705,6 +6817,315 @@ mod tests {
                         sub_help.contains("--para and --range already target table paragraphs"),
                         "missing clarified --include-tables help in format {sub_name}: {sub_help}"
                     );
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn cli_parses_issues_271_272_275_276_flags_and_conflicts() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                // Issue #271: format para --first-line conflicts with --hanging
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "format",
+                        "para",
+                        "paper.docx",
+                        "--all",
+                        "--first-line",
+                        "2ch",
+                        "--hanging",
+                        "2ch",
+                    ])
+                    .is_err(),
+                    "expected --first-line and --hanging conflict"
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "format",
+                        "para",
+                        "paper.docx",
+                        "--all",
+                        "--first-line",
+                        "2ch",
+                    ])
+                    .is_ok()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "format",
+                        "para",
+                        "paper.docx",
+                        "--all",
+                        "--hanging",
+                        "2ch",
+                    ])
+                    .is_ok()
+                );
+
+                // Issue #272: edit insert-after / insert-before --preserve-heading-props
+                let ins_after = Cli::try_parse_from([
+                    "wordx",
+                    "edit",
+                    "insert-after",
+                    "paper.docx",
+                    "--para",
+                    "p0",
+                    "--text",
+                    "Body text",
+                    "--preserve-heading-props",
+                ])
+                .unwrap();
+                match ins_after.command {
+                    Commands::Edit {
+                        action:
+                            EditCmd::InsertAfter {
+                                preserve_heading_props,
+                                ..
+                            },
+                    } => assert!(preserve_heading_props),
+                    _ => panic!("expected EditCmd::InsertAfter"),
+                }
+                let ins_before = Cli::try_parse_from([
+                    "wordx",
+                    "edit",
+                    "insert-before",
+                    "paper.docx",
+                    "--para",
+                    "p0",
+                    "--text",
+                    "Lead text",
+                ])
+                .unwrap();
+                match ins_before.command {
+                    Commands::Edit {
+                        action:
+                            EditCmd::InsertBefore {
+                                preserve_heading_props,
+                                ..
+                            },
+                    } => assert!(!preserve_heading_props),
+                    _ => panic!("expected EditCmd::InsertBefore"),
+                }
+
+                // Issue #275: read --para parses and conflicts with --range and --section
+                let read_para = Cli::try_parse_from([
+                    "wordx",
+                    "read",
+                    "paper.docx",
+                    "--para",
+                    "p10,p14,p20-p22",
+                    "--format",
+                    "json",
+                ])
+                .unwrap();
+                match read_para.command {
+                    Commands::Read { para, .. } => {
+                        assert_eq!(para.as_deref(), Some("p10,p14,p20-p22"));
+                    }
+                    _ => panic!("expected Commands::Read"),
+                }
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "read",
+                        "paper.docx",
+                        "--para",
+                        "p0",
+                        "--range",
+                        "p0-p2",
+                    ])
+                    .is_err()
+                );
+                assert!(
+                    Cli::try_parse_from([
+                        "wordx",
+                        "read",
+                        "paper.docx",
+                        "--para",
+                        "p0",
+                        "--section",
+                        "Methods",
+                    ])
+                    .is_err()
+                );
+
+                // Issue #276: format text --replace-font, format fonts --clean-unused,
+                // format bib-style --size/--keep-next-bilingual, cite sync-preview --author-case,
+                // cite audit --check-db-uri-drift, cite sync-itemdata
+                let rf_cli = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "text",
+                    "paper.docx",
+                    "--replace-font",
+                    "OldFont=SimSun",
+                    "--dry-run",
+                ])
+                .unwrap();
+                match rf_cli.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::Text {
+                                replace_font,
+                                dry_run,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(replace_font.as_deref(), Some("OldFont=SimSun"));
+                        assert!(dry_run);
+                    }
+                    _ => panic!("expected FormatCmd::Text"),
+                }
+
+                let fonts_cli = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "fonts",
+                    "paper.docx",
+                    "--clean-unused",
+                    "-o",
+                    "out.docx",
+                    "--dry-run",
+                    "--json",
+                ])
+                .unwrap();
+                match fonts_cli.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::Fonts {
+                                clean_unused,
+                                output,
+                                dry_run,
+                                json,
+                                ..
+                            },
+                    } => {
+                        assert!(clean_unused);
+                        assert_eq!(output, Some(PathBuf::from("out.docx")));
+                        assert!(dry_run);
+                        assert!(json);
+                    }
+                    _ => panic!("expected FormatCmd::Fonts"),
+                }
+
+                let bib_cli = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "bib-style",
+                    "paper.docx",
+                    "--size",
+                    "六号",
+                    "--keep-next-bilingual",
+                ])
+                .unwrap();
+                match bib_cli.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::BibStyle {
+                                size,
+                                keep_next_bilingual,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(size.as_deref(), Some("六号"));
+                        assert!(keep_next_bilingual);
+                    }
+                    _ => panic!("expected FormatCmd::BibStyle"),
+                }
+
+                let sp_cli = Cli::try_parse_from([
+                    "wordx",
+                    "cite",
+                    "sync-preview",
+                    "paper.docx",
+                    "--with-bib",
+                    "--bilingual",
+                    "--author-case",
+                    "title",
+                ])
+                .unwrap();
+                match sp_cli.command {
+                    Commands::Cite {
+                        action:
+                            CiteCmd::SyncPreview {
+                                with_bib,
+                                bilingual,
+                                author_case,
+                                ..
+                            },
+                    } => {
+                        assert!(with_bib);
+                        assert!(bilingual);
+                        assert_eq!(author_case, "title");
+                    }
+                    _ => panic!("expected CiteCmd::SyncPreview"),
+                }
+
+                let audit_cli = Cli::try_parse_from([
+                    "wordx",
+                    "cite",
+                    "audit",
+                    "paper.docx",
+                    "--check-db-uri-drift",
+                    "--json",
+                ])
+                .unwrap();
+                match audit_cli.command {
+                    Commands::Cite {
+                        action:
+                            CiteCmd::Audit {
+                                check_db_uri_drift,
+                                json,
+                                ..
+                            },
+                    } => {
+                        assert!(check_db_uri_drift);
+                        assert!(json);
+                    }
+                    _ => panic!("expected CiteCmd::Audit"),
+                }
+
+                let sid_cli = Cli::try_parse_from([
+                    "wordx",
+                    "cite",
+                    "sync-itemdata",
+                    "paper.docx",
+                    "--from-json",
+                    "items.json",
+                    "--detach-stale-uris",
+                    "--detach-uris",
+                    "KEY1,KEY2",
+                    "--dry-run",
+                    "--json",
+                ])
+                .unwrap();
+                match sid_cli.command {
+                    Commands::Cite {
+                        action:
+                            CiteCmd::SyncItemdata {
+                                from_json,
+                                detach_stale_uris,
+                                detach_uris,
+                                dry_run,
+                                json,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(from_json, Some(PathBuf::from("items.json")));
+                        assert!(detach_stale_uris);
+                        assert_eq!(detach_uris, vec!["KEY1".to_string(), "KEY2".to_string()]);
+                        assert!(dry_run);
+                        assert!(json);
+                    }
+                    _ => panic!("expected CiteCmd::SyncItemdata"),
                 }
             })
             .unwrap()

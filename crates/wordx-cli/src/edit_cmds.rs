@@ -191,6 +191,7 @@ pub fn cmd_edit_replace(
         },
         allow_citation_delete: false,
         word_diff,
+        preserve_heading_props: false,
     };
 
     let (updated, rep) =
@@ -240,6 +241,7 @@ pub fn cmd_edit_insert(
     text: &str,
     plain: bool,
     track: bool,
+    preserve_heading_props: bool,
     author: &str,
     commit: CommitOptions,
     json_out: bool,
@@ -263,6 +265,7 @@ pub fn cmd_edit_insert(
         },
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props,
     };
 
     let (updated, rep) = edit_insert_paragraph(&doc_xml, &idx, &selector, before, text, &opts)
@@ -448,6 +451,7 @@ pub fn cmd_edit_delete(
         mode: RichMode::Plain,
         allow_citation_delete,
         word_diff: true,
+        preserve_heading_props: false,
     };
 
     let (updated, rep) =
@@ -609,6 +613,7 @@ pub fn cmd_table_set_cell(
         },
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
 
     let (updated, _) = table_set_cell(&doc_xml, &idx, table_idx, row_idx, col_idx, text, &opts)
@@ -656,6 +661,7 @@ pub fn cmd_table_append_row(
         },
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
 
     let (updated, _) =
@@ -699,6 +705,7 @@ pub fn cmd_table_checkbox(
         mode: RichMode::Plain,
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
 
     let (updated, rep) =
@@ -1506,6 +1513,7 @@ mod tests {
                 mode: RichMode::Plain,
                 allow_citation_delete: false,
                 word_diff: true,
+                preserve_heading_props: false,
             },
         )
         .unwrap();
@@ -1565,5 +1573,71 @@ mod tests {
         assert!(core_xml.contains("Ada Lovelace"));
         let val = crate::commands::build_validate_report(&doc_path).unwrap();
         assert!(val.ok, "expected valid docx: {val:?}");
+    }
+
+    #[test]
+    fn issue_272_cmd_edit_insert_strips_heading_props_by_default_and_preserves_when_opted_in() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_edit_272_test");
+        let dir = _dir_guard.path();
+        let src = dir.join("heading.docx");
+        let out_default = dir.join("default.docx");
+        let out_preserve = dir.join("preserve.docx");
+        crate::commands::apply_new(&src, "blank", "a4", Some("Heading"), Some("Tester"), false)
+            .unwrap();
+        let mut pkg = DocxPackage::open(&src).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Chapter 1</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &src, &src, false, CommitOptions::default()).unwrap();
+
+        cmd_edit_insert(
+            &src,
+            Some(&out_default),
+            Some("p0"),
+            None,
+            false,
+            "Body paragraph",
+            true,
+            false,
+            false,
+            "Tester",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+        let pkg_def = DocxPackage::open(&out_default).unwrap();
+        let xml_def = pkg_def.read_part_string("word/document.xml").unwrap();
+        let idx_def = DocumentIndex::parse(&xml_def).unwrap();
+        let new_def = idx_def.paragraphs[1].span.slice(&xml_def);
+        assert!(!new_def.contains("keepNext"), "{new_def}");
+        assert!(!new_def.contains("outlineLvl"), "{new_def}");
+
+        cmd_edit_insert(
+            &src,
+            Some(&out_preserve),
+            Some("p0"),
+            None,
+            false,
+            "Subheading paragraph",
+            true,
+            false,
+            true,
+            "Tester",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+        let pkg_pre = DocxPackage::open(&out_preserve).unwrap();
+        let xml_pre = pkg_pre.read_part_string("word/document.xml").unwrap();
+        let idx_pre = DocumentIndex::parse(&xml_pre).unwrap();
+        let new_pre = idx_pre.paragraphs[1].span.slice(&xml_pre);
+        assert!(new_pre.contains("keepNext"), "{new_pre}");
+        assert!(new_pre.contains("outlineLvl"), "{new_pre}");
     }
 }
