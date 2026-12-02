@@ -56,11 +56,31 @@ fn try_clonefile_cow(src: &Path, dst: &Path) -> bool {
     unsafe { clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) == 0 }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn try_ficlone_cow(src_f: &fs::File, dst_f: &fs::File) -> bool {
+    use std::ffi::{c_int, c_ulong};
+    use std::os::fd::AsRawFd;
+
+    const FICLONE: c_ulong = 0x4004_9409;
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+    // SAFETY: Both file descriptors remain open for the duration of the call; `FICLONE`
+    // clones extents via copy-on-write on Btrfs/XFS/bcachefs and fails cleanly without
+    // modifying `dst_f` on unsupported filesystems (such as ext4).
+    unsafe { ioctl(dst_f.as_raw_fd(), FICLONE, src_f.as_raw_fd()) == 0 }
+}
+
 /// Refreshes the single rolling session backup from `src` by using APFS
-/// copy-on-write (`clonefile`) on macOS when available and otherwise streaming
-/// through a same-directory writable temp file (`File::open` + `create_new` +
-/// `io::copy` + `sync_all` + atomic replace) without copying Windows
-/// `FILE_ATTRIBUTE_READONLY` onto the temp file and with zero full-file RAM buffering.
+/// copy-on-write (`clonefile`) on macOS or `ioctl(FICLONE)` reflink on Linux
+/// when available, otherwise streaming through a same-directory writable temp
+/// file (`File::open` + `create_new` + `io::copy` + `sync_all` + atomic replace)
+/// without copying Windows `FILE_ATTRIBUTE_READONLY` onto the temp file and with
+/// zero full-file RAM buffering.
 pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
     let backup = session_backup_path(src);
     let parent = backup
@@ -92,7 +112,21 @@ pub fn refresh_session_backup(src: &Path) -> Result<PathBuf, PkgError> {
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        std::io::copy(&mut src_f, &mut dst_f)?;
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let cloned = try_ficlone_cow(&src_f, &dst_f);
+        #[cfg(not(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        let cloned = false;
+        if !cloned {
+            std::io::copy(&mut src_f, &mut dst_f)?;
+        }
         dst_f.sync_all()?;
         drop(dst_f);
         replace_file_cross_platform(&tmp_path, &backup)?;
@@ -167,6 +201,8 @@ mod win32 {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     const ERROR_LOCK_VIOLATION: i32 = 33;
     const ERROR_UNABLE_TO_REMOVE_REPLACED: i32 = 1175;
+    const ERROR_UNABLE_TO_MOVE_REPLACEMENT: i32 = 1176;
+    const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: i32 = 1177;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
@@ -245,7 +281,11 @@ mod win32 {
         Err(PkgError::Io(err))
     }
 
-    pub(super) fn replace_file(tmp: &Path, dest: &Path) -> Result<(), PkgError> {
+    pub(super) fn replace_file_with_backup(
+        tmp: &Path,
+        dest: &Path,
+        backup: Option<&Path>,
+    ) -> Result<(), PkgError> {
         let tmp_w = to_wide_null(tmp)?;
         let dest_w = to_wide_null(dest)?;
 
@@ -253,13 +293,26 @@ mod win32 {
             return move_file_replace(&tmp_w, &dest_w, dest);
         }
 
-        // SAFETY: `dest_w` and `tmp_w` are valid NUL-terminated UTF-16 path buffers;
-        // optional backup/exclude/reserved pointers are null.
+        let backup_w = match backup {
+            Some(backup_path) => {
+                if let Some(parent) = backup_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if !parent.exists() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                Some(to_wide_null(backup_path)?)
+            }
+            None => None,
+        };
+        let backup_ptr = backup_w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr());
+
+        // SAFETY: `dest_w`, `tmp_w`, and optional `backup_w` are valid NUL-terminated UTF-16 path buffers;
+        // `exclude` and `reserved` pointers are null.
         let ok = unsafe {
             ReplaceFileW(
                 dest_w.as_ptr(),
                 tmp_w.as_ptr(),
-                std::ptr::null(),
+                backup_ptr,
                 0,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -270,24 +323,48 @@ mod win32 {
         }
 
         let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
+        let code = err.raw_os_error();
+        match code {
             Some(ERROR_FILE_NOT_FOUND) | Some(ERROR_PATH_NOT_FOUND) => {
-                move_file_replace(&tmp_w, &dest_w, dest)
+                return move_file_replace(&tmp_w, &dest_w, dest);
             }
-            Some(code) if is_lock_error_code(Some(code)) => {
-                Err(PkgError::FileLocked(dest.display().to_string()))
+            Some(c) if is_lock_error_code(Some(c)) => {
+                return Err(PkgError::FileLocked(dest.display().to_string()));
             }
             Some(ERROR_UNABLE_TO_REMOVE_REPLACED) if confirm_dest_locked(dest) => {
-                Err(PkgError::FileLocked(dest.display().to_string()))
+                return Err(PkgError::FileLocked(dest.display().to_string()));
             }
-            _ => Err(PkgError::Io(err)),
+            Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT) | Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) => {
+                return Err(PkgError::Io(err));
+            }
+            _ => {}
         }
+
+        if backup.is_some() {
+            let dest_readonly = fs::metadata(dest).is_ok_and(|m| m.permissions().readonly());
+            if dest_readonly {
+                return Err(PkgError::Io(err));
+            }
+            super::refresh_session_backup(dest)?;
+            return replace_file_with_backup(tmp, dest, None);
+        }
+
+        Err(PkgError::Io(err))
     }
 }
 
 #[cfg(windows)]
 pub(crate) fn replace_file_cross_platform(tmp: &Path, dest: &Path) -> Result<(), PkgError> {
-    win32::replace_file(tmp, dest)
+    win32::replace_file_with_backup(tmp, dest, None)
+}
+
+#[cfg(windows)]
+pub(crate) fn replace_file_with_optional_backup(
+    tmp: &Path,
+    dest: &Path,
+    backup: Option<&Path>,
+) -> Result<(), PkgError> {
+    win32::replace_file_with_backup(tmp, dest, backup)
 }
 
 /// Clears macOS `com.apple.quarantine` extended attribute if present so Word
@@ -801,5 +878,31 @@ mod tests {
 
         // Idempotent when attribute is already absent.
         super::strip_quarantine(&target);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_file_with_optional_backup_rotates_dest_to_backup_zero_copy() {
+        let dir = TestDirGuard::new("win_replace_backup");
+        let dest = dir.path().join("paper.docx");
+        let backup = super::session_backup_path(&dest);
+
+        write_bytes_atomic(&dest, b"payload-v1", false).unwrap();
+        let tmp1 = dir.path().join(".paper.tmp1.wordx.tmp");
+        fs::write(&tmp1, b"payload-v2").unwrap();
+        super::replace_file_with_optional_backup(&tmp1, &dest, Some(&backup)).unwrap();
+        assert!(!tmp1.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"payload-v2");
+        assert_eq!(fs::read(&backup).unwrap(), b"payload-v1");
+        assert_eq!(count_tmp_files(dir.path()), 0);
+
+        // Overwriting an existing backup replaces both cleanly.
+        let tmp2 = dir.path().join(".paper.tmp2.wordx.tmp");
+        fs::write(&tmp2, b"payload-v3").unwrap();
+        super::replace_file_with_optional_backup(&tmp2, &dest, Some(&backup)).unwrap();
+        assert!(!tmp2.exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"payload-v3");
+        assert_eq!(fs::read(&backup).unwrap(), b"payload-v2");
+        assert_eq!(count_tmp_files(dir.path()), 0);
     }
 }
