@@ -26,3 +26,6 @@ wordx-omml.workspace = true
 wordx-pkg.workspace = true
 wordx-review.workspace = true
 wordx-span.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true

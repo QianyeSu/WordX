@@ -1677,7 +1677,7 @@ enum CiteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Conservatively relink unlinked plain-text citations ((Author, Year) or [1]) to live Zotero CSL fields
+    /// Conservatively relink unlinked plain-text citations ((Author, Year) or `[1]`) to live Zotero CSL fields
     Relink {
         file: PathBuf,
         #[arg(long)]

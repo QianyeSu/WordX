@@ -4739,26 +4739,9 @@ mod tests {
             "CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);",
             "INSERT INTO itemCreators VALUES (10, 1, 1, 0), (20, 2, 1, 0), (21, 3, 1, 0);"
         );
-        let mut child = std::process::Command::new("sqlite3")
-            .arg(&db_path)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("sqlite3 binary required for group library test");
-        use std::io::Write;
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(sql.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "sqlite3 failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let conn = rusqlite::Connection::open(&db_path).expect("open test group sqlite db");
+        conn.execute_batch(sql)
+            .expect("seed test group sqlite fixture");
 
         let (_, libs) = list_zotero_libraries(Some(&db_path), None).unwrap();
         assert_eq!(libs.len(), 2);
