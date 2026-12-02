@@ -1,7 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wordx_cite::{ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
-use wordx_pkg::{DocxPackage, sha256_file_hex};
+use wordx_pkg::{DocxPackage, sha256_hex};
 use wordx_review::{
     AddListOptions, AlignKind, ChartUpdateSpec, CommentExportFormat, CommentExportOptions,
     CrossDocRenumberOptions, DocGridKind, EditOptions, ExportCleanOptions, FigureScope,
@@ -88,6 +89,126 @@ use crate::table_cmds::{
     parse_u32_list, parse_usize_list, resolve_csv_delimiter, resolve_table_export_format,
 };
 
+/// Rejects Windows UNC/network paths, NT/device namespaces, and reserved DOS
+/// device names lexically before any `exists()` or `fs::canonicalize()` call.
+fn validate_lexical_path(raw: &Path) -> Result<(), String> {
+    let s = raw.to_string_lossy();
+    if s.is_empty() || s.contains('\0') {
+        return Err(format!(
+            "invalid empty or NUL-byte path '{}'",
+            raw.display()
+        ));
+    }
+
+    if s.eq_ignore_ascii_case(r"\??")
+        || s.starts_with(r"\??\")
+        || s.starts_with(r"\??/")
+        || s.eq_ignore_ascii_case("/??")
+        || s.starts_with(r"/??\")
+        || s.starts_with("/??/")
+    {
+        return Err(format!(
+            "access denied: Windows NT/device namespace path '{}' is not allowed",
+            raw.display()
+        ));
+    }
+
+    if s.starts_with(r"\\") {
+        let is_verbatim_drive = s.strip_prefix(r"\\?\").is_some_and(|rest| {
+            let b = rest.as_bytes();
+            b.len() >= 2
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+        });
+        if !is_verbatim_drive {
+            return Err(format!(
+                "access denied: Windows UNC or device path '{}' is not allowed",
+                raw.display()
+            ));
+        }
+    }
+
+    if (s.starts_with("//") && !s.starts_with("///"))
+        || s.starts_with(r"\/")
+        || s.starts_with(r"/\")
+    {
+        return Err(format!(
+            "access denied: UNC or network path '{}' is not allowed",
+            raw.display()
+        ));
+    }
+
+    let body = if let Some(rest) = s.strip_prefix(r"\\?\") {
+        &rest[2..]
+    } else {
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            &s[2..]
+        } else {
+            s.as_ref()
+        }
+    };
+
+    for segment in body.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        if is_reserved_dos_device_name(segment) {
+            return Err(format!(
+                "access denied: reserved DOS device name in path '{}'",
+                raw.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_reserved_dos_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches([' ', '.']);
+    let stem = trimmed
+        .split(['.', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
+fn strip_verbatim_drive_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    let stripped = strip_verbatim_drive_path(&path);
+    if stripped != path && stripped.to_string_lossy().len() < 260 {
+        stripped
+    } else {
+        path
+    }
+}
+
 /// Path sandbox and read-only policy enforced on every MCP tool invocation.
 #[derive(Debug, Clone)]
 pub struct McpSandbox {
@@ -108,9 +229,10 @@ impl McpSandbox {
 
         let mut allowed_roots = Vec::with_capacity(roots_raw.len());
         for raw in roots_raw {
+            validate_lexical_path(&raw)?;
             let canon = fs::canonicalize(&raw)
                 .map_err(|e| format!("invalid --allow-dir '{}': {e}", raw.display()))?;
-            allowed_roots.push(canon);
+            allowed_roots.push(normalize_canonical_path(canon));
         }
 
         Ok(Self {
@@ -124,14 +246,16 @@ impl McpSandbox {
     }
 
     pub fn check_read_path(&self, raw: &Path) -> Result<PathBuf, String> {
+        validate_lexical_path(raw)?;
         let canon =
             fs::canonicalize(raw).map_err(|e| format!("cannot access '{}': {e}", raw.display()))?;
+        let canon_cmp = strip_verbatim_drive_path(&canon);
         if self
             .allowed_roots
             .iter()
-            .any(|root| canon.starts_with(root))
+            .any(|root| canon_cmp.starts_with(strip_verbatim_drive_path(root)))
         {
-            Ok(canon)
+            Ok(normalize_canonical_path(canon))
         } else {
             Err(format!(
                 "access denied: '{}' is outside allowed MCP sandbox directory",
@@ -146,6 +270,7 @@ impl McpSandbox {
                 "MCP server is running in --read-only mode; write tools are disabled".to_string(),
             );
         }
+        validate_lexical_path(raw)?;
         if raw.exists() {
             return self.check_read_path(raw);
         }
@@ -169,12 +294,13 @@ impl McpSandbox {
             )
         })?;
         let candidate = canon_parent.join(file_name);
+        let cand_cmp = strip_verbatim_drive_path(&candidate);
         if self
             .allowed_roots
             .iter()
-            .any(|root| candidate.starts_with(root))
+            .any(|root| cand_cmp.starts_with(strip_verbatim_drive_path(root)))
         {
-            Ok(candidate)
+            Ok(normalize_canonical_path(candidate))
         } else {
             Err(format!(
                 "access denied: '{}' is outside allowed MCP sandbox directory",
@@ -188,6 +314,7 @@ impl McpSandbox {
 pub struct McpOptions {
     pub toolsets: Vec<String>,
     pub untrusted_fence: bool,
+    pub no_overwrite: bool,
 }
 
 fn parse_allowed_toolsets(raw: &[String]) -> Result<Option<BTreeSet<String>>, String> {
@@ -280,18 +407,21 @@ pub fn cmd_mcp(
     read_only: bool,
     toolsets: &[String],
     untrusted_fence: bool,
+    no_overwrite: bool,
     cfg: &WordxConfig,
 ) -> Result<(), String> {
     let opts = McpOptions {
         toolsets: toolsets.to_vec(),
         untrusted_fence,
+        no_overwrite,
     };
     let _ = parse_allowed_toolsets(&opts.toolsets)?;
     let sandbox = McpSandbox::new(allow_dirs, read_only)?;
     eprintln!(
-        "[wordx mcp] ready (read_only={}, untrusted_fence={}, toolsets={}, roots={})",
+        "[wordx mcp] ready (read_only={}, untrusted_fence={}, no_overwrite={}, toolsets={}, roots={})",
         sandbox.is_read_only(),
         opts.untrusted_fence,
+        opts.no_overwrite,
         if opts.toolsets.is_empty() {
             "all".to_string()
         } else {
@@ -351,6 +481,8 @@ fn classify_mcp_error(msg: &str) -> McpErrorCode {
     } else if lower.contains("access denied")
         || lower.contains("outside allowed mcp sandbox")
         || lower.contains("--read-only mode")
+        || lower.contains("--no-overwrite")
+        || lower.contains("overwrite=false")
         || lower.contains("parent '..' traversal")
     {
         McpErrorCode::PathDenied
@@ -440,6 +572,7 @@ pub fn run_mcp_server<R: BufRead, W: Write>(
 
 const MAX_CACHE_DOCS: usize = 4;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const FINGERPRINT_WINDOW_BYTES: usize = 4096;
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 
@@ -447,12 +580,13 @@ const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 struct DocFingerprint {
     len: u64,
     mtime_nanos: u128,
-    sha256: String,
+    head_tail_sha256: String,
 }
 
 impl DocFingerprint {
     fn from_path(path: &Path) -> Result<Self, String> {
-        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
         let len = meta.len();
         let mtime_nanos = meta
             .modified()
@@ -460,13 +594,28 @@ impl DocFingerprint {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let sha256 = sha256_file_hex(path).map_err(|e| e.to_string())?;
+        let head_tail_sha256 =
+            head_tail_sha256_from_file(&mut file, len).map_err(|e| e.to_string())?;
         Ok(Self {
             len,
             mtime_nanos,
-            sha256,
+            head_tail_sha256,
         })
     }
+}
+
+fn head_tail_sha256_from_file(file: &mut fs::File, len: u64) -> std::io::Result<String> {
+    if len <= (FINGERPRINT_WINDOW_BYTES as u64) * 2 {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut buf)?;
+        return Ok(sha256_hex(&buf));
+    }
+
+    let mut buf = [0u8; FINGERPRINT_WINDOW_BYTES * 2];
+    file.read_exact(&mut buf[..FINGERPRINT_WINDOW_BYTES])?;
+    file.seek(SeekFrom::Start(len - FINGERPRINT_WINDOW_BYTES as u64))?;
+    file.read_exact(&mut buf[FINGERPRINT_WINDOW_BYTES..])?;
+    Ok(sha256_hex(&buf))
 }
 
 struct CachedDoc {
@@ -475,33 +624,220 @@ struct CachedDoc {
     pkg: DocxPackage,
     doc_xml: String,
     doc_index: DocumentIndex,
-    approx_bytes: usize,
+    approx_bytes: AtomicUsize,
     inspect_report: OnceLock<Value>,
     validate_report: OnceLock<Value>,
+}
+
+impl CachedDoc {
+    #[cfg(test)]
+    fn approx_bytes(&self) -> usize {
+        self.approx_bytes.load(Ordering::Acquire)
+    }
+
+    fn set_inspect_report(&self, val: Value) {
+        if self.inspect_report.set(val).is_ok() {
+            if let Some(stored) = self.inspect_report.get() {
+                self.approx_bytes
+                    .fetch_add(estimate_json_value_bytes(stored), Ordering::AcqRel);
+            }
+        }
+    }
+
+    fn set_validate_report(&self, val: Value) {
+        if self.validate_report.set(val).is_ok() {
+            if let Some(stored) = self.validate_report.get() {
+                self.approx_bytes
+                    .fetch_add(estimate_json_value_bytes(stored), Ordering::AcqRel);
+            }
+        }
+    }
 }
 
 fn canonical_cache_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn estimate_json_value_bytes(val: &Value) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![val];
+    while let Some(cur) = stack.pop() {
+        total = total.saturating_add(std::mem::size_of::<Value>());
+        match cur {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(s) => {
+                total = total.saturating_add(s.len());
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    total = total
+                        .saturating_add(std::mem::size_of::<String>())
+                        .saturating_add(k.len())
+                        .saturating_add(32);
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    total
+}
+
 fn estimate_cached_doc_bytes(pkg: &DocxPackage, doc_xml: &str, idx: &DocumentIndex) -> usize {
-    let idx_bytes: usize = idx
+    let para_bytes: usize = idx
         .paragraphs
         .iter()
-        .map(|p| p.plain_text.len() + p.final_text.len() + p.original_text.len() + 256)
+        .map(|p| {
+            std::mem::size_of::<wordx_span::ParagraphSpan>()
+                .saturating_add(p.plain_text.len())
+                .saturating_add(p.final_text.len())
+                .saturating_add(p.original_text.len())
+                .saturating_add(p.para_id.as_ref().map_or(0, String::len))
+                .saturating_add(p.style.as_ref().map_or(0, String::len))
+        })
         .sum();
+    let table_bytes = idx
+        .tables
+        .len()
+        .saturating_mul(std::mem::size_of::<wordx_span::TableSpan>());
+    let field_bytes: usize = idx
+        .fields
+        .iter()
+        .map(|f| {
+            std::mem::size_of::<wordx_span::FieldSpan>()
+                .saturating_add(f.instr_text.len())
+                .saturating_add(f.display_text.len())
+                .saturating_add(f.fld_data.as_ref().map_or(0, String::len))
+        })
+        .sum();
+    let bookmark_bytes: usize = idx
+        .bookmarks
+        .iter()
+        .map(|b| {
+            std::mem::size_of::<wordx_span::BookmarkSpan>()
+                .saturating_add(b.id.len())
+                .saturating_add(b.name.len())
+        })
+        .sum();
+    let textbox_bytes: usize = idx
+        .textboxes
+        .iter()
+        .map(|t| {
+            let tb_paras: usize = t
+                .paragraphs
+                .iter()
+                .map(|tp| {
+                    std::mem::size_of::<wordx_span::TextboxParagraphSpan>()
+                        .saturating_add(tp.text.len())
+                        .saturating_add(tp.original_text.len())
+                        .saturating_add(tp.final_text.len())
+                })
+                .sum();
+            std::mem::size_of::<wordx_span::TextboxSpan>()
+                .saturating_add(t.textbox_id.as_ref().map_or(0, String::len))
+                .saturating_add(t.name.as_ref().map_or(0, String::len))
+                .saturating_add(t.text.len())
+                .saturating_add(t.fallback_text.as_ref().map_or(0, String::len))
+                .saturating_add(
+                    t.fallback_para_spans
+                        .len()
+                        .saturating_mul(std::mem::size_of::<wordx_span::ByteSpan>()),
+                )
+                .saturating_add(tb_paras)
+        })
+        .sum();
+    let misc_idx_bytes: usize = idx
+        .namespaces
+        .iter()
+        .map(|(k, v)| std::mem::size_of::<(String, String)>() + k.len() + v.len())
+        .sum::<usize>()
+        .saturating_add(
+            idx.mc_ignorable
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.missing_ignorable_prefixes
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.orphan_fld_chars
+                .iter()
+                .map(|o| {
+                    std::mem::size_of::<wordx_span::OrphanFldChar>()
+                        + o.kind.len()
+                        + o.fld_char_type.len()
+                })
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.sdt_citation_spans
+                .len()
+                .saturating_mul(std::mem::size_of::<wordx_span::ByteSpan>()),
+        )
+        .saturating_add(
+            idx.math_spans
+                .len()
+                .saturating_mul(std::mem::size_of::<wordx_span::MathSpan>()),
+        )
+        .saturating_add(
+            idx.revision_stats
+                .duplicate_rev_ids
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.revision_stats
+                .unpaired_move_markers
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.revision_stats
+                .authors
+                .iter()
+                .map(|s| std::mem::size_of::<String>() + s.len())
+                .sum::<usize>(),
+        )
+        .saturating_add(
+            idx.comment_refs
+                .iter()
+                .map(|c| std::mem::size_of::<wordx_span::CommentRef>() + c.id.len())
+                .sum::<usize>(),
+        );
     doc_xml
         .len()
-        .saturating_add(idx_bytes)
+        .saturating_add(para_bytes)
+        .saturating_add(table_bytes)
+        .saturating_add(field_bytes)
+        .saturating_add(bookmark_bytes)
+        .saturating_add(textbox_bytes)
+        .saturating_add(misc_idx_bytes)
         .saturating_add(pkg.part_names().len().saturating_mul(128))
         .saturating_add(1024)
+}
+
+struct CachedDocEntry {
+    doc: Arc<CachedDoc>,
+    tracked_bytes: usize,
+    inspect_accounted: bool,
+    validate_accounted: bool,
 }
 
 struct McpDocCache {
     max_docs: usize,
     max_bytes: usize,
     total_bytes: usize,
-    entries: VecDeque<Arc<CachedDoc>>,
+    entries: VecDeque<CachedDocEntry>,
     #[allow(dead_code)]
     hits: usize,
     #[allow(dead_code)]
@@ -531,10 +867,11 @@ impl McpDocCache {
         let canon = canonical_cache_path(path);
         let mut idx = 0;
         while idx < self.entries.len() {
-            if self.entries[idx].canonical_path == canon || self.entries[idx].canonical_path == path
+            if self.entries[idx].doc.canonical_path == canon
+                || self.entries[idx].doc.canonical_path == path
             {
                 if let Some(removed) = self.entries.remove(idx) {
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.tracked_bytes);
                 }
             } else {
                 idx += 1;
@@ -547,18 +884,77 @@ impl McpDocCache {
         self.total_bytes = 0;
     }
 
+    fn evict_over_budget(&mut self) {
+        while !self.entries.is_empty()
+            && (self.entries.len() > self.max_docs || self.total_bytes > self.max_bytes)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.tracked_bytes);
+                self.evictions += 1;
+            }
+        }
+    }
+
+    fn sync_entry_reports(&mut self, cached: &Arc<CachedDoc>) {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| Arc::ptr_eq(&e.doc, cached))
+        else {
+            return;
+        };
+
+        let mut added = 0usize;
+        if !self.entries[pos].inspect_accounted {
+            if let Some(val) = self.entries[pos].doc.inspect_report.get() {
+                added = added.saturating_add(estimate_json_value_bytes(val));
+                self.entries[pos].inspect_accounted = true;
+            }
+        }
+        if !self.entries[pos].validate_accounted {
+            if let Some(val) = self.entries[pos].doc.validate_report.get() {
+                added = added.saturating_add(estimate_json_value_bytes(val));
+                self.entries[pos].validate_accounted = true;
+            }
+        }
+        if added == 0 {
+            return;
+        }
+
+        self.entries[pos].tracked_bytes = self.entries[pos].tracked_bytes.saturating_add(added);
+        self.total_bytes = self.total_bytes.saturating_add(added);
+        if pos + 1 < self.entries.len() {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        }
+        self.evict_over_budget();
+    }
+
+    fn cache_inspect_report(&mut self, cached: &Arc<CachedDoc>, val: Value) {
+        cached.set_inspect_report(val);
+        self.sync_entry_reports(cached);
+    }
+
+    fn cache_validate_report(&mut self, cached: &Arc<CachedDoc>, val: Value) {
+        cached.set_validate_report(val);
+        self.sync_entry_reports(cached);
+    }
+
     fn get_if_fresh(&mut self, path: &Path) -> Option<Arc<CachedDoc>> {
         let canon = canonical_cache_path(path);
         let fp = DocFingerprint::from_path(&canon).ok()?;
         let pos = self
             .entries
             .iter()
-            .position(|e| e.canonical_path == canon)?;
-        if self.entries[pos].fingerprint == fp {
+            .position(|e| e.doc.canonical_path == canon)?;
+        if self.entries[pos].doc.fingerprint == fp {
             let entry = self.entries.remove(pos).unwrap();
-            self.entries.push_back(Arc::clone(&entry));
+            let doc = Arc::clone(&entry.doc);
+            self.entries.push_back(entry);
             self.hits += 1;
-            return Some(entry);
+            self.sync_entry_reports(&doc);
+            return Some(doc);
         }
         None
     }
@@ -567,15 +963,21 @@ impl McpDocCache {
         let canon = canonical_cache_path(path);
         let fp = DocFingerprint::from_path(&canon)?;
 
-        if let Some(pos) = self.entries.iter().position(|e| e.canonical_path == canon) {
-            if self.entries[pos].fingerprint == fp {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.doc.canonical_path == canon)
+        {
+            if self.entries[pos].doc.fingerprint == fp {
                 let entry = self.entries.remove(pos).unwrap();
-                self.entries.push_back(Arc::clone(&entry));
+                let doc = Arc::clone(&entry.doc);
+                self.entries.push_back(entry);
                 self.hits += 1;
-                return Ok(entry);
+                self.sync_entry_reports(&doc);
+                return Ok(doc);
             }
             if let Some(stale) = self.entries.remove(pos) {
-                self.total_bytes = self.total_bytes.saturating_sub(stale.approx_bytes);
+                self.total_bytes = self.total_bytes.saturating_sub(stale.tracked_bytes);
             }
         }
 
@@ -586,13 +988,13 @@ impl McpDocCache {
             .map_err(|e| e.to_string())?;
         let doc_index = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
         let approx_bytes = estimate_cached_doc_bytes(&pkg, &doc_xml, &doc_index);
-        let entry = Arc::new(CachedDoc {
+        let doc = Arc::new(CachedDoc {
             canonical_path: canon,
             fingerprint: fp,
             pkg,
             doc_xml,
             doc_index,
-            approx_bytes,
+            approx_bytes: AtomicUsize::new(approx_bytes),
             inspect_report: OnceLock::new(),
             validate_report: OnceLock::new(),
         });
@@ -603,15 +1005,20 @@ impl McpDocCache {
                     || self.total_bytes.saturating_add(approx_bytes) > self.max_bytes)
             {
                 if let Some(evicted) = self.entries.pop_front() {
-                    self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.tracked_bytes);
                     self.evictions += 1;
                 }
             }
             self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
-            self.entries.push_back(Arc::clone(&entry));
+            self.entries.push_back(CachedDocEntry {
+                doc: Arc::clone(&doc),
+                tracked_bytes: approx_bytes,
+                inspect_accounted: false,
+                validate_accounted: false,
+            });
         }
 
-        Ok(entry)
+        Ok(doc)
     }
 }
 
@@ -630,8 +1037,7 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
         | "wordx_cite_search"
         | "wordx_figure_list"
         | "wordx_format_inspect"
-        | "wordx_review_list"
-        | "wordx_diff" => false,
+        | "wordx_review_list" => false,
         "wordx_math_render" => opt_str(args, "file").is_some(),
         "wordx_cite_list" => opt_str(args, "output").is_some(),
         "wordx_stats" => opt_bool(args, "sync_app_xml", false),
@@ -708,6 +1114,92 @@ fn collect_sandbox_cross_docs(
         out.push(checked);
     }
     Ok(out)
+}
+
+fn overwrite_denied_message(dest: &Path, server_policy: bool) -> String {
+    if server_policy {
+        format!(
+            "access denied: output '{}' already exists (--no-overwrite prevents overwriting)",
+            dest.display()
+        )
+    } else {
+        format!(
+            "access denied: output '{}' already exists (overwrite=false prevents overwriting)",
+            dest.display()
+        )
+    }
+}
+
+fn check_output_overwrite_policy(
+    name: &str,
+    args: &Value,
+    sandbox: &McpSandbox,
+    opts: &McpOptions,
+) -> Result<(), String> {
+    if opt_bool(args, "dry_run", false) {
+        return Ok(());
+    }
+    if name == "wordx_new" {
+        let overwrite_arg = opt_bool(args, "overwrite", true);
+        if opts.no_overwrite || !overwrite_arg {
+            if let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty()) {
+                let dest = sandbox.check_write_path(Path::new(file_raw))?;
+                if dest.exists() {
+                    return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+                }
+            }
+        }
+        return Ok(());
+    }
+    if !tool_is_mutating(name, args) {
+        return Ok(());
+    }
+    let overwrite_arg = if name == "wordx_meta" && opt_str(args, "action") == Some("style_import") {
+        true
+    } else {
+        opt_bool(args, "overwrite", true)
+    };
+    if !opts.no_overwrite && overwrite_arg {
+        return Ok(());
+    }
+    if let Some(out_raw) = opt_str(args, "output").filter(|s| !s.is_empty()) {
+        let dest = sandbox.check_write_path(Path::new(out_raw))?;
+        if dest.exists() {
+            return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+        }
+        return Ok(());
+    }
+    let file_is_readonly_input = matches!(
+        name,
+        "wordx_export"
+            | "wordx_split"
+            | "wordx_cite_list"
+            | "wordx_diff"
+            | "wordx_merge"
+            | "wordx_review_export_clean"
+    ) || (name == "wordx_cite_sync_preview"
+        && matches!(
+            opt_str(args, "action"),
+            Some(
+                "import"
+                    | "styles_install"
+                    | "styles_list"
+                    | "styles_search"
+                    | "styles_info"
+                    | "prefs_get"
+            )
+        ))
+        || (name == "wordx_eq_xref" && opt_str(args, "action") == Some("sync_frontmatter"))
+        || (name == "wordx_review_accept" && opt_str(args, "action") == Some("export_clean"));
+    if !file_is_readonly_input {
+        if let Some(file_raw) = opt_str(args, "file").filter(|s| !s.is_empty()) {
+            let dest = sandbox.check_write_path(Path::new(file_raw))?;
+            if dest.exists() {
+                return Err(overwrite_denied_message(&dest, opts.no_overwrite));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
@@ -828,6 +1320,8 @@ pub fn run_mcp_server_with_opts<R: BufRead, W: Write>(
                     Err(format!(
                         "MCP server is running in --read-only mode; mutating call to '{name}' is denied"
                     ))
+                } else if let Err(msg) = check_output_overwrite_policy(name, &args, sandbox, opts) {
+                    Err(msg)
                 } else {
                     let out = dispatch_tool(name, &args, sandbox, cfg, &mut doc_cache);
                     invalidate_cache_after_tool(&mut doc_cache, name, &args);
@@ -921,6 +1415,34 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
+fn parse_mcp_header_line(trimmed: &str) -> Option<(&str, &str)> {
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"') {
+        return None;
+    }
+    let (name, value) = trimmed.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some((name, value.trim()))
+}
+
+fn parse_content_length_value(val: &str, trimmed: &str) -> Result<usize, String> {
+    let content_len = val
+        .parse::<usize>()
+        .map_err(|_| format!("invalid Content-Length header: {trimmed}"))?;
+    if content_len > MAX_MCP_MESSAGE_BYTES {
+        return Err(format!(
+            "MCP Content-Length {content_len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+        ));
+    }
+    Ok(content_len)
+}
+
 fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, String> {
     let mut raw_line = Vec::new();
     loop {
@@ -934,21 +1456,19 @@ fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, S
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(len_val) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            let content_len = len_val
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| format!("invalid Content-Length header: {trimmed}"))?;
-            if content_len > MAX_MCP_MESSAGE_BYTES {
+        if let Some((first_name, first_val)) = parse_mcp_header_line(trimmed) {
+            if raw_line.len() > MAX_HEADER_LINE_BYTES {
                 return Err(format!(
-                    "MCP Content-Length {content_len} exceeds maximum allowed {MAX_MCP_MESSAGE_BYTES} bytes"
+                    "MCP message exceeds maximum size of {MAX_HEADER_LINE_BYTES} bytes"
                 ));
             }
-            // Drain remaining headers until blank line
-            let mut header_count = 0usize;
+            let mut content_len = if first_name.eq_ignore_ascii_case("content-length") {
+                Some(parse_content_length_value(first_val, trimmed)?)
+            } else {
+                None
+            };
+            // Read remaining headers until blank line (any header order)
+            let mut header_count = 1usize;
             loop {
                 let hn = read_bounded_line(reader, &mut raw_line, MAX_HEADER_LINE_BYTES)?;
                 if hn == 0 {
@@ -956,14 +1476,31 @@ fn read_next_mcp_message<R: BufRead>(reader: &mut R) -> Result<Option<String>, S
                 }
                 let hline = std::str::from_utf8(&raw_line)
                     .map_err(|e| format!("MCP UTF-8 header error: {e}"))?;
-                if hline.trim().is_empty() {
+                let htrimmed = hline.trim();
+                if htrimmed.is_empty() {
                     break;
                 }
                 header_count += 1;
                 if header_count > 64 {
                     return Err("MCP message has too many headers".to_string());
                 }
+                let (hname, hval) = parse_mcp_header_line(htrimmed)
+                    .ok_or_else(|| format!("invalid MCP header line: {htrimmed}"))?;
+                if hname.eq_ignore_ascii_case("content-length") {
+                    let parsed = parse_content_length_value(hval, htrimmed)?;
+                    if let Some(prev) = content_len {
+                        if prev != parsed {
+                            return Err(format!(
+                                "conflicting Content-Length headers: {prev} vs {parsed}"
+                            ));
+                        }
+                    }
+                    content_len = Some(parsed);
+                }
             }
+            let Some(content_len) = content_len else {
+                return Err("MCP framed message missing Content-Length header".to_string());
+            };
             let mut buf = vec![0u8; content_len];
             reader
                 .read_exact(&mut buf)
@@ -1049,6 +1586,13 @@ fn parse_view(raw: Option<&str>) -> Result<ReadView, String> {
     }
 }
 
+fn read_text_bom_aware(path: &Path, label: &str) -> Result<String, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read {label} '{}': {e}", path.display()))?;
+    wordx_pkg::decode_xml_bytes_to_string(&path.display().to_string(), bytes)
+        .map_err(|e| format!("failed to decode {label} '{}': {e}", path.display()))
+}
+
 fn dispatch_tool(
     name: &str,
     args: &Value,
@@ -1095,7 +1639,7 @@ fn dispatch_tool(
             }
             let rep = build_inspect_report(&file)?;
             let val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
-            let _ = cached.inspect_report.set(val.clone());
+            doc_cache.cache_inspect_report(&cached, val.clone());
             Ok(val)
         }
         "wordx_outline" => {
@@ -1312,7 +1856,7 @@ fn dispatch_tool(
             } else {
                 let rep = build_validate_report(&file)?;
                 let v = serde_json::to_value(rep).map_err(|e| e.to_string())?;
-                let _ = cached.validate_report.set(v.clone());
+                doc_cache.cache_validate_report(&cached, v.clone());
                 v
             };
             if strict {
@@ -1718,12 +2262,7 @@ fn dispatch_tool(
                         .map_err(|e| format!("invalid 'template_data': {e}"))?
                 } else if let Some(data_file) = opt_str(args, "template_data_file") {
                     let df_path = sandbox.check_read_path(Path::new(data_file))?;
-                    let raw = fs::read_to_string(&df_path).map_err(|e| {
-                        format!(
-                            "failed to read template_data_file '{}': {e}",
-                            df_path.display()
-                        )
-                    })?;
+                    let raw = read_text_bom_aware(&df_path, "template_data_file")?;
                     serde_json::from_str(&raw)
                         .map_err(|e| format!("invalid JSON in '{}': {e}", df_path.display()))?
                 } else {
@@ -2418,9 +2957,7 @@ fn dispatch_tool(
                             (Some(inline), None) => (inline.to_string(), None),
                             (None, Some(path_str)) => {
                                 let p = sandbox.check_read_path(Path::new(path_str))?;
-                                let body = fs::read_to_string(&p).map_err(|e| {
-                                    format!("failed to read CSV file {}: {e}", p.display())
-                                })?;
+                                let body = read_text_bom_aware(&p, "CSV file")?;
                                 (body, Some(p))
                             }
                         };
@@ -5297,7 +5834,7 @@ pub fn tool_definitions() -> &'static [Value] {
 }
 
 fn build_tool_definitions() -> Vec<Value> {
-    vec![
+    let mut defs = vec![
         tool_def(
             "wordx_new",
             "Create a new valid .docx file from embedded OOXML presets (blank, academic-en, academic-zh, nature, cover-letter) or instantiate from a .dotx template (from_dotx).",
@@ -6352,13 +6889,32 @@ fn build_tool_definitions() -> Vec<Value> {
             }),
             &["file", "action"],
         ),
-    ]
+    ];
+    for def in &mut defs {
+        if let Some(props) = def
+            .get_mut("inputSchema")
+            .and_then(|s| s.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+            && props.contains_key("output")
+            && !props.contains_key("overwrite")
+        {
+            props.insert(
+                "overwrite".to_string(),
+                json!({
+                    "type": "boolean",
+                    "description": "Allow overwriting an existing output path (default true; blocked under --no-overwrite)"
+                }),
+            );
+        }
+    }
+    defs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use wordx_pkg::sha256_file_hex;
 
     #[test]
     fn sandbox_blocks_outside_paths_and_readonly_writes() {
@@ -6375,6 +6931,88 @@ mod tests {
         let rw = McpSandbox::new(&[dir.clone()], false).unwrap();
         assert!(rw.check_write_path(&dir.join("new_out.docx")).is_ok());
         assert!(rw.check_write_path(&dir.join("../escape.docx")).is_err());
+
+        #[cfg(windows)]
+        for p in [
+            ro.check_read_path(&inside).unwrap(),
+            rw.check_write_path(&dir.join("new_out.docx")).unwrap(),
+        ] {
+            if p.to_string_lossy().len() < 260 {
+                assert!(!p.to_string_lossy().starts_with(r"\\?\"));
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_rejects_windows_unc_device_and_dos_names_lexically() {
+        let dir = std::env::temp_dir().join("wordx_mcp_lexical_guard_test");
+        fs::create_dir_all(&dir).unwrap();
+        let rw = McpSandbox::new(&[dir.clone()], false).unwrap();
+
+        let blocked = [
+            r"\\server\share\doc.docx",
+            "//server/share/doc.docx",
+            r"\\?\UNC\server\share\doc.docx",
+            r"\\?\unc\server\share\doc.docx",
+            r"\\.\PhysicalDrive0",
+            r"\\.\CON",
+            r"\??\D:\synthetic\doc.docx",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\doc.docx",
+            "CON",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "COM9",
+            "LPT1",
+            "LPT9",
+            r"D:\synthetic\con.docx",
+            r"D:\synthetic\nul.tar.gz",
+            r"D:\synthetic\COM3\doc.docx",
+            r"D:\synthetic\lpt4 .txt",
+            "dir/aux.xml",
+        ];
+
+        for raw in blocked {
+            let p = Path::new(raw);
+            assert!(
+                validate_lexical_path(p).is_err(),
+                "expected lexical rejection for {raw}"
+            );
+            assert!(
+                rw.check_read_path(p).is_err(),
+                "expected check_read_path rejection for {raw}"
+            );
+            assert!(
+                rw.check_write_path(p).is_err(),
+                "expected check_write_path rejection for {raw}"
+            );
+        }
+
+        assert!(McpSandbox::new(&[PathBuf::from(r"\\server\share")], false).is_err());
+
+        for ok in [
+            r"D:\synthetic\console.docx",
+            r"D:\synthetic\COM10.docx",
+            r"D:\synthetic\doc.nul",
+            r"\\?\D:\synthetic\ok.docx",
+        ] {
+            assert!(
+                validate_lexical_path(Path::new(ok)).is_ok(),
+                "unexpected lexical rejection for {ok}"
+            );
+        }
+
+        let short_verb = PathBuf::from(r"\\?\D:\synthetic\short.docx");
+        assert_eq!(
+            normalize_canonical_path(short_verb),
+            PathBuf::from(r"D:\synthetic\short.docx")
+        );
+        let long_tail = "a".repeat(260);
+        let long_verb = PathBuf::from(format!(r"\\?\D:\synthetic\{long_tail}.docx"));
+        assert_eq!(normalize_canonical_path(long_verb.clone()), long_verb);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -6485,6 +7123,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let doc_s = docx_path.display().to_string();
         let reqs = format!(
@@ -6727,6 +7366,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["layout".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let reqs = format!(
@@ -6840,6 +7480,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let reqs = format!(
@@ -6973,6 +7614,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let reqs = format!(
@@ -7128,6 +7770,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let bib_s = bib_path.display().to_string();
@@ -7335,7 +7978,7 @@ mod tests {
         assert_eq!(cache.evictions, 2);
 
         // Byte-cap eviction test
-        let first_bytes = cache.entries[0].approx_bytes;
+        let first_bytes = cache.entries[0].tracked_bytes;
         let mut bounded = McpDocCache::with_limits(4, first_bytes + 1);
         let _ = bounded.get_or_load(&p1).unwrap();
         let _ = bounded.get_or_load(&p2).unwrap();
@@ -7386,6 +8029,401 @@ mod tests {
         assert!(r1_text.contains("doc one"));
         let r4_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(r4_text.contains("doc updated"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_fingerprint_head_tail_invalidates_same_length_same_mtime_without_hashing_middle_media() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_fp_head_tail_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let write_docx = |path: &Path, text: &str, media: Option<&[u8]>| {
+            let empty_zip: Vec<u8> =
+                b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                    .to_vec();
+            let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Default Extension="png" ContentType="image/png"/>"#,
+                    r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                    r#"</Types>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "_rels/.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/document.xml",
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
+                ),
+            );
+            if let Some(bytes) = media {
+                pkg.set_part_bytes("word/media/fig1.png", bytes.to_vec());
+            }
+            pkg.save_atomic(
+                path,
+                wordx_pkg::SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        };
+
+        // 1. Small <= 8 KiB archive: same-length + same-mtime edit invalidates cache.
+        let small_path = dir.join("small.docx");
+        write_docx(&small_path, "caption_XY_payload", None);
+        let small_meta = fs::metadata(&small_path).unwrap();
+        let small_len = small_meta.len();
+        let small_mtime = small_meta.modified().unwrap();
+        assert!(small_len <= (FINGERPRINT_WINDOW_BYTES as u64) * 2);
+
+        let mut cache = McpDocCache::new();
+        let fp_small_before = DocFingerprint::from_path(&small_path).unwrap();
+        assert!(
+            cache
+                .get_or_load(&small_path)
+                .unwrap()
+                .doc_xml
+                .contains("caption_XY_payload")
+        );
+        assert!(cache.get_if_fresh(&small_path).is_some());
+
+        write_docx(&small_path, "caption_YX_payload", None);
+        fs::File::options()
+            .write(true)
+            .open(&small_path)
+            .unwrap()
+            .set_modified(small_mtime)
+            .unwrap();
+        assert_eq!(fs::metadata(&small_path).unwrap().len(), small_len);
+
+        let fp_small_after = DocFingerprint::from_path(&small_path).unwrap();
+        assert_eq!(fp_small_before.len, fp_small_after.len);
+        assert_eq!(fp_small_before.mtime_nanos, fp_small_after.mtime_nanos);
+        assert_ne!(
+            fp_small_before.head_tail_sha256,
+            fp_small_after.head_tail_sha256
+        );
+        assert!(cache.get_if_fresh(&small_path).is_none());
+        assert!(
+            cache
+                .get_or_load(&small_path)
+                .unwrap()
+                .doc_xml
+                .contains("caption_YX_payload")
+        );
+
+        // 2. Large > 128 KiB archive with Stored media: same-length + same-mtime edit invalidates via head+tail digest.
+        let large_media: Vec<u8> = (0..(128 * 1024))
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let large_path = dir.join("large_media.docx");
+        write_docx(&large_path, "figure_XY_label", Some(&large_media));
+        let large_meta = fs::metadata(&large_path).unwrap();
+        let large_len = large_meta.len();
+        let large_mtime = large_meta.modified().unwrap();
+        assert!(large_len > 128 * 1024);
+
+        let fp_large_before = DocFingerprint::from_path(&large_path).unwrap();
+        assert!(
+            cache
+                .get_or_load(&large_path)
+                .unwrap()
+                .doc_xml
+                .contains("figure_XY_label")
+        );
+
+        write_docx(&large_path, "figure_YX_label", Some(&large_media));
+        fs::File::options()
+            .write(true)
+            .open(&large_path)
+            .unwrap()
+            .set_modified(large_mtime)
+            .unwrap();
+        assert_eq!(fs::metadata(&large_path).unwrap().len(), large_len);
+
+        let fp_large_after = DocFingerprint::from_path(&large_path).unwrap();
+        assert_eq!(fp_large_before.len, fp_large_after.len);
+        assert_eq!(fp_large_before.mtime_nanos, fp_large_after.mtime_nanos);
+        assert_ne!(
+            fp_large_before.head_tail_sha256,
+            fp_large_after.head_tail_sha256
+        );
+        assert!(cache.get_if_fresh(&large_path).is_none());
+        assert!(
+            cache
+                .get_or_load(&large_path)
+                .unwrap()
+                .doc_xml
+                .contains("figure_YX_label")
+        );
+
+        // 3. Prove O(1) windowing: middle payload mutations outside head+tail windows do NOT change digest,
+        // while mutations inside head or tail DO change digest.
+        let blob_path = dir.join("window_probe.bin");
+        let mut blob = vec![0xA5u8; 64 * 1024];
+        fs::write(&blob_path, &blob).unwrap();
+        let blob_mtime = fs::metadata(&blob_path).unwrap().modified().unwrap();
+        let fp_blob_base = DocFingerprint::from_path(&blob_path).unwrap();
+
+        // Mutate strictly in the middle (outside first 4 KiB and last 4 KiB).
+        for b in &mut blob[(FINGERPRINT_WINDOW_BYTES + 1024)..(32 * 1024)] {
+            *b = 0x5A;
+        }
+        fs::write(&blob_path, &blob).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&blob_path)
+            .unwrap()
+            .set_modified(blob_mtime)
+            .unwrap();
+        let fp_blob_mid = DocFingerprint::from_path(&blob_path).unwrap();
+        assert_eq!(fp_blob_base, fp_blob_mid);
+
+        // Mutate 1 byte inside head window.
+        blob[128] ^= 0xFF;
+        fs::write(&blob_path, &blob).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&blob_path)
+            .unwrap()
+            .set_modified(blob_mtime)
+            .unwrap();
+        let fp_blob_head = DocFingerprint::from_path(&blob_path).unwrap();
+        assert_ne!(fp_blob_base.head_tail_sha256, fp_blob_head.head_tail_sha256);
+
+        // Restore head byte, mutate 1 byte inside tail window.
+        blob[128] ^= 0xFF;
+        let tail_idx = blob.len() - 128;
+        blob[tail_idx] ^= 0xFF;
+        fs::write(&blob_path, &blob).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&blob_path)
+            .unwrap()
+            .set_modified(blob_mtime)
+            .unwrap();
+        let fp_blob_tail = DocFingerprint::from_path(&blob_path).unwrap();
+        assert_ne!(fp_blob_base.head_tail_sha256, fp_blob_tail.head_tail_sha256);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_cache_accounts_for_index_collections_and_evicts_on_report_population() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_cache_budget_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_doc = |name: &str, body_xml: &str| {
+            let p = dir.join(name);
+            let empty_zip: Vec<u8> =
+                b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                    .to_vec();
+            let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+            pkg.set_part_string(
+                "[Content_Types].xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                    r#"</Types>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "_rels/.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/document.xml",
+                &format!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body_xml}</w:body></w:document>"#
+                ),
+            );
+            pkg.save_atomic(
+                &p,
+                wordx_pkg::SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+            p
+        };
+
+        // 1. Verify estimate_cached_doc_bytes accounts for tables, fields, bookmarks, and textboxes.
+        let wrap_doc = |body: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body}</w:body></w:document>"#
+            )
+        };
+        let plain_path = make_doc("plain.docx", "<w:p><w:r><w:t>x</w:t></w:r></w:p>");
+        let plain_pkg = DocxPackage::open(&plain_path).unwrap();
+        let plain_xml = plain_pkg.read_part_string("word/document.xml").unwrap();
+        let plain_idx = DocumentIndex::parse(&plain_xml).unwrap();
+        let base_est = estimate_cached_doc_bytes(&plain_pkg, "", &plain_idx);
+
+        let table_xml =
+            wrap_doc("<w:tbl><w:tr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>");
+        let table_idx = DocumentIndex::parse(&table_xml).unwrap();
+        assert!(!table_idx.tables.is_empty());
+        assert!(estimate_cached_doc_bytes(&plain_pkg, "", &table_idx) > base_est);
+
+        let field_xml = wrap_doc(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"><w:fldData>ZGF0YQ==</w:fldData></w:fldChar></w:r><w:r><w:instrText> ADDIN ZOTERO_ITEM CSL_CITATION {} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>x</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        );
+        let field_idx = DocumentIndex::parse(&field_xml).unwrap();
+        assert!(!field_idx.fields.is_empty());
+        assert!(estimate_cached_doc_bytes(&plain_pkg, "", &field_idx) > base_est);
+
+        let bm_xml = wrap_doc(
+            r#"<w:p><w:bookmarkStart w:id="1" w:name="sec_results_anchor"/><w:r><w:t>x</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>"#,
+        );
+        let bm_idx = DocumentIndex::parse(&bm_xml).unwrap();
+        assert!(!bm_idx.bookmarks.is_empty());
+        assert!(estimate_cached_doc_bytes(&plain_pkg, "", &bm_idx) > base_est);
+
+        let tb_xml = wrap_doc(
+            r#"<w:p><w:r><w:drawing><wp:inline><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>callout box content</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+        );
+        let tb_idx = DocumentIndex::parse(&tb_xml).unwrap();
+        assert!(!tb_idx.textboxes.is_empty());
+        assert!(estimate_cached_doc_bytes(&plain_pkg, "", &tb_idx) > base_est);
+
+        // 2. Verify OnceLock inspect_report / validate_report population updates total_bytes and evicts LRU entries.
+        let p1 = make_doc("doc_a.docx", "<w:p><w:r><w:t>alpha</w:t></w:r></w:p>");
+        let p2 = make_doc("doc_b.docx", "<w:p><w:r><w:t>bravo</w:t></w:r></w:p>");
+        let mut probe = McpDocCache::new();
+        let d1 = probe.get_or_load(&p1).unwrap();
+        let d2 = probe.get_or_load(&p2).unwrap();
+        let d1_base = d1.approx_bytes();
+        let d2_base = d2.approx_bytes();
+
+        let inspect_val = serde_json::to_value(build_inspect_report(&p2).unwrap()).unwrap();
+        let validate_val = serde_json::to_value(build_validate_report(&p2).unwrap()).unwrap();
+        let inspect_est = estimate_json_value_bytes(&inspect_val);
+        let validate_est = estimate_json_value_bytes(&validate_val);
+
+        // 2a. Budget fits d1 + d2 base and d2 + inspect_val, but not d1 + d2 + inspect_val -> LRU d1 is evicted.
+        let budget_lru = (d1_base + d2_base).max(d2_base + inspect_est + 1);
+        assert!(budget_lru < d1_base + d2_base + inspect_est);
+
+        let mut bounded_lru = McpDocCache::with_limits(4, budget_lru);
+        let _ = bounded_lru.get_or_load(&p1).unwrap();
+        let c2 = bounded_lru.get_or_load(&p2).unwrap();
+        assert_eq!(bounded_lru.entries.len(), 2);
+        assert_eq!(bounded_lru.total_bytes, d1_base + d2_base);
+        assert_eq!(bounded_lru.evictions, 0);
+
+        bounded_lru.cache_inspect_report(&c2, inspect_val.clone());
+        assert_eq!(bounded_lru.evictions, 1);
+        assert_eq!(bounded_lru.entries.len(), 1);
+        assert_eq!(bounded_lru.total_bytes, d2_base + inspect_est);
+        assert!(bounded_lru.total_bytes <= bounded_lru.max_bytes);
+        assert_eq!(
+            bounded_lru.total_bytes,
+            bounded_lru
+                .entries
+                .iter()
+                .map(|e| e.tracked_bytes)
+                .sum::<usize>()
+        );
+
+        // 2b. Budget fits d2 + inspect_val, but validate_val pushes d2 over budget -> clean eviction to 0 with no underflow.
+        let budget_self = d2_base + inspect_est + validate_est - 1;
+        let mut bounded_self = McpDocCache::with_limits(4, budget_self);
+        let c2_self = bounded_self.get_or_load(&p2).unwrap();
+        bounded_self.cache_inspect_report(&c2_self, inspect_val.clone());
+        assert_eq!(bounded_self.entries.len(), 1);
+        assert_eq!(bounded_self.evictions, 0);
+        bounded_self.cache_validate_report(&c2_self, validate_val.clone());
+        assert_eq!(bounded_self.evictions, 1);
+        assert!(bounded_self.entries.is_empty());
+        assert_eq!(bounded_self.total_bytes, 0);
+
+        // Repeated calls on an already-evicted Arc<CachedDoc> must never underflow or corrupt total_bytes.
+        bounded_self.cache_inspect_report(&c2_self, inspect_val);
+        bounded_self.cache_validate_report(&c2_self, validate_val);
+        assert_eq!(bounded_self.total_bytes, 0);
+
+        // 3. End-to-end tool dispatch updates total_bytes for inspect + validate reports.
+        let sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let cfg = WordxConfig::default();
+        let mut tool_cache = McpDocCache::new();
+        let p1_str = p1.display().to_string();
+        let _ = dispatch_tool(
+            "wordx_read",
+            &serde_json::json!({ "file": p1_str }),
+            &sandbox,
+            &cfg,
+            &mut tool_cache,
+        )
+        .unwrap();
+        let after_read_bytes = tool_cache.total_bytes;
+
+        let _ = dispatch_tool(
+            "wordx_inspect",
+            &serde_json::json!({ "file": p1_str }),
+            &sandbox,
+            &cfg,
+            &mut tool_cache,
+        )
+        .unwrap();
+        let after_inspect_bytes = tool_cache.total_bytes;
+        assert!(after_inspect_bytes > after_read_bytes);
+
+        let _ = dispatch_tool(
+            "wordx_validate",
+            &serde_json::json!({ "file": p1_str }),
+            &sandbox,
+            &cfg,
+            &mut tool_cache,
+        )
+        .unwrap();
+        let after_validate_bytes = tool_cache.total_bytes;
+        assert!(after_validate_bytes > after_inspect_bytes);
+        assert_eq!(
+            tool_cache.total_bytes,
+            tool_cache
+                .entries
+                .iter()
+                .map(|e| e.tracked_bytes)
+                .sum::<usize>()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7503,6 +8541,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let path_s = docx_path.display().to_string();
         let reqs = format!(
@@ -8016,6 +9055,7 @@ mod tests {
             &McpOptions {
                 toolsets: Vec::new(),
                 untrusted_fence: true,
+                ..McpOptions::default()
             },
             &cfg,
         )
@@ -8155,6 +9195,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
         let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
         let reqs = format!(
@@ -8530,6 +9571,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: true,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -8630,6 +9672,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let bib_s = bib_path.display().to_string();
 
@@ -8734,6 +9777,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -9407,6 +10451,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string(), "review".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -9518,6 +10563,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string(), "review".to_string()],
             untrusted_fence: false,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -10065,6 +11111,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: true,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -10823,6 +11870,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
             untrusted_fence: true,
+            ..McpOptions::default()
         };
 
         let reqs = format!(
@@ -11623,6 +12671,7 @@ mod tests {
         let opts_fenced = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let query_reqs = format!(
             "{}\n{}\n{}\n{}\n",
@@ -12135,6 +13184,7 @@ mod tests {
         let fenced_opts = McpOptions {
             untrusted_fence: true,
             toolsets: Vec::new(),
+            ..McpOptions::default()
         };
         let reqs = format!(
             "{}\n{}\n{}\n{}\n{}\n",
@@ -12474,6 +13524,7 @@ mod tests {
         let opts = McpOptions {
             untrusted_fence: true,
             toolsets: Vec::new(),
+            ..McpOptions::default()
         };
         let cfg = WordxConfig::default();
 
@@ -12612,6 +13663,7 @@ mod tests {
         let opts = McpOptions {
             untrusted_fence: true,
             toolsets: Vec::new(),
+            ..McpOptions::default()
         };
         let cfg = WordxConfig::default();
 
@@ -12811,6 +13863,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let cfg = WordxConfig::default();
         let reqs = format!(
@@ -13064,6 +14117,7 @@ mod tests {
         let opts = McpOptions {
             toolsets: Vec::new(),
             untrusted_fence: true,
+            ..McpOptions::default()
         };
         let cfg = WordxConfig::default();
         let reqs = format!(
@@ -14035,6 +15089,496 @@ mod tests {
                 .unwrap()
                 .contains("Hidden note")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn encode_utf16_le_with_bom(text: &str) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn mcp_framing_supports_out_of_order_headers_and_newline_json() {
+        let body1 = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let body2 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let body3 = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        let stream = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}\
+             X-Trace: req-2\ncontent-length: {}\nContent-Type: application/json\n\n{}\
+             {}\n",
+            body1.len(),
+            body1,
+            body2.len(),
+            body2,
+            body3,
+        );
+        let mut reader = Cursor::new(stream.as_bytes());
+        assert_eq!(
+            read_next_mcp_message(&mut reader).unwrap().as_deref(),
+            Some(body1)
+        );
+        assert_eq!(
+            read_next_mcp_message(&mut reader).unwrap().as_deref(),
+            Some(body2)
+        );
+        assert_eq!(
+            read_next_mcp_message(&mut reader).unwrap().as_deref(),
+            Some(body3)
+        );
+        assert_eq!(read_next_mcp_message(&mut reader).unwrap(), None);
+
+        // Missing Content-Length in header-framed block fails cleanly.
+        let missing_cl = "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}";
+        let err = read_next_mcp_message(&mut Cursor::new(missing_cl.as_bytes())).unwrap_err();
+        assert!(err.contains("Content-Length"), "got: {err}");
+
+        // First header line > MAX_HEADER_LINE_BYTES (64 KiB) is rejected.
+        let big_ct = format!(
+            "Content-Type: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            "a".repeat(MAX_HEADER_LINE_BYTES + 16)
+        );
+        let ct_err = read_next_mcp_message(&mut Cursor::new(big_ct.as_bytes())).unwrap_err();
+        assert!(ct_err.contains("exceeds maximum"), "got: {ct_err}");
+    }
+
+    fn create_doc_with_para(path: &Path, title: &str, text: &str) {
+        apply_new(path, "blank", "a4", Some(title), Some("Author"), false).unwrap();
+        let mut pkg = DocxPackage::open(path).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+        let (updated, _) = edit_insert_paragraph(
+            &doc_xml,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            text,
+            &EditOptions::default(),
+        )
+        .unwrap();
+        pkg.set_part_string("word/document.xml", &updated);
+        commit_package(&mut pkg, path, path, false, CommitOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn mcp_wordx_diff_readonly_guard_and_output_cache_invalidation() {
+        assert_eq!(tool_definitions().len(), 50);
+        assert!(tool_is_mutating("wordx_diff", &json!({})));
+
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_diff_guard_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let old_doc = dir.join("old.docx");
+        let new_doc = dir.join("new.docx");
+        let out_doc = dir.join("diff_out.docx");
+        create_doc_with_para(&old_doc, "Old", "Original sentence");
+        create_doc_with_para(&new_doc, "New", "Revised sentence");
+
+        // Pre-seed out_doc with different text so cache invalidation can be verified.
+        create_doc_with_para(&out_doc, "Out", "Stale cached marker");
+
+        let old_s = old_doc.display().to_string();
+        let new_s = new_doc.display().to_string();
+        let out_s = out_doc.display().to_string();
+        let cfg = WordxConfig::default();
+
+        // Read-only mode rejects wordx_diff before dispatch.
+        let ro_sandbox = McpSandbox::new(&[dir.clone()], true).unwrap();
+        let ro_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_diff",
+                    "arguments": { "old_file": &old_s, "new_file": &new_s, "output": &out_s }
+                }
+            })
+        );
+        let mut ro_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(ro_req.as_bytes()),
+            &mut ro_out,
+            &ro_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let ro_resp: Value =
+            serde_json::from_str(String::from_utf8(ro_out).unwrap().trim()).unwrap();
+        assert_eq!(ro_resp["result"]["isError"], true, "{ro_resp}");
+        assert_eq!(
+            ro_resp["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{ro_resp}"
+        );
+
+        // Read-write mode writes diff and invalidates cached `output`.
+        let rw_sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let rw_reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &out_s } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": {
+                    "name": "wordx_diff",
+                    "arguments": { "old_file": &old_s, "new_file": &new_s, "output": &out_s }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &out_s } }
+            }),
+        );
+        let mut rw_out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(rw_reqs.as_bytes()),
+            &mut rw_out,
+            &rw_sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let rw_resps: Vec<Value> = String::from_utf8(rw_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(rw_resps.len(), 3);
+        assert_eq!(rw_resps[0]["result"]["isError"], false, "{}", rw_resps[0]);
+        assert_eq!(rw_resps[1]["result"]["isError"], false, "{}", rw_resps[1]);
+        assert_eq!(rw_resps[2]["result"]["isError"], false, "{}", rw_resps[2]);
+        assert!(
+            rw_resps[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Stale cached marker")
+        );
+        assert!(
+            !rw_resps[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Stale cached marker")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_bom_utf16_template_data_file_and_csv_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_bom_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let doc = dir.join("tpl.docx");
+        apply_new(&doc, "blank", "a4", Some("BOM"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&doc).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body><w:p><w:r><w:t>Hello {{name}}</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+            ),
+        );
+        commit_package(&mut pkg, &doc, &doc, false, CommitOptions::default()).unwrap();
+
+        // UTF-16LE BOM template_data_file
+        let tpl_json = dir.join("data_utf16.json");
+        fs::write(
+            &tpl_json,
+            encode_utf16_le_with_bom(r#"{"name":"Ada Lovelace"}"#),
+        )
+        .unwrap();
+
+        // UTF-8 BOM csv_file and UTF-16LE BOM csv_file
+        let csv_utf8_bom = dir.join("table_utf8_bom.csv");
+        let mut utf8_bytes = vec![0xEF, 0xBB, 0xBF];
+        utf8_bytes.extend_from_slice(b"Metric,Score\r\nPrecision,0.98\r\n");
+        fs::write(&csv_utf8_bom, utf8_bytes).unwrap();
+
+        let csv_utf16_bom = dir.join("table_utf16.csv");
+        fs::write(
+            &csv_utf16_bom,
+            encode_utf16_le_with_bom("Item,Value\r\nRecall,0.95\r\n"),
+        )
+        .unwrap();
+
+        let doc_s = doc.display().to_string();
+        let tpl_s = tpl_json.display().to_string();
+        let csv8_s = csv_utf8_bom.display().to_string();
+        let csv16_s = csv_utf16_bom.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &doc_s,
+                        "template_action": "fill",
+                        "template_data_file": &tpl_s
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_table_edit",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "from_csv",
+                        "csv_file": &csv8_s,
+                        "after": "p0",
+                        "has_header": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_table_edit",
+                    "arguments": {
+                        "file": &doc_s,
+                        "action": "from_csv",
+                        "csv_file": &csv16_s,
+                        "after": "p0",
+                        "has_header": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &doc_s } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 4);
+        for r in &resps {
+            assert_eq!(r["result"]["isError"], false, "{r}");
+        }
+        let read_txt = resps[3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(read_txt.contains("Ada Lovelace"), "{read_txt}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_overwrite_false_and_no_overwrite_policy_guard() {
+        assert_eq!(tool_definitions().len(), 50);
+
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_mcp_no_overwrite_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("src.docx");
+        let existing_out = dir.join("existing.docx");
+        let fresh_out = dir.join("fresh.docx");
+        create_doc_with_para(&src, "Src", "Hello world");
+
+        let sentinel = b"DO-NOT-CLOBBER-SENTINEL";
+        fs::write(&existing_out, sentinel).unwrap();
+
+        let src_s = src.display().to_string();
+        let existing_s = existing_out.display().to_string();
+        let fresh_s = fresh_out.display().to_string();
+        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let cfg = WordxConfig::default();
+
+        // 1. Per-call `overwrite: false` blocks existing `output`, allows new `output`.
+        let reqs_per_call = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &src_s,
+                        "para": "p1",
+                        "old": "world",
+                        "new": "WordX",
+                        "output": &existing_s,
+                        "overwrite": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &src_s,
+                        "para": "p1",
+                        "old": "world",
+                        "new": "WordX",
+                        "output": &fresh_s,
+                        "overwrite": false
+                    }
+                }
+            }),
+        );
+        let mut out1 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs_per_call.as_bytes()),
+            &mut out1,
+            &sandbox,
+            &McpOptions::default(),
+            &cfg,
+        )
+        .unwrap();
+        let resps1: Vec<Value> = String::from_utf8(out1)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps1.len(), 2);
+        assert_eq!(resps1[0]["result"]["isError"], true, "{}", resps1[0]);
+        assert_eq!(
+            resps1[0]["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{}",
+            resps1[0]
+        );
+        assert_eq!(fs::read(&existing_out).unwrap(), sentinel);
+        assert_eq!(resps1[1]["result"]["isError"], false, "{}", resps1[1]);
+        assert!(fresh_out.exists());
+
+        // 2. Server-level `no_overwrite: true` blocks even if caller passes `overwrite: true`.
+        let no_ow_opts = McpOptions {
+            no_overwrite: true,
+            ..McpOptions::default()
+        };
+        let req_server = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &src_s,
+                        "para": "p1",
+                        "old": "world",
+                        "new": "WordX",
+                        "output": &existing_s,
+                        "overwrite": true
+                    }
+                }
+            })
+        );
+        let mut out2 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req_server.as_bytes()),
+            &mut out2,
+            &sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let resp2: Value = serde_json::from_str(String::from_utf8(out2).unwrap().trim()).unwrap();
+        assert_eq!(resp2["result"]["isError"], true, "{resp2}");
+        assert_eq!(
+            resp2["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{resp2}"
+        );
+        assert_eq!(fs::read(&existing_out).unwrap(), sentinel);
+
+        // 3. In-place edit (output omitted) is also blocked under `overwrite: false` and `no_overwrite: true`,
+        // while tools where `file` is read-only input (e.g. `wordx_export` to a fresh `output`) still succeed.
+        let src_before = fs::read(&src).unwrap();
+        let exported_md = dir.join("exported.md");
+        let exported_md_s = exported_md.display().to_string();
+        let req_inplace = format!(
+            "{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "wordx_edit_replace_text",
+                    "arguments": {
+                        "file": &src_s,
+                        "para": "p1",
+                        "old": "world",
+                        "new": "Blocked",
+                        "overwrite": false
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "wordx_export",
+                    "arguments": {
+                        "file": &src_s,
+                        "action": "md",
+                        "output": &exported_md_s
+                    }
+                }
+            }),
+        );
+        let mut out3 = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(req_inplace.as_bytes()),
+            &mut out3,
+            &sandbox,
+            &no_ow_opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps3: Vec<Value> = String::from_utf8(out3)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps3.len(), 2);
+        assert_eq!(resps3[0]["result"]["isError"], true, "{}", resps3[0]);
+        assert_eq!(
+            resps3[0]["result"]["structuredContent"]["code"], "PATH_DENIED",
+            "{}",
+            resps3[0]
+        );
+        assert_eq!(fs::read(&src).unwrap(), src_before);
+        assert_eq!(resps3[1]["result"]["isError"], false, "{}", resps3[1]);
+        assert!(exported_md.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

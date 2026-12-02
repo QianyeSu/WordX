@@ -1421,7 +1421,8 @@ fn build_header_footer_paragraphs_xml(spec: &SetHeaderFooterSpec) -> String {
     }
 
     let mut out = String::new();
-    for line in raw_text.split('\n') {
+    for raw_line in raw_text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
         let runs = compile_hf_inline(line);
         out.push_str(&format!("<w:p>{ppr_xml}{runs}</w:p>"));
     }
@@ -3587,5 +3588,16 @@ mod tests {
         )
         .unwrap();
         assert!(!pb_clear.updated_doc_xml.contains("<w:pgBorders"));
+    }
+
+    #[test]
+    fn crlf_header_footer_paragraphs_strip_carriage_returns_from_wt() {
+        let xml = build_header_footer_paragraphs_xml(&SetHeaderFooterSpec {
+            text: Some("Top Line\r\nBottom Line\r".to_string()),
+            ..Default::default()
+        });
+        assert!(!xml.contains('\r'));
+        assert!(xml.contains("<w:t>Top Line</w:t>"));
+        assert!(xml.contains("<w:t>Bottom Line</w:t>"));
     }
 }

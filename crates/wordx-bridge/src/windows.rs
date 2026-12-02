@@ -1,12 +1,19 @@
-#[cfg(target_os = "windows")]
 use std::fs;
+use std::io::{BufReader, BufWriter, Read, Write};
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "windows")]
 use std::thread;
 #[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::BridgeError;
 #[cfg(target_os = "windows")]
@@ -30,6 +37,364 @@ const PS_SYNC_TIMEOUT: Duration = Duration::from_secs(20);
 const PS_EXPORT_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(target_os = "windows")]
 const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static STAGED_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(i + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_dirty_attr_from_tag(tag: &str, prefix_len: usize) -> Option<String> {
+    let (inner, suffix) = if let Some(prefix) = tag.strip_suffix("/>") {
+        (&prefix[prefix_len..], "/>")
+    } else if let Some(prefix) = tag.strip_suffix('>') {
+        (&prefix[prefix_len..], ">")
+    } else {
+        return None;
+    };
+
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut rebuilt = String::with_capacity(inner.len());
+    let mut stripped = false;
+
+    while i < bytes.len() {
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            if !rebuilt.is_empty() {
+                rebuilt.push_str(&inner[ws_start..i]);
+            }
+            break;
+        }
+
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let attr_name = &inner[name_start..i];
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        let mut attr_val: Option<&str> = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                attr_val = Some(&inner[val_start..i]);
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                attr_val = Some(&inner[val_start..i]);
+            }
+        }
+
+        let is_dirty_true = attr_name == "w:dirty"
+            && attr_val.is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+        if is_dirty_true {
+            stripped = true;
+        } else {
+            rebuilt.push_str(&inner[ws_start..i]);
+        }
+    }
+
+    if !stripped {
+        return None;
+    }
+
+    let mut out = String::with_capacity(prefix_len + rebuilt.len() + suffix.len());
+    out.push_str(&tag[..prefix_len]);
+    out.push_str(&rebuilt);
+    out.push_str(suffix);
+    Some(out)
+}
+
+pub(crate) fn strip_dirty_fields_xml(xml: &str) -> Option<String> {
+    if !xml.contains("w:dirty") {
+        return None;
+    }
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len());
+    let mut last_copy = 0usize;
+    let mut modified = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if xml[i..].starts_with("<!--") {
+            if let Some(end) = xml[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            if let Some(end) = xml[i + 9..].find("]]>") {
+                i = i + 9 + end + 3;
+                continue;
+            }
+            break;
+        }
+
+        let tag_prefix_len = if xml[i..].starts_with("<w:fldChar")
+            && bytes
+                .get(i + "<w:fldChar".len())
+                .is_some_and(u8::is_ascii_whitespace)
+        {
+            "<w:fldChar".len()
+        } else if xml[i..].starts_with("<w:fldSimple")
+            && bytes
+                .get(i + "<w:fldSimple".len())
+                .is_some_and(u8::is_ascii_whitespace)
+        {
+            "<w:fldSimple".len()
+        } else {
+            i += 1;
+            continue;
+        };
+
+        let Some(tag_end) = find_xml_tag_end(xml, i + tag_prefix_len) else {
+            break;
+        };
+        let tag = &xml[i..tag_end];
+        if let Some(stripped_tag) = strip_dirty_attr_from_tag(tag, tag_prefix_len) {
+            out.push_str(&xml[last_copy..i]);
+            out.push_str(&stripped_tag);
+            last_copy = tag_end;
+            modified = true;
+        }
+        i = tag_end;
+    }
+
+    if !modified {
+        return None;
+    }
+    out.push_str(&xml[last_copy..]);
+    Some(out)
+}
+
+pub(crate) fn strip_update_fields_xml(xml: &str) -> Option<String> {
+    if !xml.contains("w:updateFields") {
+        return None;
+    }
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len());
+    let mut last_copy = 0usize;
+    let mut modified = false;
+    let mut i = 0usize;
+    let tag_prefix = "<w:updateFields";
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if xml[i..].starts_with("<!--") {
+            if let Some(end) = xml[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            if let Some(end) = xml[i + 9..].find("]]>") {
+                i = i + 9 + end + 3;
+                continue;
+            }
+            break;
+        }
+
+        if xml[i..].starts_with(tag_prefix)
+            && bytes
+                .get(i + tag_prefix.len())
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+        {
+            let Some(tag_end) = find_xml_tag_end(xml, i + tag_prefix.len()) else {
+                break;
+            };
+            let remove_end = if xml[i..tag_end].ends_with("/>") {
+                tag_end
+            } else if let Some(rel_close) = xml[tag_end..].find("</w:updateFields>") {
+                tag_end + rel_close + "</w:updateFields>".len()
+            } else {
+                tag_end
+            };
+            out.push_str(&xml[last_copy..i]);
+            last_copy = remove_end;
+            modified = true;
+            i = remove_end;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    if !modified {
+        return None;
+    }
+    out.push_str(&xml[last_copy..]);
+    Some(out)
+}
+
+fn is_word_story_xml(norm_path: &str) -> bool {
+    if !norm_path.ends_with(".xml") {
+        return false;
+    }
+    let Some(rel) = norm_path.strip_prefix("word/") else {
+        return false;
+    };
+    let file_name = rel.strip_prefix("glossary/").unwrap_or(rel);
+    if file_name.contains('/') {
+        return false;
+    }
+    file_name.starts_with("document")
+        || file_name == "footnotes.xml"
+        || file_name == "endnotes.xml"
+        || file_name.starts_with("header")
+        || file_name.starts_with("footer")
+        || file_name.starts_with("comments")
+}
+
+/// Copies `src_path` into a `TempDirGuard`-managed staged `.docx` with `w:dirty="true"`/`"1"`
+/// stripped from `<w:fldChar>`/`<w:fldSimple>` and `<w:updateFields .../>` stripped from
+/// `word/settings.xml`, raw-copying all untouched ZIP entries without mutating `src_path`.
+pub(crate) fn stage_docx_without_dirty_fields(
+    src_path: &Path,
+) -> Result<(TempDirGuard, PathBuf), BridgeError> {
+    let file = fs::File::open(src_path)?;
+    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|e| {
+        BridgeError::Automation(format!(
+            "failed to open docx archive '{}': {e}",
+            src_path.display()
+        ))
+    })?;
+
+    let seq = STAGED_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage_dir = std::env::temp_dir().join(format!(
+        "wordx-bridge-stage-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&stage_dir)?;
+    let guard = TempDirGuard(stage_dir.clone());
+
+    let file_name = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("staged.docx");
+    let staged_path = stage_dir.join(file_name);
+
+    let out_file = fs::File::create(&staged_path)?;
+    let mut writer = ZipWriter::new(BufWriter::new(out_file));
+    let zip_err = |e: zip::result::ZipError| {
+        BridgeError::Automation(format!(
+            "failed to stage docx archive '{}': {e}",
+            src_path.display()
+        ))
+    };
+
+    for i in 0..archive.len() {
+        let raw_file = archive.by_index_raw(i).map_err(zip_err)?;
+        let raw_name = raw_file.name().map_err(zip_err)?.to_string();
+        let norm = raw_name.replace('\\', "/");
+        let norm_trimmed = norm.trim_start_matches('/');
+        let is_settings = norm_trimmed == "word/settings.xml";
+        let is_story = !is_settings && is_word_story_xml(norm_trimmed);
+
+        if is_settings || is_story {
+            let orig_compression = raw_file.compression();
+            drop(raw_file);
+
+            let mut entry = archive.by_index(i).map_err(zip_err)?;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            drop(entry);
+
+            let rewritten = if let Ok(text) = std::str::from_utf8(&bytes) {
+                if is_settings {
+                    strip_update_fields_xml(text)
+                } else {
+                    strip_dirty_fields_xml(text)
+                }
+            } else {
+                None
+            };
+
+            if let Some(updated_xml) = rewritten {
+                let method = match orig_compression {
+                    CompressionMethod::Stored => CompressionMethod::Stored,
+                    _ => CompressionMethod::Deflated,
+                };
+                let opts = SimpleFileOptions::default().compression_method(method);
+                writer.start_file(&raw_name, opts).map_err(zip_err)?;
+                writer.write_all(updated_xml.as_bytes())?;
+            } else {
+                let raw_file = archive.by_index_raw(i).map_err(zip_err)?;
+                writer.raw_copy_file(raw_file).map_err(zip_err)?;
+            }
+        } else {
+            writer.raw_copy_file(raw_file).map_err(zip_err)?;
+        }
+    }
+
+    writer.finish().map_err(zip_err)?;
+    Ok((guard, staged_path))
+}
 
 pub(crate) fn escape_ps_single(s: &str) -> String {
     s.replace('\'', "''")
@@ -221,6 +586,23 @@ fn ps_acquire_word_block(create_if_missing: bool) -> String {
     } else {
         acquire_live.to_string()
     }
+}
+
+pub(crate) fn build_is_doc_open_script(abs_str: &str, name: &str) -> String {
+    format!(
+        r#"{PS_UTF8_PRELUDE}
+$ErrorActionPreference = 'Stop'
+try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }} catch {{ Write-Output 'NOT_OPEN'; exit 0 }}
+$targetFull = '{full_path}'
+$targetName = '{name}'
+$doc = $null
+{find_block}
+if ($null -eq $doc) {{ Write-Output 'NOT_OPEN' }} else {{ Write-Output 'OPEN' }}
+"#,
+        full_path = escape_ps_single(abs_str),
+        name = escape_ps_single(name),
+        find_block = ps_find_doc_block(false),
+    )
 }
 
 pub(crate) fn build_save_and_close_script(abs_str: &str, name: &str) -> String {
@@ -415,12 +797,22 @@ Write-Output "$stories,$fields"
 fn run_powershell(script: &str, timeout: Duration) -> Result<Output, BridgeError> {
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    cmd.creation_flags(CREATE_NO_WINDOW);
     run_command_with_timeout(cmd, timeout).map_err(|e| match e {
         BridgeError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
             BridgeError::NotAvailable("PowerShell Word COM bridge unavailable".to_string())
         }
         other => other,
     })
+}
+
+#[cfg(target_os = "windows")]
+fn is_doc_open_in_word(abs_str: &str, name: &str) -> bool {
+    let ps = build_is_doc_open_script(abs_str, name);
+    match run_powershell(&ps, PS_LIVE_TIMEOUT) {
+        Ok(out) if out.status.success() => decode_ps_bytes(&out.stdout) == "OPEN",
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -505,7 +897,28 @@ impl WordBridge for WindowsWordBridge {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?;
-        let ps = build_locate_phrase_script(&abs_str, name, phrase);
+
+        let mut _staged_guard: Option<TempDirGuard> = None;
+        let (target_str, target_name) = if is_doc_open_in_word(&abs_str, name) {
+            (abs_str.clone(), name.to_string())
+        } else {
+            if !abs.exists() {
+                return Err(BridgeError::InvalidPath(doc_path.display().to_string()));
+            }
+            let (guard, staged_path) = stage_docx_without_dirty_fields(&abs)?;
+            _staged_guard = Some(guard);
+            let staged_abs =
+                fs::canonicalize(&staged_path).unwrap_or_else(|_| absolutize_path(&staged_path));
+            let staged_str = clean_windows_path(&staged_abs);
+            let staged_name = staged_abs
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(name)
+                .to_string();
+            (staged_str, staged_name)
+        };
+
+        let ps = build_locate_phrase_script(&target_str, &target_name, phrase);
         let out = run_powershell(&ps, PS_TIMEOUT)?;
         if !out.status.success() {
             let err_msg = decode_ps_bytes(&out.stderr);
@@ -541,16 +954,46 @@ impl WordBridge for WindowsWordBridge {
         let abs_out = absolutize_path(out_pdf);
         let abs_out_str = clean_windows_path(&abs_out);
         if let Some(doc_name) = abs_doc.file_name().and_then(|n| n.to_str()) {
-            let ps = build_export_pdf_script(&abs_doc_str, doc_name, &abs_out_str);
-            if let Ok(out) = run_powershell(&ps, PS_EXPORT_TIMEOUT) {
-                let stdout = decode_ps_bytes(&out.stdout);
-                if out.status.success() && stdout == "OK" && out_pdf.exists() {
-                    return Ok(());
+            let mut _staged_guard: Option<TempDirGuard> = None;
+            let target = if is_doc_open_in_word(&abs_doc_str, doc_name) {
+                Some((abs_doc_str.clone(), doc_name.to_string()))
+            } else if let Ok((guard, staged_path)) = stage_docx_without_dirty_fields(&abs_doc) {
+                _staged_guard = Some(guard);
+                let staged_abs = fs::canonicalize(&staged_path)
+                    .unwrap_or_else(|_| absolutize_path(&staged_path));
+                let staged_str = clean_windows_path(&staged_abs);
+                let staged_name = staged_abs
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(doc_name)
+                    .to_string();
+                Some((staged_str, staged_name))
+            } else {
+                None
+            };
+
+            if let Some((target_str, target_name)) = target {
+                let ps = build_export_pdf_script(&target_str, &target_name, &abs_out_str);
+                if let Ok(out) = run_powershell(&ps, PS_EXPORT_TIMEOUT) {
+                    let stdout = decode_ps_bytes(&out.stdout);
+                    if out.status.success()
+                        && stdout == "OK"
+                        && fs::metadata(out_pdf).is_ok_and(|m| m.len() > 0)
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }
 
-        export_pdf_libreoffice(doc_path, out_pdf)
+        export_pdf_libreoffice(doc_path, out_pdf)?;
+        if !fs::metadata(out_pdf).is_ok_and(|m| m.len() > 0) {
+            return Err(BridgeError::Automation(format!(
+                "exported PDF '{}' is missing or empty",
+                out_pdf.display()
+            )));
+        }
+        Ok(())
     }
 
     fn sync_fields(&self, doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
@@ -615,6 +1058,12 @@ mod tests {
     fn all_powershell_scripts_include_utf8_prelude_and_safety_guards() {
         let s_live = build_is_live_script();
         assert!(s_live.starts_with(PS_UTF8_PRELUDE));
+
+        let s_open = build_is_doc_open_script(r"C:\docs\paper.docx", "paper.docx");
+        assert!(s_open.starts_with(PS_UTF8_PRELUDE));
+        assert!(s_open.contains("NOT_OPEN"));
+        assert!(s_open.contains("OPEN"));
+        assert!(s_open.contains("$word.Documents"));
 
         let s_close = build_save_and_close_script(r"C:\OneDrive\paper.docx", "paper.docx");
         assert!(s_close.starts_with(PS_UTF8_PRELUDE));
@@ -769,5 +1218,151 @@ mod tests {
             false,
         );
         assert!(matches!(ro_err, BridgeError::Automation(ref m) if m.contains("Read-Only")));
+    }
+
+    #[test]
+    fn strips_w_dirty_from_fld_char_and_fld_simple_without_touching_unrelated_xml() {
+        let input = r#"<w:document><w:body><w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:fldChar w:dirty="1" w:fldCharType="separate"/></w:r><w:r><w:fldChar w:dirty="false" w:fldCharType="end"/></w:r><w:fldSimple w:instr="a > b" w:dirty="true"><w:r><w:t>w:dirty="true"</w:t></w:r></w:fldSimple><w:fldSimple w:dirty="1"/></w:p></w:body><!-- <w:fldChar w:dirty="true"/> --></w:document>"#;
+        let stripped = strip_dirty_fields_xml(input).expect("should strip w:dirty");
+        assert_eq!(
+            stripped,
+            r#"<w:document><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:fldChar w:dirty="false" w:fldCharType="end"/></w:r><w:fldSimple w:instr="a > b"><w:r><w:t>w:dirty="true"</w:t></w:r></w:fldSimple><w:fldSimple/></w:p></w:body><!-- <w:fldChar w:dirty="true"/> --></w:document>"#
+        );
+
+        let clean = r#"<w:document><w:body><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p></w:body></w:document>"#;
+        assert!(strip_dirty_fields_xml(clean).is_none());
+    }
+
+    #[test]
+    fn strips_update_fields_from_settings_xml_only() {
+        let input = r#"<w:settings><w:zoom w:percent="100"/><w:updateFields w:val="true"/><w:defaultTabStop w:val="720"/></w:settings>"#;
+        let stripped = strip_update_fields_xml(input).expect("should strip w:updateFields");
+        assert_eq!(
+            stripped,
+            r#"<w:settings><w:zoom w:percent="100"/><w:defaultTabStop w:val="720"/></w:settings>"#
+        );
+
+        let paired = r#"<w:settings><!-- <w:updateFields w:val="true"/> --><w:updateFields w:val="1"></w:updateFields><w:zoom w:percent="90"/></w:settings>"#;
+        let stripped_paired = strip_update_fields_xml(paired).expect("should strip paired element");
+        assert_eq!(
+            stripped_paired,
+            r#"<w:settings><!-- <w:updateFields w:val="true"/> --><w:zoom w:percent="90"/></w:settings>"#
+        );
+
+        let clean = r#"<w:settings><w:zoom w:percent="100"/></w:settings>"#;
+        assert!(strip_update_fields_xml(clean).is_none());
+    }
+
+    #[test]
+    fn stages_docx_without_mutating_source_preserves_untouched_parts_and_cleans_up() {
+        let src_dir = std::env::temp_dir().join(format!(
+            "wordx-stage-src-{}",
+            STAGED_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&src_dir).unwrap();
+        let _src_guard = TempDirGuard(src_dir.clone());
+        let src_docx = src_dir.join("manuscript.docx");
+
+        let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?><w:document><w:body><w:p><w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:fldSimple w:instr="PAGE" w:dirty="1"/></w:p></w:body></w:document>"#;
+        let header_xml = br#"<w:hdr><w:p><w:r><w:fldChar w:dirty="true" w:fldCharType="begin"/></w:r></w:p></w:hdr>"#;
+        let settings_xml =
+            br#"<w:settings><w:zoom w:percent="100"/><w:updateFields w:val="true"/></w:settings>"#;
+        let styles_xml =
+            br#"<w:styles><w:style w:type="paragraph" w:styleId="Normal"/></w:styles>"#;
+        let media_bytes = b"\x89PNG\r\n\x1a\nFAKEPNGPAYLOAD";
+
+        {
+            let file = fs::File::create(&src_docx).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+            writer.start_file("word/document.xml", deflated).unwrap();
+            writer.write_all(doc_xml).unwrap();
+            writer.start_file("word/header1.xml", deflated).unwrap();
+            writer.write_all(header_xml).unwrap();
+            writer.start_file("word/settings.xml", deflated).unwrap();
+            writer.write_all(settings_xml).unwrap();
+            writer.start_file("word/styles.xml", deflated).unwrap();
+            writer.write_all(styles_xml).unwrap();
+            writer.start_file("word/media/image1.png", stored).unwrap();
+            writer.write_all(media_bytes).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let orig_bytes = fs::read(&src_docx).unwrap();
+        let (orig_styles_crc, orig_styles_comp, orig_media_crc, orig_media_comp) = {
+            let mut ar =
+                ZipArchive::new(BufReader::new(fs::File::open(&src_docx).unwrap())).unwrap();
+            let styles = ar.by_name("word/styles.xml").unwrap();
+            let (sc, sm) = (styles.crc32(), styles.compression());
+            drop(styles);
+            let media = ar.by_name("word/media/image1.png").unwrap();
+            let (mc, mm) = (media.crc32(), media.compression());
+            (sc, sm, mc, mm)
+        };
+
+        let (stage_guard, staged_docx) = stage_docx_without_dirty_fields(&src_docx).unwrap();
+        let stage_dir = stage_guard.0.clone();
+        assert_ne!(staged_docx, src_docx);
+        assert!(staged_docx.exists());
+        assert_eq!(fs::read(&src_docx).unwrap(), orig_bytes);
+
+        {
+            let mut ar =
+                ZipArchive::new(BufReader::new(fs::File::open(&staged_docx).unwrap())).unwrap();
+
+            let mut staged_doc = String::new();
+            ar.by_name("word/document.xml")
+                .unwrap()
+                .read_to_string(&mut staged_doc)
+                .unwrap();
+            assert!(!staged_doc.contains("w:dirty"));
+            assert!(staged_doc.contains(r#"<w:fldChar w:fldCharType="begin"/>"#));
+            assert!(staged_doc.contains(r#"<w:fldSimple w:instr="PAGE"/>"#));
+
+            let mut staged_hdr = String::new();
+            ar.by_name("word/header1.xml")
+                .unwrap()
+                .read_to_string(&mut staged_hdr)
+                .unwrap();
+            assert!(!staged_hdr.contains("w:dirty"));
+            assert!(staged_hdr.contains(r#"<w:fldChar w:fldCharType="begin"/>"#));
+
+            let mut staged_settings = String::new();
+            ar.by_name("word/settings.xml")
+                .unwrap()
+                .read_to_string(&mut staged_settings)
+                .unwrap();
+            assert!(!staged_settings.contains("w:updateFields"));
+            assert!(staged_settings.contains(r#"<w:zoom w:percent="100"/>"#));
+
+            let mut staged_styles = Vec::new();
+            let styles = ar.by_name("word/styles.xml").unwrap();
+            assert_eq!(styles.crc32(), orig_styles_crc);
+            assert_eq!(styles.compression(), orig_styles_comp);
+            drop(styles);
+            ar.by_name("word/styles.xml")
+                .unwrap()
+                .read_to_end(&mut staged_styles)
+                .unwrap();
+            assert_eq!(staged_styles, styles_xml);
+
+            let mut staged_media = Vec::new();
+            let media = ar.by_name("word/media/image1.png").unwrap();
+            assert_eq!(media.crc32(), orig_media_crc);
+            assert_eq!(media.compression(), orig_media_comp);
+            drop(media);
+            ar.by_name("word/media/image1.png")
+                .unwrap()
+                .read_to_end(&mut staged_media)
+                .unwrap();
+            assert_eq!(staged_media, media_bytes);
+        }
+
+        drop(stage_guard);
+        assert!(!stage_dir.exists());
+        assert!(!staged_docx.exists());
     }
 }

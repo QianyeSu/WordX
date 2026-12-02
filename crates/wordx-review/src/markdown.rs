@@ -145,6 +145,7 @@ struct RelMeta {
 struct RunProps {
     bold: bool,
     italic: bool,
+    strike: bool,
     sup: bool,
     sub: bool,
     code: bool,
@@ -258,6 +259,9 @@ fn format_styled_segment(raw: &str, props: RunProps) -> String {
         } else if props.italic {
             s = format!("*{s}*");
         }
+        if props.strike {
+            s = format!("~~{s}~~");
+        }
         if props.sup {
             s = format!("^{s}^");
         } else if props.sub {
@@ -277,7 +281,8 @@ struct ExportCtx<'a, P: MergePackageRead> {
     style_headings: &'a HashMap<String, u8>,
     numbering_lookup: &'a NumberingLookup,
     rels_map: &'a HashMap<String, RelMeta>,
-    media_seen: BTreeMap<String, ExtractedMedia>,
+    media_seen: BTreeSet<String>,
+    media_sink: &'a mut dyn FnMut(&str, &str, &[u8]) -> Result<(), ReviewError>,
     referenced_footnotes: BTreeSet<u64>,
     referenced_endnotes: BTreeSet<u64>,
     math_count: usize,
@@ -309,16 +314,10 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
             } else {
                 format!("{trimmed_prefix}/{filename}")
             };
-            if !self.media_seen.contains_key(&media_part) && self.pkg.has_part(&media_part) {
+            if !self.media_seen.contains(&media_part) && self.pkg.has_part(&media_part) {
                 let bytes = self.pkg.read_part_bytes(&media_part)?;
-                self.media_seen.insert(
-                    media_part.clone(),
-                    ExtractedMedia {
-                        part_path: media_part,
-                        rel_path: rel_path.clone(),
-                        bytes,
-                    },
-                );
+                (self.media_sink)(&media_part, &rel_path, &bytes)?;
+                self.media_seen.insert(media_part);
             }
             Ok(format!("![{alt_clean}]({rel_path})"))
         } else {
@@ -456,6 +455,11 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         "w:rPr" if in_run => in_rpr = true,
                         "w:b" if in_rpr => cur_rpr.bold = attr_is_truthy(e),
                         "w:i" if in_rpr => cur_rpr.italic = attr_is_truthy(e),
+                        "w:strike" if in_rpr => {
+                            if del_depth == 0 || self.opts.view != MarkdownView::Markup {
+                                cur_rpr.strike = attr_is_truthy(e);
+                            }
+                        }
                         "w:rFonts" if in_rpr => {
                             if let Some(f) =
                                 read_attr_val(e, "w:ascii").or_else(|| read_attr_val(e, "w:hAnsi"))
@@ -546,6 +550,11 @@ impl<P: MergePackageRead> ExportCtx<'_, P> {
                         }
                         "w:b" if in_rpr => cur_rpr.bold = attr_is_truthy(e),
                         "w:i" if in_rpr => cur_rpr.italic = attr_is_truthy(e),
+                        "w:strike" if in_rpr => {
+                            if del_depth == 0 || self.opts.view != MarkdownView::Markup {
+                                cur_rpr.strike = attr_is_truthy(e);
+                            }
+                        }
                         "w:rFonts" if in_rpr => {
                             if let Some(f) =
                                 read_attr_val(e, "w:ascii").or_else(|| read_attr_val(e, "w:hAnsi"))
@@ -879,10 +888,46 @@ fn render_table_markdown(doc_xml: &str, tbl_span: ByteSpan) -> Result<Option<Str
 /// Exports a `.docx` package into clean GitHub-Flavored Markdown (GFM) preserving headings,
 /// nested bullet/numbered lists, pipe tables, `$...$` / `$$...$$` OMML math, hyperlinks,
 /// footnotes/endnotes, revision views (`final`/`original`/`markup`), optional YAML frontmatter,
+/// and streaming extracted `word/media/*` assets directly to `media_sink` without buffering
+/// payloads in [`ExportMarkdownResult::media_extracted`].
+pub fn export_markdown_with_media_sink<P: MergePackageRead>(
+    pkg: &P,
+    opts: &ExportMarkdownOptions,
+    media_sink: &mut dyn FnMut(&str, &[u8]) -> Result<(), ReviewError>,
+) -> Result<ExportMarkdownResult, ReviewError> {
+    export_markdown_impl(pkg, opts, &mut |_part_path, rel_path, bytes| {
+        media_sink(rel_path, bytes)
+    })
+}
+
+/// Exports a `.docx` package into clean GitHub-Flavored Markdown (GFM) preserving headings,
+/// nested bullet/numbered lists, pipe tables, `$...$` / `$$...$$` OMML math, hyperlinks,
+/// footnotes/endnotes, revision views (`final`/`original`/`markup`), optional YAML frontmatter,
 /// and extracted `word/media/*` assets.
 pub fn export_markdown<P: MergePackageRead>(
     pkg: &P,
     opts: &ExportMarkdownOptions,
+) -> Result<ExportMarkdownResult, ReviewError> {
+    let mut media_by_part: BTreeMap<String, ExtractedMedia> = BTreeMap::new();
+    let mut res = export_markdown_impl(pkg, opts, &mut |part_path, rel_path, bytes| {
+        media_by_part.insert(
+            part_path.to_string(),
+            ExtractedMedia {
+                part_path: part_path.to_string(),
+                rel_path: rel_path.to_string(),
+                bytes: bytes.to_vec(),
+            },
+        );
+        Ok(())
+    })?;
+    res.media_extracted = media_by_part.into_values().collect();
+    Ok(res)
+}
+
+fn export_markdown_impl<P: MergePackageRead>(
+    pkg: &P,
+    opts: &ExportMarkdownOptions,
+    media_sink: &mut dyn FnMut(&str, &str, &[u8]) -> Result<(), ReviewError>,
 ) -> Result<ExportMarkdownResult, ReviewError> {
     let doc_xml = pkg.read_part_string("word/document.xml")?;
     let _ = DocumentIndex::parse(&doc_xml)?;
@@ -1028,7 +1073,8 @@ pub fn export_markdown<P: MergePackageRead>(
         style_headings: &style_headings,
         numbering_lookup: &numbering_lookup,
         rels_map: &rels_map,
-        media_seen: BTreeMap::new(),
+        media_seen: BTreeSet::new(),
+        media_sink,
         referenced_footnotes: BTreeSet::new(),
         referenced_endnotes: BTreeSet::new(),
         math_count: 0,
@@ -1145,7 +1191,7 @@ pub fn export_markdown<P: MergePackageRead>(
         lists_exported,
         math_exported: ctx.math_count,
         footnotes_exported,
-        media_extracted: ctx.media_seen.into_values().collect(),
+        media_extracted: Vec::new(),
     })
 }
 
@@ -1171,6 +1217,11 @@ enum MdBlock {
     Table {
         rows: Vec<Vec<String>>,
     },
+    Blockquote {
+        depth: u8,
+        text: String,
+    },
+    HorizontalRule,
     Paragraph {
         text: String,
     },
@@ -1182,6 +1233,7 @@ enum MdInline {
         text: String,
         bold: bool,
         italic: bool,
+        strike: bool,
         sup: bool,
         sub: bool,
         code: bool,
@@ -1190,10 +1242,15 @@ enum MdInline {
         label: String,
         url: String,
     },
+    Image {
+        alt: String,
+        url: String,
+    },
     Math(String),
 }
 
 fn parse_md_blocks(input: &str) -> Vec<MdBlock> {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let lines: Vec<&str> = input.lines().collect();
     let mut blocks = Vec::new();
     let mut i = 0usize;
@@ -1263,6 +1320,43 @@ fn parse_md_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
+        // Horizontal rule (---, ***, ___) — check before list lines so `- - -` isn't treated as a bullet
+        if is_horizontal_rule(trimmed) {
+            blocks.push(MdBlock::HorizontalRule);
+            i += 1;
+            continue;
+        }
+
+        // Blockquote > ...
+        if let Some((depth, first_txt)) = parse_blockquote_line(trimmed) {
+            let mut quote_lines = Vec::new();
+            if !first_txt.is_empty() {
+                quote_lines.push(first_txt.to_string());
+            }
+            i += 1;
+            while i < lines.len() {
+                let nt = lines[i].trim();
+                let Some((next_depth, next_txt)) = parse_blockquote_line(nt) else {
+                    break;
+                };
+                if next_txt.is_empty() || next_depth != depth {
+                    if next_txt.is_empty() {
+                        i += 1;
+                    }
+                    break;
+                }
+                quote_lines.push(next_txt.to_string());
+                i += 1;
+            }
+            if !quote_lines.is_empty() {
+                blocks.push(MdBlock::Blockquote {
+                    depth,
+                    text: quote_lines.join(" "),
+                });
+            }
+            continue;
+        }
+
         // GFM Pipe Table (header row + | --- | separator)
         if trimmed.starts_with('|') && i + 1 < lines.len() && is_pipe_separator(lines[i + 1].trim())
         {
@@ -1302,6 +1396,8 @@ fn parse_md_blocks(input: &str) -> Vec<MdBlock> {
                 || nt.starts_with("```")
                 || nt.starts_with("$$")
                 || parse_atx_heading(nt).is_some()
+                || is_horizontal_rule(nt)
+                || parse_blockquote_line(nt).is_some()
                 || parse_list_line(next).is_some()
                 || (nt.starts_with('|')
                     && i + 1 < lines.len()
@@ -1318,6 +1414,42 @@ fn parse_md_blocks(input: &str) -> Vec<MdBlock> {
     }
 
     blocks
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        match ch {
+            ' ' | '\t' => {}
+            '-' | '*' | '_' => {
+                if let Some(m) = marker {
+                    if m != ch {
+                        return false;
+                    }
+                } else {
+                    marker = Some(ch);
+                }
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+fn parse_blockquote_line(trimmed: &str) -> Option<(u8, &str)> {
+    let mut rest = trimmed;
+    let mut depth = 0u8;
+    while let Some(after) = rest.strip_prefix('>') {
+        depth = depth.saturating_add(1);
+        rest = after.strip_prefix(' ').unwrap_or(after).trim_start();
+    }
+    if depth == 0 {
+        None
+    } else {
+        Some((depth.min(8), rest.trim_end()))
+    }
 }
 
 fn parse_atx_heading(trimmed: &str) -> Option<(u8, &str)> {
@@ -1403,6 +1535,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                 text: std::mem::take(plain),
                 bold: false,
                 italic: false,
+                strike: false,
                 sup: false,
                 sub: false,
                 code: false,
@@ -1414,7 +1547,10 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
         let c = chars[i];
         if c == '\\'
             && i + 1 < chars.len()
-            && matches!(chars[i + 1], '$' | '*' | '^' | '~' | '`' | '[' | ']' | '\\')
+            && matches!(
+                chars[i + 1],
+                '$' | '*' | '^' | '~' | '`' | '[' | ']' | '!' | '\\'
+            )
         {
             plain.push(chars[i + 1]);
             i += 2;
@@ -1428,6 +1564,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                     text: inner,
                     bold: false,
                     italic: false,
+                    strike: false,
                     sup: false,
                     sub: false,
                     code: true,
@@ -1443,6 +1580,23 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                 out.push(MdInline::Math(latex));
                 i = i + 1 + rel + 1;
                 continue;
+            }
+        }
+        if c == '!' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            if let Some(close_bracket) = find_closing(&chars[i + 2..], ']') {
+                let after_b = i + 2 + close_bracket + 1;
+                if after_b < chars.len() && chars[after_b] == '(' {
+                    if let Some(close_paren) = find_closing(&chars[after_b + 1..], ')') {
+                        flush(&mut plain, &mut out);
+                        let alt: String = chars[i + 2..i + 2 + close_bracket].iter().collect();
+                        let url: String = chars[after_b + 1..after_b + 1 + close_paren]
+                            .iter()
+                            .collect();
+                        out.push(MdInline::Image { alt, url });
+                        i = after_b + 1 + close_paren + 1;
+                        continue;
+                    }
+                }
             }
         }
         if c == '[' {
@@ -1470,6 +1624,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                     text: inner,
                     bold: true,
                     italic: true,
+                    strike: false,
                     sup: false,
                     sub: false,
                     code: false,
@@ -1486,6 +1641,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                     text: inner,
                     bold: true,
                     italic: false,
+                    strike: false,
                     sup: false,
                     sub: false,
                     code: false,
@@ -1502,6 +1658,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                     text: inner,
                     bold: false,
                     italic: true,
+                    strike: false,
                     sup: false,
                     sub: false,
                     code: false,
@@ -1518,6 +1675,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                     text: inner,
                     bold: false,
                     italic: false,
+                    strike: false,
                     sup: true,
                     sub: false,
                     code: false,
@@ -1526,7 +1684,24 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                 continue;
             }
         }
-        if c == '~' {
+        if c == '~' && i + 1 < chars.len() && chars[i + 1] == '~' {
+            if let Some(rel) = find_closing_double(&chars[i + 2..], '~') {
+                flush(&mut plain, &mut out);
+                let inner: String = chars[i + 2..i + 2 + rel].iter().collect();
+                out.push(MdInline::Text {
+                    text: inner,
+                    bold: false,
+                    italic: false,
+                    strike: true,
+                    sup: false,
+                    sub: false,
+                    code: false,
+                });
+                i = i + 2 + rel + 2;
+                continue;
+            }
+        }
+        if c == '~' && !(i + 1 < chars.len() && chars[i + 1] == '~') {
             if let Some(rel) = find_closing(&chars[i + 1..], '~') {
                 flush(&mut plain, &mut out);
                 let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
@@ -1534,6 +1709,7 @@ fn parse_md_inline(input: &str) -> Vec<MdInline> {
                     text: inner,
                     bold: false,
                     italic: false,
+                    strike: false,
                     sup: false,
                     sub: true,
                     code: false,
@@ -1599,6 +1775,36 @@ struct LinkCollector<'a> {
     new_rels: &'a mut Vec<String>,
 }
 
+fn inject_strike_into_rpr(rpr: &str) -> String {
+    if rpr.contains("<w:strike") {
+        return rpr.to_string();
+    }
+    for anchor in [
+        "<w:color",
+        "<w:highlight",
+        "<w:sz",
+        "<w:vertAlign",
+        "</w:rPr>",
+    ] {
+        if let Some(pos) = rpr.find(anchor) {
+            let mut out = String::with_capacity(rpr.len() + "<w:strike/>".len());
+            out.push_str(&rpr[..pos]);
+            out.push_str("<w:strike/>");
+            out.push_str(&rpr[pos..]);
+            return out;
+        }
+    }
+    rpr.to_string()
+}
+
+fn is_http_url(url: &str) -> bool {
+    let u = url.trim();
+    u.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || u.get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
 fn compile_md_inline_to_ooxml(
     text: &str,
     base_style: &RunStyle,
@@ -1630,6 +1836,7 @@ fn compile_md_inline_to_ooxml(
                 text,
                 bold,
                 italic,
+                strike,
                 sup,
                 sub,
                 code,
@@ -1640,16 +1847,14 @@ fn compile_md_inline_to_ooxml(
                 let mut rb = RunBuilder::from_style(&text, base_style)
                     .bold(bold)
                     .italic(italic)
-                    .superscript(sup);
+                    .superscript(sup)
+                    .subscript(sub);
                 if code {
                     rb.font = "Courier New".to_string();
                     rb.east_asia_font = None;
                 }
-                if sub {
-                    rb.east_asia_font = None;
-                    let mut rpr = rb.build_rpr_xml();
-                    rpr =
-                        rpr.replacen("</w:rPr>", r#"<w:vertAlign w:val="subscript"/></w:rPr>"#, 1);
+                if strike {
+                    let rpr = inject_strike_into_rpr(&rb.build_rpr_xml());
                     let sp = space_preserve_attr(&text);
                     let esc = escape_xml_text(&text);
                     buf.push_str(&format!("<w:r>{rpr}<w:t{sp}>{esc}</w:t></w:r>"));
@@ -1711,6 +1916,57 @@ fn compile_md_inline_to_ooxml(
                 } else {
                     buf.push_str(&run_xml);
                 }
+            }
+            MdInline::Image { alt, url } => {
+                let alt_trimmed = alt.trim();
+                let url_trimmed = url.trim();
+                // Never read arbitrary local files from disk here so Markdown cannot bypass McpSandbox.
+                if is_http_url(url_trimmed) {
+                    if let Some(ref mut lc) = links {
+                        let label = if alt_trimmed.is_empty() {
+                            format!("[Image: {url_trimmed}]")
+                        } else {
+                            format!("[Image: {alt_trimmed}]")
+                        };
+                        let mut rb = RunBuilder::from_style(&label, base_style).color("0563C1");
+                        rb.east_asia_font = base_style.east_asia_font.clone();
+                        let mut rpr = rb.build_rpr_xml();
+                        rpr = rpr.replacen("</w:rPr>", r#"<w:u w:val="single"/></w:rPr>"#, 1);
+                        let sp = space_preserve_attr(&label);
+                        let esc_lbl = escape_xml_text(&label);
+                        let run_xml = format!("<w:r>{rpr}<w:t{sp}>{esc_lbl}</w:t></w:r>");
+
+                        flush_buf(&mut buf, &mut out, &mut track)?;
+                        lc.next_rid += 1;
+                        let rid = format!("rId{}", lc.next_rid);
+                        lc.new_rels.push(format!(
+                            r#"<Relationship Id="{}" Type="{HYPERLINK_REL_TYPE}" Target="{}" TargetMode="External"/>"#,
+                            escape_xml_attr(&rid),
+                            escape_xml_attr(url_trimmed),
+                        ));
+                        let wrapped = match track.as_deref_mut() {
+                            Some(tb) => tb.wrap_insertion(&run_xml)?,
+                            None => run_xml,
+                        };
+                        out.push_str(&format!(
+                            r#"<w:hyperlink r:id="{}">{wrapped}</w:hyperlink>"#,
+                            escape_xml_attr(&rid)
+                        ));
+                        continue;
+                    }
+                }
+
+                let placeholder = match (alt_trimmed.is_empty(), url_trimmed.is_empty()) {
+                    (false, false) => format!("[Image: {alt_trimmed} ({url_trimmed})]"),
+                    (false, true) => format!("[Image: {alt_trimmed}]"),
+                    (true, false) => format!("[Image: {url_trimmed}]"),
+                    (true, true) => "[Image]".to_string(),
+                };
+                let run_xml = RunBuilder::from_style(&placeholder, base_style)
+                    .italic(true)
+                    .color("595959")
+                    .build_xml();
+                buf.push_str(&run_xml);
             }
         }
     }
@@ -2047,6 +2303,37 @@ fn append_markdown_core(
                     r#"<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblBorders><w:top w:val="single" w:sz="6" w:space="0" w:color="auto"/><w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:bottom w:val="single" w:sz="6" w:space="0" w:color="auto"/><w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/></w:tblBorders></w:tblPr><w:tblGrid>{grid_cols}</w:tblGrid>{rows_xml}</w:tbl>"#
                 ));
             }
+            MdBlock::Blockquote { depth, text } => {
+                paragraphs_inserted += 1;
+                let indent_twips = 720usize * (depth.max(1) as usize);
+                let quote_style = styles_xml
+                    .and_then(|s| resolve_style_id(s, "Quote"))
+                    .map(|sid| format!(r#"<w:pStyle w:val="{}"/>"#, escape_xml_attr(&sid)))
+                    .unwrap_or_default();
+                let mut ppr = format!(
+                    r#"<w:pPr>{quote_style}<w:pBdr><w:left w:val="single" w:sz="18" w:space="12" w:color="888888"/></w:pBdr><w:ind w:left="{indent_twips}"/></w:pPr>"#
+                );
+                if let Some(ref mut t) = tb {
+                    let pid = t.alloc_id();
+                    ppr = inject_ppr_revision_marker(&ppr, "ins", pid, &opts.author, &date_iso);
+                }
+                let runs = compile_md_inline_to_ooxml(
+                    &text,
+                    &base_run_style,
+                    tb.as_mut(),
+                    link_collector.as_mut(),
+                )?;
+                xml_out.push_str(&format!("<w:p>{ppr}{runs}</w:p>"));
+            }
+            MdBlock::HorizontalRule => {
+                paragraphs_inserted += 1;
+                let mut ppr = r#"<w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="auto"/></w:pBdr></w:pPr>"#.to_string();
+                if let Some(ref mut t) = tb {
+                    let pid = t.alloc_id();
+                    ppr = inject_ppr_revision_marker(&ppr, "ins", pid, &opts.author, &date_iso);
+                }
+                xml_out.push_str(&format!("<w:p>{ppr}</w:p>"));
+            }
             MdBlock::Paragraph { text } => {
                 paragraphs_inserted += 1;
                 let ppr = if let Some(ref mut t) = tb {
@@ -2373,5 +2660,201 @@ mod tests {
         assert_eq!(res.footnotes_exported, 1);
         assert_eq!(res.media_extracted.len(), 1);
         assert_eq!(res.media_extracted[0].part_path, "word/media/chart1.png");
+    }
+
+    #[test]
+    fn export_markdown_with_media_sink_streams_without_buffering() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig1" descr="First figure"/><a:graphic><a:graphicData><a:blip r:embed="rId5"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="2" name="Fig2" descr="Second figure"/><a:graphic><a:graphicData><a:blip r:embed="rId6"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="3" name="Fig1Again" descr="Duplicate figure"/><a:graphic><a:graphicData><a:blip r:embed="rId5"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/chart1.png"/>"#,
+            r#"<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/diagram2.jpg"/>"#,
+            r#"</Relationships>"#,
+        );
+
+        let chart_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let diagram_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 5, 6];
+        let pkg = MemPkg::new()
+            .with_str("word/document.xml", doc)
+            .with_str("word/_rels/document.xml.rels", rels)
+            .with_bytes("word/media/chart1.png", chart_bytes.clone())
+            .with_bytes("word/media/diagram2.jpg", diagram_bytes.clone())
+            .with_bytes("word/media/unused.png", vec![9, 9, 9]);
+
+        let opts = ExportMarkdownOptions {
+            view: MarkdownView::Final,
+            frontmatter: false,
+            extract_media_prefix: Some("assets/".to_string()),
+        };
+
+        let buffered = export_markdown(&pkg, &opts).unwrap();
+        let mut streamed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut sink_calls = 0usize;
+        let streamed_res = export_markdown_with_media_sink(&pkg, &opts, &mut |rel_path, bytes| {
+            sink_calls += 1;
+            streamed.insert(rel_path.to_string(), bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(streamed_res.media_extracted.is_empty());
+        assert_eq!(streamed_res.markdown, buffered.markdown);
+        assert_eq!(
+            streamed_res.paragraphs_exported,
+            buffered.paragraphs_exported
+        );
+        assert_eq!(sink_calls, 2);
+        assert_eq!(buffered.media_extracted.len(), 2);
+        for item in &buffered.media_extracted {
+            assert_eq!(streamed.get(&item.rel_path), Some(&item.bytes));
+        }
+        assert!(!streamed.contains_key("assets/unused.png"));
+
+        let err = export_markdown_with_media_sink(&pkg, &opts, &mut |_rel_path, _bytes| {
+            Err(ReviewError::Edit("sink failure".to_string()))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("sink failure"));
+    }
+
+    #[test]
+    fn append_markdown_supports_bom_strike_vs_sub_images_blockquotes_and_hr() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Start.</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style><w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/></w:style></w:styles>"#;
+
+        let mut pkg = MemPkg::new()
+            .with_str("word/document.xml", doc)
+            .with_str("word/_rels/document.xml.rels", rels)
+            .with_str("word/styles.xml", styles);
+
+        let md = concat!(
+            "\u{FEFF}# BOM Title\n\n",
+            "Replace ~~old phrase~~ with H~2~O and keep literal ~~unclosed.\n\n",
+            "> First quote line\n",
+            "> second quote line with ~~strike~~\n",
+            ">\n",
+            "> > Nested quote\n\n",
+            "---\n\n",
+            "Local ![Plot](assets/chart1.png) and remote ![Remote](https://example.org/fig.png).\n",
+        );
+
+        let rep = append_markdown_to_pkg(
+            &mut pkg,
+            md,
+            &AppendMarkdownOptions {
+                after: None,
+                track_changes: false,
+                author: "Tester".to_string(),
+                date_iso: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.headings_inserted, 1);
+        // 1 heading + 1 strike/sub para + 2 blockquote paras + 1 HR para + 1 image para = 6
+        assert_eq!(rep.paragraphs_inserted, 6);
+
+        let updated_doc = pkg.read_part_string("word/document.xml").unwrap();
+        let updated_rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        verify_well_formed_xml(&updated_doc).unwrap();
+        verify_well_formed_xml(&updated_rels).unwrap();
+
+        // BOM stripped cleanly so # BOM Title parsed as Heading1
+        assert!(!updated_doc.contains('\u{FEFF}'));
+        assert!(updated_doc.contains(r#"<w:pStyle w:val="Heading1"/>"#));
+
+        // ~~old phrase~~ emitted <w:strike/>, H~2~O emitted subscript, and ~~unclosed stayed plain
+        assert!(updated_doc.contains(r#"<w:strike/>"#));
+        assert!(updated_doc.contains(r#"<w:vertAlign w:val="subscript"/>"#));
+        assert!(updated_doc.contains("old phrase"));
+        assert!(updated_doc.contains("~~unclosed."));
+        assert!(!updated_doc.contains(r#"<w:vertAlign w:val="subscript"/></w:rPr><w:t></w:t>"#));
+
+        // Blockquotes rendered with Quote style, left border, and depth-scaled indent
+        assert!(updated_doc.contains(r#"<w:pStyle w:val="Quote"/>"#));
+        assert!(updated_doc.contains(r#"<w:pBdr><w:left w:val="single""#));
+        assert!(updated_doc.contains(r#"<w:ind w:left="720"/>"#));
+        assert!(updated_doc.contains(r#"<w:ind w:left="1440"/>"#));
+        assert!(updated_doc.contains("First quote line second quote line with "));
+
+        // Horizontal rule rendered with bottom border
+        assert!(updated_doc.contains(r#"<w:pBdr><w:bottom w:val="single""#));
+
+        // Images: no stray `!`, local path becomes inert placeholder (no disk I/O / no external rel),
+        // remote http(s) becomes external hyperlink
+        assert!(!updated_doc.contains("!["));
+        assert!(!updated_doc.contains("!<w:"));
+        assert!(updated_doc.contains("[Image: Plot (assets/chart1.png)]"));
+        assert!(!updated_rels.contains("assets/chart1.png"));
+        assert!(updated_doc.contains("[Image: Remote]"));
+        assert!(updated_rels.contains(r#"Target="https://example.org/fig.png""#));
+
+        // Round-trip export preserves ~~old phrase~~ and ~2~
+        let exported = export_markdown(
+            &pkg,
+            &ExportMarkdownOptions {
+                view: MarkdownView::Final,
+                frontmatter: false,
+                extract_media_prefix: None,
+            },
+        )
+        .unwrap();
+        assert!(exported.markdown.contains("# BOM Title"));
+        assert!(exported.markdown.contains("~~old phrase~~"));
+        assert!(exported.markdown.contains("H~2~O"));
+    }
+
+    #[test]
+    fn parse_md_blocks_and_inline_edge_cases_without_disk_io() {
+        let blocks = parse_md_blocks("\u{FEFF}- - -\n***\n___\n> Quoted\nPlain");
+        assert!(matches!(blocks[0], MdBlock::HorizontalRule));
+        assert!(matches!(blocks[1], MdBlock::HorizontalRule));
+        assert!(matches!(blocks[2], MdBlock::HorizontalRule));
+        assert!(matches!(
+            &blocks[3],
+            MdBlock::Blockquote { depth: 1, text } if text == "Quoted"
+        ));
+        assert!(matches!(
+            &blocks[4],
+            MdBlock::Paragraph { text } if text == "Plain"
+        ));
+
+        let inlines = parse_md_inline("![alt](nonexistent/local/file.png) ~~del~~ H~2~O");
+        assert!(matches!(
+            &inlines[0],
+            MdInline::Image { alt, url } if alt == "alt" && url == "nonexistent/local/file.png"
+        ));
+        assert!(matches!(
+            &inlines[2],
+            MdInline::Text { text, strike: true, sub: false, .. } if text == "del"
+        ));
+        assert!(matches!(
+            &inlines[4],
+            MdInline::Text { text, strike: false, sub: true, .. } if text == "2"
+        ));
+
+        // append_markdown_to_doc must also render ![alt](...) safely with zero disk I/O
+        let doc = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Base</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let (out_doc, _) = append_markdown_to_doc(
+            doc,
+            "![Missing](nonexistent/secret.png)",
+            &AppendMarkdownOptions::default(),
+        )
+        .unwrap();
+        verify_well_formed_xml(&out_doc).unwrap();
+        assert!(out_doc.contains("[Image: Missing (nonexistent/secret.png)]"));
+        assert!(!out_doc.contains('!'));
     }
 }

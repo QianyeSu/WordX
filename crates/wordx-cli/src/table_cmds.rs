@@ -1458,7 +1458,7 @@ pub fn cmd_table_from_csv(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    let csv_text = fs::read_to_string(csv_path)
+    let csv_text = wordx_span::read_text_file_bom_aware(csv_path)
         .map_err(|e| format!("failed to read CSV file {}: {e}", csv_path.display()))?;
     let delimiter = resolve_csv_delimiter(delimiter_raw, Some(csv_path))?;
     let dest = output.unwrap_or(input);
@@ -1713,6 +1713,67 @@ mod tests {
             "convert-to-text validate failed: {:?}",
             val_conv.part_errors
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_table_from_csv_handles_utf8_and_utf16le_bom_with_crlf() {
+        let dir = std::env::temp_dir().join(format!("wordx_table_csv_bom_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc_path = dir.join("tbl.docx");
+        let csv_u8_path = dir.join("u8.csv");
+        let csv_le_path = dir.join("le.csv");
+
+        apply_new(&doc_path, "blank", "a4", Some("Doc"), Some("Author"), false).unwrap();
+
+        let csv_payload = "Metric,Notes\r\n\"Line1\r\nLine2\",42\r\n";
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(csv_payload.as_bytes());
+        fs::write(&csv_u8_path, &utf8_bom).unwrap();
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in csv_payload.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&csv_le_path, &utf16_le).unwrap();
+
+        cmd_table_from_csv(
+            &doc_path,
+            None,
+            &csv_u8_path,
+            Some("p0"),
+            Some("grid"),
+            true,
+            None,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        cmd_table_from_csv(
+            &doc_path,
+            None,
+            &csv_le_path,
+            Some("p0"),
+            Some("grid"),
+            true,
+            None,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg = DocxPackage::open(&doc_path).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let tbl_start = doc_xml.find("<w:tbl>").unwrap();
+        let tbl_end = doc_xml.rfind("</w:tbl>").unwrap() + "</w:tbl>".len();
+        let tbl_xml = &doc_xml[tbl_start..tbl_end];
+        assert!(!tbl_xml.contains('\r'));
+        assert!(tbl_xml.contains("<w:t>Metric</w:t>"));
+        assert!(tbl_xml.contains("<w:t>Line1</w:t>"));
+        assert!(tbl_xml.contains("<w:t>Line2</w:t>"));
 
         let _ = fs::remove_dir_all(&dir);
     }

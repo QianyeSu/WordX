@@ -168,7 +168,7 @@ enum PackageSource {
 #[derive(Debug, Clone)]
 pub struct DocxPackage {
     source: PackageSource,
-    raw_entry_names: Vec<String>,
+    raw_entry_names: Option<Vec<String>>,
     original_order: Vec<String>,
     entry_index: HashMap<String, usize>,
     modified_parts: BTreeMap<String, Vec<u8>>,
@@ -356,13 +356,17 @@ pub fn resolve_rel_target_checked(rels_part: &str, target: &str) -> Result<Strin
     validate_part_name(&stack.join("/"))
 }
 
-fn read_raw_cd_entry_names<R: Read + Seek>(
-    reader: &mut R,
-    limits: &PackageLimits,
-) -> Result<Vec<String>, PkgError> {
+struct EocdSummary {
+    file_len: u64,
+    entry_count: u64,
+    cd_size: u64,
+    cd_offset: u64,
+}
+
+fn read_eocd_summary<R: Read + Seek>(reader: &mut R) -> Result<Option<EocdSummary>, PkgError> {
     let file_len = reader.seek(SeekFrom::End(0))?;
     if file_len < 22 {
-        return Ok(Vec::new());
+        return Ok(None);
     }
 
     let tail_len = file_len.min(22 + 65_535) as usize;
@@ -383,9 +387,10 @@ fn read_raw_cd_entry_names<R: Read + Seek>(
     }
 
     let Some(pos) = eocd_pos else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
 
+    let mut entry_count = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]) as u64;
     let mut cd_size = u32::from_le_bytes([
         tail[pos + 12],
         tail[pos + 13],
@@ -399,7 +404,8 @@ fn read_raw_cd_entry_names<R: Read + Seek>(
         tail[pos + 19],
     ]) as u64;
 
-    if cd_size == u32::MAX as u64 || cd_offset == u32::MAX as u64 {
+    if entry_count == u16::MAX as u64 || cd_size == u32::MAX as u64 || cd_offset == u32::MAX as u64
+    {
         let eocd_abs = tail_start + pos as u64;
         if eocd_abs >= 20 {
             reader.seek(SeekFrom::Start(eocd_abs - 20))?;
@@ -407,35 +413,88 @@ fn read_raw_cd_entry_names<R: Read + Seek>(
             reader.read_exact(&mut loc)?;
             if loc[0..4] == [0x50, 0x4b, 0x06, 0x07] {
                 let z64_off = u64::from_le_bytes(loc[8..16].try_into().unwrap_or([0; 8]));
-                if z64_off + 56 <= file_len {
+                if z64_off.saturating_add(56) <= file_len {
                     reader.seek(SeekFrom::Start(z64_off))?;
                     let mut z64 = [0u8; 56];
                     reader.read_exact(&mut z64)?;
                     if z64[0..4] == [0x50, 0x4b, 0x06, 0x06] {
-                        cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap_or([0; 8]));
-                        cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap_or([0; 8]));
+                        if entry_count == u16::MAX as u64 {
+                            entry_count =
+                                u64::from_le_bytes(z64[32..40].try_into().unwrap_or([0; 8]));
+                        }
+                        if cd_size == u32::MAX as u64 {
+                            cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap_or([0; 8]));
+                        }
+                        if cd_offset == u32::MAX as u64 {
+                            cd_offset =
+                                u64::from_le_bytes(z64[48..56].try_into().unwrap_or([0; 8]));
+                        }
                     }
                 }
             }
         }
     }
 
-    if cd_size == 0 || cd_offset.saturating_add(cd_size) > file_len {
-        return Ok(Vec::new());
-    }
+    Ok(Some(EocdSummary {
+        file_len,
+        entry_count,
+        cd_size,
+        cd_offset,
+    }))
+}
+
+fn max_cd_bytes_for_limits(limits: &PackageLimits) -> u64 {
     const MAX_CD_BYTES: u64 = 32 * 1024 * 1024;
-    let max_cd_for_limits = (limits.max_entries as u64)
+    (limits.max_entries as u64)
         .saturating_mul(4096)
         .max(1024 * 1024)
-        .min(MAX_CD_BYTES);
-    if cd_size > max_cd_for_limits {
+        .min(MAX_CD_BYTES)
+}
+
+fn preflight_eocd_limits<R: Read + Seek>(
+    reader: &mut R,
+    limits: &PackageLimits,
+) -> Result<(), PkgError> {
+    let Some(summary) = read_eocd_summary(reader)? else {
+        return Ok(());
+    };
+    if summary.entry_count > limits.max_entries as u64 {
         return Err(PkgError::ZipBombLimitExceeded(format!(
-            "central directory size {cd_size} bytes exceeds limit {max_cd_for_limits} bytes"
+            "archive declares {} entries, exceeding max_entries={}",
+            summary.entry_count, limits.max_entries
+        )));
+    }
+    let max_cd_for_limits = max_cd_bytes_for_limits(limits);
+    if summary.cd_size > max_cd_for_limits {
+        return Err(PkgError::ZipBombLimitExceeded(format!(
+            "central directory size {} bytes exceeds limit {} bytes",
+            summary.cd_size, max_cd_for_limits
+        )));
+    }
+    Ok(())
+}
+
+fn read_raw_cd_entry_names<R: Read + Seek>(
+    reader: &mut R,
+    limits: &PackageLimits,
+) -> Result<Vec<String>, PkgError> {
+    let Some(summary) = read_eocd_summary(reader)? else {
+        return Ok(Vec::new());
+    };
+    if summary.cd_size == 0 || summary.cd_offset.saturating_add(summary.cd_size) > summary.file_len
+    {
+        return Ok(Vec::new());
+    }
+    let max_cd_for_limits = max_cd_bytes_for_limits(limits);
+    if summary.cd_size > max_cd_for_limits {
+        return Err(PkgError::ZipBombLimitExceeded(format!(
+            "central directory size {} bytes exceeds limit {} bytes",
+            summary.cd_size, max_cd_for_limits
         )));
     }
 
-    reader.seek(SeekFrom::Start(cd_offset))?;
-    let mut cd_buf = vec![0u8; cd_size as usize];
+    reader.seek(SeekFrom::Start(summary.cd_offset))?;
+    let mut cd_buf = vec![0u8; summary.cd_size as usize];
     reader.read_exact(&mut cd_buf)?;
 
     let mut names = Vec::new();
@@ -565,6 +624,34 @@ fn read_batch_from_archive<R: Read + Seek>(
     Ok(())
 }
 
+struct IndexedArchive {
+    raw_entry_names: Option<Vec<String>>,
+    original_order: Vec<String>,
+    entry_index: HashMap<String, usize>,
+}
+
+fn open_archive_with_limits<R: Read + Seek>(
+    mut reader: R,
+    limits: &PackageLimits,
+) -> Result<IndexedArchive, PkgError> {
+    preflight_eocd_limits(&mut reader, limits)?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut archive = ZipArchive::new(reader)?;
+    let has_duplicate_names = archive.metadata().has_duplicate_names();
+    let (original_order, entry_index) = build_entry_index(&mut archive, limits)?;
+    let raw_entry_names = if has_duplicate_names {
+        let mut inner = archive.into_inner();
+        Some(read_raw_cd_entry_names(&mut inner, limits)?)
+    } else {
+        None
+    };
+    Ok(IndexedArchive {
+        raw_entry_names,
+        original_order,
+        entry_index,
+    })
+}
+
 impl DocxPackage {
     /// Opens a `.docx` file from disk using default [`PackageLimits`], indexing its
     /// Central Directory without decompressing media entries into memory.
@@ -578,17 +665,13 @@ impl DocxPackage {
         limits: PackageLimits,
     ) -> Result<Self, PkgError> {
         let path = path.as_ref().to_path_buf();
-        let mut file = BufReader::new(fs::File::open(&path)?);
-        let raw_entry_names = read_raw_cd_entry_names(&mut file, &limits)?;
-        file.seek(SeekFrom::Start(0))?;
-        let mut archive = ZipArchive::new(file)?;
-        let (original_order, entry_index) = build_entry_index(&mut archive, &limits)?;
-        drop(archive);
+        let file = BufReader::new(fs::File::open(&path)?);
+        let indexed = open_archive_with_limits(file, &limits)?;
         Ok(Self {
             source: PackageSource::File(path),
-            raw_entry_names,
-            original_order,
-            entry_index,
+            raw_entry_names: indexed.raw_entry_names,
+            original_order: indexed.original_order,
+            entry_index: indexed.entry_index,
             modified_parts: BTreeMap::new(),
             removed_parts: BTreeSet::new(),
             limits,
@@ -602,17 +685,12 @@ impl DocxPackage {
 
     /// Loads a `.docx` container from raw ZIP bytes while enforcing custom [`PackageLimits`].
     pub fn from_bytes_with_limits(bytes: Vec<u8>, limits: PackageLimits) -> Result<Self, PkgError> {
-        let mut cursor = Cursor::new(&bytes);
-        let raw_entry_names = read_raw_cd_entry_names(&mut cursor, &limits)?;
-        cursor.set_position(0);
-        let mut archive = ZipArchive::new(cursor)?;
-        let (original_order, entry_index) = build_entry_index(&mut archive, &limits)?;
-        drop(archive);
+        let indexed = open_archive_with_limits(Cursor::new(bytes.as_slice()), &limits)?;
         Ok(Self {
             source: PackageSource::Bytes(bytes),
-            raw_entry_names,
-            original_order,
-            entry_index,
+            raw_entry_names: indexed.raw_entry_names,
+            original_order: indexed.original_order,
+            entry_index: indexed.entry_index,
             modified_parts: BTreeMap::new(),
             removed_parts: BTreeSet::new(),
             limits,
@@ -785,8 +863,12 @@ impl DocxPackage {
     /// Returns normalized ZIP entry names that appear more than once in the raw Central Directory
     /// (excluding entries marked for removal), paired with their occurrence counts.
     pub fn duplicate_zip_entries(&self) -> Vec<(String, usize)> {
+        let source_names = self
+            .raw_entry_names
+            .as_deref()
+            .unwrap_or(&self.original_order);
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for name in &self.raw_entry_names {
+        for name in source_names {
             if !self.removed_parts.contains(name) {
                 *counts.entry(name.as_str()).or_insert(0) += 1;
             }
@@ -1007,7 +1089,10 @@ impl DocxPackage {
 
         let tmp_path = atomic::temp_path_for(dest);
         let write_res = (|| -> Result<(usize, usize, usize), PkgError> {
-            let tmp_file = fs::File::create(&tmp_path)?;
+            let tmp_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             let buf_writer = BufWriter::with_capacity(64 * 1024, tmp_file);
             let mut zip_writer = ZipWriter::new(buf_writer);
             let (raw_copied_entries, rewritten_entries) = self.write_to_zip(&mut zip_writer)?;
@@ -1958,5 +2043,223 @@ mod tests {
         let err_surr =
             decode_xml_bytes_to_string("word/bad.xml", vec![0xFF, 0xFE, 0x00, 0xD8]).unwrap_err();
         assert!(matches!(err_surr, PkgError::Encoding { .. }));
+    }
+
+    #[test]
+    fn reuses_original_order_when_no_verbatim_duplicates_and_catches_backslash_duplicates() {
+        let raw_bytes = build_sample_docx_bytes(&[
+            (
+                "word/media/slash.png",
+                b"12345",
+                CompressionMethod::Deflated,
+            ),
+            (
+                "word\\media\\slash.png",
+                b"67890",
+                CompressionMethod::Deflated,
+            ),
+        ]);
+
+        let mem_pkg = DocxPackage::from_bytes(raw_bytes.clone()).unwrap();
+        assert!(
+            mem_pkg.raw_entry_names.is_none(),
+            "expected original_order reuse when archive has no verbatim duplicate names"
+        );
+        assert_eq!(
+            mem_pkg.duplicate_zip_entries(),
+            vec![("word/media/slash.png".to_string(), 2)]
+        );
+
+        let dir = std::env::temp_dir().join(format!("wordx_pkg_reuse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("backslash_dup.docx");
+        fs::write(&path, &raw_bytes).unwrap();
+
+        let disk_pkg = DocxPackage::open(&path).unwrap();
+        assert!(disk_pkg.raw_entry_names.is_none());
+        assert_eq!(
+            disk_pkg.duplicate_zip_entries(),
+            vec![("word/media/slash.png".to_string(), 2)]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verbatim_duplicate_entries_trigger_raw_cd_fallback_in_open_and_from_bytes() {
+        let mut raw_bytes = build_sample_docx_bytes(&[
+            ("word/media/dup.png", b"abc", CompressionMethod::Stored),
+            ("word/media/duq.png", b"defg", CompressionMethod::Stored),
+        ]);
+        let needle = b"word/media/duq.png";
+        let repl = b"word/media/dup.png";
+        for i in 0..=raw_bytes.len() - needle.len() {
+            if &raw_bytes[i..i + needle.len()] == needle {
+                raw_bytes[i..i + needle.len()].copy_from_slice(repl);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("wordx_pkg_verbatim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("verbatim_dup.docx");
+        fs::write(&path, &raw_bytes).unwrap();
+
+        let disk_pkg = DocxPackage::open(&path).unwrap();
+        assert!(
+            disk_pkg.raw_entry_names.is_some(),
+            "expected raw CD fallback when archive reports duplicate names"
+        );
+        assert_eq!(
+            disk_pkg.duplicate_zip_entries(),
+            vec![("word/media/dup.png".to_string(), 2)]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eocd_preflight_rejects_oversized_cd_and_entry_counts_including_zip64() {
+        let base = build_sample_docx_bytes(&[]);
+        let eocd_off = base.len() - 22;
+        assert_eq!(&base[eocd_off..eocd_off + 4], &[0x50, 0x4b, 0x05, 0x06]);
+
+        // 1. EOCD declared entry count > max_entries rejected by preflight (bytes & disk).
+        let mut excess_entries = base.clone();
+        excess_entries[eocd_off + 10..eocd_off + 12].copy_from_slice(&500u16.to_le_bytes());
+        let err_count = DocxPackage::from_bytes_with_limits(
+            excess_entries.clone(),
+            PackageLimits {
+                max_entries: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_count, PkgError::ZipBombLimitExceeded(_)));
+
+        let dir = std::env::temp_dir().join(format!("wordx_pkg_eocd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("excess_entries.docx");
+        fs::write(&path, &excess_entries).unwrap();
+        let err_disk = DocxPackage::open_with_limits(
+            &path,
+            PackageLimits {
+                max_entries: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_disk, PkgError::ZipBombLimitExceeded(_)));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. EOCD declared cd_size > max_cd_bytes_for_limits rejected by preflight.
+        let mut excess_cd = base.clone();
+        excess_cd[eocd_off + 12..eocd_off + 16]
+            .copy_from_slice(&(2 * 1024 * 1024u32).to_le_bytes());
+        let err_cd = DocxPackage::from_bytes_with_limits(
+            excess_cd,
+            PackageLimits {
+                max_entries: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_cd, PkgError::ZipBombLimitExceeded(_)));
+
+        // 3. ZIP64 EOCD sentinel + locator + 64-bit entry_count / cd_size rejected by preflight.
+        let build_zip64 = |z64_entries: u64, z64_cd_size: u64| -> Vec<u8> {
+            let mut out = Vec::new();
+            let z64_off = out.len() as u64;
+            let mut z64 = [0u8; 56];
+            z64[0..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x06]);
+            z64[4..12].copy_from_slice(&44u64.to_le_bytes());
+            z64[24..32].copy_from_slice(&z64_entries.to_le_bytes());
+            z64[32..40].copy_from_slice(&z64_entries.to_le_bytes());
+            z64[40..48].copy_from_slice(&z64_cd_size.to_le_bytes());
+            z64[48..56].copy_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&z64);
+
+            let mut loc = [0u8; 20];
+            loc[0..4].copy_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+            loc[8..16].copy_from_slice(&z64_off.to_le_bytes());
+            loc[16..20].copy_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&loc);
+
+            let mut eocd = [0u8; 22];
+            eocd[0..4].copy_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            eocd[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+            eocd[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+            eocd[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+            eocd[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+            out.extend_from_slice(&eocd);
+            out
+        };
+
+        let z64_many_entries = build_zip64(100_000, 128);
+        assert!(matches!(
+            DocxPackage::from_bytes(z64_many_entries),
+            Err(PkgError::ZipBombLimitExceeded(_))
+        ));
+
+        let z64_huge_cd = build_zip64(10, 64 * 1024 * 1024);
+        assert!(matches!(
+            DocxPackage::from_bytes(z64_huge_cd),
+            Err(PkgError::ZipBombLimitExceeded(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_atomic_with_session_backup_on_readonly_dest_leaks_zero_tmp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_pkg_ro_backup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("readonly.docx");
+        let zip_bytes = build_sample_docx_bytes(&[]);
+        fs::write(&dest, &zip_bytes).unwrap();
+        let original = fs::read(&dest).unwrap();
+
+        let mut perms = fs::metadata(&dest).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dest, perms).unwrap();
+
+        let mut pkg = DocxPackage::open(&dest).unwrap();
+        pkg.set_part_string("word/document.xml", "<w:document><w:body/></w:document>");
+        let res = pkg.save_atomic(
+            &dest,
+            SaveOptions {
+                session_backup: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(res, Err(PkgError::Io(_))),
+            "expected Io error saving onto read-only target, got {res:?}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), original);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".wordx.tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leaked .wordx.tmp files: {leftover_tmps:?}"
+        );
+
+        let mut rw_perms = fs::metadata(&dest).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw_perms.set_readonly(false);
+        let _ = fs::set_permissions(&dest, rw_perms);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

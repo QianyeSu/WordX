@@ -917,6 +917,42 @@ pub fn add_comment_with_range(
     reply_to_id: Option<&str>,
     date_iso: Option<&str>,
 ) -> Result<AddCommentResult, ReviewError> {
+    let (res, _) = add_comment_with_range_and_extensible(
+        doc_xml,
+        existing_comments_xml,
+        existing_comments_ext_xml,
+        existing_comments_ids_xml,
+        None,
+        selector,
+        end_selector,
+        target_text,
+        comment_text,
+        author,
+        initials,
+        reply_to_id,
+        date_iso,
+    )?;
+    Ok(res)
+}
+
+/// Inserts a reviewer comment (or reply) across OOXML comment parts and synchronizes
+/// `word/commentsExtensible.xml` (`w16cex:commentExtensible` + `w16cex:dateUtc`) when present.
+#[allow(clippy::too_many_arguments)]
+pub fn add_comment_with_range_and_extensible(
+    doc_xml: &str,
+    existing_comments_xml: Option<&str>,
+    existing_comments_ext_xml: Option<&str>,
+    existing_comments_ids_xml: Option<&str>,
+    existing_comments_extensible_xml: Option<&str>,
+    selector: &ParaSelector,
+    end_selector: Option<&ParaSelector>,
+    target_text: Option<&str>,
+    comment_text: &str,
+    author: &str,
+    initials: Option<&str>,
+    reply_to_id: Option<&str>,
+    date_iso: Option<&str>,
+) -> Result<(AddCommentResult, Option<String>), ReviewError> {
     let index = DocumentIndex::parse(doc_xml)?;
     let para = resolve_paragraph(&index, selector)?;
     let end_para = if let Some(end_sel) = end_selector {
@@ -978,6 +1014,9 @@ pub fn add_comment_with_range(
     }
     if let Some(ids_xml) = existing_comments_ids_xml {
         collect_hex_ids(ids_xml, &mut used_hex);
+    }
+    if let Some(extensible_xml) = existing_comments_extensible_xml {
+        collect_hex_ids(extensible_xml, &mut used_hex);
     }
     let para_id_hex = alloc_unique_hex_id(&mut used_hex, comment_id ^ 0x1A2B_3C4D);
     let durable_id_hex = alloc_unique_hex_id(&mut used_hex, comment_id ^ 0x5E6F_7081);
@@ -1229,21 +1268,94 @@ pub fn add_comment_with_range(
         Some(created)
     };
 
-    Ok(AddCommentResult {
-        comment_id,
-        para_idx: para.index,
-        para_id_hex,
-        durable_id_hex,
-        anchored_text,
-        updated_doc_xml,
-        updated_comments_xml,
-        updated_comments_ext_xml,
-        updated_comments_ids_xml,
-    })
+    let updated_comments_extensible_xml = match existing_comments_extensible_xml {
+        Some(extensible_xml) => Some(sync_comments_extensible_on_add(
+            extensible_xml,
+            &durable_id_hex,
+            &date,
+        )?),
+        None => None,
+    };
+
+    Ok((
+        AddCommentResult {
+            comment_id,
+            para_idx: para.index,
+            para_id_hex,
+            durable_id_hex,
+            anchored_text,
+            updated_doc_xml,
+            updated_comments_xml,
+            updated_comments_ext_xml,
+            updated_comments_ids_xml,
+        },
+        updated_comments_extensible_xml,
+    ))
+}
+
+/// Appends a `<w16cex:commentExtensible>` entry with `w16cex:durableId` and `w16cex:dateUtc`
+/// to an existing `word/commentsExtensible.xml` payload.
+pub fn sync_comments_extensible_on_add(
+    extensible_xml: &str,
+    durable_id_hex: &str,
+    date_utc: &str,
+) -> Result<String, ReviewError> {
+    let entry = format!(
+        r#"<w16cex:commentExtensible w16cex:durableId="{}" w16cex:dateUtc="{}"/>"#,
+        escape_xml_attr(durable_id_hex),
+        escape_xml_attr(date_utc)
+    );
+    let patched_root = ensure_w16cex_ns_on_extensible(extensible_xml);
+    if patched_root.contains("</w16cex:commentsExtensible>")
+        || patched_root.contains("<w16cex:commentsExtensible")
+    {
+        insert_before_closing_or_expand(
+            &patched_root,
+            "</w16cex:commentsExtensible>",
+            "<w16cex:commentsExtensible",
+            &entry,
+            "word/commentsExtensible.xml",
+        )
+    } else {
+        insert_before_closing_or_expand(
+            &patched_root,
+            "</commentsExtensible>",
+            "<commentsExtensible",
+            &entry,
+            "word/commentsExtensible.xml",
+        )
+    }
+}
+
+fn ensure_w16cex_ns_on_extensible(extensible_xml: &str) -> String {
+    if extensible_xml.contains("xmlns:w16cex=") {
+        return extensible_xml.to_string();
+    }
+    let root_pos = extensible_xml
+        .find("<w16cex:commentsExtensible")
+        .or_else(|| extensible_xml.find("<commentsExtensible"));
+    if let Some(pos) = root_pos {
+        let rest = &extensible_xml[pos..];
+        if let Some(gt) = rest.find('>') {
+            let mut ins = pos + gt;
+            if ins > pos && extensible_xml.as_bytes()[ins - 1] == b'/' {
+                ins -= 1;
+            }
+            let mut out = String::with_capacity(extensible_xml.len() + 80);
+            out.push_str(&extensible_xml[..ins]);
+            out.push_str(
+                r#" xmlns:w16cex="http://schemas.microsoft.com/office/word/2018/wordml/cex""#,
+            );
+            out.push_str(&extensible_xml[ins..]);
+            return out;
+        }
+    }
+    extensible_xml.to_string()
 }
 
 /// Toggles `w15:done="1"` / `"0"` on the `w15:commentEx` entry in `word/commentsExtended.xml`
-/// matching the comment's `w14:paraId` in `word/comments.xml`.
+/// matching the comment's `w14:paraId` in `word/comments.xml`, cascading across all descendant
+/// replies linked via `w15:paraIdParent`.
 pub fn resolve_comment(
     comments_xml: &str,
     comments_ext_xml: &str,
@@ -1261,13 +1373,38 @@ pub fn resolve_comment(
         ))
     })?;
 
+    let ext_map = parse_comments_ext_map(comments_ext_xml)?;
+    let mut children_by_parent_para: HashMap<String, Vec<String>> = HashMap::new();
+    for (child_pid, (_, parent_pid_opt)) in &ext_map {
+        if let Some(parent_pid) = parent_pid_opt {
+            children_by_parent_para
+                .entry(parent_pid.clone())
+                .or_default()
+                .push(child_pid.clone());
+        }
+    }
+
+    let root_pid = para_id.to_ascii_uppercase();
+    let mut target_para_ids: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = vec![root_pid.clone()];
+    while let Some(cur_pid) = queue.pop() {
+        if !target_para_ids.insert(cur_pid.clone()) {
+            continue;
+        }
+        if let Some(child_pids) = children_by_parent_para.get(&cur_pid) {
+            for child_pid in child_pids {
+                queue.push(child_pid.clone());
+            }
+        }
+    }
+
     let desired_done = if done { "1" } else { "0" };
     let mut reader = Reader::from_str(comments_ext_xml);
     reader.config_mut().trim_text(false);
 
-    let mut matched_span: Option<ByteSpan> = None;
-    let mut matched_self_closing = true;
-    let mut attrs: Vec<(String, String)> = Vec::new();
+    let mut patches = PatchSet::new();
+    let mut found_root = false;
+    let mut any_changed = false;
 
     loop {
         let ev_start = reader.buffer_position() as usize;
@@ -1278,32 +1415,62 @@ pub fn resolve_comment(
 
         match ev {
             Event::Eof => break,
-            Event::Empty(ref e) | Event::Start(ref e) => {
-                if e.local_name().as_ref() == "commentEx" {
-                    let mut entry_attrs = Vec::new();
-                    let mut entry_para_id = None;
-                    for attr in e.attributes().flatten() {
-                        let k = attr.key.as_ref().to_string();
-                        let v = attr
-                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| attr.value.to_string());
-                        if attr.key.local_name().as_ref() == "paraId" {
-                            entry_para_id = Some(v.clone());
-                        }
-                        entry_attrs.push((k, v));
+            Event::Empty(ref e) | Event::Start(ref e) if e.local_name().as_ref() == "commentEx" => {
+                let is_self_closing = matches!(ev, Event::Empty(_));
+                let qname = e.name().as_ref().to_string();
+                let mut entry_attrs = Vec::new();
+                let mut entry_para_id: Option<String> = None;
+                for attr in e.attributes().flatten() {
+                    let k = attr.key.as_ref().to_string();
+                    let v = attr
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| attr.value.to_string());
+                    if attr.key.local_name().as_ref() == "paraId" {
+                        entry_para_id = Some(v.to_ascii_uppercase());
                     }
-                    if entry_para_id
-                        .as_deref()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(para_id))
-                    {
-                        matched_span = Some(ByteSpan {
-                            start: ev_start,
-                            end: ev_end,
-                        });
-                        matched_self_closing = matches!(ev, Event::Empty(_));
-                        attrs = entry_attrs;
-                        break;
+                    entry_attrs.push((k, v));
+                }
+
+                if let Some(ref pid) = entry_para_id {
+                    if target_para_ids.contains(pid) {
+                        if pid == &root_pid {
+                            found_root = true;
+                        }
+                        let existing_done = entry_attrs
+                            .iter()
+                            .find(|(k, _)| k == "w15:done" || k.ends_with(":done") || k == "done")
+                            .map(|(_, v)| v.as_str());
+                        if existing_done != Some(desired_done) {
+                            let mut replaced_done = false;
+                            let mut rebuilt = format!("<{qname}");
+                            for (k, v) in &entry_attrs {
+                                let val = if k == "w15:done" || k.ends_with(":done") || k == "done"
+                                {
+                                    replaced_done = true;
+                                    desired_done
+                                } else {
+                                    v.as_str()
+                                };
+                                rebuilt.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(val)));
+                            }
+                            if !replaced_done {
+                                rebuilt.push_str(&format!(r#" w15:done="{desired_done}""#));
+                            }
+                            if is_self_closing {
+                                rebuilt.push_str("/>");
+                            } else {
+                                rebuilt.push('>');
+                            }
+                            patches.replace(
+                                ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                rebuilt,
+                            );
+                            any_changed = true;
+                        }
                     }
                 }
             }
@@ -1311,42 +1478,16 @@ pub fn resolve_comment(
         }
     }
 
-    let span = matched_span.ok_or_else(|| {
-        ReviewError::Edit(format!(
+    if !found_root {
+        return Err(ReviewError::Edit(format!(
             "commentEx entry for paraId '{para_id}' (comment w:id='{comment_id}') not found in word/commentsExtended.xml"
-        ))
-    })?;
+        )));
+    }
 
-    let existing_done = attrs
-        .iter()
-        .find(|(k, _)| k == "w15:done" || k.ends_with(":done") || k == "done")
-        .map(|(_, v)| v.as_str());
-    if existing_done == Some(desired_done) {
+    if !any_changed {
         return Ok((comments_ext_xml.to_string(), false));
     }
 
-    let mut replaced_done = false;
-    let mut rebuilt = String::from("<w15:commentEx");
-    for (k, v) in &attrs {
-        let val = if k == "w15:done" || k.ends_with(":done") || k == "done" {
-            replaced_done = true;
-            desired_done
-        } else {
-            v.as_str()
-        };
-        rebuilt.push_str(&format!(r#" {k}="{}""#, escape_xml_attr(val)));
-    }
-    if !replaced_done {
-        rebuilt.push_str(&format!(r#" w15:done="{desired_done}""#));
-    }
-    if matched_self_closing {
-        rebuilt.push_str("/>");
-    } else {
-        rebuilt.push('>');
-    }
-
-    let mut patches = PatchSet::new();
-    patches.replace(span, rebuilt);
     let updated = patches.apply(comments_ext_xml)?;
     Ok((updated, true))
 }
@@ -1390,6 +1531,30 @@ pub fn delete_comment(
     comment_id: &str,
     cascade: bool,
 ) -> Result<DeleteCommentResult, ReviewError> {
+    let (res, _) = delete_comment_with_extensible(
+        doc_xml,
+        comments_xml,
+        comments_ext_xml,
+        comments_ids_xml,
+        None,
+        comment_id,
+        cascade,
+    )?;
+    Ok(res)
+}
+
+/// Selectively deletes comment `comment_id` (and optionally descendant replies) across all
+/// OOXML comment parts, also removing matching `<w16cex:commentExtensible>` entries from
+/// `word/commentsExtensible.xml` when present.
+pub fn delete_comment_with_extensible(
+    doc_xml: &str,
+    comments_xml: &str,
+    comments_ext_xml: Option<&str>,
+    comments_ids_xml: Option<&str>,
+    comments_extensible_xml: Option<&str>,
+    comment_id: &str,
+    cascade: bool,
+) -> Result<(DeleteCommentResult, Option<String>), ReviewError> {
     let comments = parse_comments(comments_xml)?;
     let target = comments
         .iter()
@@ -1478,20 +1643,34 @@ pub fn delete_comment(
         )?),
         None => None,
     };
+    let deleted_durable_ids = match (comments_extensible_xml, comments_ids_xml) {
+        (Some(_), Some(ids)) => collect_durable_ids_for_para_ids(ids, &deleted_para_set)?,
+        _ => HashSet::new(),
+    };
     let updated_comments_ids_xml = match comments_ids_xml {
         Some(ids) => Some(delete_entries_in_comments_ids_xml(ids, &deleted_para_set)?),
         None => None,
     };
+    let updated_comments_extensible_xml = match comments_extensible_xml {
+        Some(extensible) => Some(delete_entries_in_comments_extensible_xml(
+            extensible,
+            &deleted_durable_ids,
+        )?),
+        None => None,
+    };
 
-    Ok(DeleteCommentResult {
-        deleted_ids,
-        reparented_ids,
-        removed_doc_markers,
-        updated_doc_xml,
-        updated_comments_xml,
-        updated_comments_ext_xml,
-        updated_comments_ids_xml,
-    })
+    Ok((
+        DeleteCommentResult {
+            deleted_ids,
+            reparented_ids,
+            removed_doc_markers,
+            updated_doc_xml,
+            updated_comments_xml,
+            updated_comments_ext_xml,
+            updated_comments_ids_xml,
+        },
+        updated_comments_extensible_xml,
+    ))
 }
 
 fn delete_comment_markers_in_doc_xml(
@@ -1747,11 +1926,53 @@ fn update_comments_ext_on_delete(
     Ok(patches.apply(ext_xml)?)
 }
 
-fn delete_entries_in_comments_ids_xml(
+fn collect_durable_ids_for_para_ids(
     ids_xml: &str,
-    deleted_para_ids: &HashSet<String>,
-) -> Result<String, ReviewError> {
+    para_ids: &HashSet<String>,
+) -> Result<HashSet<String>, ReviewError> {
     let mut reader = Reader::from_str(ids_xml);
+    reader.config_mut().trim_text(false);
+    let mut durable_ids = HashSet::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
+                if e.local_name().as_ref() == "commentId" =>
+            {
+                let mut para_id: Option<String> = None;
+                let mut durable_id: Option<String> = None;
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "paraId" => para_id = Some(attr.value.trim().to_ascii_uppercase()),
+                        "durableId" => durable_id = Some(attr.value.trim().to_ascii_uppercase()),
+                        _ => {}
+                    }
+                }
+                if para_id.is_some_and(|p| para_ids.contains(&p)) {
+                    if let Some(did) = durable_id {
+                        durable_ids.insert(did);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return Err(ReviewError::Xml(e.to_string())),
+        }
+    }
+
+    Ok(durable_ids)
+}
+
+fn delete_elements_by_attr(
+    xml: &str,
+    element_local: &str,
+    attr_local: &str,
+    deleted_values: &HashSet<String>,
+) -> Result<String, ReviewError> {
+    if deleted_values.is_empty() {
+        return Ok(xml.to_string());
+    }
+    let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut patches = PatchSet::new();
     let mut deleting_start: Option<usize> = None;
@@ -1765,15 +1986,17 @@ fn delete_entries_in_comments_ids_xml(
 
         match ev {
             Event::Eof => break,
-            Event::Empty(ref e) | Event::Start(ref e) if e.local_name().as_ref() == "commentId" => {
+            Event::Empty(ref e) | Event::Start(ref e)
+                if deleting_start.is_none() && e.local_name().as_ref() == element_local =>
+            {
                 let is_empty = matches!(ev, Event::Empty(_));
-                let mut para_id: Option<String> = None;
+                let mut attr_val: Option<String> = None;
                 for attr in e.attributes().flatten() {
-                    if attr.key.local_name().as_ref() == "paraId" {
-                        para_id = Some(attr.value.trim().to_ascii_uppercase());
+                    if attr.key.local_name().as_ref() == attr_local {
+                        attr_val = Some(attr.value.trim().to_ascii_uppercase());
                     }
                 }
-                if para_id.is_some_and(|p| deleted_para_ids.contains(&p)) {
+                if attr_val.is_some_and(|v| deleted_values.contains(&v)) {
                     if is_empty {
                         patches.delete(ByteSpan {
                             start: ev_start,
@@ -1784,7 +2007,7 @@ fn delete_entries_in_comments_ids_xml(
                     }
                 }
             }
-            Event::End(ref e) if e.local_name().as_ref() == "commentId" => {
+            Event::End(ref e) if e.local_name().as_ref() == element_local => {
                 if let Some(start) = deleting_start.take() {
                     patches.delete(ByteSpan { start, end: ev_end });
                 }
@@ -1793,7 +2016,26 @@ fn delete_entries_in_comments_ids_xml(
         }
     }
 
-    Ok(patches.apply(ids_xml)?)
+    Ok(patches.apply(xml)?)
+}
+
+fn delete_entries_in_comments_ids_xml(
+    ids_xml: &str,
+    deleted_para_ids: &HashSet<String>,
+) -> Result<String, ReviewError> {
+    delete_elements_by_attr(ids_xml, "commentId", "paraId", deleted_para_ids)
+}
+
+fn delete_entries_in_comments_extensible_xml(
+    extensible_xml: &str,
+    deleted_durable_ids: &HashSet<String>,
+) -> Result<String, ReviewError> {
+    delete_elements_by_attr(
+        extensible_xml,
+        "commentExtensible",
+        "durableId",
+        deleted_durable_ids,
+    )
 }
 
 fn attr_val_by_name(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
@@ -2502,5 +2744,190 @@ mod tests {
         .unwrap();
         assert_eq!(rep.threads[1].para_idx, Some(1));
         assert_eq!(rep.threads[1].location, "p1");
+    }
+
+    #[test]
+    fn resolve_comment_cascades_across_nested_replies_and_reopens_cleanly() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Thread A and Thread B.</w:t></w:r></w:p></w:body></w:document>"#;
+
+        let r1 = add_comment(
+            doc,
+            None,
+            None,
+            None,
+            &ParaSelector::Index(0),
+            Some("Thread A"),
+            "Root comment",
+            "Reviewer 1",
+            None,
+            None,
+            Some("2026-12-01T00:00:00Z"),
+        )
+        .unwrap();
+        let r2 = add_comment(
+            &r1.updated_doc_xml,
+            Some(&r1.updated_comments_xml),
+            r1.updated_comments_ext_xml.as_deref(),
+            r1.updated_comments_ids_xml.as_deref(),
+            &ParaSelector::Index(0),
+            Some("Thread A"),
+            "Reply 1",
+            "Author",
+            None,
+            Some("1"),
+            Some("2026-12-01T00:01:00Z"),
+        )
+        .unwrap();
+        let r3 = add_comment(
+            &r2.updated_doc_xml,
+            Some(&r2.updated_comments_xml),
+            r2.updated_comments_ext_xml.as_deref(),
+            r2.updated_comments_ids_xml.as_deref(),
+            &ParaSelector::Index(0),
+            Some("Thread A"),
+            "Nested reply 2",
+            "Reviewer 1",
+            None,
+            Some("2"),
+            Some("2026-12-01T00:02:00Z"),
+        )
+        .unwrap();
+        let r4 = add_comment(
+            &r3.updated_doc_xml,
+            Some(&r3.updated_comments_xml),
+            r3.updated_comments_ext_xml.as_deref(),
+            r3.updated_comments_ids_xml.as_deref(),
+            &ParaSelector::Index(0),
+            Some("Thread B"),
+            "Unrelated root",
+            "Reviewer 2",
+            None,
+            None,
+            Some("2026-12-01T00:03:00Z"),
+        )
+        .unwrap();
+
+        let ext4 = r4.updated_comments_ext_xml.as_deref().unwrap();
+        let (resolved_ext, changed) =
+            resolve_comment(&r4.updated_comments_xml, ext4, "1", true).unwrap();
+        assert!(changed);
+        verify_well_formed_xml(&resolved_ext).unwrap();
+
+        let parsed = parse_comments_full(
+            &r4.updated_comments_xml,
+            &r4.updated_doc_xml,
+            Some(&resolved_ext),
+        )
+        .unwrap();
+        assert!(parsed[0].resolved);
+        assert!(parsed[1].resolved);
+        assert!(parsed[2].resolved);
+        assert!(!parsed[3].resolved);
+
+        // Idempotent when root and all descendants are already resolved.
+        let (_, changed_again) =
+            resolve_comment(&r4.updated_comments_xml, &resolved_ext, "1", true).unwrap();
+        assert!(!changed_again);
+
+        // Reopen root cascades back to done="0" across all replies.
+        let (reopened_ext, reopened) =
+            resolve_comment(&r4.updated_comments_xml, &resolved_ext, "1", false).unwrap();
+        assert!(reopened);
+        let parsed_reopened = parse_comments_full(
+            &r4.updated_comments_xml,
+            &r4.updated_doc_xml,
+            Some(&reopened_ext),
+        )
+        .unwrap();
+        assert!(!parsed_reopened[0].resolved);
+        assert!(!parsed_reopened[1].resolved);
+        assert!(!parsed_reopened[2].resolved);
+    }
+
+    #[test]
+    fn syncs_comments_extensible_on_add_and_delete_when_present() {
+        let doc = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First and second.</w:t></w:r></w:p></w:body></w:document>"#;
+        let extensible_init = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w16cex:commentsExtensible xmlns:w16cex="http://schemas.microsoft.com/office/word/2018/wordml/cex" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w16cex"/>"#;
+
+        let (r1, cex1) = add_comment_with_range_and_extensible(
+            doc,
+            None,
+            None,
+            None,
+            Some(extensible_init),
+            &ParaSelector::Index(0),
+            None,
+            Some("First"),
+            "Parent",
+            "Reviewer 1",
+            None,
+            None,
+            Some("2026-12-01T10:00:00Z"),
+        )
+        .unwrap();
+        let cex1 = cex1.unwrap();
+        verify_well_formed_xml(&cex1).unwrap();
+        assert!(cex1.contains(&format!(
+            r#"w16cex:durableId="{}" w16cex:dateUtc="2026-12-01T10:00:00Z""#,
+            r1.durable_id_hex
+        )));
+
+        let (r2, cex2) = add_comment_with_range_and_extensible(
+            &r1.updated_doc_xml,
+            Some(&r1.updated_comments_xml),
+            r1.updated_comments_ext_xml.as_deref(),
+            r1.updated_comments_ids_xml.as_deref(),
+            Some(&cex1),
+            &ParaSelector::Index(0),
+            None,
+            Some("First"),
+            "Reply",
+            "Author",
+            None,
+            Some("1"),
+            Some("2026-12-01T11:00:00Z"),
+        )
+        .unwrap();
+        let cex2 = cex2.unwrap();
+
+        let (r3, cex3) = add_comment_with_range_and_extensible(
+            &r2.updated_doc_xml,
+            Some(&r2.updated_comments_xml),
+            r2.updated_comments_ext_xml.as_deref(),
+            r2.updated_comments_ids_xml.as_deref(),
+            Some(&cex2),
+            &ParaSelector::Index(0),
+            None,
+            Some("second"),
+            "Keep me",
+            "Reviewer 2",
+            None,
+            None,
+            Some("2026-12-01T12:00:00Z"),
+        )
+        .unwrap();
+        let cex3 = cex3.unwrap();
+        verify_well_formed_xml(&cex3).unwrap();
+        assert!(cex3.contains(&r1.durable_id_hex));
+        assert!(cex3.contains(&r2.durable_id_hex));
+        assert!(cex3.contains(&r3.durable_id_hex));
+
+        // Cascade delete of #1 removes #1 and #2 from commentsExtensible.xml, preserving #3.
+        let (del_res, cex_after) = delete_comment_with_extensible(
+            &r3.updated_doc_xml,
+            &r3.updated_comments_xml,
+            r3.updated_comments_ext_xml.as_deref(),
+            r3.updated_comments_ids_xml.as_deref(),
+            Some(&cex3),
+            "1",
+            true,
+        )
+        .unwrap();
+        assert_eq!(del_res.deleted_ids.len(), 2);
+        let cex_after = cex_after.unwrap();
+        verify_well_formed_xml(&cex_after).unwrap();
+        assert!(!cex_after.contains(&r1.durable_id_hex));
+        assert!(!cex_after.contains(&r2.durable_id_hex));
+        assert!(cex_after.contains(&r3.durable_id_hex));
     }
 }

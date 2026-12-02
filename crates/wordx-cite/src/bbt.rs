@@ -12,6 +12,8 @@ use crate::bib_file::{csl_object_to_bib_entry, parse_csl_json, parse_csl_value};
 pub const DEFAULT_BBT_ENDPOINT: &str = "127.0.0.1:23119";
 pub const DEFAULT_BBT_RPC_PATH: &str = "/better-bibtex/json-rpc";
 pub const DEFAULT_BBT_TIMEOUT_MS: u64 = 150;
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 
 /// Minimal zero-dependency Better BibTeX JSON-RPC 2.0 client over `std::net::TcpStream`
 /// with bounded connect/read/write timeouts (default `127.0.0.1:23119`, `150ms`).
@@ -195,63 +197,362 @@ fn parse_endpoint(raw: &str) -> Result<(String, String), CiteError> {
     }
 }
 
-fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, CiteError> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 2048];
-    let mut header_end: Option<usize> = None;
-    let mut content_length: Option<usize> = None;
+pub(crate) struct BoundedHttpResponse {
+    pub status_code: u16,
+    pub status_line: String,
+    pub body: Vec<u8>,
+}
 
-    loop {
-        if let (Some(hend), Some(clen)) = (header_end, content_length) {
-            if buf.len() >= hend + 4 + clen {
-                break;
-            }
+pub(crate) fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let crlf = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, i + 4));
+    let lf = buf
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|i| (i, i + 2));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkPhase {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrlf { saw_cr: bool },
+    Trailers,
+    Done,
+}
+
+struct IncrementalChunkedDecoder {
+    phase: ChunkPhase,
+    pos: usize,
+    out: Vec<u8>,
+}
+
+impl IncrementalChunkedDecoder {
+    fn new(start_pos: usize) -> Self {
+        Self {
+            phase: ChunkPhase::SizeLine,
+            pos: start_pos,
+            out: Vec::new(),
         }
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if header_end.is_none() {
-            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-                header_end = Some(pos);
-                let headers = String::from_utf8_lossy(&buf[..pos]);
-                let status_ok = headers
-                    .lines()
-                    .next()
-                    .is_some_and(|line| line.contains(" 200 "));
-                if !status_ok {
-                    let status_line = headers.lines().next().unwrap_or("<empty>");
-                    return Err(CiteError::BibParse(format!(
-                        "Better BibTeX HTTP error: {status_line}"
-                    )));
-                }
-                for line in headers.lines().skip(1) {
-                    if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_length = v.trim().parse::<usize>().ok();
+    }
+
+    fn advance(
+        &mut self,
+        raw: &[u8],
+        max_body_bytes: usize,
+        context: &str,
+        make_err: fn(String) -> CiteError,
+    ) -> Result<bool, CiteError> {
+        loop {
+            match self.phase {
+                ChunkPhase::SizeLine => {
+                    let Some(rel_nl) = raw[self.pos..].iter().position(|&b| b == b'\n') else {
+                        if raw.len().saturating_sub(self.pos) > MAX_HTTP_HEADER_BYTES {
+                            return Err(make_err(format!(
+                                "HTTP chunk header from {context} exceeds maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                            )));
                         }
+                        return Ok(false);
+                    };
+                    let line_end = self.pos + rel_nl;
+                    let line_bytes = if line_end > self.pos && raw[line_end - 1] == b'\r' {
+                        &raw[self.pos..line_end - 1]
+                    } else {
+                        &raw[self.pos..line_end]
+                    };
+                    if line_bytes.len() > MAX_HTTP_HEADER_BYTES {
+                        return Err(make_err(format!(
+                            "HTTP chunk header from {context} exceeds maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                        )));
+                    }
+                    let line_str = std::str::from_utf8(line_bytes).map_err(|e| {
+                        make_err(format!("non-UTF-8 chunk header from {context}: {e}"))
+                    })?;
+                    let hex_len = line_str.split(';').next().unwrap_or("").trim();
+                    let chunk_len = usize::from_str_radix(hex_len, 16).map_err(|e| {
+                        make_err(format!(
+                            "invalid chunk size '{hex_len}' from {context}: {e}"
+                        ))
+                    })?;
+                    self.pos = line_end + 1;
+
+                    if chunk_len == 0 {
+                        self.phase = ChunkPhase::Trailers;
+                    } else {
+                        if self
+                            .out
+                            .len()
+                            .checked_add(chunk_len)
+                            .is_none_or(|total| total > max_body_bytes)
+                        {
+                            return Err(make_err(format!(
+                                "chunked HTTP response from {context} exceeds maximum allowed {max_body_bytes} bytes"
+                            )));
+                        }
+                        self.phase = ChunkPhase::Data {
+                            remaining: chunk_len,
+                        };
                     }
                 }
+                ChunkPhase::Data { remaining } => {
+                    let avail = raw.len().saturating_sub(self.pos);
+                    if avail == 0 {
+                        return Ok(false);
+                    }
+                    let take = avail.min(remaining);
+                    self.out.extend_from_slice(&raw[self.pos..self.pos + take]);
+                    self.pos += take;
+                    let rem = remaining - take;
+                    if rem == 0 {
+                        self.phase = ChunkPhase::DataCrlf { saw_cr: false };
+                    } else {
+                        self.phase = ChunkPhase::Data { remaining: rem };
+                        return Ok(false);
+                    }
+                }
+                ChunkPhase::DataCrlf { saw_cr } => {
+                    if self.pos >= raw.len() {
+                        return Ok(false);
+                    }
+                    if !saw_cr {
+                        if raw[self.pos] == b'\r' {
+                            self.pos += 1;
+                            self.phase = ChunkPhase::DataCrlf { saw_cr: true };
+                        } else if raw[self.pos] == b'\n' {
+                            self.pos += 1;
+                            self.phase = ChunkPhase::SizeLine;
+                        } else {
+                            return Err(make_err(format!(
+                                "malformed HTTP chunk terminator from {context}"
+                            )));
+                        }
+                    } else if raw[self.pos] == b'\n' {
+                        self.pos += 1;
+                        self.phase = ChunkPhase::SizeLine;
+                    } else {
+                        return Err(make_err(format!(
+                            "malformed HTTP chunk terminator from {context}"
+                        )));
+                    }
+                }
+                ChunkPhase::Trailers => {
+                    let Some(rel_nl) = raw[self.pos..].iter().position(|&b| b == b'\n') else {
+                        if raw.len().saturating_sub(self.pos) > MAX_HTTP_HEADER_BYTES {
+                            return Err(make_err(format!(
+                                "HTTP chunk trailers from {context} exceed maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                            )));
+                        }
+                        return Ok(false);
+                    };
+                    let line_end = self.pos + rel_nl;
+                    let trailer_line = if line_end > self.pos && raw[line_end - 1] == b'\r' {
+                        &raw[self.pos..line_end - 1]
+                    } else {
+                        &raw[self.pos..line_end]
+                    };
+                    if trailer_line.len() > MAX_HTTP_HEADER_BYTES {
+                        return Err(make_err(format!(
+                            "HTTP chunk trailers from {context} exceed maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                        )));
+                    }
+                    self.pos = line_end + 1;
+                    if trailer_line.is_empty() {
+                        self.phase = ChunkPhase::Done;
+                        return Ok(true);
+                    }
+                }
+                ChunkPhase::Done => return Ok(true),
             }
         }
     }
 
-    let hend = header_end.ok_or_else(|| {
-        CiteError::BibParse("incomplete HTTP response from Better BibTeX RPC".into())
-    })?;
-    let body_start = hend + 4;
-    let body = if let Some(clen) = content_length {
-        let end = (body_start + clen).min(buf.len());
-        buf[body_start..end].to_vec()
-    } else {
-        buf[body_start..].to_vec()
-    };
-    Ok(body)
+    fn finish_eof(
+        self,
+        context: &str,
+        make_err: fn(String) -> CiteError,
+    ) -> Result<Vec<u8>, CiteError> {
+        match self.phase {
+            ChunkPhase::Done | ChunkPhase::Trailers => Ok(self.out),
+            ChunkPhase::SizeLine => Err(make_err(format!(
+                "truncated chunked HTTP response from {context}"
+            ))),
+            ChunkPhase::Data { .. } => Err(make_err(format!(
+                "incomplete HTTP chunk payload from {context}"
+            ))),
+            ChunkPhase::DataCrlf { .. } => Err(make_err(format!(
+                "truncated chunk terminator from {context}"
+            ))),
+        }
+    }
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+pub(crate) fn read_bounded_http_response(
+    stream: &mut TcpStream,
+    max_body_bytes: usize,
+    context: &str,
+    make_err: fn(String) -> CiteError,
+) -> Result<BoundedHttpResponse, CiteError> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut hdr_info: Option<(usize, usize)> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut chunk_decoder: Option<IncrementalChunkedDecoder> = None;
+    let mut total_body_wire = 0usize;
+    let mut status_code: u16 = 0;
+    let mut status_line = String::new();
+    let max_wire_chunked = max_body_bytes.saturating_add(MAX_HTTP_HEADER_BYTES);
+
+    loop {
+        if let Some((_, body_start)) = hdr_info {
+            if is_chunked {
+                let dec =
+                    chunk_decoder.get_or_insert_with(|| IncrementalChunkedDecoder::new(body_start));
+                if dec.advance(&raw, max_body_bytes, context, make_err)? {
+                    return Ok(BoundedHttpResponse {
+                        status_code,
+                        status_line,
+                        body: std::mem::take(&mut dec.out),
+                    });
+                }
+                if dec.pos > 0 {
+                    let rem = raw.len() - dec.pos;
+                    raw.copy_within(dec.pos.., 0);
+                    raw.truncate(rem);
+                    dec.pos = 0;
+                }
+            } else if let Some(len) = content_length {
+                if raw.len().saturating_sub(body_start) >= len {
+                    break;
+                }
+            }
+        }
+
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(CiteError::Io(e)),
+        };
+        raw.extend_from_slice(&chunk[..n]);
+
+        if hdr_info.is_none() {
+            if let Some((hdr_end, body_start)) = find_header_end(&raw) {
+                if hdr_end > MAX_HTTP_HEADER_BYTES {
+                    return Err(make_err(format!(
+                        "HTTP response headers from {context} exceed maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                    )));
+                }
+                let hdr_str = std::str::from_utf8(&raw[..hdr_end]).map_err(|e| {
+                    make_err(format!(
+                        "non-UTF-8 HTTP response header from {context}: {e}"
+                    ))
+                })?;
+                let mut lines = hdr_str.lines();
+                let first_line = lines.next().unwrap_or("");
+                status_line = first_line.to_string();
+                status_code = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .ok_or_else(|| {
+                        make_err(format!(
+                            "malformed HTTP status line from {context}: '{first_line}'"
+                        ))
+                    })?;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        let kl = k.trim();
+                        let vl = v.trim();
+                        if kl.eq_ignore_ascii_case("content-length") {
+                            let parsed = vl.parse::<usize>().map_err(|e| {
+                                make_err(format!(
+                                    "invalid Content-Length '{vl}' from {context}: {e}"
+                                ))
+                            })?;
+                            if parsed > max_body_bytes {
+                                return Err(make_err(format!(
+                                    "HTTP response Content-Length {parsed} bytes from {context} exceeds maximum allowed {max_body_bytes} bytes"
+                                )));
+                            }
+                            content_length = Some(parsed);
+                        } else if kl.eq_ignore_ascii_case("transfer-encoding")
+                            && vl
+                                .split(',')
+                                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                        {
+                            is_chunked = true;
+                        }
+                    }
+                }
+                total_body_wire = raw.len().saturating_sub(body_start);
+                hdr_info = Some((hdr_end, body_start));
+            } else if raw.len() > MAX_HTTP_HEADER_BYTES {
+                return Err(make_err(format!(
+                    "HTTP response headers from {context} exceed maximum allowed {MAX_HTTP_HEADER_BYTES} bytes"
+                )));
+            }
+        } else {
+            total_body_wire = total_body_wire.saturating_add(n);
+        }
+
+        if hdr_info.is_some() {
+            if is_chunked {
+                if total_body_wire > max_wire_chunked {
+                    return Err(make_err(format!(
+                        "chunked HTTP response from {context} exceeds maximum allowed {max_body_bytes} bytes"
+                    )));
+                }
+            } else if content_length.is_none() && total_body_wire > max_body_bytes {
+                return Err(make_err(format!(
+                    "HTTP response body from {context} exceeds maximum allowed {max_body_bytes} bytes"
+                )));
+            }
+        }
+    }
+
+    let (_, body_start) = hdr_info
+        .ok_or_else(|| make_err(format!("empty or incomplete HTTP response from {context}")))?;
+    let body = if is_chunked {
+        let mut dec = chunk_decoder.unwrap_or_else(|| IncrementalChunkedDecoder::new(body_start));
+        let _ = dec.advance(&raw, max_body_bytes, context, make_err)?;
+        dec.finish_eof(context, make_err)?
+    } else if let Some(len) = content_length {
+        let end = body_start.saturating_add(len).min(raw.len());
+        raw[body_start..end].to_vec()
+    } else {
+        raw[body_start..].to_vec()
+    };
+
+    Ok(BoundedHttpResponse {
+        status_code,
+        status_line,
+        body,
+    })
+}
+
+fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, CiteError> {
+    let resp = read_bounded_http_response(
+        stream,
+        MAX_HTTP_RESPONSE_BYTES,
+        "Better BibTeX RPC",
+        CiteError::BibParse,
+    )?;
+    if resp.status_code != 200 {
+        return Err(CiteError::BibParse(format!(
+            "Better BibTeX HTTP error: {}",
+            resp.status_line
+        )));
+    }
+    Ok(resp.body)
 }
 
 fn normalize_bbt_search_item(raw: &Value) -> Result<Map<String, Value>, CiteError> {
@@ -440,5 +741,156 @@ mod tests {
             "BBT timeout took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn bbt_rpc_decodes_chunked_transfer_encoding_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": [{
+                    "citekey": "Chunked2025",
+                    "itemKey": "ZOTCHK01",
+                    "type": "article-journal",
+                    "title": "Chunked Transfer Study",
+                    "creators": [{ "creatorType": "author", "firstName": "Grace", "lastName": "Hopper" }],
+                    "publicationTitle": "Systems Journal",
+                    "date": "2025"
+                }]
+            })
+            .to_string();
+            let mid = body.len() / 2;
+            let (part1, part2) = body.split_at(mid);
+            let payload = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x};ext=1\r\n{part1}\r\n{:x}\r\n{part2}\r\n0\r\n\r\n",
+                part1.len(),
+                part2.len()
+            );
+            let _ = stream.write_all(payload.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let client = BbtClient::new(format!("http://{addr}"), Duration::from_millis(1000));
+        let hits = client.search_entries("Chunked", 5).unwrap();
+        handle.join().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "Chunked2025");
+        assert_eq!(hits[0].first_author, "Hopper");
+        assert_eq!(hits[0].year, "2025");
+    }
+
+    #[test]
+    fn bbt_rpc_incremental_chunked_decoder_handles_split_boundaries_and_many_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": [{
+                    "citekey": "SplitChunk2026",
+                    "itemKey": "ZOTSPLIT",
+                    "type": "article-journal",
+                    "title": format!("Incremental Chunk {}", "A".repeat(8192)),
+                    "creators": [{ "creatorType": "author", "firstName": "Ada", "lastName": "Lovelace" }],
+                    "publicationTitle": "Computing",
+                    "date": "2026"
+                }]
+            })
+            .to_string();
+
+            let mut wire = Vec::from(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    .as_slice(),
+            );
+            for chunk in body.as_bytes().chunks(37) {
+                wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                wire.extend_from_slice(chunk);
+                wire.extend_from_slice(b"\r\n");
+            }
+            wire.extend_from_slice(b"0\r\nX-Trailer: ok\r\n\r\n");
+
+            // Send in tiny 13-byte slices to split across chunk headers, payloads, CRLFs, and trailers.
+            for piece in wire.chunks(13) {
+                let _ = stream.write_all(piece);
+                let _ = stream.flush();
+            }
+        });
+
+        let client = BbtClient::new(format!("http://{addr}"), Duration::from_millis(2000));
+        let hits = client.search_entries("SplitChunk", 5).unwrap();
+        handle.join().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "SplitChunk2026");
+        assert_eq!(hits[0].first_author, "Lovelace");
+    }
+
+    #[test]
+    fn bbt_rpc_rejects_oversized_http_response_by_content_length_and_stream() {
+        let cases: Vec<Box<dyn FnOnce(&mut TcpStream) + Send>> = vec![
+            Box::new(|stream| {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_HTTP_RESPONSE_BYTES + 1
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.flush();
+            }),
+            Box::new(|stream| {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                    MAX_HTTP_RESPONSE_BYTES + 1
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.flush();
+            }),
+            Box::new(|stream| {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
+                }
+                let block = vec![b'x'; 64 * 1024];
+                let mut sent = 0usize;
+                while sent <= MAX_HTTP_RESPONSE_BYTES {
+                    if stream.write_all(&block).is_err() {
+                        break;
+                    }
+                    sent += block.len();
+                }
+                let _ = stream.flush();
+            }),
+        ];
+
+        for send_resp in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf);
+                send_resp(&mut stream);
+            });
+
+            let client = BbtClient::new(format!("http://{addr}"), Duration::from_millis(3000));
+            let err = client.search_entries("Oversized", 5).unwrap_err();
+            handle.join().unwrap();
+            assert!(
+                matches!(err, CiteError::BibParse(_)),
+                "expected BibParse cap error, got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("exceeds maximum allowed"),
+                "unexpected error message: {err}"
+            );
+        }
     }
 }

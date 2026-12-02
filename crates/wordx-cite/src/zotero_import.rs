@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::backend::generate_citation_id;
+pub use crate::bbt::MAX_HTTP_RESPONSE_BYTES;
+use crate::bbt::read_bounded_http_response;
 use crate::endnote::{extract_4digit_year, strip_doi_prefix};
 use crate::zotero_db::{
     is_cjk_institutional_name, is_unsplit_cjk_personal_name, split_cjk_personal_name,
@@ -114,30 +116,16 @@ pub fn resolve_zotero_port(explicit: Option<u16>) -> u16 {
 }
 
 pub fn redact_home_path(raw: &str) -> String {
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("USERPROFILE")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
-    redact_home_with(raw, home.as_deref())
+    crate::csl_styles::redact_home_path(raw)
 }
 
+#[cfg(test)]
 pub(crate) fn redact_home_with(raw: &str, home: Option<&str>) -> String {
-    let Some(home_raw) = home else {
-        return raw.to_string();
-    };
-    let trimmed = home_raw.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return raw.to_string();
-    }
-    raw.replace(trimmed, "~")
+    crate::csl_styles::redact_home_with(raw, home)
 }
 
 pub fn redact_path_display(path: &Path) -> String {
-    redact_home_path(&path.display().to_string())
+    crate::csl_styles::redact_home_path(&path.display().to_string())
 }
 
 fn csl_type_to_zotero_item_type(csl_type: &str) -> &'static str {
@@ -621,67 +609,6 @@ fn next_session_id() -> String {
     format!("wordx-{millis}-{}", generate_citation_id())
 }
 
-fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
-    for (idx, win) in buf.windows(4).enumerate() {
-        if win == b"\r\n\r\n" {
-            return Some((idx, idx + 4));
-        }
-    }
-    for (idx, win) in buf.windows(2).enumerate() {
-        if win == b"\n\n" {
-            return Some((idx, idx + 2));
-        }
-    }
-    None
-}
-
-fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, CiteError> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let mut line_end = None;
-        for i in pos..raw.len() {
-            if raw[i] == b'\n' {
-                line_end = Some(i);
-                break;
-            }
-        }
-        let end = line_end.ok_or_else(|| {
-            CiteError::Connector(
-                "truncated chunked HTTP response from Zotero Connector".to_string(),
-            )
-        })?;
-        let line_bytes = if end > pos && raw[end - 1] == b'\r' {
-            &raw[pos..end - 1]
-        } else {
-            &raw[pos..end]
-        };
-        let line_str = std::str::from_utf8(line_bytes).map_err(|e| {
-            CiteError::Connector(format!("non-UTF-8 chunk header from Zotero Connector: {e}"))
-        })?;
-        let hex_len = line_str.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_len, 16)
-            .map_err(|e| CiteError::Connector(format!("invalid chunk size '{hex_len}': {e}")))?;
-        pos = end + 1;
-        if chunk_len == 0 {
-            break;
-        }
-        if pos + chunk_len > raw.len() {
-            return Err(CiteError::Connector(
-                "incomplete HTTP chunk payload from Zotero Connector".to_string(),
-            ));
-        }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
-            pos += 2;
-        } else if pos < raw.len() && raw[pos] == b'\n' {
-            pos += 1;
-        }
-    }
-    Ok(out)
-}
-
 fn connector_http_request(
     port: u16,
     method: &str,
@@ -716,89 +643,21 @@ fn connector_http_request(
     }
     stream.flush()?;
 
-    let mut raw = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let mut hdr_info: Option<(usize, usize)> = None;
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    let mut status_code: u16 = 0;
-
-    loop {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-        if hdr_info.is_none() {
-            if let Some((hdr_end, body_start)) = find_header_end(&raw) {
-                let hdr_str = std::str::from_utf8(&raw[..hdr_end]).map_err(|e| {
-                    CiteError::Connector(format!(
-                        "non-UTF-8 HTTP response header from Zotero Connector: {e}"
-                    ))
-                })?;
-                let mut lines = hdr_str.lines();
-                let status_line = lines.next().unwrap_or("");
-                status_code = status_line
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .ok_or_else(|| {
-                        CiteError::Connector(format!(
-                            "malformed HTTP status line from Zotero Connector: '{status_line}'"
-                        ))
-                    })?;
-                for line in lines {
-                    if let Some((k, v)) = line.split_once(':') {
-                        let kl = k.trim().to_ascii_lowercase();
-                        let vl = v.trim();
-                        if kl == "content-length" {
-                            content_length = vl.parse::<usize>().ok();
-                        } else if kl == "transfer-encoding"
-                            && vl.to_ascii_lowercase().contains("chunked")
-                        {
-                            is_chunked = true;
-                        }
-                    }
-                }
-                hdr_info = Some((hdr_end, body_start));
-            }
-        }
-        if let Some((_, body_start)) = hdr_info {
-            if let Some(len) = content_length {
-                if raw.len() >= body_start + len {
-                    break;
-                }
-            } else if is_chunked {
-                let body_slice = &raw[body_start..];
-                if body_slice.ends_with(b"0\r\n\r\n") || body_slice == b"0\r\n\r\n" {
-                    break;
-                }
-            }
-        }
-    }
-
-    let (_, body_start) = hdr_info.ok_or_else(|| {
-        CiteError::Connector(format!(
-            "empty or incomplete HTTP response from Zotero Connector on port {port}"
-        ))
-    })?;
-    let body_raw = if let Some(len) = content_length {
-        let end = (body_start + len).min(raw.len());
-        raw[body_start..end].to_vec()
-    } else if is_chunked {
-        decode_chunked_body(&raw[body_start..])?
-    } else {
-        raw[body_start..].to_vec()
-    };
-
-    let body_text = std::str::from_utf8(&body_raw)
+    let context = format!("Zotero Connector on port {port}");
+    let resp = read_bounded_http_response(
+        &mut stream,
+        MAX_HTTP_RESPONSE_BYTES,
+        &context,
+        CiteError::Connector,
+    )?;
+    let body_text = std::str::from_utf8(&resp.body)
         .map_err(|e| {
             CiteError::Connector(format!(
                 "non-UTF-8 HTTP response body from Zotero Connector: {e}"
             ))
         })?
         .to_string();
-    Ok((status_code, body_text))
+    Ok((resp.status_code, body_text))
 }
 
 fn connector_ping(port: u16) -> Result<(), CiteError> {
@@ -1107,9 +966,11 @@ pub fn import_bib_files_to_zotero(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bbt::find_header_end;
     use crate::bib_file::{parse_bibtex, parse_csl_json, parse_ris};
     use rusqlite::Connection;
     use std::fs;
+    use std::io::Read;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -1804,5 +1665,64 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connector_http_request_rejects_oversized_response() {
+        let cases: Vec<Box<dyn FnOnce(&mut TcpStream) + Send>> = vec![
+            Box::new(|stream| {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_HTTP_RESPONSE_BYTES + 1
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.flush();
+            }),
+            Box::new(|stream| {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                    MAX_HTTP_RESPONSE_BYTES + 1
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.flush();
+            }),
+            Box::new(|stream| {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
+                }
+                let block = vec![b'a'; 64 * 1024];
+                let mut sent = 0usize;
+                while sent <= MAX_HTTP_RESPONSE_BYTES {
+                    if stream.write_all(&block).is_err() {
+                        break;
+                    }
+                    sent += block.len();
+                }
+                let _ = stream.flush();
+            }),
+        ];
+
+        for send_resp in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_http_request(&mut stream);
+                send_resp(&mut stream);
+            });
+
+            let err =
+                connector_http_request(port, "GET", "/connector/ping", None, &[]).unwrap_err();
+            handle.join().unwrap();
+            assert!(
+                matches!(err, CiteError::Connector(_)),
+                "expected Connector cap error, got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("exceeds maximum allowed"),
+                "unexpected error message: {err}"
+            );
+        }
     }
 }

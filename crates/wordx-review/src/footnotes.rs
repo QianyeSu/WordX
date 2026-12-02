@@ -967,7 +967,10 @@ fn build_note_element(id: u64, note_text: &str, kind: NoteKind) -> String {
     let ref_style = kind.ref_style();
     let mark_tag = kind.mark_tag();
 
-    let lines: Vec<&str> = note_text.split('\n').collect();
+    let lines: Vec<&str> = note_text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
     let mut inner = String::new();
     for (idx, line) in lines.iter().enumerate() {
         if idx == 0 {
@@ -1635,5 +1638,27 @@ mod tests {
                 .updated_dest_notes_xml
                 .contains("ADDIN ZOTERO_ITEM CSL_CITATION")
         );
+    }
+
+    #[test]
+    fn crlf_multiline_note_strips_carriage_returns_from_wt() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Claim</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#
+        );
+        let res = add_note(
+            doc,
+            None,
+            &ParaSelector::Index(0),
+            None,
+            "First line\r\nSecond line\r",
+            NoteKind::Footnote,
+        )
+        .unwrap();
+        assert!(!res.updated_notes_xml.contains('\r'));
+        assert!(res.updated_notes_xml.contains(" First line</w:t>"));
+        assert!(res.updated_notes_xml.contains("<w:t>Second line</w:t>"));
     }
 }

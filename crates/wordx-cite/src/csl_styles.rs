@@ -12,17 +12,124 @@ use crate::CiteError;
 use crate::bib_sync::PreviewCiteStyle;
 use crate::zotero_db::discover_zotero_styles_dir;
 
+fn strip_verbatim_drive_prefix(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return rest;
+        }
+    }
+    s
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_home_boundary(ch: Option<char>) -> bool {
+    ch.is_none_or(|c| !c.is_alphanumeric() && c != '_')
+}
+
+fn match_windows_home_at(slice: &str, home_trimmed: &str) -> Option<usize> {
+    let (prefix_len, rest) = if let Some(after) = slice.strip_prefix(r"\\?\") {
+        (4, after)
+    } else {
+        (0, slice)
+    };
+    let mut r_chars = rest.char_indices();
+    let mut h_chars = home_trimmed.chars();
+    let mut matched_rest_end = 0;
+    for hc in &mut h_chars {
+        let (idx, rc) = r_chars.next()?;
+        let eq = if (hc == '/' || hc == '\\') && (rc == '/' || rc == '\\') {
+            true
+        } else if hc.is_ascii() && rc.is_ascii() {
+            hc.eq_ignore_ascii_case(&rc)
+        } else {
+            hc == rc || hc.to_lowercase().eq(rc.to_lowercase())
+        };
+        if !eq {
+            return None;
+        }
+        matched_rest_end = idx + rc.len_utf8();
+    }
+    if !is_home_boundary(rest[matched_rest_end..].chars().next()) {
+        return None;
+    }
+    Some(prefix_len + matched_rest_end)
+}
+
+pub(crate) fn redact_home_with(raw: &str, home: Option<&str>) -> String {
+    let Some(home_raw) = home else {
+        return raw.to_string();
+    };
+    let trimmed = strip_verbatim_drive_prefix(home_raw.trim()).trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return raw.to_string();
+    }
+
+    let windows_mode = is_windows_drive_path(trimmed) || trimmed.contains('\\');
+    if !windows_mode {
+        let mut out = String::with_capacity(raw.len());
+        let mut pos = 0;
+        while let Some(rel) = raw[pos..].find(trimmed) {
+            let start = pos + rel;
+            let end = start + trimmed.len();
+            let prev_ok = is_home_boundary(raw[..start].chars().next_back());
+            let next_ok = is_home_boundary(raw[end..].chars().next());
+            if prev_ok && next_ok {
+                out.push_str(&raw[pos..start]);
+                out.push('~');
+                pos = end;
+            } else {
+                let step = raw[start..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&raw[pos..start + step]);
+                pos = start + step;
+            }
+        }
+        out.push_str(&raw[pos..]);
+        return out;
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let prev_ok = is_home_boundary(raw[..i].chars().next_back());
+        if prev_ok {
+            if let Some(matched_len) = match_windows_home_at(&raw[i..], trimmed) {
+                out.push('~');
+                i += matched_len;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Redacts `$HOME` (or `%USERPROFILE%`) occurrences to `~` so CLI/JSON diagnostics
 /// never leak personal user directory paths.
 pub fn redact_home_path(raw: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home_str = home.to_string_lossy();
-        let trimmed = home_str.trim_end_matches(['/', '\\']);
-        if !trimmed.is_empty() {
-            return raw.replace(trimmed, "~");
-        }
+    let mut candidates: Vec<String> = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(|var| std::env::var_os(var))
+        .map(|val| val.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    // Apply longer home prefixes first so a shorter prefix cannot mask a longer one.
+    candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut out = raw.to_string();
+    for home in candidates {
+        out = redact_home_with(&out, Some(&home));
     }
-    raw.to_string()
+    out
 }
 
 /// Metadata parsed from a `.csl` file's `<style>` attributes and `<info>...</info>` header.
@@ -1351,5 +1458,40 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_home_handles_windows_verbatim_and_mixed_case_synthetic_paths() {
+        assert_eq!(
+            redact_home_with(r"\\?\D:\Home\Alice\docs\paper.docx", Some(r"D:\Home\Alice")),
+            r"~\docs\paper.docx"
+        );
+        assert_eq!(
+            redact_home_with(r"d:\home\ALICE\docs\paper.docx", Some(r"D:\Home\Alice")),
+            r"~\docs\paper.docx"
+        );
+        assert_eq!(
+            redact_home_with(r"\\?\c:\work\Bob\paper.docx", Some(r"\\?\C:\Work\bob\")),
+            r"~\paper.docx"
+        );
+        assert_eq!(
+            redact_home_with("D:/Home/Alice/docs/paper.docx", Some(r"D:\Home\Alice")),
+            "~/docs/paper.docx"
+        );
+        assert_eq!(
+            redact_home_with(
+                r"failed at '\\?\d:\HOME\alice\doc.docx'",
+                Some(r"D:\Home\Alice")
+            ),
+            r"failed at '~\doc.docx'"
+        );
+        assert_eq!(
+            redact_home_with(r"D:\Home\Alice2\paper.docx", Some(r"D:\Home\Alice")),
+            r"D:\Home\Alice2\paper.docx"
+        );
+        assert_eq!(
+            redact_home_with("/home/Alice/doc.docx", Some("/home/alice")),
+            "/home/Alice/doc.docx"
+        );
     }
 }
