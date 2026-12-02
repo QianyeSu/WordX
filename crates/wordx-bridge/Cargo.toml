@@ -11,4 +11,9 @@ description = "Cross-platform Microsoft Word coordination bridge (macOS AppleScr
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+zip.workspace = true
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dev-dependencies]
 zip.workspace = true

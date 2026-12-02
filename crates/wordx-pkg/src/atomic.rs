@@ -465,7 +465,9 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, PkgError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PkgError, sha256_file_hex, sha256_hex, temp_path_for, write_bytes_atomic};
+    #[cfg(windows)]
+    use super::PkgError;
+    use super::{sha256_file_hex, sha256_hex, temp_path_for, write_bytes_atomic};
     use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
