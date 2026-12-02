@@ -26,13 +26,14 @@ use wordx_review::{
     apply_meta_set, audit_media_references, audit_package_security, convert_note, delete_bookmark,
     delete_note_with_opts, ensure_notes_in_content_types, ensure_notes_in_rels,
     ensure_styles_in_content_types, ensure_styles_in_rels, ensure_theme_in_content_types,
-    ensure_theme_in_rels, export_markdown, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
+    ensure_theme_in_rels, fix_duplicate_docpr_ids_in_parts, import_styles_xml,
     insert_numbered_equation, inspect_chart, inspect_full_metadata, inspect_metadata,
     is_macro_or_activex_part, list_bookmarks, list_charts, list_hyperlinks, list_notes,
-    list_numbered_paragraphs, normalize_macro_enabled_content_types, parse_csv_f64_values,
-    parse_csv_strings, prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml,
-    restart_list_range, sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set,
-    set_note_props, source_part_for_rels, split_package, strip_external_template_in_settings,
+    list_numbered_paragraphs, markdown::export_markdown_with_media_sink,
+    normalize_macro_enabled_content_types, parse_csv_f64_values, parse_csv_strings,
+    prune_content_type_overrides_for_parts, prune_unused_media_rels_in_xml, restart_list_range,
+    sanitize_app_xml, sanitize_core_xml, sdt_get, sdt_list, sdt_set, set_note_props,
+    source_part_for_rels, split_package, strip_external_template_in_settings,
     strip_hidden_text_in_xml, strip_rsids_in_xml, strip_security_refs_in_xml,
     strip_security_rels_in_xml, sync_front_matter_paragraphs, sync_native_xrefs, update_chart_data,
 };
@@ -1535,6 +1536,40 @@ fn compute_media_prefix(output_md: Option<&Path>, extract_dir: &Path) -> String 
         .unwrap_or_else(|| extract_dir.to_string_lossy().replace('\\', "/"))
 }
 
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'))
+}
+
+fn safe_streamed_media_filename(rel_path: &str) -> Result<&str, String> {
+    if rel_path.contains('\\') || rel_path.contains('\0') {
+        return Err(format!(
+            "unsafe extracted media path '{rel_path}': backslash or NUL not allowed"
+        ));
+    }
+    let fname = rel_path.rsplit('/').next().unwrap_or("");
+    if fname.is_empty()
+        || fname == "."
+        || fname == ".."
+        || fname.contains(':')
+        || fname.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("unsafe extracted media filename '{fname}'"));
+    }
+    let stem = fname.split('.').next().unwrap_or(fname);
+    if is_windows_reserved_device_name(stem) {
+        return Err(format!("unsafe extracted media filename '{fname}'"));
+    }
+    let mut comps = Path::new(fname).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(fname),
+        _ => Err(format!("unsafe extracted media filename '{fname}'")),
+    }
+}
+
 pub fn apply_export_md(
     input: &Path,
     output: Option<&Path>,
@@ -1545,28 +1580,35 @@ pub fn apply_export_md(
     let view = MarkdownView::parse(view_raw).map_err(|e| e.to_string())?;
     let pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let extract_media_prefix = extract_media_dir.map(|d| compute_media_prefix(output, d));
-    let res = export_markdown(
+
+    let mut media_files_written = 0usize;
+    let mut media_dir_created = false;
+    let res = export_markdown_with_media_sink(
         &PkgReadStore(&pkg),
         &ExportMarkdownOptions {
             view,
             frontmatter,
             extract_media_prefix,
         },
+        &mut |rel_path, bytes| {
+            if let Some(media_dir) = extract_media_dir {
+                if !media_dir_created {
+                    fs::create_dir_all(media_dir).map_err(|e| ReviewError::Edit(e.to_string()))?;
+                    media_dir_created = true;
+                }
+                let fname = safe_streamed_media_filename(rel_path).map_err(ReviewError::Edit)?;
+                fs::write(media_dir.join(fname), bytes)
+                    .map_err(|e| ReviewError::Edit(e.to_string()))?;
+                media_files_written += 1;
+            }
+            Ok(())
+        },
     )
     .map_err(|e| e.to_string())?;
 
-    let mut media_files_written = 0usize;
     if let Some(media_dir) = extract_media_dir {
-        fs::create_dir_all(media_dir).map_err(|e| e.to_string())?;
-        for m in &res.media_extracted {
-            let fname = m
-                .rel_path
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("image.bin");
-            fs::write(media_dir.join(fname), &m.bytes).map_err(|e| e.to_string())?;
-            media_files_written += 1;
+        if !media_dir_created {
+            fs::create_dir_all(media_dir).map_err(|e| e.to_string())?;
         }
     }
 
@@ -4526,6 +4568,137 @@ mod tests {
         )
         .unwrap();
         assert!(recheck.all_in_sync);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_streamed_media_filename_rejects_traversal_and_unsafe_names() {
+        assert_eq!(
+            safe_streamed_media_filename("assets/chart1.png").unwrap(),
+            "chart1.png"
+        );
+        assert_eq!(
+            safe_streamed_media_filename("chart1.png").unwrap(),
+            "chart1.png"
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "assets/",
+            "assets/.",
+            "assets/..",
+            "assets\\evil.png",
+            "C:evil.png",
+            "evil.png:stream",
+            "assets/CON.png",
+            "assets/NUL",
+            "assets/com1.jpg",
+            "assets/bad\0.png",
+        ] {
+            assert!(
+                safe_streamed_media_filename(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_export_md_streams_media_matching_export_markdown() {
+        let dir =
+            std::env::temp_dir().join(format!("wordx_export_md_stream_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let docx_path = dir.join("figures.docx");
+        let md_path = dir.join("out.md");
+        let media_dir = dir.join("media");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+                r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                r#"<Default Extension="png" ContentType="image/png"/>"#,
+                r#"<Default Extension="jpg" ContentType="image/jpeg"/>"#,
+                r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+                r#"</Types>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "_rels/.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Intro</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig 1" descr="Alpha plot"/><a:graphic><a:graphicData><a:blip r:embed="rId1"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="2" name="Fig 2" descr="Beta photo"/><a:graphic><a:graphicData><a:blip r:embed="rId2"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:docPr id="3" name="Fig 1b" descr="Alpha repeat"/><a:graphic><a:graphicData><a:blip r:embed="rId1"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig1.png"/>"#,
+                r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig2.jpg"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        pkg.set_part_bytes("word/media/fig1.png", vec![0x89, b'P', b'N', b'G', 10, 20]);
+        pkg.set_part_bytes("word/media/fig2.jpg", vec![0xFF, 0xD8, 0xFF, 30, 40, 50]);
+        pkg.set_part_bytes("word/media/unused.png", vec![7, 7, 7]);
+        pkg.save_atomic(
+            &docx_path,
+            SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+
+        let (rep, md_text) =
+            apply_export_md(&docx_path, Some(&md_path), Some(&media_dir), "final", false).unwrap();
+
+        let reopened = DocxPackage::open(&docx_path).unwrap();
+        let expected = wordx_review::export_markdown(
+            &PkgReadStore(&reopened),
+            &ExportMarkdownOptions {
+                view: MarkdownView::Final,
+                frontmatter: false,
+                extract_media_prefix: Some("media".to_string()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.media_files_written, expected.media_extracted.len());
+        assert_eq!(rep.media_files_written, 2);
+        assert_eq!(md_text, expected.markdown);
+        assert_eq!(fs::read_to_string(&md_path).unwrap(), expected.markdown);
+        for item in &expected.media_extracted {
+            let fname = item.rel_path.rsplit('/').next().unwrap();
+            assert_eq!(fs::read(media_dir.join(fname)).unwrap(), item.bytes);
+        }
+        assert!(!media_dir.join("unused.png").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

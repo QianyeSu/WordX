@@ -3,11 +3,14 @@ use std::path::Path;
 
 use serde::Serialize;
 use wordx_pkg::DocxPackage;
+use wordx_review::comments::{
+    add_comment_with_range_and_extensible, delete_comment_with_extensible,
+};
 use wordx_review::{
     AppendMarkdownOptions, AppendMarkdownReport, EditOptions, ParaSelector, RichMode,
-    add_comment_with_range, append_markdown_to_pkg, delete_comment, edit_delete_paragraph,
-    edit_insert_paragraph, edit_replace_text_with_opts, ensure_comments_in_content_types,
-    ensure_comments_in_rels, parse_comments, table_append_row, table_set_cell, toggle_checkbox,
+    append_markdown_to_pkg, edit_delete_paragraph, edit_insert_paragraph,
+    edit_replace_text_with_opts, ensure_comments_in_content_types, ensure_comments_in_rels,
+    parse_comments, table_append_row, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
@@ -267,7 +270,11 @@ pub fn apply_edit_append_md(
 ) -> Result<AppendMarkdownReport, String> {
     let md_content = match (md_str, md_file) {
         (Some(s), None) => s.to_string(),
-        (None, Some(p)) => fs::read_to_string(p).map_err(|e| e.to_string())?,
+        (None, Some(p)) => {
+            let bytes = fs::read(p).map_err(|e| e.to_string())?;
+            wordx_pkg::decode_xml_bytes_to_string(&p.display().to_string(), bytes)
+                .map_err(|e| e.to_string())?
+        }
         _ => {
             return Err("specify exactly one of --md or --md-file".to_string());
         }
@@ -782,6 +789,37 @@ pub fn apply_comments_add(
     )
 }
 
+fn read_optional_part(pkg: &DocxPackage, part: &str) -> Result<Option<String>, String> {
+    if pkg.has_part(part) {
+        pkg.read_part_string(part)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(None)
+    }
+}
+
+fn write_comment_sidecars(
+    pkg: &mut DocxPackage,
+    doc_xml: &str,
+    comments_xml: &str,
+    ext_xml: Option<&str>,
+    ids_xml: Option<&str>,
+    extensible_xml: Option<&str>,
+) {
+    pkg.set_part_string("word/document.xml", doc_xml);
+    pkg.set_part_string("word/comments.xml", comments_xml);
+    if let Some(xml) = ext_xml {
+        pkg.set_part_string("word/commentsExtended.xml", xml);
+    }
+    if let Some(xml) = ids_xml {
+        pkg.set_part_string("word/commentsIds.xml", xml);
+    }
+    if let Some(xml) = extensible_xml {
+        pkg.set_part_string("word/commentsExtensible.xml", xml);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_comments_add_with_range(
     pkg: &mut DocxPackage,
@@ -815,36 +853,17 @@ pub fn apply_comments_add_with_range(
     let doc_xml = pkg
         .read_part_string("word/document.xml")
         .map_err(|e| e.to_string())?;
-    let existing_comments = if pkg.has_part("word/comments.xml") {
-        Some(
-            pkg.read_part_string("word/comments.xml")
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
-    let existing_ext = if pkg.has_part("word/commentsExtended.xml") {
-        Some(
-            pkg.read_part_string("word/commentsExtended.xml")
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
-    let existing_ids = if pkg.has_part("word/commentsIds.xml") {
-        Some(
-            pkg.read_part_string("word/commentsIds.xml")
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
+    let existing_comments = read_optional_part(pkg, "word/comments.xml")?;
+    let existing_ext = read_optional_part(pkg, "word/commentsExtended.xml")?;
+    let existing_ids = read_optional_part(pkg, "word/commentsIds.xml")?;
+    let existing_extensible = read_optional_part(pkg, "word/commentsExtensible.xml")?;
 
-    let res = add_comment_with_range(
+    let (res, updated_extensible) = add_comment_with_range_and_extensible(
         &doc_xml,
         existing_comments.as_deref(),
         existing_ext.as_deref(),
         existing_ids.as_deref(),
+        existing_extensible.as_deref(),
         &selector,
         end_selector.as_ref(),
         target_text,
@@ -856,14 +875,14 @@ pub fn apply_comments_add_with_range(
     )
     .map_err(|e| e.to_string())?;
 
-    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
-    pkg.set_part_string("word/comments.xml", &res.updated_comments_xml);
-    if let Some(ref ext_xml) = res.updated_comments_ext_xml {
-        pkg.set_part_string("word/commentsExtended.xml", ext_xml);
-    }
-    if let Some(ref ids_xml) = res.updated_comments_ids_xml {
-        pkg.set_part_string("word/commentsIds.xml", ids_xml);
-    }
+    write_comment_sidecars(
+        pkg,
+        &res.updated_doc_xml,
+        &res.updated_comments_xml,
+        res.updated_comments_ext_xml.as_deref(),
+        res.updated_comments_ids_xml.as_deref(),
+        updated_extensible.as_deref(),
+    );
 
     if pkg.has_part("[Content_Types].xml") {
         let ct = pkg
@@ -974,41 +993,29 @@ pub fn apply_comments_delete(
     let comments_xml = pkg
         .read_part_string("word/comments.xml")
         .map_err(|e| e.to_string())?;
-    let comments_ext_xml = if pkg.has_part("word/commentsExtended.xml") {
-        Some(
-            pkg.read_part_string("word/commentsExtended.xml")
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
-    let comments_ids_xml = if pkg.has_part("word/commentsIds.xml") {
-        Some(
-            pkg.read_part_string("word/commentsIds.xml")
-                .map_err(|e| e.to_string())?,
-        )
-    } else {
-        None
-    };
+    let comments_ext_xml = read_optional_part(pkg, "word/commentsExtended.xml")?;
+    let comments_ids_xml = read_optional_part(pkg, "word/commentsIds.xml")?;
+    let comments_extensible_xml = read_optional_part(pkg, "word/commentsExtensible.xml")?;
 
-    let res = delete_comment(
+    let (res, updated_extensible) = delete_comment_with_extensible(
         &doc_xml,
         &comments_xml,
         comments_ext_xml.as_deref(),
         comments_ids_xml.as_deref(),
+        comments_extensible_xml.as_deref(),
         comment_id,
         cascade,
     )
     .map_err(|e| e.to_string())?;
 
-    pkg.set_part_string("word/document.xml", &res.updated_doc_xml);
-    pkg.set_part_string("word/comments.xml", &res.updated_comments_xml);
-    if let Some(ref ext_xml) = res.updated_comments_ext_xml {
-        pkg.set_part_string("word/commentsExtended.xml", ext_xml);
-    }
-    if let Some(ref ids_xml) = res.updated_comments_ids_xml {
-        pkg.set_part_string("word/commentsIds.xml", ids_xml);
-    }
+    write_comment_sidecars(
+        pkg,
+        &res.updated_doc_xml,
+        &res.updated_comments_xml,
+        res.updated_comments_ext_xml.as_deref(),
+        res.updated_comments_ids_xml.as_deref(),
+        updated_extensible.as_deref(),
+    );
 
     Ok(res)
 }
@@ -1055,4 +1062,170 @@ pub fn cmd_comments_delete(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::apply_new;
+    use std::path::PathBuf;
+
+    struct TestDirGuard(PathBuf);
+
+    impl TestDirGuard {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("wordx_{label}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn append_md_reads_utf8_bom_and_utf16le_bom_files() {
+        let guard = TestDirGuard::new("edit_append_md_bom");
+        let doc_path = guard.0.join("base.docx");
+        apply_new(
+            &doc_path,
+            "nature",
+            "a4",
+            Some("Test"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
+
+        let utf8_bom_md = guard.0.join("note_utf8_bom.md");
+        let mut utf8_bytes = vec![0xEF, 0xBB, 0xBF];
+        utf8_bytes.extend_from_slice(b"## UTF8 BOM Heading\n\nBody line one.");
+        fs::write(&utf8_bom_md, utf8_bytes).unwrap();
+
+        let utf16le_md = guard.0.join("note_utf16le.md");
+        let mut utf16_bytes = vec![0xFF, 0xFE];
+        for unit in "UTF16LE line two.".encode_utf16() {
+            utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&utf16le_md, utf16_bytes).unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        let rep1 = apply_edit_append_md(&mut pkg, None, Some(&utf8_bom_md), None, false, "Author")
+            .unwrap();
+        assert!(rep1.paragraphs_inserted >= 2);
+        let rep2 =
+            apply_edit_append_md(&mut pkg, None, Some(&utf16le_md), None, false, "Author").unwrap();
+        assert!(rep2.paragraphs_inserted >= 1);
+
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+        let joined: String = idx
+            .paragraphs
+            .iter()
+            .map(|p| p.final_text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("UTF8 BOM Heading"));
+        assert!(joined.contains("Body line one."));
+        assert!(joined.contains("UTF16LE line two."));
+        assert!(!joined.contains('\u{FEFF}'));
+    }
+
+    #[test]
+    fn apply_comments_add_and_delete_sync_comments_extensible_when_present() {
+        let guard = TestDirGuard::new("edit_comments_extensible");
+        let doc_path = guard.0.join("doc.docx");
+        apply_new(
+            &doc_path,
+            "nature",
+            "a4",
+            Some("Title"),
+            Some("Author"),
+            false,
+        )
+        .unwrap();
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        apply_edit_append_md(
+            &mut pkg,
+            Some("First paragraph target.\n\nSecond paragraph target."),
+            None,
+            None,
+            false,
+            "Author",
+        )
+        .unwrap();
+
+        // Without word/commentsExtensible.xml, add/delete must not create it.
+        let r0 = apply_comments_add(
+            &mut pkg,
+            None,
+            Some("First paragraph"),
+            Some("First paragraph"),
+            "No extensible yet",
+            "Reviewer",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!pkg.has_part("word/commentsExtensible.xml"));
+        apply_comments_delete(&mut pkg, &r0.comment_id.to_string(), false).unwrap();
+        assert!(!pkg.has_part("word/commentsExtensible.xml"));
+
+        // When word/commentsExtensible.xml is present, add & cascade-delete keep it in sync.
+        pkg.set_part_string(
+            "word/commentsExtensible.xml",
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w16cex:commentsExtensible xmlns:w16cex="http://schemas.microsoft.com/office/word/2018/wordml/cex" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w16cex"/>"#,
+        );
+
+        let r1 = apply_comments_add(
+            &mut pkg,
+            None,
+            Some("First paragraph"),
+            Some("First paragraph"),
+            "Parent comment",
+            "Reviewer 1",
+            None,
+            None,
+        )
+        .unwrap();
+        let r2 = apply_comments_add(
+            &mut pkg,
+            None,
+            Some("First paragraph"),
+            Some("First paragraph"),
+            "Reply comment",
+            "Author",
+            None,
+            Some(&r1.comment_id.to_string()),
+        )
+        .unwrap();
+        let r3 = apply_comments_add(
+            &mut pkg,
+            None,
+            Some("Second paragraph"),
+            Some("Second paragraph"),
+            "Keep this one",
+            "Reviewer 2",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let cex_mid = pkg.read_part_string("word/commentsExtensible.xml").unwrap();
+        assert!(cex_mid.contains(&r1.durable_id_hex));
+        assert!(cex_mid.contains(&r2.durable_id_hex));
+        assert!(cex_mid.contains(&r3.durable_id_hex));
+        assert!(cex_mid.contains("w16cex:dateUtc="));
+
+        apply_comments_delete(&mut pkg, &r1.comment_id.to_string(), true).unwrap();
+        let cex_after = pkg.read_part_string("word/commentsExtensible.xml").unwrap();
+        assert!(!cex_after.contains(&r1.durable_id_hex));
+        assert!(!cex_after.contains(&r2.durable_id_hex));
+        assert!(cex_after.contains(&r3.durable_id_hex));
+    }
 }

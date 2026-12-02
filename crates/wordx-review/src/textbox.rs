@@ -358,7 +358,11 @@ fn replace_textbox_substring(
             if let Some(mid_tb) = mid_idx.textboxes.get(tb.index) {
                 if let Some(mid_fb_span) = mid_tb.fallback_content_span {
                     let mut sync_patches = PatchSet::new();
-                    let lines: Vec<&str> = mid_tb.text.split('\n').collect();
+                    let lines: Vec<&str> = mid_tb
+                        .text
+                        .split('\n')
+                        .map(|line| line.trim_end_matches('\r'))
+                        .collect();
                     patch_txbx_content_full(
                         &updated,
                         mid_fb_span,
@@ -429,7 +433,10 @@ fn replace_textbox_whole(
         }
     }
 
-    let lines: Vec<&str> = new_text.split('\n').collect();
+    let lines: Vec<&str> = new_text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
     let mut patches = PatchSet::new();
     let mut choice_updated = false;
     let mut fallback_updated = false;
@@ -722,5 +729,36 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("equations or citation fields"));
+    }
+
+    #[test]
+    fn crlf_textbox_replacement_strips_carriage_returns_from_wt() {
+        let idx = DocumentIndex::parse(PAIRED_DOC).unwrap();
+        let opts = EditOptions {
+            track_changes: false,
+            author: "Editor".to_string(),
+            date_iso: None,
+            mode: RichMode::Plain,
+            allow_citation_delete: false,
+            word_diff: true,
+        };
+        let (updated, _) = replace_textbox_text(
+            PAIRED_DOC,
+            &idx,
+            &TextboxSelector::Index(0),
+            None,
+            "Alpha\r\nBeta\r",
+            false,
+            &opts,
+        )
+        .unwrap();
+        assert!(!updated.contains('\r'));
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        assert_eq!(idx2.textboxes[0].paragraphs.len(), 2);
+        assert_eq!(idx2.textboxes[0].text, "Alpha\nBeta");
+        assert_eq!(
+            idx2.textboxes[0].fallback_text.as_deref(),
+            Some("Alpha\nBeta")
+        );
     }
 }

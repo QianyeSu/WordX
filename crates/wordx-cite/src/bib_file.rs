@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -22,7 +21,7 @@ pub struct BibFileBackend {
 impl BibFileBackend {
     /// Opens and parses a `.bib`, `.ris`, or CSL-JSON (`.json`) bibliography file (read-only).
     pub fn open(path: &Path) -> Result<Self, CiteError> {
-        let raw = fs::read_to_string(path)?;
+        let raw = wordx_span::read_text_file_bom_aware(path)?;
         let trimmed = raw.trim_start_matches('\u{FEFF}').trim_start();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let is_json = ext.eq_ignore_ascii_case("json")
@@ -1018,6 +1017,7 @@ fn extract_csl_item_year(csl: &Map<String, Value>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn parses_bibtex_nested_braces_and_multiple_authors() {
@@ -1198,5 +1198,62 @@ ER  -
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0].title, "Adaptive Mesh Contraction");
         let _ = fs::remove_file(&json_path);
+    }
+
+    #[test]
+    fn bib_file_backend_opens_utf8_and_utf16le_bom_bib_ris_and_json() {
+        let dir = std::env::temp_dir().join(format!("wordx_bib_bom_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let encode_le = |s: &str| -> Vec<u8> {
+            let mut out = vec![0xFF, 0xFE];
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        };
+
+        let bib = "@article{BomBib2025,\r\n  author = {Ada Lovelace},\r\n  title = {Analytical Engine},\r\n  year = {2025}\r\n}\r\n";
+        let mut bib_u8_bom = vec![0xEF, 0xBB, 0xBF];
+        bib_u8_bom.extend_from_slice(bib.as_bytes());
+        let bib_u8_path = dir.join("u8.bib");
+        let bib_le_path = dir.join("le.bib");
+        fs::write(&bib_u8_path, &bib_u8_bom).unwrap();
+        fs::write(&bib_le_path, encode_le(bib)).unwrap();
+        assert_eq!(
+            BibFileBackend::open(&bib_u8_path).unwrap().entries()[0].key,
+            "BomBib2025"
+        );
+        assert_eq!(
+            BibFileBackend::open(&bib_le_path).unwrap().entries()[0].key,
+            "BomBib2025"
+        );
+
+        let ris = "TY  - JOUR\r\nID  - BomRis2025\r\nAU  - Lovelace, Ada\r\nTI  - Notes on the Engine\r\nPY  - 2025\r\nER  -\r\n";
+        let ris_le_path = dir.join("le.ris");
+        fs::write(&ris_le_path, encode_le(ris)).unwrap();
+        assert_eq!(
+            BibFileBackend::open(&ris_le_path).unwrap().entries()[0].key,
+            "BomRis2025"
+        );
+
+        let csl = r#"[{"id":"bom1","citation-key":"BomJson2025","type":"article-journal","title":"BOM CSL","issued":{"date-parts":[[2025]]}}]"#;
+        let mut json_u8_bom = vec![0xEF, 0xBB, 0xBF];
+        json_u8_bom.extend_from_slice(csl.as_bytes());
+        let json_u8_path = dir.join("u8.json");
+        let json_le_path = dir.join("le.json");
+        fs::write(&json_u8_path, &json_u8_bom).unwrap();
+        fs::write(&json_le_path, encode_le(csl)).unwrap();
+        assert_eq!(
+            BibFileBackend::open(&json_u8_path).unwrap().entries()[0].key,
+            "BomJson2025"
+        );
+        assert_eq!(
+            BibFileBackend::open(&json_le_path).unwrap().entries()[0].key,
+            "BomJson2025"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

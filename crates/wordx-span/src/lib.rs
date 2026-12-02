@@ -51,6 +51,59 @@ pub fn decode_attr_value<'a>(
     attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
 }
 
+/// Decodes raw text bytes (UTF-8, UTF-8 BOM, UTF-16LE BOM, or UTF-16BE BOM)
+/// into a UTF-8 `String` without retaining leading BOM characters.
+pub fn decode_text_bytes_to_string(bytes: &[u8]) -> Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest)
+            .map(str::to_string)
+            .map_err(|e| format!("invalid UTF-8 after BOM: {e}"));
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let is_le = bytes[0] == 0xFF;
+        let payload = &bytes[2..];
+        if payload.len() % 2 != 0 {
+            return Err(format!(
+                "truncated UTF-16{} payload ({} odd byte(s) after BOM)",
+                if is_le { "LE" } else { "BE" },
+                payload.len()
+            ));
+        }
+        let units = payload.chunks_exact(2).map(|chunk| {
+            let pair = [chunk[0], chunk[1]];
+            if is_le {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            }
+        });
+        let mut out = String::with_capacity(payload.len() / 2);
+        for decoded in char::decode_utf16(units) {
+            match decoded {
+                Ok(ch) => out.push(ch),
+                Err(e) => {
+                    return Err(format!(
+                        "invalid UTF-16{} surrogate code unit 0x{:04X}",
+                        if is_le { "LE" } else { "BE" },
+                        e.unpaired_surrogate()
+                    ));
+                }
+            }
+        }
+        return Ok(out);
+    }
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|e| format!("invalid UTF-8: {e}"))
+}
+
+/// Reads a text file and decodes UTF-8, UTF-8 BOM, UTF-16LE BOM, or UTF-16BE BOM bytes.
+pub fn read_text_file_bom_aware(path: &std::path::Path) -> Result<String, std::io::Error> {
+    let bytes = std::fs::read(path)?;
+    decode_text_bytes_to_string(&bytes)
+        .map_err(|detail| std::io::Error::new(std::io::ErrorKind::InvalidData, detail))
+}
+
 #[derive(Debug, Error)]
 pub enum SpanError {
     #[error("XML parse error at byte offset {offset}: {detail}")]
@@ -268,5 +321,43 @@ mod tests {
                 "unclosed_begin"
             ]
         );
+    }
+
+    #[test]
+    fn decodes_utf8_and_utf16_boms_from_bytes_and_files() {
+        let sample = "Hello 世界 — α\r\nLine 2";
+        assert_eq!(
+            decode_text_bytes_to_string(sample.as_bytes()).unwrap(),
+            sample
+        );
+
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(sample.as_bytes());
+        assert_eq!(decode_text_bytes_to_string(&utf8_bom).unwrap(), sample);
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in sample.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_text_bytes_to_string(&utf16_le).unwrap(), sample);
+
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in sample.encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_text_bytes_to_string(&utf16_be).unwrap(), sample);
+
+        assert!(decode_text_bytes_to_string(&[0xFF, 0xFE, 0x41]).is_err());
+        assert!(decode_text_bytes_to_string(&[0xFF, 0xFE, 0x00, 0xD8]).is_err());
+
+        let dir = std::env::temp_dir().join(format!("wordx_span_bom_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_le = dir.join("utf16le.txt");
+        let path_u8 = dir.join("utf8bom.txt");
+        std::fs::write(&path_le, &utf16_le).unwrap();
+        std::fs::write(&path_u8, &utf8_bom).unwrap();
+        assert_eq!(read_text_file_bom_aware(&path_le).unwrap(), sample);
+        assert_eq!(read_text_file_bom_aware(&path_u8).unwrap(), sample);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

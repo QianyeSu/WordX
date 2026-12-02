@@ -590,6 +590,12 @@ pub struct BatchSummary {
     pub details: Vec<String>,
 }
 
+fn parse_batch_script_bytes(bytes: &[u8]) -> Result<BatchScript, String> {
+    let raw_script = wordx_span::decode_text_bytes_to_string(bytes)
+        .map_err(|e| format!("failed decoding batch JSON: {e}"))?;
+    serde_json::from_str(&raw_script).map_err(|e| format!("invalid batch JSON: {e}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_batch(
     input: &Path,
@@ -601,19 +607,17 @@ pub fn cmd_batch(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    let raw_script = if script_path == Path::new("-") {
-        let mut s = String::new();
+    let script = if script_path == Path::new("-") {
+        let mut bytes = Vec::new();
         std::io::stdin()
-            .read_to_string(&mut s)
+            .read_to_end(&mut bytes)
             .map_err(|e| format!("failed reading batch JSON from stdin: {e}"))?;
-        s
+        parse_batch_script_bytes(&bytes)?
     } else {
-        std::fs::read_to_string(script_path)
-            .map_err(|e| format!("failed reading {}: {e}", script_path.display()))?
+        let raw_script = wordx_span::read_text_file_bom_aware(script_path)
+            .map_err(|e| format!("failed reading {}: {e}", script_path.display()))?;
+        serde_json::from_str(&raw_script).map_err(|e| format!("invalid batch JSON: {e}"))?
     };
-
-    let script: BatchScript =
-        serde_json::from_str(&raw_script).map_err(|e| format!("invalid batch JSON: {e}"))?;
 
     let summary = execute_batch_script(
         input,
@@ -1798,6 +1802,68 @@ mod tests {
         let hdr_idx =
             DocumentIndex::parse(&pkg.read_part_string("word/header1.xml").unwrap()).unwrap();
         assert_eq!(hdr_idx.paragraphs[0].final_text, "Final Header");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_script_decodes_utf8_and_utf16le_bom_from_bytes_and_file() {
+        let json_body = r#"{"track_changes":false,"ops":[{"op":"insert_after","para":"p0","text":"Added via BOM"}]}"#;
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(json_body.as_bytes());
+        let parsed_u8 = parse_batch_script_bytes(&utf8_bom).unwrap();
+        assert_eq!(parsed_u8.ops.len(), 1);
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for unit in json_body.encode_utf16() {
+            utf16_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let parsed_le = parse_batch_script_bytes(&utf16_le).unwrap();
+        assert_eq!(parsed_le.ops.len(), 1);
+
+        let base = std::env::temp_dir().join(format!("wordx_batch_bom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("in.docx");
+        let out = base.join("out.docx");
+        let script_file = base.join("script_utf16le.json");
+
+        let empty_zip: Vec<u8> =
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                .to_vec();
+        let mut pkg = DocxPackage::from_bytes(empty_zip).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First</w:t></w:r></w:p></w:body></w:document>"#,
+        );
+        pkg.save_atomic(
+            &src,
+            wordx_pkg::SaveOptions {
+                session_backup: false,
+                strip_quarantine: false,
+                expected_sha256: None,
+            },
+        )
+        .unwrap();
+        std::fs::write(&script_file, &utf16_le).unwrap();
+
+        cmd_batch(
+            &src,
+            Some(&out),
+            &script_file,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let out_pkg = DocxPackage::open(&out).unwrap();
+        let doc_idx =
+            DocumentIndex::parse(&out_pkg.read_part_string("word/document.xml").unwrap()).unwrap();
+        assert_eq!(doc_idx.paragraphs.len(), 2);
+        assert_eq!(doc_idx.paragraphs[1].final_text, "Added via BOM");
 
         let _ = std::fs::remove_dir_all(&base);
     }

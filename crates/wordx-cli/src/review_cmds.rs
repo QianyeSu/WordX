@@ -831,10 +831,35 @@ pub fn cmd_review_merge_feedback(
     Ok(())
 }
 
+fn strip_verbatim_drive_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_canonical_path(path: PathBuf) -> PathBuf {
+    let stripped = strip_verbatim_drive_path(&path);
+    if stripped != path && stripped.to_string_lossy().len() < 260 {
+        stripped
+    } else {
+        path
+    }
+}
+
 fn canonicalize_maybe_new(path: &Path) -> Result<PathBuf, String> {
     if path.exists() {
-        return std::fs::canonicalize(path)
-            .map_err(|e| format!("cannot access '{}': {e}", path.display()));
+        let canon = std::fs::canonicalize(path)
+            .map_err(|e| format!("cannot access '{}': {e}", path.display()))?;
+        return Ok(normalize_canonical_path(canon));
     }
     let parent = path
         .parent()
@@ -849,7 +874,7 @@ fn canonicalize_maybe_new(path: &Path) -> Result<PathBuf, String> {
     let file_name = path
         .file_name()
         .ok_or_else(|| format!("invalid path '{}'", path.display()))?;
-    Ok(canon_parent.join(file_name))
+    Ok(normalize_canonical_path(canon_parent.join(file_name)))
 }
 
 /// Produces a clean submission-ready `.docx` at `out_path` from a tracked/reviewed
@@ -859,10 +884,12 @@ pub fn apply_review_export_clean(
     out_path: &Path,
     opts: &ExportCleanOptions,
 ) -> Result<ExportCleanReport, String> {
-    let canon_src = std::fs::canonicalize(src_path)
-        .map_err(|e| format!("cannot access '{}': {e}", src_path.display()))?;
+    let canon_src = normalize_canonical_path(
+        std::fs::canonicalize(src_path)
+            .map_err(|e| format!("cannot access '{}': {e}", src_path.display()))?,
+    );
     let canon_out = canonicalize_maybe_new(out_path)?;
-    if canon_src == canon_out {
+    if strip_verbatim_drive_path(&canon_src) == strip_verbatim_drive_path(&canon_out) {
         return Err(
             "export-clean requires a separate output path: output must differ from source tracked file"
                 .to_string(),
@@ -1379,6 +1406,29 @@ mod tests {
             assert!(!xml.contains("commentRange"), "{p} still has range");
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonicalize_maybe_new_strips_short_verbatim_prefix() {
+        let short_verb = PathBuf::from(r"\\?\D:\synthetic\clean_out.docx");
+        assert_eq!(
+            normalize_canonical_path(short_verb),
+            PathBuf::from(r"D:\synthetic\clean_out.docx")
+        );
+        let long_tail = "b".repeat(260);
+        let long_verb = PathBuf::from(format!(r"\\?\D:\synthetic\{long_tail}.docx"));
+        assert_eq!(normalize_canonical_path(long_verb.clone()), long_verb);
+
+        let dir =
+            std::env::temp_dir().join(format!("wordx_canon_maybe_new_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("out.docx");
+        let resolved = canonicalize_maybe_new(&target).unwrap();
+        if resolved.to_string_lossy().len() < 260 {
+            assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

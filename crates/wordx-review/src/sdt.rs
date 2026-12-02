@@ -719,12 +719,16 @@ fn extract_first_rpr_xml(content_inner: &str) -> Option<String> {
 }
 
 fn build_inline_runs_xml(text: &str, rpr_xml: &str) -> String {
-    let lines: Vec<&str> = text.split('\n').collect();
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
     if lines.len() <= 1 {
+        let line = lines.first().copied().unwrap_or("");
         return format!(
             "<w:r>{rpr_xml}<w:t{}>{}</w:t></w:r>",
-            space_preserve_attr(text),
-            escape_xml_text(text)
+            space_preserve_attr(line),
+            escape_xml_text(line)
         );
     }
     let mut out = String::new();
@@ -743,7 +747,8 @@ fn build_inline_runs_xml(text: &str, rpr_xml: &str) -> String {
 
 fn build_block_paras_xml(text: &str, p_pr_xml: &str, run_style: &wordx_span::RunStyle) -> String {
     let mut out = String::new();
-    for line in text.split('\n') {
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
         let run_xml = if line.is_empty() {
             String::new()
         } else {
@@ -820,5 +825,30 @@ mod tests {
         assert!(u2.contains(r#"<w:pPr><w:pStyle w:val="BodyText"/></w:pPr>"#));
         assert!(u2.contains("Forced Edit"));
         assert!(u2.contains(r#"<w:lock w:val="sdtContentLocked"/>"#));
+    }
+
+    #[test]
+    fn crlf_sdt_updates_strip_carriage_returns_from_wt() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:sdt><w:sdtPr><w:alias w:val="InlineBox"/><w:id w:val="1"/><w:text/></w:sdtPr><w:sdtContent><w:r><w:t>Old</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+            r#"<w:sdt><w:sdtPr><w:alias w:val="BlockBox"/><w:id w:val="2"/><w:richText/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>OldP</w:t></w:r></w:p></w:sdtContent></w:sdt>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let (u1, _) = sdt_set(doc, &SdtSelector::Id("1".into()), "Single\r", false).unwrap();
+        assert!(!u1.contains('\r'));
+        assert!(u1.contains("<w:t>Single</w:t>"));
+
+        let (u2, _) = sdt_set(&u1, &SdtSelector::Id("1".into()), "One\r\nTwo\r", false).unwrap();
+        assert!(!u2.contains('\r'));
+        assert!(u2.contains("<w:t>One</w:t>"));
+        assert!(u2.contains("<w:t>Two</w:t>"));
+
+        let (u3, _) =
+            sdt_set(&u2, &SdtSelector::Id("2".into()), "Para1\r\nPara2\r", false).unwrap();
+        assert!(!u3.contains('\r'));
+        assert!(u3.contains("<w:t>Para1</w:t>"));
+        assert!(u3.contains("<w:t>Para2</w:t>"));
     }
 }

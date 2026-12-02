@@ -6,17 +6,17 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use regex::Regex;
 use serde::Serialize;
-use wordx_bridge::select_bridge;
+use wordx_bridge::{WordBridge, select_bridge};
 use wordx_cite::{
     CitationKind, DetectedCitation, UnlinkReport, UnlinkScope, ZoteroTrackChangeHazard,
     classify_instr, detect_citations_in_part, detect_zotero_track_changes_hazards,
-    extract_zotero_metadata, unlink_citations, validate_citations,
+    extract_zotero_metadata, redact_home_path, unlink_citations, validate_citations,
 };
 use wordx_omml::{compile_latex_to_omml, extract_readable_math, lint_omml};
 use wordx_pkg::{
     DocxPackage, DotxInstantiateOpts, NewDocOptions, NewDocPreset, PaperPreset, SaveOptions,
     SaveReport, create_new_docx, decode_xml_bytes_to_string, instantiate_from_dotx,
-    resolve_rel_target_checked,
+    resolve_rel_target_checked, sha256_file_hex,
 };
 use wordx_review::{
     BookmarkIssue, BrokenHyperlink, DocPrDuplicate, DocStatsReport, EditOptions, LintIssue,
@@ -28,7 +28,8 @@ use wordx_review::{
     find_duplicate_docpr_ids, infer_heading_level_from_name, inspect_templates_in_parts_with_opts,
     lint_font_table_parts, lint_submission_package_parts, list_textboxes, merge_packages,
     parse_comments, parse_comments_full, parse_styles_heading_levels, read_textbox,
-    replace_textbox_text, sync_app_xml_stats, validate_bookmarks, validate_hyperlinks,
+    replace_textbox_text, resolve_rel_target, source_part_for_rels, sync_app_xml_stats,
+    validate_bookmarks, validate_hyperlinks,
 };
 use wordx_span::{
     DocumentIndex, DocumentStats, ensure_track_revisions, index::decode_w_sym_elem,
@@ -147,6 +148,92 @@ pub struct CommitOptions {
     pub diff: bool,
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc_rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return strip_verbatim_prefix(&canon);
+    }
+
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let abs = strip_verbatim_prefix(&abs);
+
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() && !normalized.has_root() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    // Canonicalize the deepest existing ancestor so non-existent destinations
+    // still match canonicalized relative/symlink/case-variant targets.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = normalized.as_path();
+    loop {
+        if probe.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(canon) = std::fs::canonicalize(probe) {
+            let mut out = strip_verbatim_prefix(&canon);
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (probe.file_name(), probe.parent()) {
+            (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                tail.push(name.to_os_string());
+                probe = parent;
+            }
+            _ => break,
+        }
+    }
+
+    normalized
+}
+
+fn is_same_target_path(input: &Path, output: &Path) -> bool {
+    if input == output {
+        return true;
+    }
+    let norm_in = normalize_path_for_compare(input);
+    let norm_out = normalize_path_for_compare(output);
+    #[cfg(windows)]
+    {
+        norm_in
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&norm_out.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        norm_in == norm_out
+    }
+}
+
 /// Runs the Triple Pre-Write Gate (`DocumentIndex::parse` + `mc:Ignorable` +
 /// `validate_citations`) and atomically saves `pkg` (with optional `--word-sync`).
 pub fn commit_package(
@@ -155,6 +242,17 @@ pub fn commit_package(
     output: &Path,
     track_used: bool,
     opts: CommitOptions,
+) -> Result<Option<SaveReport>, String> {
+    commit_package_with_bridge(pkg, input, output, track_used, opts, None)
+}
+
+fn commit_package_with_bridge(
+    pkg: &mut DocxPackage,
+    input: &Path,
+    output: &Path,
+    track_used: bool,
+    opts: CommitOptions,
+    test_bridge: Option<&dyn WordBridge>,
 ) -> Result<Option<SaveReport>, String> {
     if track_used && pkg.has_part("word/settings.xml") {
         let settings_xml = pkg
@@ -209,37 +307,75 @@ pub fn commit_package(
         return Ok(None);
     }
 
-    let in_place = input == output;
-    let bridge = if opts.word_sync && in_place {
+    let in_place = is_same_target_path(input, output);
+    let owned_bridge = if opts.word_sync && in_place && test_bridge.is_none() {
         Some(select_bridge(true))
     } else {
         None
     };
+    let bridge: Option<&dyn WordBridge> = if opts.word_sync && in_place {
+        test_bridge.or(owned_bridge.as_deref())
+    } else {
+        None
+    };
 
-    let was_open = if let Some(ref b) = bridge {
+    let pre_close_sha256 = if bridge.is_some() && opts.expected_sha256.is_some() && output.exists()
+    {
+        Some(sha256_file_hex(output).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let was_open = if let Some(b) = bridge {
         b.save_and_close(output).map_err(|e| e.to_string())?
     } else {
         false
     };
 
-    let rep = pkg
-        .save_atomic(
+    let expected_sha256 = opts.expected_sha256;
+    let save_res: Result<SaveReport, String> = (|| {
+        if let Some(pre_sha) = pre_close_sha256.as_deref() {
+            let post_sha = if output.exists() {
+                sha256_file_hex(output).map_err(|e| e.to_string())?
+            } else {
+                "<missing>".to_string()
+            };
+            if post_sha != pre_sha {
+                return Err(format!(
+                    "concurrent modification detected (CONFLICT_SHA256): Word save_and_close modified on-disk document (pre-close sha256 '{pre_sha}', post-close sha256 '{post_sha}')"
+                ));
+            }
+        }
+
+        pkg.save_atomic(
             output,
             SaveOptions {
                 session_backup: opts.session_backup && in_place,
                 strip_quarantine: true,
-                expected_sha256: opts.expected_sha256,
+                expected_sha256,
             },
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+    })();
 
-    if was_open {
-        if let Some(ref b) = bridge {
-            b.reopen(output).map_err(|e| e.to_string())?;
+    match save_res {
+        Ok(rep) => {
+            if was_open {
+                if let Some(b) = bridge {
+                    b.reopen(output).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(Some(rep))
+        }
+        Err(err) => {
+            if was_open {
+                if let Some(b) = bridge {
+                    let _ = b.reopen(output);
+                }
+            }
+            Err(err)
         }
     }
-
-    Ok(Some(rep))
 }
 
 /// Strips comment anchors/references from all reviewable parts and removes
@@ -1631,10 +1767,21 @@ fn validate_content_types(ct_xml: &str, pkg: &DocxPackage, errors: &mut Vec<Stri
     }
 }
 
+fn rels_part_for_source(part_name: &str) -> String {
+    if part_name.is_empty() {
+        return "_rels/.rels".to_string();
+    }
+    if let Some((dir, file)) = part_name.rsplit_once('/') {
+        format!("{dir}/_rels/{file}.rels")
+    } else {
+        format!("_rels/{part_name}.rels")
+    }
+}
+
 fn validate_para_ids_and_doc_invariants(
     part_name: &str,
     xml: &str,
-    check_doc_rels_and_rev_ids: Option<&std::collections::HashSet<String>>,
+    check_rels_and_rev_ids: Option<(&str, &std::collections::HashSet<String>)>,
     errors: &mut Vec<String>,
 ) {
     let mut reader = Reader::from_str(xml);
@@ -1656,7 +1803,7 @@ fn validate_para_ids_and_doc_invariants(
                 check_element_attrs(
                     part_name,
                     e,
-                    check_doc_rels_and_rev_ids,
+                    check_rels_and_rev_ids,
                     &mut seen_rev_ids,
                     errors,
                 );
@@ -1668,7 +1815,7 @@ fn validate_para_ids_and_doc_invariants(
                 check_element_attrs(
                     part_name,
                     e,
-                    check_doc_rels_and_rev_ids,
+                    check_rels_and_rev_ids,
                     &mut seen_rev_ids,
                     errors,
                 );
@@ -1685,7 +1832,7 @@ fn validate_para_ids_and_doc_invariants(
 fn check_element_attrs(
     part_name: &str,
     e: &quick_xml::events::BytesStart<'_>,
-    doc_rel_ids: Option<&std::collections::HashSet<String>>,
+    rel_ids: Option<(&str, &std::collections::HashSet<String>)>,
     seen_rev_ids: &mut std::collections::HashSet<String>,
     errors: &mut Vec<String>,
 ) {
@@ -1706,10 +1853,10 @@ fn check_element_attrs(
             }
         }
 
-        if let Some(rels) = doc_rel_ids {
+        if let Some((rels_part, rels)) = rel_ids {
             if matches!(key, "r:id" | "r:embed" | "r:link") && !rels.contains(val) {
                 errors.push(format!(
-                    "{part_name}: missing relationship Id '{val}' in word/_rels/document.xml.rels"
+                    "{part_name}: missing relationship Id '{val}' in {rels_part}"
                 ));
             }
             if is_rev && key == "w:id" && !seen_rev_ids.insert(val.to_string()) {
@@ -1780,12 +1927,141 @@ fn validate_rels_targets(rels_part: &str, rels_xml: &str, part_errors: &mut Vec<
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static CHECK_SINGLE_DOCX_OPEN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CHECK_SINGLE_DOC_INDEX_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn open_docx_counted(path: &Path) -> Result<DocxPackage, String> {
+    #[cfg(test)]
+    CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.set(c.get() + 1));
+    DocxPackage::open(path).map_err(|e| e.to_string())
+}
+
+fn parse_doc_index_counted(doc_xml: &str) -> Result<DocumentIndex, String> {
+    #[cfg(test)]
+    CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.set(c.get() + 1));
+    DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())
+}
+
+fn is_core_validate_part(part_name: &str) -> bool {
+    part_name.ends_with(".rels")
+        || matches!(
+            part_name,
+            "[Content_Types].xml"
+                | "word/document.xml"
+                | "word/footnotes.xml"
+                | "word/endnotes.xml"
+                | "word/settings.xml"
+                | "word/styles.xml"
+                | "word/numbering.xml"
+                | "docProps/custom.xml"
+        )
+        || ((part_name.starts_with("word/header")
+            || part_name.starts_with("word/footer")
+            || part_name.starts_with("word/comments"))
+            && part_name.ends_with(".xml"))
+}
+
+fn rels_references_media_or_external(owner_part: &str, rels_xml: &str) -> bool {
+    let mut reader = Reader::from_str(rels_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+                if e.local_name().as_ref() != "Relationship" {
+                    continue;
+                }
+                let mut target: Option<String> = None;
+                let mut is_external = false;
+                for attr in e.attributes().flatten() {
+                    match attr.key.as_ref() {
+                        "Target" => target = Some(attr.value.trim().to_string()),
+                        "TargetMode" => {
+                            is_external = attr.value.trim().eq_ignore_ascii_case("External");
+                        }
+                        _ => {}
+                    }
+                }
+                if is_external {
+                    return true;
+                }
+                if let Some(t) = target {
+                    if resolve_rel_target(owner_part, &t).starts_with("word/media/") {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_extra_validate_xml_parts(
+    part_names: &[String],
+    decoded_parts: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let existing_parts: std::collections::HashSet<&str> =
+        part_names.iter().map(String::as_str).collect();
+    let mut extra = BTreeSet::new();
+    for (rels_path, rels_xml) in decoded_parts {
+        if !rels_path.ends_with(".rels") {
+            continue;
+        }
+        let Some(owner_part) = source_part_for_rels(rels_path) else {
+            continue;
+        };
+        if owner_part.is_empty()
+            || !owner_part.ends_with(".xml")
+            || is_core_validate_part(&owner_part)
+            || !existing_parts.contains(owner_part.as_str())
+        {
+            continue;
+        }
+        if rels_references_media_or_external(&owner_part, rels_xml) {
+            extra.insert(owner_part);
+        }
+    }
+    extra.into_iter().collect()
+}
+
+fn decode_batch_into_maps(
+    raw_parts: BTreeMap<String, Vec<u8>>,
+    decoded_parts: &mut BTreeMap<String, String>,
+    decode_errors: &mut BTreeMap<String, String>,
+) {
+    for (part, bytes) in raw_parts {
+        match decode_xml_bytes_to_string(&part, bytes) {
+            Ok(text) => {
+                decoded_parts.insert(part, text);
+            }
+            Err(err) => {
+                decode_errors.insert(part, err.to_string());
+            }
+        }
+    }
+}
+
+struct ValidateArtifacts {
+    report: ValidateOut,
+    part_names: Vec<String>,
+    doc_xml: String,
+    idx: DocumentIndex,
+    decoded_parts: BTreeMap<String, String>,
+    decode_errors: BTreeMap<String, String>,
+}
+
 pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
-    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let pkg = open_docx_counted(path)?;
+    Ok(build_validate_report_from_pkg(&pkg)?.report)
+}
+
+fn build_validate_report_from_pkg(pkg: &DocxPackage) -> Result<ValidateArtifacts, String> {
     let part_names = pkg.part_names();
     let batch_targets: Vec<&str> = part_names
         .iter()
-        .filter(|p| p.ends_with(".xml") || p.ends_with(".rels"))
+        .filter(|p| is_core_validate_part(p))
         .map(String::as_str)
         .collect();
     let mut raw_parts = pkg
@@ -1800,18 +2076,18 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
 
     let mut decoded_parts: BTreeMap<String, String> = BTreeMap::new();
     let mut decode_errors: BTreeMap<String, String> = BTreeMap::new();
-    for (part, bytes) in raw_parts {
-        match decode_xml_bytes_to_string(&part, bytes) {
-            Ok(text) => {
-                decoded_parts.insert(part, text);
-            }
-            Err(err) => {
-                decode_errors.insert(part, err.to_string());
-            }
-        }
+    decode_batch_into_maps(raw_parts, &mut decoded_parts, &mut decode_errors);
+
+    let extra_xml_targets = collect_extra_validate_xml_parts(&part_names, &decoded_parts);
+    if !extra_xml_targets.is_empty() {
+        let extra_refs: Vec<&str> = extra_xml_targets.iter().map(String::as_str).collect();
+        let extra_raw = pkg
+            .read_parts_batch(&extra_refs)
+            .map_err(|e| e.to_string())?;
+        decode_batch_into_maps(extra_raw, &mut decoded_parts, &mut decode_errors);
     }
 
-    let idx = DocumentIndex::parse(&doc_xml).map_err(|e| e.to_string())?;
+    let idx = parse_doc_index_counted(&doc_xml)?;
     let mut cite_rep = validate_citations(&doc_xml, &idx);
     let mut zotero_track_changes_hazards = detect_zotero_track_changes_hazards(&doc_xml, &idx);
 
@@ -1838,13 +2114,13 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         None
     };
 
-    let broken_hyperlinks = if let Some(rels_xml) = doc_rels_xml {
+    let mut broken_hyperlinks = if let Some(rels_xml) = doc_rels_xml {
         validate_hyperlinks(&doc_xml, rels_xml)
     } else {
         Vec::new()
     };
 
-    let bookmark_errors = validate_bookmarks(&doc_xml);
+    let mut bookmark_errors = validate_bookmarks(&doc_xml);
 
     let declared_rels = match doc_rels_xml {
         Some(rels_xml) => {
@@ -1860,16 +2136,18 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         None => None,
     };
 
+    let empty_rels = std::collections::HashSet::new();
     validate_para_ids_and_doc_invariants(
         "word/document.xml",
         &doc_xml,
-        Some(
-            declared_rels
-                .as_ref()
-                .unwrap_or(&std::collections::HashSet::new()),
-        ),
+        Some((
+            "word/_rels/document.xml.rels",
+            declared_rels.as_ref().unwrap_or(&empty_rels),
+        )),
         &mut part_errors,
     );
+
+    let mut story_parts_for_refusal_check: Vec<(&str, &str)> = Vec::new();
 
     for part_name in &part_names {
         let is_indexable = (part_name.starts_with("word/header")
@@ -1907,26 +2185,53 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                                 None,
                                 &mut part_errors,
                             );
-                        } else if matches!(
-                            part_name.as_str(),
-                            "word/footnotes.xml" | "word/endnotes.xml"
-                        ) {
-                            let note_cites = validate_citations(xml, &p_idx);
-                            cite_rep.total_fields += note_cites.total_fields;
-                            cite_rep.zotero_items += note_cites.zotero_items;
-                            cite_rep.zotero_bibs += note_cites.zotero_bibs;
-                            cite_rep.endnote_cites += note_cites.endnote_cites;
-                            cite_rep.mendeley_cites += note_cites.mendeley_cites;
-                            cite_rep.noteexpress_cites += note_cites.noteexpress_cites;
-                            for err in note_cites.errors {
-                                part_errors.push(format!(
-                                    "{part_name}: citation field {} ({:?}): {}",
-                                    err.field_index, err.kind, err.message
-                                ));
-                                cite_rep.errors.push(err);
+                        } else {
+                            story_parts_for_refusal_check.push((part_name.as_str(), xml.as_str()));
+                            let rels_part = rels_part_for_source(part_name);
+                            let part_rels_xml = decoded_parts.get(&rels_part).map(String::as_str);
+                            let part_rels_ids = part_rels_xml
+                                .and_then(|rxml| parse_declared_rel_ids(rxml).ok())
+                                .unwrap_or_default();
+                            validate_para_ids_and_doc_invariants(
+                                part_name,
+                                xml,
+                                Some((rels_part.as_str(), &part_rels_ids)),
+                                &mut part_errors,
+                            );
+                            for mut h in validate_hyperlinks(xml, part_rels_xml.unwrap_or("")) {
+                                if h.reason.contains("word/_rels/document.xml.rels") {
+                                    h.reason = h
+                                        .reason
+                                        .replace("word/_rels/document.xml.rels", &rels_part);
+                                }
+                                h.reason = format!("{part_name}: {}", h.reason);
+                                broken_hyperlinks.push(h);
                             }
-                            zotero_track_changes_hazards
-                                .extend(detect_zotero_track_changes_hazards(xml, &p_idx));
+                            for mut b in validate_bookmarks(xml) {
+                                b.message = format!("{part_name}: {}", b.message);
+                                bookmark_errors.push(b);
+                            }
+                            if matches!(
+                                part_name.as_str(),
+                                "word/footnotes.xml" | "word/endnotes.xml"
+                            ) {
+                                let note_cites = validate_citations(xml, &p_idx);
+                                cite_rep.total_fields += note_cites.total_fields;
+                                cite_rep.zotero_items += note_cites.zotero_items;
+                                cite_rep.zotero_bibs += note_cites.zotero_bibs;
+                                cite_rep.endnote_cites += note_cites.endnote_cites;
+                                cite_rep.mendeley_cites += note_cites.mendeley_cites;
+                                cite_rep.noteexpress_cites += note_cites.noteexpress_cites;
+                                for err in note_cites.errors {
+                                    part_errors.push(format!(
+                                        "{part_name}: citation field {} ({:?}): {}",
+                                        err.field_index, err.kind, err.message
+                                    ));
+                                    cite_rep.errors.push(err);
+                                }
+                                zotero_track_changes_hazards
+                                    .extend(detect_zotero_track_changes_hazards(xml, &p_idx));
+                            }
                         }
                     }
                     Err(e) => part_errors.push(format!("{part_name}: XML/index error: {e}")),
@@ -1950,6 +2255,22 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
                 part_errors.push(format!("{part_name}: unreadable XML/ZIP part: {err}"));
             }
         }
+    }
+
+    for issue in wordx_review::lint::lint_word_windows_refusal_parts(
+        &part_names,
+        &doc_xml,
+        decoded_parts.get("word/settings.xml").map(String::as_str),
+        decoded_parts.get("word/numbering.xml").map(String::as_str),
+        decoded_parts.get("docProps/custom.xml").map(String::as_str),
+        &story_parts_for_refusal_check,
+        true,
+    ) {
+        let loc = issue
+            .para_idx
+            .map(|p| format!(" (p{p})"))
+            .unwrap_or_default();
+        part_errors.push(format!("[{}]{}: {}", issue.code, loc, issue.message));
     }
 
     let mut duplicate_zip_entries = Vec::new();
@@ -2045,7 +2366,7 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         && bookmark_errors.is_empty()
         && part_errors.is_empty()
         && security_audit.is_clean;
-    Ok(ValidateOut {
+    let report = ValidateOut {
         ok,
         ignorable_ok: idx.ignorable_ok,
         missing_ignorable_prefixes: idx.missing_ignorable_prefixes.clone(),
@@ -2061,6 +2382,14 @@ pub fn build_validate_report(path: &Path) -> Result<ValidateOut, String> {
         unused_media_parts,
         security_audit,
         warnings,
+    };
+    Ok(ValidateArtifacts {
+        report,
+        part_names,
+        doc_xml,
+        idx,
+        decoded_parts,
+        decode_errors,
     })
 }
 
@@ -2172,15 +2501,14 @@ pub fn cmd_validate_with_opts(path: &Path, strict: bool, json_out: bool) -> Resu
     }
 }
 
-pub fn build_lint_issues(
-    pkg: &DocxPackage,
-    profile: LintProfile,
-) -> Result<Vec<LintIssue>, String> {
-    let part_names: &[&str] = if profile == LintProfile::Submission {
+fn lint_part_names_for_profile(profile: LintProfile) -> &'static [&'static str] {
+    if profile == LintProfile::Submission {
         &[
             "word/document.xml",
             "word/styles.xml",
             "word/numbering.xml",
+            "word/settings.xml",
+            "docProps/custom.xml",
             "word/fontTable.xml",
             "word/_rels/fontTable.xml.rels",
             "docProps/core.xml",
@@ -2193,48 +2521,68 @@ pub fn build_lint_issues(
             "word/document.xml",
             "word/styles.xml",
             "word/numbering.xml",
+            "word/settings.xml",
+            "docProps/custom.xml",
             "word/fontTable.xml",
             "word/_rels/fontTable.xml.rels",
         ]
-    };
-    let batch = pkg
-        .read_parts_batch_strings(part_names)
-        .map_err(|e| e.to_string())?;
-    let doc_xml = batch
-        .get("word/document.xml")
-        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
-    let idx = DocumentIndex::parse(doc_xml).map_err(|e| e.to_string())?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_lint_issues_from_parts(
+    pkg_parts: &[String],
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    styles_xml: Option<&str>,
+    numbering_xml: Option<&str>,
+    settings_xml: Option<&str>,
+    custom_xml: Option<&str>,
+    font_table_xml: Option<&str>,
+    font_table_rels_xml: Option<&str>,
+    core_xml: Option<&str>,
+    app_xml: Option<&str>,
+    comments_xml: Option<&str>,
+    comments_ext_xml: Option<&str>,
+    profile: LintProfile,
+) -> Vec<LintIssue> {
     let mut issues = wordx_review::lint::lint_document_with_numbering(
         doc_xml,
-        batch.get("word/styles.xml").map(String::as_str),
-        batch.get("word/numbering.xml").map(String::as_str),
-        &idx,
+        styles_xml,
+        numbering_xml,
+        idx,
         profile,
     );
-    let pkg_parts = pkg.part_names();
-    issues.extend(lint_font_table_parts(
-        batch.get("word/fontTable.xml").map(String::as_str),
-        batch
-            .get("word/_rels/fontTable.xml.rels")
-            .map(String::as_str),
+    issues.extend(wordx_review::lint::lint_word_windows_refusal_parts(
+        pkg_parts,
         doc_xml,
-        batch.get("word/styles.xml").map(String::as_str),
-        &pkg_parts,
+        settings_xml,
+        numbering_xml,
+        custom_xml,
+        &[],
+        false,
+    ));
+    issues.extend(lint_font_table_parts(
+        font_table_xml,
+        font_table_rels_xml,
+        doc_xml,
+        styles_xml,
+        pkg_parts,
         profile,
     ));
 
     if profile == LintProfile::Submission {
         issues.extend(lint_submission_package_parts(
             doc_xml,
-            &idx,
-            batch.get("docProps/core.xml").map(String::as_str),
-            batch.get("docProps/app.xml").map(String::as_str),
-            batch.get("word/comments.xml").map(String::as_str),
-            batch.get("word/commentsExtended.xml").map(String::as_str),
+            idx,
+            core_xml,
+            app_xml,
+            comments_xml,
+            comments_ext_xml,
         ));
     }
 
-    for h in detect_zotero_track_changes_hazards(doc_xml, &idx) {
+    for h in detect_zotero_track_changes_hazards(doc_xml, idx) {
         issues.push(LintIssue {
             code: "ZOTERO_TRACK_HAZARD".to_string(),
             severity: LintSeverity::Warning,
@@ -2247,7 +2595,93 @@ pub fn build_lint_issues(
         });
     }
 
-    Ok(issues)
+    issues
+}
+
+fn build_lint_issues_with_predecoded(
+    pkg: &DocxPackage,
+    profile: LintProfile,
+    pkg_parts: &[String],
+    doc_xml: &str,
+    idx: &DocumentIndex,
+    predecoded_parts: &BTreeMap<String, String>,
+    decode_errors: &BTreeMap<String, String>,
+) -> Result<Vec<LintIssue>, String> {
+    let mut missing_parts: Vec<&str> = Vec::new();
+    for &part in lint_part_names_for_profile(profile) {
+        if part == "word/document.xml" {
+            continue;
+        }
+        if let Some(err) = decode_errors.get(part) {
+            return Err(err.clone());
+        }
+        if !predecoded_parts.contains_key(part) && pkg.has_part(part) {
+            missing_parts.push(part);
+        }
+    }
+
+    let extra_batch = if missing_parts.is_empty() {
+        BTreeMap::new()
+    } else {
+        pkg.read_parts_batch_strings(&missing_parts)
+            .map_err(|e| e.to_string())?
+    };
+    let get_part = |name: &str| -> Option<&str> {
+        predecoded_parts
+            .get(name)
+            .or_else(|| extra_batch.get(name))
+            .map(String::as_str)
+    };
+
+    Ok(collect_lint_issues_from_parts(
+        pkg_parts,
+        doc_xml,
+        idx,
+        get_part("word/styles.xml"),
+        get_part("word/numbering.xml"),
+        get_part("word/settings.xml"),
+        get_part("docProps/custom.xml"),
+        get_part("word/fontTable.xml"),
+        get_part("word/_rels/fontTable.xml.rels"),
+        get_part("docProps/core.xml"),
+        get_part("docProps/app.xml"),
+        get_part("word/comments.xml"),
+        get_part("word/commentsExtended.xml"),
+        profile,
+    ))
+}
+
+pub fn build_lint_issues(
+    pkg: &DocxPackage,
+    profile: LintProfile,
+) -> Result<Vec<LintIssue>, String> {
+    let part_names = lint_part_names_for_profile(profile);
+    let batch = pkg
+        .read_parts_batch_strings(part_names)
+        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .get("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let idx = parse_doc_index_counted(doc_xml)?;
+    let pkg_parts = pkg.part_names();
+    Ok(collect_lint_issues_from_parts(
+        &pkg_parts,
+        doc_xml,
+        &idx,
+        batch.get("word/styles.xml").map(String::as_str),
+        batch.get("word/numbering.xml").map(String::as_str),
+        batch.get("word/settings.xml").map(String::as_str),
+        batch.get("docProps/custom.xml").map(String::as_str),
+        batch.get("word/fontTable.xml").map(String::as_str),
+        batch
+            .get("word/_rels/fontTable.xml.rels")
+            .map(String::as_str),
+        batch.get("docProps/core.xml").map(String::as_str),
+        batch.get("docProps/app.xml").map(String::as_str),
+        batch.get("word/comments.xml").map(String::as_str),
+        batch.get("word/commentsExtended.xml").map(String::as_str),
+        profile,
+    ))
 }
 
 pub fn template_xml_parts(pkg: &DocxPackage) -> Vec<String> {
@@ -2364,12 +2798,19 @@ pub fn cmd_template_fill(
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    let raw_data = std::fs::read_to_string(data_path).map_err(|e| {
+    let raw_bytes = std::fs::read(data_path).map_err(|e| {
         format!(
             "failed to read template data '{}': {e}",
             data_path.display()
         )
     })?;
+    let raw_data = decode_xml_bytes_to_string(&data_path.display().to_string(), raw_bytes)
+        .map_err(|e| {
+            format!(
+                "failed to decode template data '{}': {e}",
+                data_path.display()
+            )
+        })?;
     let data: TemplateValue = serde_json::from_str(&raw_data)
         .map_err(|e| format!("invalid template JSON '{}': {e}", data_path.display()))?;
 
@@ -2607,8 +3048,23 @@ fn check_single_docx_bounded(
     strict: bool,
 ) -> CheckDirFileResult {
     let path_str = file_path.display().to_string();
-    let val = match build_validate_report(file_path) {
-        Ok(v) => v,
+    let pkg = match open_docx_counted(file_path) {
+        Ok(p) => p,
+        Err(err) => {
+            return CheckDirFileResult {
+                path: path_str,
+                status: "runtime_error".to_string(),
+                validate_ok: false,
+                validate_errors: 0,
+                validate_warnings: 0,
+                lint_errors: 0,
+                lint_warnings: 0,
+                error: Some(err),
+            };
+        }
+    };
+    let artifacts = match build_validate_report_from_pkg(&pkg) {
+        Ok(a) => a,
         Err(err) => {
             return CheckDirFileResult {
                 path: path_str,
@@ -2623,6 +3079,7 @@ fn check_single_docx_bounded(
         }
     };
 
+    let val = &artifacts.report;
     let validate_errors = usize::from(!val.ignorable_ok)
         + val.citation_report.errors.len()
         + val.broken_hyperlinks.len()
@@ -2633,24 +3090,16 @@ fn check_single_docx_bounded(
         + val.security_audit.findings.len();
     let validate_warnings = val.warnings.len() + val.zotero_track_changes_hazards.len();
     let validate_ok = val.ok && (!strict || validate_warnings == 0);
-    drop(val);
 
-    let pkg = match DocxPackage::open(file_path) {
-        Ok(p) => p,
-        Err(err) => {
-            return CheckDirFileResult {
-                path: path_str,
-                status: "runtime_error".to_string(),
-                validate_ok,
-                validate_errors,
-                validate_warnings,
-                lint_errors: 0,
-                lint_warnings: 0,
-                error: Some(err.to_string()),
-            };
-        }
-    };
-    let issues = match build_lint_issues(&pkg, profile) {
+    let issues = match build_lint_issues_with_predecoded(
+        &pkg,
+        profile,
+        &artifacts.part_names,
+        &artifacts.doc_xml,
+        &artifacts.idx,
+        &artifacts.decoded_parts,
+        &artifacts.decode_errors,
+    ) {
         Ok(i) => i,
         Err(err) => {
             return CheckDirFileResult {
@@ -2665,6 +3114,7 @@ fn check_single_docx_bounded(
             };
         }
     };
+    drop(artifacts);
     drop(pkg);
 
     let lint_errors = issues
@@ -4969,6 +5419,1087 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn commit_package_canonical_in_place_reopen_on_error_and_post_close_sha256_guard() {
+        use std::cell::RefCell;
+        use wordx_bridge::{BridgeError, FieldSyncBridgeReport, PageLine, WordBridge};
+
+        struct MockCommitBridge {
+            was_open: bool,
+            flush_edit_on_close: Option<String>,
+            fail_reopen: bool,
+            events: RefCell<Vec<String>>,
+        }
+
+        impl WordBridge for MockCommitBridge {
+            fn is_live(&self) -> bool {
+                true
+            }
+
+            fn save_and_close(&self, doc_path: &Path) -> Result<bool, BridgeError> {
+                self.events.borrow_mut().push("save_and_close".to_string());
+                if let Some(ref flushed_text) = self.flush_edit_on_close {
+                    let mut disk_pkg = DocxPackage::open(doc_path)
+                        .map_err(|e| BridgeError::Automation(e.to_string()))?;
+                    let xml = disk_pkg
+                        .read_part_string("word/document.xml")
+                        .map_err(|e| BridgeError::Automation(e.to_string()))?;
+                    let updated = xml.replace("Initial Body", flushed_text);
+                    disk_pkg.set_part_string("word/document.xml", &updated);
+                    disk_pkg
+                        .save_atomic(
+                            doc_path,
+                            SaveOptions {
+                                session_backup: false,
+                                strip_quarantine: false,
+                                expected_sha256: None,
+                            },
+                        )
+                        .map_err(|e| BridgeError::Automation(e.to_string()))?;
+                }
+                Ok(self.was_open)
+            }
+
+            fn reopen(&self, _doc_path: &Path) -> Result<(), BridgeError> {
+                self.events.borrow_mut().push("reopen".to_string());
+                if self.fail_reopen {
+                    Err(BridgeError::Automation("mock reopen failure".to_string()))
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn locate_phrase(
+                &self,
+                _doc_path: &Path,
+                _phrase: &str,
+            ) -> Result<Option<PageLine>, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+
+            fn export_pdf(&self, _doc_path: &Path, _out_pdf: &Path) -> Result<(), BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+
+            fn sync_fields(&self, _doc_path: &Path) -> Result<FieldSyncBridgeReport, BridgeError> {
+                Err(BridgeError::UnsupportedPlatform)
+            }
+        }
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_commit_bridge_{}_{ts}",
+            std::process::id()
+        ));
+        let sub_dir = dir.join("sub");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let doc_path = dir.join("paper.docx");
+        apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("Initial Body"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        // 1. Relative/non-canonical/case-variant path equivalence checks (no CWD mutation).
+        let dot_traversal = dir.join("sub").join("..").join(".").join("paper.docx");
+        assert!(is_same_target_path(&doc_path, &dot_traversal));
+        assert!(!is_same_target_path(&doc_path, &dir.join("other.docx")));
+        if let Ok(cwd) = std::env::current_dir() {
+            let rel_probe = Path::new("wordx_nonexistent_probe_210.docx");
+            let abs_probe = cwd.join(".").join("wordx_nonexistent_probe_210.docx");
+            assert!(is_same_target_path(rel_probe, &abs_probe));
+            #[cfg(windows)]
+            {
+                let upper_probe = cwd.join(".").join("WORDX_NONEXISTENT_PROBE_210.DOCX");
+                assert!(is_same_target_path(rel_probe, &upper_probe));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let case_variant = dir.join("PAPER.DOCX");
+            assert!(is_same_target_path(&doc_path, &case_variant));
+            let verbatim = PathBuf::from(format!(r"\\?\{}", doc_path.display()));
+            assert!(is_same_target_path(&doc_path, &verbatim));
+        }
+
+        // 2. Non-raw-equal in-place path triggers word_sync + session_backup.
+        let mut pkg_inplace = DocxPackage::open(&doc_path).unwrap();
+        let sync_bridge = MockCommitBridge {
+            was_open: true,
+            flush_edit_on_close: None,
+            fail_reopen: false,
+            events: RefCell::new(Vec::new()),
+        };
+        #[cfg(windows)]
+        let target_equiv = dir.join("sub").join("..").join(".").join("PAPER.DOCX");
+        #[cfg(not(windows))]
+        let target_equiv = dot_traversal.clone();
+
+        let rep = commit_package_with_bridge(
+            &mut pkg_inplace,
+            &doc_path,
+            &target_equiv,
+            false,
+            CommitOptions {
+                word_sync: true,
+                session_backup: true,
+                ..Default::default()
+            },
+            Some(&sync_bridge),
+        )
+        .unwrap()
+        .expect("non-dry-run save report");
+        assert!(rep.backup_path.is_some());
+        assert_eq!(
+            *sync_bridge.events.borrow(),
+            vec!["save_and_close", "reopen"]
+        );
+
+        // Distinct output path does not trigger word_sync or session_backup.
+        let other_out = dir.join("copy_out.docx");
+        let skipped_bridge = MockCommitBridge {
+            was_open: true,
+            flush_edit_on_close: None,
+            fail_reopen: false,
+            events: RefCell::new(Vec::new()),
+        };
+        let mut pkg_copy = DocxPackage::open(&doc_path).unwrap();
+        let copy_rep = commit_package_with_bridge(
+            &mut pkg_copy,
+            &doc_path,
+            &other_out,
+            false,
+            CommitOptions {
+                word_sync: true,
+                session_backup: true,
+                ..Default::default()
+            },
+            Some(&skipped_bridge),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(copy_rep.backup_path.is_none());
+        assert!(skipped_bridge.events.borrow().is_empty());
+
+        // 3. Reopen is always attempted on save_atomic error without masking the primary error.
+        let mut pkg_err = DocxPackage::open(&doc_path).unwrap();
+        let reopen_err_bridge = MockCommitBridge {
+            was_open: true,
+            flush_edit_on_close: None,
+            fail_reopen: true,
+            events: RefCell::new(Vec::new()),
+        };
+        let err = commit_package_with_bridge(
+            &mut pkg_err,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions {
+                word_sync: true,
+                expected_sha256: Some("0".repeat(64)),
+                ..Default::default()
+            },
+            Some(&reopen_err_bridge),
+        )
+        .unwrap_err();
+        assert_eq!(classify_error_exit_code(&err), EXIT_SHA256_CONFLICT);
+        assert!(
+            err.contains("concurrent modification detected"),
+            "unexpected primary error: {err}"
+        );
+        assert_eq!(
+            *reopen_err_bridge.events.borrow(),
+            vec!["save_and_close", "reopen"]
+        );
+
+        // 4. Post-close SHA-256 guard detects edits flushed by save_and_close, reopens, and preserves disk.
+        let pre_sha = sha256_file_hex(&doc_path).unwrap();
+        let mut pkg_stale = DocxPackage::open(&doc_path).unwrap();
+        let orig_xml = pkg_stale.read_part_string("word/document.xml").unwrap();
+        pkg_stale.set_part_string(
+            "word/document.xml",
+            &orig_xml.replace("Initial Body", "CLI Stale Overwrite"),
+        );
+        let flush_bridge = MockCommitBridge {
+            was_open: true,
+            flush_edit_on_close: Some("Flushed Word Edit".to_string()),
+            fail_reopen: false,
+            events: RefCell::new(Vec::new()),
+        };
+        let conflict_err = commit_package_with_bridge(
+            &mut pkg_stale,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions {
+                word_sync: true,
+                expected_sha256: Some(pre_sha),
+                ..Default::default()
+            },
+            Some(&flush_bridge),
+        )
+        .unwrap_err();
+        assert_eq!(
+            classify_error_exit_code(&conflict_err),
+            EXIT_SHA256_CONFLICT
+        );
+        assert!(
+            conflict_err.contains("save_and_close"),
+            "unexpected conflict error: {conflict_err}"
+        );
+        assert_eq!(
+            *flush_bridge.events.borrow(),
+            vec!["save_and_close", "reopen"]
+        );
+
+        let disk_after = DocxPackage::open(&doc_path).unwrap();
+        let disk_xml = disk_after.read_part_string("word/document.xml").unwrap();
+        assert!(disk_xml.contains("Flushed Word Edit"), "{disk_xml}");
+        assert!(!disk_xml.contains("CLI Stale Overwrite"), "{disk_xml}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_skips_unreferenced_extra_xml_and_keeps_media_security_audits_accurate() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_selective_val_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("selective.docx");
+        apply_new(
+            &path,
+            "blank",
+            "a4",
+            Some("Selective"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        {
+            let mut pkg = DocxPackage::open(&path).unwrap();
+            let mut ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+            if !ct.contains(r#"Extension="png""#) {
+                ct = ct.replace(
+                    "</Types>",
+                    r#"<Default Extension="png" ContentType="image/png"/></Types>"#,
+                );
+                pkg.set_part_string("[Content_Types].xml", &ct);
+            }
+
+            // Add media parts: one referenced by word/charts/chart1.xml, one unused orphan.
+            pkg.set_part_bytes(
+                "word/media/chart_used.png",
+                vec![0x89, 0x50, 0x4E, 0x47, 1, 2],
+            );
+            pkg.set_part_bytes(
+                "word/media/unused_orphan.png",
+                vec![0x89, 0x50, 0x4E, 0x47, 3, 4],
+            );
+
+            // Chart part + its .rels referencing word/media/chart_used.png via ../media/...
+            pkg.set_part_string(
+                "word/charts/_rels/chart1.xml.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rIdChartImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/chart_used.png"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/charts/chart1.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                    r#"<a:blip r:embed="rIdChartImg"/>"#,
+                    r#"</c:chartSpace>"#,
+                ),
+            );
+
+            // Unreferenced extra XML parts with truncated UTF-16 bytes: if decoded during validate,
+            // decode_xml_bytes_to_string would fail and add part_errors. Skipping them avoids false positives.
+            let truncated_utf16 = vec![0xFF, 0xFE, b'<', 0x00, b'w'];
+            pkg.try_set_part_bytes("customXml/item1.xml", truncated_utf16.clone())
+                .unwrap();
+            pkg.set_part_string(
+                "customXml/_rels/item1.xml.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rIdProps" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps" Target="itemProps1.xml"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.try_set_part_bytes("word/theme/theme1.xml", truncated_utf16.clone())
+                .unwrap();
+            pkg.try_set_part_bytes("word/fontTable.xml", truncated_utf16.clone())
+                .unwrap();
+            pkg.try_set_part_bytes("word/webSettings.xml", truncated_utf16.clone())
+                .unwrap();
+            pkg.try_set_part_bytes("word/glossary/document.xml", truncated_utf16)
+                .unwrap();
+
+            pkg.save_atomic(
+                &path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let rep = build_validate_report(&path).unwrap();
+        assert!(
+            rep.ok,
+            "expected validate to skip unreferenced extra XML parts without errors: part_errors={:?}, security={:?}",
+            rep.part_errors, rep.security_audit
+        );
+        assert!(rep.part_errors.is_empty(), "{:?}", rep.part_errors);
+        assert_eq!(
+            rep.unused_media_parts,
+            vec!["word/media/unused_orphan.png".to_string()],
+            "chart-referenced media must not be flagged as unused"
+        );
+        assert!(rep.security_audit.is_clean);
+
+        // Now verify an extra XML part whose .rels has TargetMode="External" IS decoded and audited.
+        let ext_path = dir.join("selective_external.docx");
+        std::fs::copy(&path, &ext_path).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&ext_path).unwrap();
+            pkg.set_part_string(
+                "customXml/_rels/item2.xml.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rIdExt" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/pixel.png" TargetMode="External"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "customXml/item2.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<root xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                    r#"<a:blip r:embed="rIdExt"/>"#,
+                    r#"</root>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &ext_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let ext_rep = build_validate_report(&ext_path).unwrap();
+        assert!(!ext_rep.ok);
+        assert!(!ext_rep.security_audit.is_clean);
+        assert!(
+            ext_rep.security_audit.findings.iter().any(|f| {
+                f.kind == wordx_review::SecurityThreatKind::ExternalTrackingLink
+                    && f.part == "customXml/item2.xml"
+            }),
+            "expected security finding from extra XML part with TargetMode=External: {:?}",
+            ext_rep.security_audit.findings
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_single_docx_bounded_opens_and_indexes_once_with_identical_results() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_single_pass_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let clean_doc = dir.join("clean.docx");
+        apply_new(
+            &clean_doc,
+            "blank",
+            "a4",
+            Some("Clean"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let warn_doc = dir.join("warn.docx");
+        apply_new(
+            &warn_doc,
+            "blank",
+            "a4",
+            Some("Warn"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        {
+            let mut pkg = DocxPackage::open(&warn_doc).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Span 2020-2025 here.</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &warn_doc,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let sub_doc = dir.join("submission_pii.docx");
+        apply_new(
+            &sub_doc,
+            "blank",
+            "a4",
+            Some("Submission"),
+            Some("Author Name"),
+            false,
+        )
+        .unwrap();
+
+        let bad_styles_doc = dir.join("bad_styles.docx");
+        std::fs::copy(&clean_doc, &bad_styles_doc).unwrap();
+        {
+            let mut pkg = DocxPackage::open(&bad_styles_doc).unwrap();
+            pkg.try_set_part_bytes("word/styles.xml", vec![0xFF, 0xFE, b'<', 0x00, b'w'])
+                .unwrap();
+            pkg.save_atomic(
+                &bad_styles_doc,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        for file in [&clean_doc, &warn_doc, &sub_doc, &bad_styles_doc] {
+            for (profile, fail_on, strict) in [
+                (LintProfile::Academic, FailOn::Warning, false),
+                (LintProfile::Submission, FailOn::Error, true),
+            ] {
+                CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.set(0));
+                CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.set(0));
+                let actual = check_single_docx_bounded(file, profile, fail_on, strict);
+                let opens = CHECK_SINGLE_DOCX_OPEN_COUNT.with(|c| c.get());
+                let indexes = CHECK_SINGLE_DOC_INDEX_COUNT.with(|c| c.get());
+                assert_eq!(
+                    opens,
+                    1,
+                    "expected 1 DocxPackage::open for {}",
+                    file.display()
+                );
+                assert_eq!(
+                    indexes,
+                    1,
+                    "expected 1 DocumentIndex::parse for {}",
+                    file.display()
+                );
+
+                // Reference calculation via independent build_validate_report + build_lint_issues.
+                let ref_val = build_validate_report(file).unwrap();
+                let ref_validate_errors = usize::from(!ref_val.ignorable_ok)
+                    + ref_val.citation_report.errors.len()
+                    + ref_val.broken_hyperlinks.len()
+                    + ref_val.bookmark_errors.len()
+                    + ref_val.part_errors.len()
+                    + ref_val.duplicate_zip_entries.len()
+                    + ref_val.duplicate_docpr_ids.len()
+                    + ref_val.security_audit.findings.len();
+                let ref_validate_warnings =
+                    ref_val.warnings.len() + ref_val.zotero_track_changes_hazards.len();
+                let ref_validate_ok = ref_val.ok && (!strict || ref_validate_warnings == 0);
+
+                let ref_pkg = DocxPackage::open(file).unwrap();
+                match build_lint_issues(&ref_pkg, profile) {
+                    Ok(issues) => {
+                        let ref_lint_errors = issues
+                            .iter()
+                            .filter(|i| i.severity == LintSeverity::Error)
+                            .count();
+                        let ref_lint_warnings = issues
+                            .iter()
+                            .filter(|i| i.severity == LintSeverity::Warning)
+                            .count();
+                        let ref_passed =
+                            ref_validate_ok && !lint_exceeds_threshold(&issues, fail_on);
+                        let ref_status = if ref_passed { "passed" } else { "failed" };
+
+                        assert_eq!(actual.path, file.display().to_string());
+                        assert_eq!(actual.status, ref_status);
+                        assert_eq!(actual.validate_ok, ref_validate_ok);
+                        assert_eq!(actual.validate_errors, ref_validate_errors);
+                        assert_eq!(actual.validate_warnings, ref_validate_warnings);
+                        assert_eq!(actual.lint_errors, ref_lint_errors);
+                        assert_eq!(actual.lint_warnings, ref_lint_warnings);
+                        assert_eq!(actual.error, None);
+                    }
+                    Err(ref_err) => {
+                        assert_eq!(actual.path, file.display().to_string());
+                        assert_eq!(actual.status, "runtime_error");
+                        assert_eq!(actual.validate_ok, ref_validate_ok);
+                        assert_eq!(actual.validate_errors, ref_validate_errors);
+                        assert_eq!(actual.validate_warnings, ref_validate_warnings);
+                        assert_eq!(actual.lint_errors, 0);
+                        assert_eq!(actual.lint_warnings, 0);
+                        assert_eq!(actual.error.as_deref(), Some(ref_err.as_str()));
+                    }
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_checks_rels_revs_para_ids_links_and_bookmarks_across_notes_headers_footers() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_multipart_val_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bad_path = dir.join("multipart_bad.docx");
+        apply_new(
+            &bad_path,
+            "blank",
+            "a4",
+            Some("Multi"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        {
+            let mut pkg = DocxPackage::open(&bad_path).unwrap();
+            pkg.set_part_string(
+                "word/_rels/footnotes.xml.rels",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                    r#"<Relationship Id="rIdOkFn" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/fn" TargetMode="External"/>"#,
+                    r#"</Relationships>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/footnotes.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+                    r#"<w:footnote w:id="1"><w:p w14:paraId="80000001">"#,
+                    r#"<w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>a</w:t></w:r></w:ins>"#,
+                    r#"<w:del w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>b</w:delText></w:r></w:del>"#,
+                    r#"<w:hyperlink r:id="rIdOkFn"><w:r><w:t>ok</w:t></w:r></w:hyperlink>"#,
+                    r#"<w:hyperlink r:id="rIdMissingFnLink"><w:r><w:t>broken fn</w:t></w:r></w:hyperlink>"#,
+                    r#"<w:r><w:drawing><a:blip r:embed="rIdMissingFnEmbed"/></w:drawing></w:r>"#,
+                    r#"<w:bookmarkStart w:id="10" w:name="fn_unpaired"/>"#,
+                    r#"</w:p></w:footnote></w:footnotes>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/endnotes.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+                    r#"<w:endnote w:id="1"><w:p w14:paraId="ZZZZ">"#,
+                    r#"<w:ins w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>a</w:t></w:r></w:ins>"#,
+                    r#"<w:ins w:id="2" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>b</w:t></w:r></w:ins>"#,
+                    r#"<w:hyperlink r:id="rIdMissingEnLink"><w:r><w:t>broken en</w:t></w:r></w:hyperlink>"#,
+                    r#"<w:bookmarkEnd w:id="20"/>"#,
+                    r#"</w:p></w:endnote></w:endnotes>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/header1.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+                    r#"<w:p w14:paraId="00000000">"#,
+                    r#"<w:ins w:id="3" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>a</w:t></w:r></w:ins>"#,
+                    r#"<w:ins w:id="3" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:t>b</w:t></w:r></w:ins>"#,
+                    r#"<w:hyperlink r:id="rIdMissingHdrLink"><w:r><w:t>broken hdr</w:t></w:r></w:hyperlink>"#,
+                    r#"<w:r><w:drawing><a:blip r:link="rIdMissingHdrImg"/></w:drawing></w:r>"#,
+                    r#"<w:bookmarkStart w:id="30" w:name="h1"/><w:bookmarkEnd w:id="30"/>"#,
+                    r#"<w:bookmarkStart w:id="30" w:name="h2"/><w:bookmarkEnd w:id="30"/>"#,
+                    r#"</w:p></w:hdr>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/footer1.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">"#,
+                    r#"<w:p w14:paraId="90000000">"#,
+                    r#"<w:del w:id="4" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>x</w:delText></w:r></w:del>"#,
+                    r#"<w:del w:id="4" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>y</w:delText></w:r></w:del>"#,
+                    r#"<w:hyperlink r:id="rIdMissingFtrLink"><w:r><w:t>broken ftr</w:t></w:r></w:hyperlink>"#,
+                    r#"<w:r><w:drawing><a:blip r:embed="rIdMissingFtrEmbed"/></w:drawing></w:r>"#,
+                    r#"<w:bookmarkStart w:id="40" w:name="f_unpaired"/>"#,
+                    r#"</w:p></w:ftr>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &bad_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let bad_rep = build_validate_report(&bad_path).unwrap();
+        assert!(!bad_rep.ok);
+        let part_errs = bad_rep.part_errors.join("\n");
+        assert!(
+            part_errs.contains("word/footnotes.xml: missing relationship Id 'rIdMissingFnEmbed' in word/_rels/footnotes.xml.rels"),
+            "{part_errs}"
+        );
+        assert!(
+            !part_errs.contains("rIdOkFn"),
+            "valid rIdOkFn in footnotes.xml.rels should not be flagged: {part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/footnotes.xml: duplicate revision w:id='1'"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/footnotes.xml: invalid w14:paraId='80000001'"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/endnotes.xml: missing relationship Id 'rIdMissingEnLink' in word/_rels/endnotes.xml.rels"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/endnotes.xml: duplicate revision w:id='2'"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/endnotes.xml: non-hex w14:paraId='ZZZZ'"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/header1.xml: missing relationship Id 'rIdMissingHdrImg' in word/_rels/header1.xml.rels"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/header1.xml: duplicate revision w:id='3'"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/header1.xml: invalid w14:paraId='00000000'"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/footer1.xml: missing relationship Id 'rIdMissingFtrEmbed' in word/_rels/footer1.xml.rels"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/footer1.xml: duplicate revision w:id='4'"),
+            "{part_errs}"
+        );
+        assert!(
+            part_errs.contains("word/footer1.xml: invalid w14:paraId='90000000'"),
+            "{part_errs}"
+        );
+
+        let link_reasons: Vec<&str> = bad_rep
+            .broken_hyperlinks
+            .iter()
+            .map(|h| h.reason.as_str())
+            .collect();
+        assert!(
+            link_reasons
+                .iter()
+                .any(|r| r.contains("word/footnotes.xml") && r.contains("rIdMissingFnLink")),
+            "{link_reasons:?}"
+        );
+        assert!(
+            link_reasons
+                .iter()
+                .any(|r| r.contains("word/endnotes.xml") && r.contains("rIdMissingEnLink")),
+            "{link_reasons:?}"
+        );
+        assert!(
+            link_reasons
+                .iter()
+                .any(|r| r.contains("word/header1.xml") && r.contains("rIdMissingHdrLink")),
+            "{link_reasons:?}"
+        );
+        assert!(
+            link_reasons
+                .iter()
+                .any(|r| r.contains("word/footer1.xml") && r.contains("rIdMissingFtrLink")),
+            "{link_reasons:?}"
+        );
+
+        let bm_msgs: Vec<&str> = bad_rep
+            .bookmark_errors
+            .iter()
+            .map(|b| b.message.as_str())
+            .collect();
+        assert!(
+            bm_msgs
+                .iter()
+                .any(|m| m.contains("word/footnotes.xml") && m.contains("fn_unpaired")),
+            "{bm_msgs:?}"
+        );
+        assert!(
+            bm_msgs
+                .iter()
+                .any(|m| m.contains("word/endnotes.xml") && m.contains("unpaired")),
+            "{bm_msgs:?}"
+        );
+        assert!(
+            bm_msgs
+                .iter()
+                .any(|m| m.contains("word/header1.xml") && m.contains("duplicate")),
+            "{bm_msgs:?}"
+        );
+        assert!(
+            bm_msgs
+                .iter()
+                .any(|m| m.contains("word/footer1.xml") && m.contains("f_unpaired")),
+            "{bm_msgs:?}"
+        );
+
+        // Clean multi-part counterpart with declared .rels, distinct rev w:ids, valid paraIds, paired bookmarks.
+        let good_path = dir.join("multipart_good.docx");
+        apply_new(
+            &good_path,
+            "blank",
+            "a4",
+            Some("MultiGood"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        {
+            let mut pkg = DocxPackage::open(&good_path).unwrap();
+            let rels_tpl = concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rIdLink1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/" TargetMode="External"/>"#,
+                r#"</Relationships>"#,
+            );
+            for rp in [
+                "word/_rels/footnotes.xml.rels",
+                "word/_rels/endnotes.xml.rels",
+                "word/_rels/header1.xml.rels",
+                "word/_rels/footer1.xml.rels",
+            ] {
+                pkg.set_part_string(rp, rels_tpl);
+            }
+            pkg.set_part_string(
+                "word/footnotes.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+                    r#"<w:footnote w:id="1"><w:p w14:paraId="00000010"><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:hyperlink r:id="rIdLink1"><w:r><w:t>fn</w:t></w:r></w:hyperlink></w:ins><w:bookmarkStart w:id="1" w:name="fn_ok"/><w:bookmarkEnd w:id="1"/></w:p></w:footnote></w:footnotes>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/endnotes.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+                    r#"<w:endnote w:id="1"><w:p w14:paraId="00000020"><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:hyperlink r:id="rIdLink1"><w:r><w:t>en</w:t></w:r></w:hyperlink></w:ins><w:bookmarkStart w:id="1" w:name="en_ok"/><w:bookmarkEnd w:id="1"/></w:p></w:endnote></w:endnotes>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/header1.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+                    r#"<w:p w14:paraId="00000030"><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:hyperlink r:id="rIdLink1"><w:r><w:t>hdr</w:t></w:r></w:hyperlink></w:ins><w:bookmarkStart w:id="1" w:name="hdr_ok"/><w:bookmarkEnd w:id="1"/></w:p></w:hdr>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/footer1.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+                    r#"<w:p w14:paraId="00000040"><w:ins w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"><w:hyperlink r:id="rIdLink1"><w:r><w:t>ftr</w:t></w:r></w:hyperlink></w:ins><w:bookmarkStart w:id="1" w:name="ftr_ok"/><w:bookmarkEnd w:id="1"/></w:p></w:ftr>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &good_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+        let good_rep = build_validate_report(&good_path).unwrap();
+        assert!(
+            good_rep.ok,
+            "expected valid multi-part docx to pass: part_errors={:?}, broken_hyperlinks={:?}, bookmark_errors={:?}",
+            good_rep.part_errors, good_rep.broken_hyperlinks, good_rep.bookmark_errors
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_and_lint_detect_word_for_windows_refusal_triggers() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_win_refusal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bad_path = dir.join("win_refusal.docx");
+        apply_new(
+            &bad_path,
+            "blank",
+            "a4",
+            Some("WinRefusal"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        {
+            let mut pkg = DocxPackage::open(&bad_path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:sdt><w:sdtPr><w:id w:val="1"/></w:sdtPr><w:sdtContent>"#,
+                    r#"<w:p><w:sdt><w:sdtPr><w:id w:val="2"/></w:sdtPr><w:sdtContent><w:r><w:t>Nested</w:t></w:r></w:sdtContent></w:sdt></w:p>"#,
+                    r#"</w:sdtContent></w:sdt>"#,
+                    r#"<w:sectPr><w:endnotePr><w:numFmt w:val="lowerRoman"/></w:endnotePr></w:sectPr>"#,
+                    r#"</w:body></w:document>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/settings.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                    r#"<w:footnotePr><w:numFmt w:val="decimal"/></w:footnotePr>"#,
+                    r#"</w:settings>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "docProps/custom.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">"#,
+                    r#"<property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="_MarkAsFinal"><vt:bool>true</vt:bool></property>"#,
+                    r#"</Properties>"#,
+                ),
+            );
+            pkg.set_part_string(
+                "word/numbering.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                    r#"<w:numPicBullet w:numPicBulletId="0"/><w:numPicBullet w:numPicBulletId="1"/>"#,
+                    r#"</w:numbering>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &bad_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let val_rep = build_validate_report(&bad_path).unwrap();
+        assert!(!val_rep.ok);
+        let errs = val_rep.part_errors.join("\n");
+        assert!(errs.contains("word/footnotes.xml is missing"), "{errs}");
+        assert!(errs.contains("word/endnotes.xml is missing"), "{errs}");
+        assert!(errs.contains("_MarkAsFinal=true"), "{errs}");
+        assert!(
+            errs.contains("nested <w:sdt> inside <w:sdtContent>"),
+            "{errs}"
+        );
+
+        let pkg = DocxPackage::open(&bad_path).unwrap();
+        let lint_issues = build_lint_issues(&pkg, LintProfile::General).unwrap();
+        assert_eq!(
+            lint_issues
+                .iter()
+                .filter(|i| i.code == "WIN_MISSING_NOTES_PART")
+                .count(),
+            2,
+            "{lint_issues:?}"
+        );
+        assert_eq!(
+            lint_issues
+                .iter()
+                .filter(|i| i.code == "WIN_MARK_FINAL_PIC_BULLET")
+                .count(),
+            1,
+            "{lint_issues:?}"
+        );
+        assert_eq!(
+            lint_issues
+                .iter()
+                .filter(|i| i.code == "WIN_NESTED_SDT")
+                .count(),
+            1,
+            "{lint_issues:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_template_fill_decodes_bom_and_utf16_json_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "wordx_cmd_tmpl_bom_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_path = dir.join("tmpl.docx");
+        apply_new(
+            &src_path,
+            "blank",
+            "a4",
+            Some("Tmpl"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        {
+            let mut pkg = DocxPackage::open(&src_path).unwrap();
+            pkg.set_part_string(
+                "word/document.xml",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:r><w:t>Author: {{author_name}}</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+            );
+            pkg.save_atomic(
+                &src_path,
+                SaveOptions {
+                    session_backup: false,
+                    strip_quarantine: false,
+                    expected_sha256: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let json_payload = r#"{"author_name":"Dr. Müller — α"}"#;
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(json_payload.as_bytes());
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for u in json_payload.encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for u in json_payload.encode_utf16() {
+            utf16_be.extend_from_slice(&u.to_be_bytes());
+        }
+
+        for (tag, bytes) in [
+            ("utf8bom", utf8_bom),
+            ("utf16le", utf16_le),
+            ("utf16be", utf16_be),
+        ] {
+            let data_path = dir.join(format!("{tag}.json"));
+            let out_path = dir.join(format!("out_{tag}.docx"));
+            std::fs::write(&data_path, bytes).unwrap();
+            cmd_template_fill(
+                &src_path,
+                Some(&out_path),
+                &data_path,
+                true,
+                false,
+                false,
+                "Tester",
+                false,
+                CommitOptions::default(),
+                false,
+            )
+            .unwrap();
+
+            let filled_pkg = DocxPackage::open(&out_path).unwrap();
+            let filled_doc = filled_pkg.read_part_string("word/document.xml").unwrap();
+            assert_eq!(
+                DocumentIndex::parse(&filled_doc).unwrap().paragraphs[0].final_text,
+                "Author: Dr. Müller — α"
+            );
+            let val = build_validate_report(&out_path).unwrap();
+            assert!(val.ok, "{tag} failed validate: {:?}", val.part_errors);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Builds a unified diff preview comparing disk `input` against in-memory `modified_pkg`.
@@ -5206,17 +6737,6 @@ pub struct DoctorReport {
     pub arch: String,
     pub mcp_tools_count: usize,
     pub checks: Vec<DoctorCheck>,
-}
-
-fn redact_home_path(raw: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home_str = home.to_string_lossy();
-        let trimmed = home_str.trim_end_matches(['/', '\\']);
-        if !trimmed.is_empty() {
-            return raw.replace(trimmed, "~");
-        }
-    }
-    raw.to_string()
 }
 
 fn find_binary_in_path(names: &[&str]) -> Option<String> {

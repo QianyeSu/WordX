@@ -262,6 +262,7 @@ fn is_singleton_doc_rel(rel_type: &str, target: &str) -> bool {
         || lower_t.ends_with("/comments")
         || lower_t.ends_with("/commentsextended")
         || lower_t.ends_with("/commentsids")
+        || lower_t.ends_with("/commentsextensible")
         || lower_t.ends_with("/people")
         || lower_t.ends_with("/glossarydocument")
         || lower_target == "styles.xml"
@@ -389,6 +390,289 @@ fn allocate_unique_media(existing_entries: &mut BTreeSet<String>, ext: &str) -> 
             return (full_path, rel_target);
         }
         snapshot.push(full_path);
+    }
+}
+
+fn is_media_rel_or_path(rel_type: &str, resolved_path: &str) -> bool {
+    let lower_path = resolved_path.to_ascii_lowercase();
+    if lower_path.ends_with(".xml") {
+        return false;
+    }
+    let lower_type = rel_type.to_ascii_lowercase();
+    lower_path.starts_with("word/media/")
+        || lower_type.ends_with("/image")
+        || lower_type.ends_with("/audio")
+        || lower_type.ends_with("/video")
+        || lower_type.ends_with("/media")
+}
+
+fn rels_path_for_part(part_path: &str) -> String {
+    part_path
+        .rsplit_once('/')
+        .map(|(dir, file)| format!("{dir}/_rels/{file}.rels"))
+        .unwrap_or_else(|| format!("_rels/{part_path}.rels"))
+}
+
+fn relative_rel_target(from_part: &str, to_part: &str) -> String {
+    let from_segs: Vec<&str> = from_part.split('/').collect();
+    let to_segs: Vec<&str> = to_part.split('/').collect();
+    let from_dirs = &from_segs[..from_segs.len().saturating_sub(1)];
+    let to_dirs = &to_segs[..to_segs.len().saturating_sub(1)];
+    let to_file = to_segs.last().copied().unwrap_or(to_part);
+
+    let mut common = 0usize;
+    while common < from_dirs.len() && common < to_dirs.len() && from_dirs[common] == to_dirs[common]
+    {
+        common += 1;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for _ in common..from_dirs.len() {
+        parts.push("..");
+    }
+    for &seg in &to_dirs[common..] {
+        parts.push(seg);
+    }
+    parts.push(to_file);
+    parts.join("/")
+}
+
+fn allocate_unique_part_path(
+    existing_entries: &mut BTreeSet<String>,
+    preferred_path: &str,
+) -> String {
+    if existing_entries.insert(preferred_path.to_string()) {
+        return preferred_path.to_string();
+    }
+    let (dir, file) = match preferred_path.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, preferred_path),
+    };
+    let (stem, ext) = match file.rsplit_once('.') {
+        Some((s, e)) => (s, Some(e)),
+        None => (file, None),
+    };
+    let stem_prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let has_trailing_digits = stem_prefix.len() < stem.len() && !stem_prefix.is_empty();
+    let mut idx = if has_trailing_digits {
+        stem[stem_prefix.len()..].parse::<usize>().unwrap_or(1) + 1
+    } else {
+        2
+    };
+    loop {
+        let new_stem = if has_trailing_digits {
+            format!("{stem_prefix}{idx}")
+        } else {
+            format!("{stem}_{idx}")
+        };
+        let new_file = match ext {
+            Some(e) => format!("{new_stem}.{e}"),
+            None => new_stem,
+        };
+        let candidate = match dir {
+            Some(d) => format!("{d}/{new_file}"),
+            None => new_file,
+        };
+        if existing_entries.insert(candidate.clone()) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+#[derive(Default)]
+struct PartContentTypes {
+    defaults: HashMap<String, String>,
+    overrides: HashMap<String, String>,
+}
+
+fn parse_content_types_map(ct_xml: &str) -> PartContentTypes {
+    let mut out = PartContentTypes::default();
+    let mut reader = Reader::from_str(ct_xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => match e.local_name().as_ref() {
+                "Default" => {
+                    if let (Some(ext), Some(ct)) = (
+                        read_attr_unescaped(e, "Extension"),
+                        read_attr_unescaped(e, "ContentType"),
+                    ) {
+                        out.defaults.insert(ext.to_ascii_lowercase(), ct);
+                    }
+                }
+                "Override" => {
+                    if let (Some(part), Some(ct)) = (
+                        read_attr_unescaped(e, "PartName"),
+                        read_attr_unescaped(e, "ContentType"),
+                    ) {
+                        out.overrides.insert(part.to_ascii_lowercase(), ct);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    out
+}
+
+fn fallback_part_override_content_type(part_path: &str) -> Option<&'static str> {
+    let lower = part_path.to_ascii_lowercase();
+    if lower.starts_with("word/charts/chart") && lower.ends_with(".xml") {
+        Some("application/vnd.openxmlformats-officedocument.drawingml.chart+xml")
+    } else if lower.starts_with("word/charts/colors") && lower.ends_with(".xml") {
+        Some("application/vnd.ms-office.chartcolorstyle+xml")
+    } else if lower.starts_with("word/charts/style") && lower.ends_with(".xml") {
+        Some("application/vnd.ms-office.chartstyle+xml")
+    } else if lower.starts_with("word/diagrams/data") && lower.ends_with(".xml") {
+        Some("application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml")
+    } else if lower.starts_with("word/diagrams/layout") && lower.ends_with(".xml") {
+        Some("application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml")
+    } else if lower.starts_with("word/diagrams/quickstyle") && lower.ends_with(".xml") {
+        Some("application/vnd.openxmlformats-officedocument.drawingml.diagramStyle+xml")
+    } else if lower.starts_with("word/diagrams/colors") && lower.ends_with(".xml") {
+        Some("application/vnd.openxmlformats-officedocument.drawingml.diagramColors+xml")
+    } else {
+        None
+    }
+}
+
+struct RunMarkerTrack {
+    start: usize,
+    child_depth: usize,
+    has_other_content: bool,
+    marker_spans: Vec<ByteSpan>,
+}
+
+fn strip_orphan_comment_markers(xml: &str) -> Result<String, ReviewError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+
+    let mut run_stack: Vec<RunMarkerTrack> = Vec::new();
+    let mut marker_start: Option<(usize, bool)> = None;
+    let mut marker_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let qn_str = qn.as_ref();
+                if marker_start.is_some() {
+                    marker_depth += 1;
+                    continue;
+                }
+                if matches!(
+                    qn_str,
+                    "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference"
+                ) {
+                    marker_start = Some((ev_start, !run_stack.is_empty()));
+                    marker_depth = 0;
+                    continue;
+                }
+                if qn_str == "w:r" {
+                    if let Some(parent) = run_stack.last_mut() {
+                        if parent.child_depth == 0 {
+                            parent.has_other_content = true;
+                        }
+                        parent.child_depth += 1;
+                    }
+                    run_stack.push(RunMarkerTrack {
+                        start: ev_start,
+                        child_depth: 0,
+                        has_other_content: false,
+                        marker_spans: Vec::new(),
+                    });
+                } else if let Some(cur) = run_stack.last_mut() {
+                    if cur.child_depth == 0 && qn_str != "w:rPr" {
+                        cur.has_other_content = true;
+                    }
+                    cur.child_depth += 1;
+                }
+            }
+            Event::Empty(ref e) => {
+                if marker_start.is_some() {
+                    continue;
+                }
+                let qn = e.name();
+                let qn_str = qn.as_ref();
+                if matches!(
+                    qn_str,
+                    "w:commentRangeStart" | "w:commentRangeEnd" | "w:commentReference"
+                ) {
+                    let sp = ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    };
+                    if let Some(cur) = run_stack.last_mut() {
+                        cur.marker_spans.push(sp);
+                    } else {
+                        patches.delete(sp);
+                    }
+                } else if let Some(cur) = run_stack.last_mut() {
+                    if cur.child_depth == 0 && qn_str != "w:rPr" {
+                        cur.has_other_content = true;
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                if let Some((m_start, was_in_run)) = marker_start {
+                    if marker_depth == 0 {
+                        let sp = ByteSpan {
+                            start: m_start,
+                            end: ev_end,
+                        };
+                        if was_in_run {
+                            if let Some(cur) = run_stack.last_mut() {
+                                cur.marker_spans.push(sp);
+                            }
+                        } else {
+                            patches.delete(sp);
+                        }
+                        marker_start = None;
+                    } else {
+                        marker_depth -= 1;
+                    }
+                    continue;
+                }
+                if let Some(cur) = run_stack.last_mut() {
+                    if cur.child_depth == 0 && e.name().as_ref() == "w:r" {
+                        let finished = run_stack.pop().expect("run_stack non-empty");
+                        if !finished.marker_spans.is_empty() {
+                            if !finished.has_other_content {
+                                patches.delete(ByteSpan {
+                                    start: finished.start,
+                                    end: ev_end,
+                                });
+                            } else {
+                                for sp in &finished.marker_spans {
+                                    patches.delete(*sp);
+                                }
+                            }
+                        }
+                        if let Some(parent) = run_stack.last_mut() {
+                            parent.child_depth = parent.child_depth.saturating_sub(1);
+                        }
+                    } else {
+                        cur.child_depth = cur.child_depth.saturating_sub(1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if patches.is_empty() {
+        Ok(xml.to_string())
+    } else {
+        Ok(patches.apply(xml)?)
     }
 }
 
@@ -1296,14 +1580,140 @@ fn count_top_level_elements(fragment: &str) -> Result<usize, ReviewError> {
     Ok(count)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn copy_related_part_with_deps<P: MergePackageRead, B: MergePackageWrite>(
+    part_pkg: &P,
+    base_pkg: &mut B,
+    src_part: &str,
+    rel_type: &str,
+    part_ct: &PartContentTypes,
+    existing_entries: &mut BTreeSet<String>,
+    base_ct_xml: &mut String,
+    copied_parts: &mut HashMap<String, String>,
+    media_copied: &mut usize,
+) -> Result<String, ReviewError> {
+    if let Some(existing_dest) = copied_parts.get(src_part) {
+        return Ok(existing_dest.clone());
+    }
+
+    if is_media_rel_or_path(rel_type, src_part) {
+        let bytes = part_pkg.read_part_bytes(src_part)?;
+        let ext = src_part.rsplit('.').next().unwrap_or("png");
+        let (dest_part, _) = allocate_unique_media(existing_entries, ext);
+        base_pkg.set_part_bytes(&dest_part, bytes);
+        let (ct_out, _) = ensure_image_content_type(base_ct_xml, ext, media_mime_for_ext(ext))?;
+        *base_ct_xml = ct_out;
+        *media_copied += 1;
+        copied_parts.insert(src_part.to_string(), dest_part.clone());
+        return Ok(dest_part);
+    }
+
+    let dest_part = allocate_unique_part_path(existing_entries, src_part);
+    copied_parts.insert(src_part.to_string(), dest_part.clone());
+    let bytes = part_pkg.read_part_bytes(src_part)?;
+    base_pkg.set_part_bytes(&dest_part, bytes);
+
+    let src_override_key = format!("/{src_part}").to_ascii_lowercase();
+    if let Some(ct) = part_ct
+        .overrides
+        .get(&src_override_key)
+        .map(String::as_str)
+        .or_else(|| fallback_part_override_content_type(src_part))
+    {
+        let (ct_out, _) = ensure_ct_override(base_ct_xml, &dest_part, ct)?;
+        *base_ct_xml = ct_out;
+    } else if let Some((_, ext)) = dest_part.rsplit_once('.') {
+        let ext_lower = ext.to_ascii_lowercase();
+        if let Some(ct) =
+            part_ct
+                .defaults
+                .get(&ext_lower)
+                .map(String::as_str)
+                .or(if ext_lower == "xlsx" {
+                    Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                } else {
+                    None
+                })
+        {
+            let (ct_out, _) = ensure_image_content_type(base_ct_xml, &ext_lower, ct)?;
+            *base_ct_xml = ct_out;
+        }
+    }
+
+    let src_rels_path = rels_path_for_part(src_part);
+    if part_pkg.has_part(&src_rels_path) {
+        let src_rels_xml = part_pkg.read_part_string(&src_rels_path)?;
+        let mut sub_tags = Vec::new();
+        for sub_rel in parse_rels(&src_rels_xml)? {
+            if sub_rel
+                .target_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+            {
+                sub_tags.push(format!(
+                    r#"<Relationship Id="{}" Type="{}" Target="{}" TargetMode="External"/>"#,
+                    escape_xml_attr(&sub_rel.id),
+                    escape_xml_attr(&sub_rel.rel_type),
+                    escape_xml_attr(&sub_rel.target),
+                ));
+                continue;
+            }
+            if sub_rel.target.starts_with('#') {
+                sub_tags.push(format!(
+                    r#"<Relationship Id="{}" Type="{}" Target="{}"/>"#,
+                    escape_xml_attr(&sub_rel.id),
+                    escape_xml_attr(&sub_rel.rel_type),
+                    escape_xml_attr(&sub_rel.target),
+                ));
+                continue;
+            }
+            let sub_resolved = resolve_rel_target(src_part, &sub_rel.target);
+            if part_pkg.has_part(&sub_resolved) {
+                let sub_dest = copy_related_part_with_deps(
+                    part_pkg,
+                    base_pkg,
+                    &sub_resolved,
+                    &sub_rel.rel_type,
+                    part_ct,
+                    existing_entries,
+                    base_ct_xml,
+                    copied_parts,
+                    media_copied,
+                )?;
+                let rel_target = relative_rel_target(&dest_part, &sub_dest);
+                sub_tags.push(format!(
+                    r#"<Relationship Id="{}" Type="{}" Target="{}"/>"#,
+                    escape_xml_attr(&sub_rel.id),
+                    escape_xml_attr(&sub_rel.rel_type),
+                    escape_xml_attr(&rel_target),
+                ));
+            }
+        }
+        if !sub_tags.is_empty() {
+            let dest_rels_path = rels_path_for_part(&dest_part);
+            let dest_rels_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#,
+                sub_tags.concat()
+            );
+            base_pkg.set_part_string(&dest_rels_path, &dest_rels_xml);
+        }
+    }
+
+    Ok(dest_part)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn copy_media_and_rels_for_xml_part<P: MergePackageRead, B: MergePackageWrite>(
     part_pkg: &P,
     base_pkg: &mut B,
     rels_part_path: &str,
     owner_part_path: &str,
+    dest_owner_part_path: &str,
     used_rids: &BTreeSet<String>,
+    part_ct: &PartContentTypes,
     existing_entries: &mut BTreeSet<String>,
     base_ct_xml: &mut String,
+    copied_parts: &mut HashMap<String, String>,
 ) -> Result<(String, HashMap<String, String>, usize), ReviewError> {
     if !part_pkg.has_part(rels_part_path) {
         return Ok((
@@ -1341,13 +1751,18 @@ fn copy_media_and_rels_for_xml_part<P: MergePackageRead, B: MergePackageWrite>(
         }
         let resolved = resolve_rel_target(owner_part_path, &rel.target);
         if part_pkg.has_part(&resolved) {
-            let bytes = part_pkg.read_part_bytes(&resolved)?;
-            let ext = resolved.rsplit('.').next().unwrap_or("png");
-            let (dest_part, rel_target) = allocate_unique_media(existing_entries, ext);
-            base_pkg.set_part_bytes(&dest_part, bytes);
-            let (ct_out, _) = ensure_image_content_type(base_ct_xml, ext, media_mime_for_ext(ext))?;
-            *base_ct_xml = ct_out;
-            media_copied += 1;
+            let dest_part = copy_related_part_with_deps(
+                part_pkg,
+                base_pkg,
+                &resolved,
+                &rel.rel_type,
+                part_ct,
+                existing_entries,
+                base_ct_xml,
+                copied_parts,
+                &mut media_copied,
+            )?;
+            let rel_target = relative_rel_target(dest_owner_part_path, &dest_part);
             max_id += 1;
             let new_rid = format!("rId{max_id}");
             new_tags.push(format!(
@@ -1604,10 +2019,18 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
             .map(|s| s.span.start)
             .unwrap_or(p_close_start);
 
-        let raw_part_body = &part_doc_xml[p_open_end..p_content_end];
-        let raw_part_sect = p_trailing_slot
-            .as_ref()
-            .map(|s| s.span.slice(&part_doc_xml).to_string());
+        let raw_part_body_owned =
+            strip_orphan_comment_markers(&part_doc_xml[p_open_end..p_content_end])?;
+        let raw_part_body = raw_part_body_owned.as_str();
+        let raw_part_sect = match p_trailing_slot.as_ref() {
+            Some(s) => Some(strip_orphan_comment_markers(s.span.slice(&part_doc_xml))?),
+            None => None,
+        };
+        let part_ct = if part_pkg.has_part("[Content_Types].xml") {
+            parse_content_types_map(&part_pkg.read_part_string("[Content_Types].xml")?)
+        } else {
+            PartContentTypes::default()
+        };
 
         let mut usage = PartUsage::default();
         collect_fragment_usage(raw_part_body, &mut usage)?;
@@ -1826,8 +2249,9 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
             )?);
         }
 
-        // 3. Copy & remap document relationships, media, and referenced headers/footers.
+        // 3. Copy & remap document relationships, media, charts/diagrams, and referenced headers/footers.
         let mut rid_map: HashMap<String, String> = HashMap::new();
+        let mut copied_parts: HashMap<String, String> = HashMap::new();
         let mut media_copied = 0usize;
         let mut rels_remapped = 0usize;
         if part_pkg.has_part("word/_rels/document.xml.rels") {
@@ -1864,14 +2288,12 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                         let is_header = rel.rel_type == HEADER_REL_TYPE;
                         let (dest_part, rel_target) =
                             allocate_unique_hf_path(&mut state.existing_entries, is_header);
-                        let src_hf_xml = part_pkg.read_part_string(&resolved)?;
+                        let src_hf_xml =
+                            strip_orphan_comment_markers(&part_pkg.read_part_string(&resolved)?)?;
                         let mut hf_usage = PartUsage::default();
                         collect_fragment_usage(&src_hf_xml, &mut hf_usage)?;
 
-                        let src_hf_rels = resolved
-                            .rsplit_once('/')
-                            .map(|(dir, file)| format!("{dir}/_rels/{file}.rels"))
-                            .unwrap_or_else(|| format!("_rels/{resolved}.rels"));
+                        let src_hf_rels = rels_path_for_part(&resolved);
                         let mut hf_rid_map = HashMap::new();
                         if part_pkg.has_part(&src_hf_rels) && !hf_usage.rids.is_empty() {
                             let (new_hf_rels_xml, mapped_rids, hf_media) =
@@ -1880,16 +2302,16 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                                     base_pkg,
                                     &src_hf_rels,
                                     &resolved,
+                                    &dest_part,
                                     &hf_usage.rids,
+                                    &part_ct,
                                     &mut state.existing_entries,
                                     &mut state.base_ct_xml,
+                                    &mut copied_parts,
                                 )?;
                             media_copied += hf_media;
                             hf_rid_map = mapped_rids;
-                            let dest_hf_rels = dest_part
-                                .rsplit_once('/')
-                                .map(|(dir, file)| format!("{dir}/_rels/{file}.rels"))
-                                .unwrap_or_else(|| format!("_rels/{dest_part}.rels"));
+                            let dest_hf_rels = rels_path_for_part(&dest_part);
                             if !hf_rid_map.is_empty() {
                                 base_pkg.set_part_string(&dest_hf_rels, &new_hf_rels_xml);
                             }
@@ -1930,18 +2352,18 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                         rels_remapped += 1;
                     }
                 } else if part_pkg.has_part(&resolved) {
-                    let bytes = part_pkg.read_part_bytes(&resolved)?;
-                    let ext = resolved.rsplit('.').next().unwrap_or("png");
-                    let (dest_part, rel_target) =
-                        allocate_unique_media(&mut state.existing_entries, ext);
-                    base_pkg.set_part_bytes(&dest_part, bytes);
-                    let (ct_out, _) = ensure_image_content_type(
-                        &state.base_ct_xml,
-                        ext,
-                        media_mime_for_ext(ext),
+                    let dest_part = copy_related_part_with_deps(
+                        *part_pkg,
+                        base_pkg,
+                        &resolved,
+                        &rel.rel_type,
+                        &part_ct,
+                        &mut state.existing_entries,
+                        &mut state.base_ct_xml,
+                        &mut copied_parts,
+                        &mut media_copied,
                     )?;
-                    state.base_ct_xml = ct_out;
-                    media_copied += 1;
+                    let rel_target = relative_rel_target("word/document.xml", &dest_part);
 
                     state.max_rid += 1;
                     let new_rid = format!("rId{}", state.max_rid);
@@ -1975,8 +2397,9 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                     let new_id = state.max_footnote_id;
                     footnote_id_map.insert(note.id, new_id);
                     notes_remapped += 1;
+                    let clean_note = strip_orphan_comment_markers(&note.raw_xml)?;
                     let (remapped_note, _) = remap_xml_fragment(
-                        &note.raw_xml,
+                        &clean_note,
                         &mut state,
                         &rid_map,
                         &num_id_map,
@@ -2014,8 +2437,9 @@ pub fn merge_packages<B: MergePackageWrite, P: MergePackageRead>(
                     let new_id = state.max_endnote_id;
                     endnote_id_map.insert(note.id, new_id);
                     notes_remapped += 1;
+                    let clean_note = strip_orphan_comment_markers(&note.raw_xml)?;
                     let (remapped_note, _) = remap_xml_fragment(
-                        &note.raw_xml,
+                        &clean_note,
                         &mut state,
                         &rid_map,
                         &num_id_map,
@@ -2428,5 +2852,170 @@ mod tests {
             .map(|p| p.final_text.as_str())
             .collect();
         assert_eq!(texts_none, vec!["P0", "P1", "P2"]);
+    }
+
+    #[test]
+    fn merges_charts_with_rels_embeddings_and_content_types_without_media_collision() {
+        let ct_with_chart = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Default Extension="png" ContentType="image/png"/>"#,
+            r#"<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"<Override PartName="/word/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>"#,
+            r#"<Override PartName="/word/charts/colors1.xml" ContentType="application/vnd.ms-office.chartcolorstyle+xml"/>"#,
+            r#"</Types>"#,
+        );
+
+        let base_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+            r#"<w:body><w:p><w:r><w:drawing><c:chart r:id="rId1"/></w:drawing></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        let base_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/></Relationships>"#;
+
+        let part_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+            r#"<w:body><w:p><w:r><w:drawing><c:chart r:id="rId1"/></w:drawing></w:r></w:p><w:sectPr/></w:body></w:document>"#,
+        );
+        let part_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="charts/chart1.xml"/></Relationships>"#;
+        let part_chart = r#"<?xml version="1.0" encoding="UTF-8"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c:externalData r:id="rId1"/></c:chartSpace>"#;
+        let part_chart_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.microsoft.com/office/2014/relationships/chartColorStyle" Target="colors1.xml"/>"#,
+            r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/chart_bg.png"/>"#,
+            r#"</Relationships>"#,
+        );
+
+        let mut base = MemPkg::new()
+            .with_str("[Content_Types].xml", CT_BASE)
+            .with_str("word/document.xml", base_doc)
+            .with_str("word/_rels/document.xml.rels", base_rels)
+            .with_str("word/charts/chart1.xml", "<c:chartSpace/>")
+            .with_bytes(
+                "word/embeddings/Microsoft_Excel_Worksheet1.xlsx",
+                vec![0x50, 0x4B, 1],
+            );
+
+        let part = MemPkg::new()
+            .with_str("[Content_Types].xml", ct_with_chart)
+            .with_str("word/document.xml", part_doc)
+            .with_str("word/_rels/document.xml.rels", part_rels)
+            .with_str("word/charts/chart1.xml", part_chart)
+            .with_str("word/charts/_rels/chart1.xml.rels", part_chart_rels)
+            .with_str("word/charts/colors1.xml", "<cs:colorStyle/>")
+            .with_bytes(
+                "word/embeddings/Microsoft_Excel_Worksheet1.xlsx",
+                vec![0x50, 0x4B, 2],
+            )
+            .with_bytes("word/media/chart_bg.png", vec![0x89, 0x50, 0x4E, 0x47]);
+
+        let rep = merge_packages(
+            &mut base,
+            &[&part],
+            &MergeOptions {
+                break_kind: MergeBreakKind::Page,
+                preserve_styles: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.parts_merged, 1);
+        assert_eq!(rep.total_media_copied, 1);
+
+        // Chart XML must NOT be placed into word/media/imageN.xml.
+        assert!(
+            !base
+                .parts
+                .keys()
+                .any(|k| k.ends_with(".xml") && k.starts_with("word/media/"))
+        );
+        assert!(base.has_part("word/charts/chart2.xml"));
+        assert!(base.has_part("word/charts/_rels/chart2.xml.rels"));
+        assert!(base.has_part("word/charts/colors1.xml"));
+        assert!(base.has_part("word/embeddings/Microsoft_Excel_Worksheet2.xlsx"));
+        assert!(base.has_part("word/media/image1.png"));
+
+        let out_doc = String::from_utf8(base.parts["word/document.xml"].clone()).unwrap();
+        assert!(out_doc.contains(r#"<c:chart r:id="rId2"/>"#));
+
+        let out_doc_rels =
+            String::from_utf8(base.parts["word/_rels/document.xml.rels"].clone()).unwrap();
+        assert!(out_doc_rels.contains(r#"Id="rId2""#));
+        assert!(out_doc_rels.contains(r#"Target="charts/chart2.xml""#));
+
+        let out_chart_rels =
+            String::from_utf8(base.parts["word/charts/_rels/chart2.xml.rels"].clone()).unwrap();
+        assert!(
+            out_chart_rels.contains(r#"Target="../embeddings/Microsoft_Excel_Worksheet2.xlsx""#)
+        );
+        assert!(out_chart_rels.contains(r#"Target="colors1.xml""#));
+        assert!(out_chart_rels.contains(r#"Target="../media/image1.png""#));
+
+        let out_ct = String::from_utf8(base.parts["[Content_Types].xml"].clone()).unwrap();
+        assert!(out_ct.contains(r#"PartName="/word/charts/chart2.xml""#));
+        assert!(out_ct.contains(r#"PartName="/word/charts/colors1.xml""#));
+        assert!(out_ct.contains(r#"Extension="xlsx""#));
+    }
+
+    #[test]
+    fn strips_orphan_comment_markers_from_merged_fragments_while_preserving_base_comments() {
+        let base_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>Base anchored</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:commentReference w:id="1"/></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let base_comments = r#"<?xml version="1.0" encoding="UTF-8"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="1" w:author="Base"><w:p><w:r><w:t>Keep base</w:t></w:r></w:p></w:comment></w:comments>"#;
+        let base_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/></Relationships>"#;
+
+        let part_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:body>"#,
+            r#"<w:p><w:commentRangeStart w:id="1"/><w:r><w:t>Part text </w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="1"/></w:r><w:r><w:t>mixed</w:t><w:commentReference w:id="99"/></w:r></w:p>"#,
+            r#"<w:sectPr/></w:body></w:document>"#,
+        );
+        let part_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/></Relationships>"#;
+
+        let mut base = MemPkg::new()
+            .with_str("[Content_Types].xml", CT_BASE)
+            .with_str("word/document.xml", base_doc)
+            .with_str("word/_rels/document.xml.rels", base_rels)
+            .with_str("word/comments.xml", base_comments);
+
+        let part = MemPkg::new()
+            .with_str("[Content_Types].xml", CT_BASE)
+            .with_str("word/document.xml", part_doc)
+            .with_str("word/_rels/document.xml.rels", part_rels)
+            .with_str("word/comments.xml", base_comments);
+
+        merge_packages(
+            &mut base,
+            &[&part],
+            &MergeOptions {
+                break_kind: MergeBreakKind::None,
+                preserve_styles: false,
+            },
+        )
+        .unwrap();
+
+        let out_doc = String::from_utf8(base.parts["word/document.xml"].clone()).unwrap();
+        verify_well_formed_xml(&out_doc).unwrap();
+        let idx = DocumentIndex::parse(&out_doc).unwrap();
+        assert_eq!(idx.paragraphs.len(), 2);
+        assert_eq!(idx.paragraphs[0].final_text, "Base anchored");
+        assert_eq!(idx.paragraphs[1].final_text, "Part text mixed");
+        assert_eq!(idx.comment_refs.len(), 1);
+        assert_eq!(idx.comment_refs[0].id, "1");
+        assert!(!out_doc.contains(r#"w:id="99""#));
+        assert_eq!(out_doc.matches(r#"<w:commentRangeStart"#).count(), 1);
+        assert_eq!(out_doc.matches(r#"<w:commentRangeEnd"#).count(), 1);
+        assert_eq!(out_doc.matches(r#"<w:commentReference"#).count(), 1);
     }
 }
