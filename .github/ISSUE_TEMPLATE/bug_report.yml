@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a crash, OOXML fidelity regression, MCP error, or unexpected CLI behavior
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with WordX! Please fill out the details below so we can reproduce it quickly.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+      placeholder: Running `wordx ...` failed with ...
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact CLI command, MCP tool call, or minimal snippet that reproduces the bug.
+      placeholder: |
+        1. Run `wordx ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: WordX version
+      description: Output of `wordx --version`
+      placeholder: "0.1.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Linux (x64)
+        - Linux (arm64)
+        - Windows (x64)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation method
+      options:
+        - npm / npx (`wordx`)
+        - Homebrew (`QianyeSu/tap/wordx`)
+        - Cargo (`cargo install --git https://github.com/QianyeSu/WordX wordx-cli`)
+        - GitHub Release binary
+        - Built from source
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context / logs
+      description: Error output, Microsoft Word / WPS LibreOffice behavior, or sanitized `.docx` details. Please avoid uploading confidential documents.
+    validations:
+      required: false

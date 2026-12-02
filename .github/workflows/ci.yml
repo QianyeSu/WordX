@@ -50,8 +50,12 @@ jobs:
               "docs/**",
               "README.md",
               "ARCHITECTURE.md",
+              "SECURITY.md",
               "skills/*",
               "skills/**",
+              ".github/ISSUE_TEMPLATE/*",
+              ".github/ISSUE_TEMPLATE/**",
+              ".github/PULL_REQUEST_TEMPLATE.md",
               ".readthedocs.yaml",
               "LICENSE*",
               "benchmarks/*",
@@ -251,6 +255,40 @@ jobs:
           print(f"CI_SMOKE_OK version={expected_ver} tools={len(tool_names)}")
           PY
 
+  msrv:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Extract MSRV from Cargo.toml
+        id: msrv
+        run: |
+          MSRV=$(python3 - <<'PY'
+          import pathlib
+          import tomllib
+
+          cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          print(cargo["workspace"]["package"]["rust-version"])
+          PY
+          )
+          echo "version=$MSRV" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-${{ steps.msrv.outputs.version }}
+
+      - name: Check MSRV compatibility
+        run: cargo check --workspace
+
   docs-check:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -262,6 +300,15 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
+
+      - name: Lint GitHub Actions workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/actionlint"
+          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
+          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          "$RUNNER_TEMP/actionlint/actionlint"
 
       - name: Check JS syntax
         run: |

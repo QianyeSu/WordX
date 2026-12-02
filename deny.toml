@@ -1,0 +1,32 @@
+[graph]
+all-features = true
+
+[advisories]
+yanked = "warn"
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is only used by wordx-review for local ISO-8601 timestamps; migration tracked separately" },
+]
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Unicode-3.0",
+  "Zlib",
+  "BSD-3-Clause",
+  "ISC",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+# Internal workspace crates use path-only dependencies and are not published to crates.io.
+wildcards = "warn"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
