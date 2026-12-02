@@ -551,6 +551,43 @@ pub(crate) fn build_is_live_script() -> String {
     )
 }
 
+fn ps_acquire_word_block(create_if_missing: bool) -> String {
+    let acquire_live = r#"$candidate = $null
+    try {
+        $candidate = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')
+        if ($null -ne $candidate) {
+            try {
+                $docs = $candidate.Documents
+                if ($null -ne $docs) {
+                    $null = $docs.Count
+                    $word = $candidate
+                }
+                $docs = $null
+            } catch {}
+            if ($null -eq $word) {
+                try { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($candidate) } catch {}
+            }
+            $candidate = $null
+        }
+    } catch {}"#;
+
+    if create_if_missing {
+        format!(
+            r#"$preWordPids = @(Get-Process -Name 'WINWORD' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+    {acquire_live}
+    if ($null -eq $word) {{
+        if ($preWordPids.Count -gt 0) {{ Start-Sleep -Milliseconds 200 }}
+        $word = New-Object -ComObject Word.Application
+        $created = $true
+        $postWordPids = @(Get-Process -Name 'WINWORD' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+        $createdWordPids = @($postWordPids | Where-Object {{ $preWordPids -notcontains $_ }})
+    }}"#
+        )
+    } else {
+        acquire_live.to_string()
+    }
+}
+
 pub(crate) fn build_is_doc_open_script(abs_str: &str, name: &str) -> String {
     format!(
         r#"{PS_UTF8_PRELUDE}
@@ -569,10 +606,13 @@ if ($null -eq $doc) {{ Write-Output 'NOT_OPEN' }} else {{ Write-Output 'OPEN' }}
 }
 
 pub(crate) fn build_save_and_close_script(abs_str: &str, name: &str) -> String {
+    let acquire_block = ps_acquire_word_block(false);
     format!(
         r#"{PS_UTF8_PRELUDE}
 $ErrorActionPreference = 'Stop'
-try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }} catch {{ Write-Output 'NOT_OPEN'; exit 0 }}
+$word = $null
+{acquire_block}
+if ($null -eq $word) {{ Write-Output 'NOT_OPEN'; exit 0 }}
 $targetFull = '{full_path}'
 $targetName = '{name}'
 $doc = $null
@@ -601,10 +641,14 @@ Write-Output 'CLOSED'
 }
 
 pub(crate) fn build_reopen_script(abs_str: &str) -> String {
+    let acquire_block = ps_acquire_word_block(true);
     format!(
         r#"{PS_UTF8_PRELUDE}
 $ErrorActionPreference = 'Stop'
-try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }} catch {{ $word = New-Object -ComObject Word.Application }}
+$created = $false
+$word = $null
+$createdWordPids = @()
+{acquire_block}
 $word.Visible = $true
 $word.Documents.Open('{path}') | Out-Null
 $word.Activate()
@@ -613,17 +657,43 @@ $word.Activate()
     )
 }
 
+fn ps_com_finally_block(extra_vars_to_null: &str) -> String {
+    format!(
+        r#"finally {{
+    {extra_vars_to_null}if (-not $wasOpen -and $null -ne $doc) {{ try {{ $doc.Close(0) }} catch {{}} }}
+    if ($null -ne $doc) {{ try {{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($doc) }} catch {{}}; $doc = $null }}
+    if ($created -and $null -ne $word) {{ try {{ $word.Quit([ref]0) }} catch {{ try {{ $word.Quit() }} catch {{}} }} }}
+    if ($null -ne $word) {{ try {{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) }} catch {{}}; $word = $null }}
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    [GC]::Collect()
+    if ($created -and $createdWordPids.Count -gt 0) {{
+        for ($i = 0; $i -lt 50; $i++) {{
+            $alive = @(Get-Process -Id $createdWordPids -ErrorAction SilentlyContinue)
+            if ($alive.Count -eq 0) {{ break }}
+            Start-Sleep -Milliseconds 100
+        }}
+    }}
+}}"#
+    )
+}
+
 pub(crate) fn build_locate_phrase_script(abs_str: &str, name: &str, phrase: &str) -> String {
+    let acquire_block = ps_acquire_word_block(true);
+    let finally_block = ps_com_finally_block("$find = $null; $rng = $null\n    ");
     format!(
         r#"{PS_UTF8_PRELUDE}
 $ErrorActionPreference = 'Stop'
 $created = $false
+$word = $null
 $doc = $null
+$rng = $null
+$find = $null
+$createdWordPids = @()
 $wasOpen = $false
 $result = 'NOT_FOUND'
 try {{
-    try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }}
-    catch {{ $word = New-Object -ComObject Word.Application; $created = $true }}
+    {acquire_block}
     $targetFull = '{path}'
     $targetName = '{name}'
     {find_block}
@@ -636,10 +706,7 @@ try {{
         $line = $rng.Information(10)
         $result = "$page,$line"
     }}
-}} finally {{
-    if (-not $wasOpen -and $null -ne $doc) {{ try {{ $doc.Close(0) }} catch {{}} }}
-    if ($created -and $null -ne $word) {{ try {{ $word.Quit() }} catch {{}} }}
-}}
+}} {finally_block}
 Write-Output $result
 "#,
         name = escape_ps_single(name),
@@ -654,24 +721,24 @@ pub(crate) fn build_export_pdf_script(
     doc_name: &str,
     abs_out_str: &str,
 ) -> String {
+    let acquire_block = ps_acquire_word_block(true);
+    let finally_block = ps_com_finally_block("");
     format!(
         r#"{PS_UTF8_PRELUDE}
 $ErrorActionPreference = 'Stop'
 $created = $false
+$word = $null
 $doc = $null
+$createdWordPids = @()
 $wasOpen = $false
 try {{
-    try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }}
-    catch {{ $word = New-Object -ComObject Word.Application; $created = $true }}
+    {acquire_block}
     $targetFull = '{doc_path}'
     $targetName = '{name}'
     {find_block}
     if ($null -eq $doc) {{ $doc = $word.Documents.Open('{doc_path}', $false, $true) }}
     $doc.SaveAs2('{out_pdf}', 17)
-}} finally {{
-    if (-not $wasOpen -and $null -ne $doc) {{ try {{ $doc.Close(0) }} catch {{}} }}
-    if ($created -and $null -ne $word) {{ try {{ $word.Quit() }} catch {{}} }}
-}}
+}} {finally_block}
 Write-Output 'OK'
 "#,
         name = escape_ps_single(doc_name),
@@ -682,17 +749,22 @@ Write-Output 'OK'
 }
 
 pub(crate) fn build_sync_fields_script(abs_str: &str, doc_name: &str) -> String {
+    let acquire_block = ps_acquire_word_block(true);
+    let finally_block = ps_com_finally_block("$cur = $null; $sr = $null\n    ");
     format!(
         r#"{PS_UTF8_PRELUDE}
 $ErrorActionPreference = 'Stop'
 $created = $false
+$word = $null
 $doc = $null
+$sr = $null
+$cur = $null
+$createdWordPids = @()
 $wasOpen = $false
 $stories = 0
 $fields = 0
 try {{
-    try {{ $word = [Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application') }}
-    catch {{ $word = New-Object -ComObject Word.Application; $created = $true }}
+    {acquire_block}
     $targetFull = '{doc_path}'
     $targetName = '{name}'
     {find_block}
@@ -712,10 +784,7 @@ try {{
     if (-not [string]::IsNullOrEmpty($doc.Path)) {{
         $doc.Save()
     }}
-}} finally {{
-    if (-not $wasOpen -and $null -ne $doc) {{ try {{ $doc.Close(0) }} catch {{}} }}
-    if ($created -and $null -ne $word) {{ try {{ $word.Quit() }} catch {{}} }}
-}}
+}} {finally_block}
 Write-Output "$stories,$fields"
 "#,
         doc_path = escape_ps_single(abs_str),
@@ -1012,7 +1081,7 @@ mod tests {
         assert!(s_locate.contains("$wasOpen"));
         assert!(s_locate.contains("$created"));
         assert!(s_locate.contains("$doc.Close(0)"));
-        assert!(s_locate.contains("$word.Quit()"));
+        assert!(s_locate.contains("$word.Quit([ref]0)"));
         assert!(s_locate.contains("finally"));
 
         let s_pdf =
@@ -1026,6 +1095,82 @@ mod tests {
         assert!(s_sync.contains("$doc.ReadOnly"));
         assert!(s_sync.contains("StoryRanges"));
         assert!(s_sync.contains("$doc.Close(0)"));
+
+        for (label, script) in [
+            ("save_and_close", &s_close),
+            ("reopen", &s_reopen),
+            ("locate_phrase", &s_locate),
+            ("export_pdf", &s_pdf),
+            ("sync_fields", &s_sync),
+        ] {
+            assert!(
+                script.contains("$candidate.Documents"),
+                "{label} missing COM liveness Documents check"
+            );
+            assert!(
+                script.contains("$docs.Count"),
+                "{label} missing COM liveness Documents.Count probe"
+            );
+            assert!(
+                script.contains("FinalReleaseComObject($candidate)"),
+                "{label} missing dead candidate RCW release"
+            );
+        }
+
+        for (label, script) in [
+            ("locate_phrase", &s_locate),
+            ("export_pdf", &s_pdf),
+            ("sync_fields", &s_sync),
+        ] {
+            assert!(
+                script.contains("$preWordPids"),
+                "{label} missing $preWordPids snapshot"
+            );
+            assert!(
+                script.contains("$createdWordPids"),
+                "{label} missing $createdWordPids tracking"
+            );
+            assert!(
+                script.contains("$word.Quit([ref]0)"),
+                "{label} missing $word.Quit([ref]0)"
+            );
+            assert!(
+                script.contains("$word.Quit()"),
+                "{label} missing late-bound $word.Quit() fallback"
+            );
+            assert!(
+                !script.contains("$word.Quit(0)"),
+                "{label} must not call bare $word.Quit(0) (PIA requires [ref]0)"
+            );
+            assert!(
+                script.contains("FinalReleaseComObject($doc)"),
+                "{label} missing FinalReleaseComObject($doc)"
+            );
+            assert!(
+                script.contains("FinalReleaseComObject($word)"),
+                "{label} missing FinalReleaseComObject($word)"
+            );
+            assert!(
+                script.contains("$doc = $null"),
+                "{label} missing $doc = $null"
+            );
+            assert!(
+                script.contains("$word = $null"),
+                "{label} missing $word = $null"
+            );
+            assert!(
+                script.contains("[GC]::Collect()"),
+                "{label} missing [GC]::Collect()"
+            );
+            assert!(
+                script.contains("[GC]::WaitForPendingFinalizers()"),
+                "{label} missing [GC]::WaitForPendingFinalizers()"
+            );
+            assert!(
+                script.contains("Get-Process -Id $createdWordPids"),
+                "{label} missing bounded created WINWORD.EXE teardown wait"
+            );
+        }
     }
 
     #[test]

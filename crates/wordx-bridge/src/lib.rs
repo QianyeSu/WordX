@@ -93,9 +93,67 @@ impl Drop for TempDirGuard {
     not(any(target_os = "macos", target_os = "windows", test)),
     allow(dead_code)
 )]
+const MAX_PIPE_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+fn drain_pipe_capped<R: Read>(mut reader: R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if captured.len() < max_bytes {
+            let keep = n.min(max_bytes - captured.len());
+            captured.extend_from_slice(&buf[..keep]);
+        }
+    }
+    Ok(captured)
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+fn join_pipe_thread(
+    handle: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+) -> Result<Vec<u8>, BridgeError> {
+    let Some(h) = handle else {
+        return Ok(Vec::new());
+    };
+    match h.join() {
+        Ok(res) => res.map_err(BridgeError::Io),
+        Err(_) => Err(BridgeError::Automation(
+            "pipe reader thread panicked while draining child output".to_string(),
+        )),
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 pub(crate) fn run_command_with_timeout(
+    cmd: Command,
+    timeout: Duration,
+) -> Result<Output, BridgeError> {
+    run_command_with_timeout_and_cap(cmd, timeout, MAX_PIPE_CAPTURE_BYTES)
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+pub(crate) fn run_command_with_timeout_and_cap(
     mut cmd: Command,
     timeout: Duration,
+    max_bytes: usize,
 ) -> Result<Output, BridgeError> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -103,23 +161,48 @@ pub(crate) fn run_command_with_timeout(
         .stderr(Stdio::piped())
         .spawn()?;
 
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|out| thread::spawn(move || drain_pipe_capped(out, max_bytes)));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|err| thread::spawn(move || drain_pipe_capped(err, max_bytes)));
+
     let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait()? {
-            Some(_) => return Ok(child.wait_with_output()?),
-            None => {
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(BridgeError::Automation(format!(
+                    break Err(BridgeError::Automation(format!(
                         "Word automation timed out after {}s (dismiss any modal dialog in Microsoft Word)",
                         timeout.as_secs()
                     )));
                 }
                 thread::sleep(Duration::from_millis(25));
             }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(BridgeError::Io(e));
+            }
         }
-    }
+    };
+
+    // Always join both reader threads before returning so handles/threads never leak.
+    let stdout_res = join_pipe_thread(stdout_handle);
+    let stderr_res = join_pipe_thread(stderr_handle);
+
+    let status = status?;
+    Ok(Output {
+        status,
+        stdout: stdout_res?,
+        stderr: stderr_res?,
+    })
 }
 
 /// Probes whether a local Zotero Desktop Connector HTTP server is listening on `127.0.0.1:<port>`.
@@ -900,6 +983,73 @@ mod tests {
             matches!(err, BridgeError::Automation(ref m) if m.contains("timed out")),
             "unexpected timeout error: {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_with_timeout_drains_large_pipes_and_caps_rss() {
+        // Emit >64 KiB on both stdout and stderr concurrently to catch pipe buffer deadlocks.
+        let mut large_cmd = Command::new("sh");
+        large_cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'A'; dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'B' >&2",
+        ]);
+        let out = run_command_with_timeout(large_cmd, Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 128 * 1024);
+        assert_eq!(out.stderr.len(), 128 * 1024);
+
+        let mut capped_cmd = Command::new("sh");
+        capped_cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'A'; dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'B' >&2",
+        ]);
+        let capped =
+            run_command_with_timeout_and_cap(capped_cmd, Duration::from_secs(5), 4096).unwrap();
+        assert!(capped.status.success());
+        assert_eq!(capped.stdout.len(), 4096);
+        assert_eq!(capped.stderr.len(), 4096);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_command_with_timeout_drains_large_pipes_caps_rss_and_reaps_timeout() {
+        // Emit >64 KiB on both stdout and stderr concurrently so an undrained pipe would deadlock.
+        let ps_large =
+            "[Console]::Out.Write(('A' * 131072)); [Console]::Error.Write(('B' * 131072))";
+        let mut large_cmd = Command::new("powershell");
+        large_cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_large]);
+        let out = run_command_with_timeout(large_cmd, Duration::from_secs(10)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 131_072);
+        assert_eq!(out.stderr.len(), 131_072);
+        assert!(out.stdout.iter().all(|&b| b == b'A'));
+        assert!(out.stderr.iter().all(|&b| b == b'B'));
+
+        // Verify per-stream cap continues draining to EOF without deadlock or memory spike.
+        let mut capped_cmd = Command::new("powershell");
+        capped_cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_large]);
+        let capped =
+            run_command_with_timeout_and_cap(capped_cmd, Duration::from_secs(10), 4096).unwrap();
+        assert!(capped.status.success());
+        assert_eq!(capped.stdout.len(), 4096);
+        assert_eq!(capped.stderr.len(), 4096);
+
+        // Verify timeout kills + reaps the direct child cleanly.
+        let mut slow_cmd = Command::new("powershell");
+        slow_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 10",
+        ]);
+        let started = Instant::now();
+        let err = run_command_with_timeout(slow_cmd, Duration::from_millis(200)).unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Automation(ref m) if m.contains("timed out")),
+            "unexpected timeout error: {err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

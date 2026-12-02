@@ -1716,6 +1716,15 @@ pub fn parse_zotero_extra(extra: &str) -> ZoteroExtraMetadata {
                     "issn" => {
                         out.csl_vars.insert("ISSN".to_string(), v.to_string());
                     }
+                    "original-author" => {
+                        out.csl_vars
+                            .entry(norm)
+                            .and_modify(|existing| {
+                                existing.push_str("; ");
+                                existing.push_str(v);
+                            })
+                            .or_insert_with(|| v.to_string());
+                    }
                     _ => {
                         out.csl_vars.insert(norm, v.to_string());
                     }
@@ -2847,5 +2856,42 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
 
         drop(backend);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_repeated_original_author_lines_in_extra_in_order() {
+        let single = parse_zotero_extra("original-author: Zhang || San\n");
+        assert_eq!(
+            single.csl_vars.get("original-author").map(String::as_str),
+            Some("Zhang || San")
+        );
+
+        let two = parse_zotero_extra(concat!(
+            "original-author: Zhang || San\n",
+            "original-author: Li || Si\n",
+            "original-title: Sample Title\n",
+        ));
+        assert_eq!(
+            two.csl_vars.get("original-author").map(String::as_str),
+            Some("Zhang || San; Li || Si")
+        );
+
+        let four = parse_zotero_extra(concat!(
+            "original-author: Zhang || San\n",
+            "Original Author: Li || Si\n",
+            "original_author: Wang || Wu\n",
+            "original-author: Zhao || Liu\n",
+        ));
+        assert_eq!(
+            four.csl_vars.get("original-author").map(String::as_str),
+            Some("Zhang || San; Li || Si; Wang || Wu; Zhao || Liu")
+        );
+
+        let mut csl = Map::new();
+        apply_extra_metadata_to_csl(&mut csl, &four);
+        assert_eq!(
+            csl.get("original-author").and_then(Value::as_str),
+            Some("Zhang || San; Li || Si; Wang || Wu; Zhao || Liu")
+        );
     }
 }
