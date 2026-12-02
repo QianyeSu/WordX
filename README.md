@@ -33,6 +33,7 @@
   <a href="#built-for-agents">Built for agents</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#capabilities">Capabilities</a> ·
+  <a href="#contributing">Contributing</a> ·
   <a href="#license">License</a>
 </p>
 
@@ -192,6 +193,19 @@ session_backup = true
 ```
 
 </details>
+
+---
+
+<a id="contributing"></a>
+## Contributing & AI-Assisted Development
+
+Contributions are welcome — including workflows assisted by AI or coding agents — provided every change remains human-reviewed and high-signal:
+
+- **Human-led, not autonomous autopilot**: AI/agent-assisted PRs are fine when you have personally read, understood, and verified every line; unreviewed drive-by or bulk automated PRs/issues may be closed without review.
+- **Respect OOXML invariants**: Never full-DOM re-serialize `document.xml`; mutate via byte spans (`wordx-span`), keep media raw-copied, and preserve CLI / 50-tool MCP parity with tests and docs.
+- **Verify locally & keep privacy clean**: Run `cargo fmt --all -- --check`, `cargo clippy`, and `cargo test --workspace` before opening a PR, and never commit confidential documents, local filesystem paths, or `target/` artifacts.
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md), [`AGENTS.md`](AGENTS.md), and [`SECURITY.md`](SECURITY.md) for full contributor rules, MSRV/dependency checks, and private vulnerability reporting.
 
 ---
 

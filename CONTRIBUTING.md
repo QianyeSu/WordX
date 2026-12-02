@@ -1,0 +1,44 @@
+# Contributing to WordX
+
+Thank you for contributing to **WordX** — a pure-Rust, zero-dependency, surgical OOXML (`.docx`) engine.
+
+## Philosophy & Scope
+
+WordX is built around byte-span XML surgery, low write amplification, and strict OOXML fidelity for real-world academic and technical documents. Good contributions solve a concrete, reproducible problem without breaking untouched document parts, `mc:Ignorable` namespaces, citations, math equations, or cross-platform atomic file safety.
+
+## AI & Coding Agent Policy
+
+We take a pragmatic, human-accountable approach to AI-assisted development (aligned with modern open-source standards such as Matplotlib's AI policy):
+
+1. **Supportive Tool, Not Autonomous Autopilot**: Generative AI tools and coding agents (Claude Code, Antigravity, Cursor, Codex, etc.) are welcome to assist you with research, drafting code, writing regression tests, or improving documentation under active human direction.
+2. **No Unreviewed or Autonomous Drive-By PRs / Issues**: Fully autonomous, unreviewed pull requests ("AI slop"), speculative large-scale refactors without prior discussion, bulk automated issue filings, or generic "good first issue" agent sweeps are **not accepted** and may be closed immediately to protect maintainer review bandwidth.
+3. **Human Accountability**: You are personally responsible for every line of code, documentation, or test in your pull request. Before opening a PR, read the entire diff, understand why each change is needed, verify it locally, and be ready to answer technical review questions in your own words.
+4. **Transparent Disclosure**: If AI or an agent meaningfully assisted your PR, briefly note the scope and how you manually verified the behavior in the PR description.
+
+## Non-Negotiable Engineering Invariants
+
+Any code or skill contribution must respect WordX's core architectural invariants (see also [`AGENTS.md`](AGENTS.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md)):
+
+- **Surgical Byte-Span Mutations**: Never full-DOM re-serialize `word/document.xml` through a generic DOM parser that strips or reorders namespace declarations referenced by `mc:Ignorable`. Route mutations through `wordx_span::PatchSet` and ensure modified parts pass:
+  1. XML well-formedness (`quick-xml`)
+  2. Byte-for-byte `<w:document ...>` root opening-tag preservation
+  3. Citation integrity validation (`wordx_cite::validate_citations`)
+- **Zero-Recompression Media & Atomic Saves**: Leave unmodified ZIP entries and media untouched via raw-copy passthrough (`raw_copy_file`), and perform atomic same-filesystem writes without leaving temporary backup clutter.
+- **CLI & MCP Contract Parity**: WordX exposes an exact surface of **50 MCP tools** and structured `--json` CLI subcommands. Any change to flags, schemas, or tool behavior must update unit tests and documentation (`README.md`, [`skills/wordx/SKILL.md`](skills/wordx/SKILL.md), and [`docs/index.html`](docs/index.html)) in the same PR.
+- **Privacy & Repository Hygiene**: Never commit confidential or real `.docx` manuscripts, local filesystem paths (such as user home-directory paths or local mount paths, aside from synthetic mock paths already scoped in unit tests), personal email addresses, or Rust `target/` artifacts.
+
+## Workflow & Local Verification Checklist
+
+1. **Discuss large changes first**: Open a focused issue before starting architectural rewrites or adding external crate dependencies (remember our MSRV in `Cargo.toml` and dependency policies in `deny.toml`).
+2. **Keep PRs focused**: Target one bug fix or cohesive feature per PR with minimal synthetic regression tests covering edge cases.
+3. **Run the full check suite locally before opening a PR**:
+   ```bash
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness
+   cargo test --workspace
+   ```
+   *(On macOS, prefer `./tools/with_ramdisk.sh cargo test --release --workspace` to run builds in RAM and avoid SSD write amplification.)*
+
+## Security Vulnerabilities
+
+Please **do not** report security vulnerabilities in public issues or pull requests. Follow [`SECURITY.md`](SECURITY.md) to submit a private report via GitHub Security Advisories.
