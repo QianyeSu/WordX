@@ -1,4 +1,3 @@
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use wordx_cite::detect_citations;
 use wordx_span::{
@@ -107,7 +106,7 @@ impl EditOptions {
     pub fn resolved_date(&self) -> String {
         self.date_iso
             .clone()
-            .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_else(crate::time_util::utc_now_iso8601)
     }
 }
 

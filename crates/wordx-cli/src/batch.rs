@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use wordx_pkg::DocxPackage;
 use wordx_review::{
-    AlignKind, EditOptions, FormatPreset, IndentSpec, LineNumberMode, LineSpacingSpec,
-    OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaSelector, RichMode,
-    TextFormatSpec, accept_all_revisions, edit_delete_paragraph, edit_insert_paragraph,
-    edit_replace_text, format_page, format_para, format_preset, format_text, normalize_color,
-    parse_font_size_pt, parse_length_twips, table_append_row, table_set_cell, toggle_checkbox,
+    AlignKind, EditOptions, FormatPreset, HeaderFooterSlot, IndentSpec, LineNumberMode,
+    LineSpacingSpec, MetaSetSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
+    ParaSelector, RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph,
+    edit_insert_paragraph, edit_replace_text, format_page, format_para, format_preset, format_text,
+    normalize_color, parse_font_size_pt, parse_length_twips, table_append_row, table_set_cell,
+    toggle_checkbox,
 };
 use wordx_span::DocumentIndex;
 
@@ -23,16 +24,17 @@ use crate::commands::{
 };
 use crate::doc_cmds::{
     apply_footnote_add, apply_footnote_delete_with_opts, apply_link_add, apply_list_add,
-    apply_sanitize, apply_split_and_write, parse_list_items_input,
+    apply_meta_set_pkg, apply_sanitize, apply_split_and_write, parse_custom_json_value,
+    parse_list_items_input,
 };
-use crate::edit_cmds::apply_comments_add;
+use crate::edit_cmds::{apply_comments_add, apply_edit_append_md};
 use crate::figure_cmds::{
     apply_figure_insert, apply_figure_renumber, apply_figure_reorder, apply_figure_replace,
     apply_figure_sync, parse_renumber_rule,
 };
 use crate::format_cmds::{
     apply_format_clear, apply_format_landscape, apply_format_page_break, apply_format_page_num,
-    apply_format_style_set, apply_format_toc, build_para_scope,
+    apply_format_style_set, apply_format_toc, apply_header_footer_set, build_para_scope,
 };
 use crate::review_cmds::{apply_comments_resolve, apply_review_accept, apply_review_reject};
 use crate::table_cmds::{
@@ -557,6 +559,61 @@ pub enum BatchOp {
         #[serde(default)]
         force: bool,
     },
+    AppendMd {
+        #[serde(default)]
+        md: Option<String>,
+        #[serde(default)]
+        md_file: Option<PathBuf>,
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        track: Option<bool>,
+    },
+    MetaSet {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        creator: Option<String>,
+        #[serde(default)]
+        subject: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        keywords: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        last_modified_by: Option<String>,
+        #[serde(default)]
+        company: Option<String>,
+        #[serde(default)]
+        manager: Option<String>,
+        #[serde(default)]
+        custom: Option<serde_json::Value>,
+    },
+    HeaderFooterSet {
+        #[serde(default)]
+        section: usize,
+        slot: String,
+        #[serde(default = "default_hf_kind")]
+        kind: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        align: Option<String>,
+        #[serde(default)]
+        page_num: bool,
+        #[serde(default)]
+        num_pages: bool,
+        #[serde(default)]
+        style_ref: Option<String>,
+        #[serde(default)]
+        title_pg: Option<bool>,
+    },
+}
+
+fn default_hf_kind() -> String {
+    "default".to_string()
 }
 
 fn default_true() -> bool {
@@ -1718,6 +1775,99 @@ pub fn execute_batch_script(
                     rep.report.chunks_created, rep.report.mode, rep.out_dir
                 ));
             }
+            BatchOp::AppendMd {
+                md,
+                md_file,
+                after,
+                track,
+            } => {
+                let use_track = track.unwrap_or(default_track);
+                track_used |= use_track;
+                let rep = apply_edit_append_md(
+                    &mut pkg,
+                    md.as_deref(),
+                    md_file.as_deref(),
+                    after.as_deref(),
+                    use_track,
+                    &author,
+                )
+                .map_err(|e| format!("op[{step_idx}] append_md: {e}"))?;
+                cached_doc = None;
+                details.push(format!(
+                    "append_md ({} paras, {} tables)",
+                    rep.paragraphs_inserted, rep.tables_inserted
+                ));
+            }
+            BatchOp::MetaSet {
+                title,
+                creator,
+                subject,
+                description,
+                keywords,
+                category,
+                last_modified_by,
+                company,
+                manager,
+                custom,
+            } => {
+                let custom_pairs = match custom.as_ref() {
+                    Some(cval) => parse_custom_json_value(cval)
+                        .map_err(|e| format!("op[{step_idx}] meta_set: {e}"))?,
+                    None => Vec::new(),
+                };
+                let spec = MetaSetSpec {
+                    title,
+                    creator,
+                    subject,
+                    description,
+                    keywords,
+                    category,
+                    last_modified_by,
+                    company,
+                    manager,
+                    custom: custom_pairs,
+                };
+                let rep = apply_meta_set_pkg(&mut pkg, &spec)
+                    .map_err(|e| format!("op[{step_idx}] meta_set: {e}"))?;
+                details.push(format!(
+                    "meta_set (core={}, app={}, custom={})",
+                    rep.core_fields_set.len(),
+                    rep.app_fields_set.len(),
+                    rep.custom_fields_set.len()
+                ));
+            }
+            BatchOp::HeaderFooterSet {
+                section,
+                slot,
+                kind,
+                text,
+                align,
+                page_num,
+                num_pages,
+                style_ref,
+                title_pg,
+            } => {
+                let parsed_slot = HeaderFooterSlot::parse(&slot)
+                    .map_err(|e| format!("op[{step_idx}] header_footer_set: {e}"))?;
+                let rep = apply_header_footer_set(
+                    &mut pkg,
+                    section,
+                    parsed_slot,
+                    &kind,
+                    text.as_deref(),
+                    align.as_deref(),
+                    page_num,
+                    num_pages,
+                    style_ref.as_deref(),
+                    title_pg,
+                )
+                .map_err(|e| format!("op[{step_idx}] header_footer_set: {e}"))?;
+                cached_doc = None;
+                details.push(format!(
+                    "header_footer_set s{} {} ({}) -> {}",
+                    rep.section_idx, slot, kind, rep.part_path
+                ));
+            }
         }
     }
 
@@ -1742,9 +1892,8 @@ mod tests {
 
     #[test]
     fn batch_script_cache_invalidates_across_body_and_header_edits() {
-        let base = std::env::temp_dir().join(format!("wordx_batch_cache_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_cache");
+        let base = _dir_guard.path();
         let src = base.join("in.docx");
         let out = base.join("out.docx");
 
@@ -1821,9 +1970,8 @@ mod tests {
         let parsed_le = parse_batch_script_bytes(&utf16_le).unwrap();
         assert_eq!(parsed_le.ops.len(), 1);
 
-        let base = std::env::temp_dir().join(format!("wordx_batch_bom_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_bom");
+        let base = _dir_guard.path();
         let src = base.join("in.docx");
         let out = base.join("out.docx");
         let script_file = base.join("script_utf16le.json");
@@ -1866,5 +2014,85 @@ mod tests {
         assert_eq!(doc_idx.paragraphs[1].final_text, "Added via BOM");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_supports_append_md_meta_set_and_header_footer_set_atomically() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_239_ops");
+        let base = _dir_guard.path();
+        let src = base.join("in.docx");
+        let out = base.join("out.docx");
+        crate::commands::apply_new(&src, "blank", "a4", Some("Init"), Some("Author"), false)
+            .unwrap();
+
+        let script: BatchScript = serde_json::from_value(serde_json::json!({
+            "track_changes": false,
+            "ops": [
+                {
+                    "op": "append_md",
+                    "md": "## Methods\n\nSynthetic paragraph body.",
+                    "after": "p0"
+                },
+                {
+                    "op": "meta_set",
+                    "title": "Batch Title",
+                    "creator": "Batch Author",
+                    "custom": { "ManuscriptTag": "Wave1" }
+                },
+                {
+                    "op": "header_footer_set",
+                    "section": 0,
+                    "slot": "header",
+                    "kind": "default",
+                    "text": "Running Header",
+                    "align": "right"
+                },
+                {
+                    "op": "header_footer_set",
+                    "section": 0,
+                    "slot": "footer",
+                    "kind": "default",
+                    "page_num": true,
+                    "align": "center"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let rep = execute_batch_script(
+            &src,
+            Some(&out),
+            script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.ops_executed, 4);
+
+        let val = crate::commands::build_validate_report(&out).unwrap();
+        assert!(val.ok, "validation failed: {:?}", val.part_errors);
+
+        let pkg = DocxPackage::open(&out).unwrap();
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        let idx = DocumentIndex::parse(&doc_xml).unwrap();
+        assert!(
+            idx.paragraphs
+                .iter()
+                .any(|p| p.final_text == "Synthetic paragraph body.")
+        );
+
+        let meta = crate::doc_cmds::apply_meta_get(&pkg).unwrap();
+        assert_eq!(meta.core_app.title.as_deref(), Some("Batch Title"));
+        assert_eq!(meta.core_app.creator.as_deref(), Some("Batch Author"));
+        assert_eq!(
+            meta.custom.get("ManuscriptTag").map(String::as_str),
+            Some("Wave1")
+        );
+
+        let hf = crate::format_cmds::apply_header_footer_list(&pkg).unwrap();
+        assert!(!hf.sections[0].headers.is_empty());
+        assert!(!hf.sections[0].footers.is_empty());
     }
 }

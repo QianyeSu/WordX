@@ -41,7 +41,7 @@ mod tests {
         assert!(alpha.contains("α"));
         assert!(alpha.contains(r#"<m:sty m:val="p"/>"#));
         assert!(lint_omml(&alpha).is_empty());
-        assert_eq!(extract_readable_math(&alpha), r"α^{max}");
+        assert_eq!(extract_readable_math(&alpha), r"α^{\mathrm{max}}");
     }
 
     #[test]

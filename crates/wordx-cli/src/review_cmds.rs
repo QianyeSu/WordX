@@ -1101,10 +1101,8 @@ mod tests {
 
     #[test]
     fn export_clean_preserves_source_cleans_all_parts_and_validates() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_export_clean_cli_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_export_clean_cli");
+        let dir = _dir_guard.path();
 
         let tracked = dir.join("tracked.docx");
         let clean = dir.join("clean.docx");
@@ -1285,10 +1283,8 @@ mod tests {
     #[test]
     fn multipart_review_cmds_list_summary_accept_reject_and_strip_comments_across_notes_headers_footers()
      {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_multipart_review_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_multipart_review");
+        let dir = _dir_guard.path();
 
         let src = dir.join("multi_rev.docx");
         apply_new(&src, "nature", "a4", Some("Draft"), Some("Reviewer"), false).unwrap();
@@ -1423,10 +1419,8 @@ mod tests {
         let long_verb = PathBuf::from(format!(r"\\?\D:\synthetic\{long_tail}.docx"));
         assert_eq!(normalize_canonical_path(long_verb.clone()), long_verb);
 
-        let dir =
-            std::env::temp_dir().join(format!("wordx_canon_maybe_new_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_canon_maybe_new");
+        let dir = _dir_guard.path();
         let target = dir.join("out.docx");
         let resolved = canonicalize_maybe_new(&target).unwrap();
         if resolved.to_string_lossy().len() < 260 {

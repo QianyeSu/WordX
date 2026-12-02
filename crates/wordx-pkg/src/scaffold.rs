@@ -795,9 +795,8 @@ mod tests {
 
     #[test]
     fn creates_all_presets_with_paper_sizes_and_force_overwrite_guard() {
-        let dir = std::env::temp_dir().join(format!("wordx_new_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_new_test");
+        let dir = _dir_guard.path().to_path_buf();
 
         let presets = [
             NewDocPreset::Blank,
@@ -904,9 +903,8 @@ mod tests {
     #[test]
     fn instantiates_dotx_rewrites_content_type_strips_attached_template_clears_body_and_rejects_macros()
      {
-        let dir = std::env::temp_dir().join(format!("wordx_dotx_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::atomic::TempDirGuard::create_unique("wordx_dotx_test");
+        let dir = _dir_guard.path().to_path_buf();
 
         let dotx_path = dir.join("journal.dotx");
         let base_bytes = build_scaffold_bytes(&NewDocOptions {

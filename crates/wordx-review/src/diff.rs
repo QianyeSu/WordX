@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use chrono::Utc;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
@@ -69,7 +68,7 @@ pub fn diff_documents(
 
     let resolved_date = date_iso
         .map(|s| s.to_string())
-        .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        .unwrap_or_else(crate::time_util::utc_now_iso8601);
 
     let max_id = old_idx
         .revision_stats

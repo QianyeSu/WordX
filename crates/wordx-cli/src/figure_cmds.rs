@@ -1371,10 +1371,8 @@ mod tests {
 
     #[test]
     fn insert_floating_anchor_and_replace_preserving_anchor_in_landscape_section() {
-        let dir =
-            std::env::temp_dir().join(format!("wordx_figure_anchor_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_figure_anchor_test");
+        let dir = _dir_guard.path();
 
         // 1200x600 PNG header (96 DPI -> natural width 12.5" = 11,430,000 EMUs)
         let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -1456,11 +1454,9 @@ mod tests {
         use wordx_pkg::SaveOptions;
         use wordx_review::FigureSourceStatus;
 
-        let dir = std::env::temp_dir().join(format!(
-            "wordx_figure_audit_batch_test_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_figure_audit_batch_test");
+        let dir = _dir_guard.path();
         let src_dir = dir.join("sources");
         std::fs::create_dir_all(&src_dir).unwrap();
 

@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use chrono::Utc;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
@@ -1191,7 +1190,7 @@ pub fn add_comment_with_range_and_extensible(
 
     let date = date_iso
         .map(str::to_string)
-        .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        .unwrap_or_else(crate::time_util::utc_now_iso8601);
     let init = initials
         .map(str::to_string)
         .unwrap_or_else(|| derive_initials(author));

@@ -49,14 +49,15 @@ fn inspect_rpr_child(
     match e.name().as_ref() {
         "m:nor" if is_nor_attr_enabled(e) => mark_parent_run_attr(stack, "m:nor"),
         "m:aln" if is_nor_attr_enabled(e) => mark_parent_run_attr(stack, "m:aln"),
-        "m:scr" => {
+        "m:scr" | "m:sty" => {
+            let key = e.name().as_ref().to_string();
             if let Some(val) = e
                 .attributes()
                 .flatten()
                 .find(|a| a.key.as_ref() == "m:val")
                 .map(|a| a.value.to_string())
             {
-                mark_parent_run_attr_val(stack, "m:scr", val);
+                mark_parent_run_attr_val(stack, &key, val);
             }
         }
         _ => {}
@@ -268,8 +269,49 @@ fn render_matrix_rows_into(matrix_node: &Node, out: &mut String) {
     }
 }
 
+fn strip_mathrm(s: &str) -> &str {
+    let t = s.trim();
+    if let Some(inner) = t
+        .strip_prefix(r"\mathrm{")
+        .and_then(|x| x.strip_suffix('}'))
+    {
+        if !inner.contains('{') && !inner.contains('}') {
+            return inner.trim();
+        }
+    }
+    t
+}
+
+fn normalize_extracted_sty(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("b") || s.eq_ignore_ascii_case("bold") => Some("b"),
+        Some(s)
+            if s.eq_ignore_ascii_case("bi")
+                || s.eq_ignore_ascii_case("bold-italic")
+                || s.eq_ignore_ascii_case("bolditalic") =>
+        {
+            Some("bi")
+        }
+        Some(s) if s.eq_ignore_ascii_case("p") || s.eq_ignore_ascii_case("plain") => Some("p"),
+        _ => None,
+    }
+}
+
+fn is_lowercase_greek(c: char) -> bool {
+    ('\u{03B1}'..='\u{03C9}').contains(&c)
+        || matches!(
+            c,
+            '\u{03D1}' | '\u{03D5}' | '\u{03D6}' | '\u{03F0}' | '\u{03F1}' | '\u{03F5}'
+        )
+}
+
+fn should_wrap_mathrm(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_ascii_alphabetic() || is_lowercase_greek(c))
+}
+
 fn normalize_func_name(raw: &str) -> String {
-    let t = raw.trim();
+    let t = strip_mathrm(raw);
     match t {
         "sin" | "cos" | "tan" | "cot" | "sec" | "csc" | "arcsin" | "arccos" | "arctan" | "sinh"
         | "cosh" | "tanh" | "log" | "ln" | "exp" | "det" | "dim" | "ker" | "tr" | "lim" | "max"
@@ -278,12 +320,12 @@ fn normalize_func_name(raw: &str) -> String {
         "lim inf" => r"\liminf".to_string(),
         "arg max" => r"\argmax".to_string(),
         "arg min" => r"\argmin".to_string(),
-        other => other.to_string(),
+        _ => raw.trim().to_string(),
     }
 }
 
 fn push_limit_base(base: &str, out: &mut String) {
-    let mapped = match base.trim() {
+    let mapped = match strip_mathrm(base) {
         "lim" => r"\lim",
         "max" => r"\max",
         "min" => r"\min",
@@ -293,7 +335,7 @@ fn push_limit_base(base: &str, out: &mut String) {
         "lim inf" => r"\liminf",
         "arg max" => r"\argmax",
         "arg min" => r"\argmin",
-        other => other,
+        _ => base,
     };
     out.push_str(mapped);
 }
@@ -574,20 +616,48 @@ fn render_into(node: &Node, out: &mut String) {
                         _ => None,
                     }
                 };
-                if is_nor {
-                    out.push_str(r"\text{");
-                } else if let Some(cmd) = scr_cmd {
-                    out.push_str(cmd);
-                }
+                let mut run_text = String::new();
                 for c in children {
                     if let Node::Elem { name: cn, .. } = c {
                         if cn == "m:t" {
-                            render_children_into(c, out);
+                            render_children_into(c, &mut run_text);
                         }
                     }
                 }
-                if is_nor || scr_cmd.is_some() {
+                if is_nor {
+                    out.push_str(r"\text{");
+                    out.push_str(&run_text);
                     out.push('}');
+                } else if let Some(cmd) = scr_cmd {
+                    let is_bold = normalize_extracted_sty(attr_val(node, "m:sty")) == Some("b")
+                        && !run_text.trim().is_empty();
+                    if is_bold {
+                        out.push_str(r"\mathbf{");
+                    }
+                    out.push_str(cmd);
+                    out.push_str(&run_text);
+                    out.push('}');
+                    if is_bold {
+                        out.push('}');
+                    }
+                } else {
+                    let sty_cmd = if run_text.trim().is_empty() {
+                        None
+                    } else {
+                        match normalize_extracted_sty(attr_val(node, "m:sty")) {
+                            Some("b") => Some(r"\mathbf{"),
+                            Some("bi") => Some(r"\boldsymbol{"),
+                            Some("p") if should_wrap_mathrm(&run_text) => Some(r"\mathrm{"),
+                            _ => None,
+                        }
+                    };
+                    if let Some(cmd) = sty_cmd {
+                        out.push_str(cmd);
+                        out.push_str(&run_text);
+                        out.push('}');
+                    } else {
+                        out.push_str(&run_text);
+                    }
                 }
             }
             "m:aln" => out.push('&'),
@@ -890,7 +960,7 @@ mod tests {
             nodes.iter().any(walk)
         };
         assert!(!has_skipped_tag(&roots));
-        assert_eq!(extract_readable_math(xml), r"\frac{a}{b}");
+        assert_eq!(extract_readable_math(xml), r"\frac{\mathrm{a}}{b}");
     }
 
     #[test]
@@ -926,7 +996,7 @@ mod tests {
         assert_eq!(extract_readable_math(&binom), r"\binom{n}{k}");
 
         let txt = compile_latex_to_omml(r"\text{for all } x + \mathrm{KE}", false).unwrap();
-        assert_eq!(extract_readable_math(&txt), r"\text{for all }x+KE");
+        assert_eq!(extract_readable_math(&txt), r"\text{for all }x+\mathrm{KE}");
     }
 
     #[test]
@@ -994,6 +1064,79 @@ mod tests {
         assert_eq!(
             extract_readable_math(&compiled_scr),
             r"\mathsf{T}+\mathfrak{g}+\mathtt{id}"
+        );
+    }
+
+    #[test]
+    fn extracts_m_sty_and_new_constructs_round_trip() {
+        let styled =
+            compile_latex_to_omml(r"\mathbf{A} + \boldsymbol{\beta} + \mathrm{max}", false)
+                .unwrap();
+        assert_eq!(
+            extract_readable_math(&styled),
+            r"\mathbf{A}+\boldsymbol{β}+\mathrm{max}"
+        );
+
+        let nested = compile_latex_to_omml(r"\mathrm{a+\mathbf{b}}", false).unwrap();
+        let extracted_nested = extract_readable_math(&nested);
+        assert_eq!(extracted_nested, r"\mathrm{a+}\mathbf{b}");
+        assert_eq!(
+            compile_latex_to_omml(&extracted_nested, false).unwrap(),
+            nested
+        );
+
+        let raw_sty = concat!(
+            r#"<m:oMath>"#,
+            r#"<m:r><m:rPr><m:sty m:val="b"/></m:rPr><m:t>v</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>+</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="bi"/></m:rPr><m:t>ω</m:t></m:r>"#,
+            r#"<m:r><m:rPr><m:sty m:val="p"/></m:rPr><m:t>eff</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        assert_eq!(
+            extract_readable_math(raw_sty),
+            r"\mathbf{v}+\boldsymbol{ω}\mathrm{eff}"
+        );
+
+        let delta = compile_latex_to_omml(r"\Delta x + 1", false).unwrap();
+        assert_eq!(extract_readable_math(&delta), "Δx+1");
+
+        let split_xml =
+            compile_latex_to_omml(r"\begin{split} a &= b \\ &= c \end{split}", true).unwrap();
+        assert_eq!(
+            extract_readable_math(&split_xml),
+            r"\begin{aligned} a&=b \\ &=c \end{aligned}"
+        );
+
+        let gather_xml =
+            compile_latex_to_omml(r"\begin{gather} x = 1 \\ y = 2 \end{gather}", true).unwrap();
+        assert_eq!(
+            extract_readable_math(&gather_xml),
+            r"\begin{aligned} x=1 \\ y=2 \end{aligned}"
+        );
+
+        let small_mat = compile_latex_to_omml(
+            r"\left(\begin{smallmatrix} a & b \\ c & d \end{smallmatrix}\right)",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_readable_math(&small_mat),
+            r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}"
+        );
+
+        let num_aligned =
+            compile_latex_to_omml(r"\begin{aligned} a &= 1 \\ b &= 2 \end{aligned} #(1)", true)
+                .unwrap();
+        let num_aligned_s = extract_readable_math(&num_aligned);
+        assert!(
+            !num_aligned_s.contains(r"\begin{aligned}"),
+            "got: {num_aligned_s}"
+        );
+        assert!(num_aligned_s.contains(" ; "), "got: {num_aligned_s}");
+        assert!(
+            num_aligned_s.contains(r"#\left(1\right)"),
+            "got: {num_aligned_s}"
         );
     }
 }

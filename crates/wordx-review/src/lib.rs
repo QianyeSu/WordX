@@ -24,6 +24,7 @@ pub mod styles;
 pub mod table_edit;
 pub mod template;
 pub mod textbox;
+pub mod time_util;
 pub mod track;
 pub mod xref;
 
@@ -90,12 +91,13 @@ pub use hyperlinks::{
 pub use layout::{
     HeaderFooterKind, HeaderFooterListReport, HeaderFooterRefInfo, HeaderFooterSlot,
     NoteNumberFormat, NotePropsSpec, NoteRestart, PageBorderResult, PageBorderSpec,
-    PageBorderStyle, PageNumberFormat, SectionBreakKind, SectionHeaderFooterInfo, SectionInfo,
-    SectionMargins, SetHeaderFooterResult, SetHeaderFooterSpec, SetNotePropsResult,
-    UnlinkHeaderFooterResult, WatermarkResult, WatermarkSpec, apply_watermark, insert_page_break,
-    insert_section_break, list_headers_footers, list_sections, set_header_footer, set_note_props,
-    set_page_border, set_section_page_numbers, unlink_header_footer, update_section_layout,
-    wrap_range_as_landscape_section,
+    PageBorderStyle, PageNumberContinuityIssue, PageNumberFormat, SectionBreakKind,
+    SectionContinuityInfo, SectionHeaderFooterInfo, SectionInfo, SectionMargins,
+    SetHeaderFooterResult, SetHeaderFooterSpec, SetNotePropsResult, UnlinkHeaderFooterResult,
+    WatermarkResult, WatermarkSpec, apply_watermark, audit_section_page_numbering,
+    insert_page_break, insert_section_break, inspect_section_continuity, list_headers_footers,
+    list_sections, set_header_footer, set_note_props, set_page_border, set_section_page_numbers,
+    unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
 };
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,

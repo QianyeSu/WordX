@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::Utc;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
@@ -128,7 +127,7 @@ impl TemplateFillOptions {
     fn resolved_date(&self) -> String {
         self.date_iso
             .clone()
-            .unwrap_or_else(|| Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_else(crate::time_util::utc_now_iso8601)
     }
 }
 
