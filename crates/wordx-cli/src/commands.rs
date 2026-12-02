@@ -2004,32 +2004,6 @@ pub fn build_read_page(
     Ok((page, start_p, end_p))
 }
 
-#[cfg(test)]
-pub fn cmd_read(
-    path: &Path,
-    range: Option<&str>,
-    part: Option<&str>,
-    format: ReadFormat,
-    view: ReadView,
-    limit: Option<usize>,
-    offset: Option<usize>,
-    max_chars: Option<usize>,
-) -> Result<(), String> {
-    cmd_read_with_opts(
-        path,
-        &ReadSliceOptions {
-            range,
-            ..Default::default()
-        },
-        part,
-        format,
-        view,
-        limit,
-        offset,
-        max_chars,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_read_with_opts(
     path: &Path,
@@ -4706,24 +4680,6 @@ pub fn apply_new_from_md(
         bytes_written: save_rep.bytes_written,
         markdown: Some(md_rep),
     })
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_new_with_opts(
-    file: &Path,
-    preset_raw: &str,
-    from_dotx: Option<&Path>,
-    clear_body: bool,
-    paper_raw: &str,
-    title: Option<&str>,
-    author: Option<&str>,
-    force: bool,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_new_full(
-        file, preset_raw, from_dotx, None, clear_body, paper_raw, title, author, force, json_out,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

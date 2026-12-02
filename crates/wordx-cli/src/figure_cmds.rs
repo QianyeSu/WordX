@@ -1505,26 +1505,6 @@ pub fn apply_figure_audit_with_opts(
     .map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
-pub fn cmd_figure_audit(
-    path: &Path,
-    source_dir: Option<&Path>,
-    min_dpi: f64,
-    require_opaque: bool,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_figure_audit_with_opts(
-        path,
-        None,
-        source_dir,
-        min_dpi,
-        require_opaque,
-        false,
-        CommitOptions::default(),
-        json_out,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_figure_audit_with_opts(
     path: &Path,

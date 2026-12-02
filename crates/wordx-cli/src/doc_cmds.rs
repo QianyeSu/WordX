@@ -1917,27 +1917,6 @@ pub fn apply_export_md_with_opts(
     Ok((rep, res.markdown))
 }
 
-#[cfg(test)]
-pub fn cmd_export_md(
-    input: &Path,
-    output: Option<&Path>,
-    extract_media_dir: Option<&Path>,
-    view_raw: &str,
-    frontmatter: bool,
-    json_out: bool,
-) -> Result<(), String> {
-    cmd_export_md_with_opts(
-        input,
-        output,
-        extract_media_dir,
-        view_raw,
-        frontmatter,
-        false,
-        None,
-        json_out,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_export_md_with_opts(
     input: &Path,
