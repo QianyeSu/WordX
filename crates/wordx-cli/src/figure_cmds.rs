@@ -6,15 +6,17 @@ use serde::Serialize;
 use wordx_cite::redact_home_path;
 use wordx_pkg::{DocxPackage, sha256_file_hex, sha256_hex, validate_part_name};
 use wordx_review::{
-    CrossDocRenumberOptions, CrossDocRenumberReport, EditOptions, FigureAuditOptions,
-    FigureAuditReport, FigureHAlign, FigureReorderReport, FigureScope, FigureSyncReport,
-    FigureWrapMode, ImageFormat, LinkXrefReport, NumberingMode, ParaSelector, RenumberReport,
-    RenumberRule, RichMode, SourceMediaCandidate, TocSyncReport, XrefOptions, XrefSyncReport,
-    append_image_relationship, audit_figures_with_sources, build_drawing_xml,
+    CrossDocRenumberOptions, CrossDocRenumberReport, EditOptions, FigureAuditExtendedOptions,
+    FigureAuditReport, FigureHAlign, FigureOverflowFixReport, FigurePropsReport, FigurePropsUpdate,
+    FigureReorderReport, FigureScope, FigureSelector, FigureSyncReport, FigureWrapMode,
+    ImageFormat, LinkXrefReport, NumberingMode, ParaSelector, RenumberReport, RenumberRule,
+    RichMode, SourceMediaCandidate, TocSyncReport, XrefOptions, XrefSyncReport,
+    append_image_relationship, audit_figures_with_opts, build_drawing_xml,
     build_svg_drawing_xml_with_wrap, compute_target_emu_with_max_width, ensure_image_content_type,
-    ensure_svg_content_type, insert_figure_paragraph, link_figure_xrefs_with_opts, list_figures,
-    list_xrefs, next_doc_pr_id_across_parts, next_media_paths, patch_drawing_dimensions,
-    read_image_info, renumber_cross_doc_mentions, renumber_figures, reorder_figures_by_label,
+    ensure_svg_content_type, fix_figure_margin_overflows, insert_figure_paragraph,
+    link_figure_xrefs_with_opts, list_figures, list_xrefs, next_doc_pr_id_across_parts,
+    next_media_paths, patch_drawing_dimensions, patch_figure_properties, read_image_info,
+    renumber_cross_doc_mentions, renumber_figures, reorder_figures_by_label,
     replace_figure_media_in_drawing, resolve_paragraph, section_textwidth_emu,
     sync_figures_auto_with_opts, sync_native_xrefs, sync_toc_fields,
 };
@@ -1304,13 +1306,157 @@ fn scan_source_dir_candidates(source_dir: &Path) -> Result<Vec<SourceMediaCandid
     Ok(out)
 }
 
+pub fn apply_figure_props(
+    pkg: &mut DocxPackage,
+    selector: &FigureSelector,
+    spec: &FigurePropsUpdate,
+) -> Result<FigurePropsReport, String> {
+    let mut batch = pkg
+        .read_parts_batch_strings(&["word/document.xml", "word/_rels/document.xml.rels"])
+        .map_err(|e| e.to_string())?;
+    let doc_xml = batch
+        .remove("word/document.xml")
+        .ok_or_else(|| "missing required OOXML part: word/document.xml".to_string())?;
+    let rels_xml = batch.remove("word/_rels/document.xml.rels");
+    let (updated_doc, rep) = patch_figure_properties(&doc_xml, rels_xml.as_deref(), selector, spec)
+        .map_err(|e| e.to_string())?;
+    if rep.modified {
+        pkg.set_part_string("word/document.xml", &updated_doc);
+    }
+    Ok(rep)
+}
+
+pub fn apply_figure_fix_overflow(pkg: &mut DocxPackage) -> Result<FigureOverflowFixReport, String> {
+    let doc_xml = pkg
+        .read_part_string("word/document.xml")
+        .map_err(|e| e.to_string())?;
+    let (updated_doc, rep) = fix_figure_margin_overflows(&doc_xml).map_err(|e| e.to_string())?;
+    if rep.modified {
+        pkg.set_part_string("word/document.xml", &updated_doc);
+    }
+    Ok(rep)
+}
+
+#[derive(Debug, Serialize)]
+pub struct FigurePropsCliReport {
+    #[serde(flatten)]
+    pub report: FigurePropsReport,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_props(
+    input: &Path,
+    output: Option<&Path>,
+    index: Option<usize>,
+    rid: Option<&str>,
+    caption: Option<&str>,
+    descr: Option<&str>,
+    title: Option<&str>,
+    width_cm: Option<f64>,
+    width_pt: Option<f64>,
+    width_in: Option<f64>,
+    height_cm: Option<f64>,
+    scale: Option<f64>,
+    allow_overflow: bool,
+    wrap: Option<&str>,
+    align: Option<&str>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let selector = FigureSelector::from_args(index, rid, caption).map_err(|e| e.to_string())?;
+    let parsed_wrap = wrap
+        .map(FigureWrapMode::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let parsed_align = align
+        .map(FigureHAlign::parse)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let spec = FigurePropsUpdate {
+        descr: descr.map(str::to_string),
+        title: title.map(str::to_string),
+        width_cm,
+        width_pt,
+        width_in,
+        height_cm,
+        scale,
+        allow_overflow,
+        wrap: parsed_wrap,
+        h_align: parsed_align,
+    };
+
+    let dest = output.unwrap_or(input);
+    let has_if_match = commit.expected_sha256.is_some();
+    let dry_run = commit.dry_run;
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_figure_props(&mut pkg, &selector, &spec)?;
+
+    let save_rep = if rep.modified || output.is_some() || has_if_match {
+        commit_package(&mut pkg, input, dest, false, commit)?
+    } else {
+        None
+    };
+
+    let out = FigurePropsCliReport {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else if !out.report.modified && out.destination.is_none() {
+        println!(
+            "[OK] Figure {} (p{}) already matches requested properties (zero-touch).",
+            out.report.figure_index, out.report.para_index
+        );
+    } else {
+        let prefix = if out.dry_run { "[DRY-RUN]" } else { "[OK]" };
+        let tail = out
+            .destination
+            .as_deref()
+            .map(|d| format!(" -> {d}"))
+            .unwrap_or_default();
+        println!(
+            "{prefix} Updated figure {} (p{}) props (descr={}, title={}, resized={}, clamped={}, wrap={}, align={}){tail}",
+            out.report.figure_index,
+            out.report.para_index,
+            out.report.descr_updated,
+            out.report.title_updated,
+            out.report.resized,
+            out.report.clamped_to_margin,
+            out.report.wrap_updated,
+            out.report.align_updated
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn apply_figure_audit(
     pkg: &DocxPackage,
     source_dir: Option<&Path>,
     min_dpi: f64,
     require_opaque: bool,
 ) -> Result<FigureAuditReport, String> {
-    if !min_dpi.is_finite() || min_dpi <= 0.0 {
+    let ext = FigureAuditExtendedOptions::from(&wordx_review::FigureAuditOptions {
+        min_dpi,
+        require_opaque,
+    });
+    apply_figure_audit_with_opts(pkg, source_dir, &ext)
+}
+
+pub fn apply_figure_audit_with_opts(
+    pkg: &DocxPackage,
+    source_dir: Option<&Path>,
+    opts: &FigureAuditExtendedOptions,
+) -> Result<FigureAuditReport, String> {
+    if !opts.min_dpi.is_finite() || opts.min_dpi <= 0.0 {
         return Err("--min-dpi must be a positive finite number".to_string());
     }
     let mut batch = pkg
@@ -1343,15 +1489,12 @@ pub fn apply_figure_audit(
         None => (None, None),
     };
 
-    audit_figures_with_sources(
+    audit_figures_with_opts(
         &doc_xml,
         rels_xml.as_deref(),
         source_dir_redacted,
         candidates.as_deref(),
-        &FigureAuditOptions {
-            min_dpi,
-            require_opaque,
-        },
+        opts,
         |part| {
             validate_part_name(part)
                 .ok()
@@ -1362,24 +1505,86 @@ pub fn apply_figure_audit(
     .map_err(|e| e.to_string())
 }
 
-pub fn cmd_figure_audit(
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_figure_audit_with_opts(
     path: &Path,
+    output: Option<&Path>,
     source_dir: Option<&Path>,
     min_dpi: f64,
     require_opaque: bool,
+    fix_overflow: bool,
+    commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
-    let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let rep = apply_figure_audit(&pkg, source_dir, min_dpi, require_opaque)?;
+    let mut pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
+    let ext_opts = FigureAuditExtendedOptions {
+        min_dpi,
+        require_opaque,
+        require_alt_text: true,
+        check_margin_overflow: true,
+    };
+
+    let fix_meta = if fix_overflow {
+        let dest = output.unwrap_or(path);
+        let has_if_match = commit.expected_sha256.is_some();
+        let dry_run = commit.dry_run;
+        let fix_rep = apply_figure_fix_overflow(&mut pkg)?;
+        let save_rep = if fix_rep.modified || output.is_some() || has_if_match {
+            commit_package(&mut pkg, path, dest, false, commit)?
+        } else {
+            None
+        };
+        Some((
+            fix_rep,
+            dry_run,
+            save_rep.map(|r| r.destination.display().to_string()),
+        ))
+    } else {
+        None
+    };
+
+    let rep = apply_figure_audit_with_opts(&pkg, source_dir, &ext_opts)?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        if let Some((overflow_fix, dry_run, destination)) = fix_meta {
+            #[derive(Serialize)]
+            struct FigureAuditFixCliReport {
+                #[serde(flatten)]
+                audit: FigureAuditReport,
+                overflow_fix: FigureOverflowFixReport,
+                dry_run: bool,
+                destination: Option<String>,
+            }
+            let out = FigureAuditFixCliReport {
+                audit: rep,
+                overflow_fix,
+                dry_run,
+                destination,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        }
     } else {
+        if let Some((ref fix_rep, dry_run, ref destination)) = fix_meta {
+            let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
+            let tail = destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default();
+            println!(
+                "{prefix} Fixed {} overflowing figure(s){tail}",
+                fix_rep.fixed_count
+            );
+        }
         println!(
-            "Figure Audit ({} figures, min_dpi={:.0}, require_opaque={}, stale={}, low_dpi={}, alpha={}, distorted={}, issues={}):",
+            "Figure Audit ({} figures, min_dpi={:.0}, require_opaque={}, stale={}, low_dpi={}, alpha={}, distorted={}, missing_alt={}, overflow={}, issues={}):",
             rep.total_figures,
             rep.min_dpi,
             rep.require_opaque,
@@ -1387,6 +1592,8 @@ pub fn cmd_figure_audit(
             rep.low_dpi_count,
             rep.alpha_count,
             rep.distortion_count,
+            rep.missing_alt_text_count,
+            rep.margin_overflow_count,
             rep.total_issues
         );
         for f in &rep.figures {
@@ -1395,12 +1602,17 @@ pub fn cmd_figure_audit(
                 _ if f.is_vector => "vector".to_string(),
                 _ => "n/a".to_string(),
             };
+            let width_str = match (f.actual_width_cm, f.printable_width_cm) {
+                (Some(aw), Some(pw)) => format!(" | width={aw:.2}/{pw:.2} cm"),
+                _ => String::new(),
+            };
             println!(
-                "  [fig {} | p{}] {} | {} | alpha={} | status={:?} | issues={}",
+                "  [fig {} | p{}] {} | {}{} | alpha={} | status={:?} | issues={}",
                 f.index,
                 f.para_index,
                 f.media_target.as_deref().unwrap_or("-"),
                 dpi_str,
+                width_str,
                 f.has_alpha,
                 f.source_status,
                 f.issues.len()
@@ -1500,7 +1712,7 @@ mod tests {
     #[test]
     fn apply_figure_audit_matches_per_part_reads_with_single_batch_zip_access() {
         use wordx_pkg::SaveOptions;
-        use wordx_review::FigureSourceStatus;
+        use wordx_review::{FigureAuditOptions, FigureSourceStatus, audit_figures_with_sources};
 
         let _dir_guard =
             crate::config::TempDirGuard::create_unique("wordx_figure_audit_batch_test");
@@ -1615,5 +1827,118 @@ mod tests {
                 .iter()
                 .any(|i| i.code == "FIG_MISSING_MEDIA")
         );
+    }
+
+    #[test]
+    fn figure_props_zero_touch_and_audit_alt_text_overflow_fix_roundtrip() {
+        let _dir_guard =
+            crate::config::TempDirGuard::create_unique("wordx_figure_props_audit_test");
+        let dir = _dir_guard.path();
+        let doc_path = dir.join("fig_props.docx");
+        crate::commands::apply_new(&doc_path, "blank", "a4", None, None, true).unwrap();
+
+        // 20 cm = 7,200,000 EMU (> A4 printable width ~15.92 cm = 5,730,875 EMU), missing descr
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_bytes.extend_from_slice(&1200u32.to_be_bytes());
+        png_bytes.extend_from_slice(&600u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_bytes("word/media/image1.png", png_bytes);
+        let ct = pkg.read_part_string("[Content_Types].xml").unwrap();
+        pkg.set_part_string(
+            "[Content_Types].xml",
+            &ct.replace(
+                "</Types>",
+                r#"<Default Extension="png" ContentType="image/png"/></Types>"#,
+            ),
+        );
+        let rels = pkg
+            .read_part_string("word/_rels/document.xml.rels")
+            .unwrap();
+        pkg.set_part_string(
+            "word/_rels/document.xml.rels",
+            &rels.replace(
+                "</Relationships>",
+                r#"<Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/></Relationships>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:drawing><wp:inline><wp:extent cx="7200000" cy="3600000"/><wp:docPr id="1" name="Figure 1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId10"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let disk_pkg = DocxPackage::open(&doc_path).unwrap();
+        let audit1 =
+            apply_figure_audit_with_opts(&disk_pkg, None, &FigureAuditExtendedOptions::default())
+                .unwrap();
+        assert_eq!(audit1.missing_alt_text_count, 1);
+        assert_eq!(audit1.margin_overflow_count, 1);
+        let codes1: Vec<&str> = audit1.figures[0]
+            .issues
+            .iter()
+            .map(|i| i.code.as_str())
+            .collect();
+        assert!(codes1.contains(&"FIGURE_MISSING_ALT_TEXT"));
+        assert!(codes1.contains(&"FIGURE_MARGIN_OVERFLOW"));
+        assert!(audit1.figures[0].actual_width_cm.unwrap() > 19.0);
+        assert!(audit1.figures[0].printable_width_cm.unwrap() < 17.0);
+
+        // Patch alt-text, title, wrap, align via apply_figure_props
+        let mut pkg_edit = DocxPackage::open(&doc_path).unwrap();
+        let sel = FigureSelector::Index(0);
+        let spec = FigurePropsUpdate {
+            descr: Some("Synthetic schematic".to_string()),
+            title: Some("Fig 1".to_string()),
+            wrap: Some(FigureWrapMode::Square),
+            h_align: Some(FigureHAlign::Center),
+            ..Default::default()
+        };
+        let rep1 = apply_figure_props(&mut pkg_edit, &sel, &spec).unwrap();
+        assert!(rep1.modified);
+        assert!(rep1.descr_updated);
+        assert!(rep1.title_updated);
+        assert!(rep1.wrap_updated);
+        assert!(rep1.align_updated);
+
+        // Zero-touch no-op on identical re-application
+        let rep_noop = apply_figure_props(&mut pkg_edit, &sel, &spec).unwrap();
+        assert!(!rep_noop.modified);
+
+        // Auto-fix margin overflow
+        let fix_rep = apply_figure_fix_overflow(&mut pkg_edit).unwrap();
+        assert!(fix_rep.modified);
+        assert_eq!(fix_rep.fixed_count, 1);
+        commit_package(
+            &mut pkg_edit,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        let final_pkg = DocxPackage::open(&doc_path).unwrap();
+        let audit2 =
+            apply_figure_audit_with_opts(&final_pkg, None, &FigureAuditExtendedOptions::default())
+                .unwrap();
+        assert_eq!(audit2.missing_alt_text_count, 0);
+        assert_eq!(audit2.margin_overflow_count, 0);
+        let val = crate::commands::build_validate_report(&doc_path).unwrap();
+        assert!(val.ok, "expected valid docx: {val:?}");
     }
 }

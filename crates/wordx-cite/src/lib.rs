@@ -102,7 +102,8 @@ pub use custom_props::{
     CustomXmlCiteMetadata, ZoteroPrefs, ZoteroPrefsPatch, chunk_zotero_pref,
     default_zotero_pref_xml, ensure_custom_props_in_content_types,
     ensure_custom_props_in_root_rels, ensure_zotero_prefs, inspect_custom_xml_zotero_metadata,
-    mark_zotero_has_bibliography, parse_zotero_pref_xml, read_zotero_prefs, write_zotero_prefs,
+    mark_zotero_has_bibliography, parse_zotero_pref_xml, read_zotero_prefs, remove_zotero_prefs,
+    write_zotero_prefs,
 };
 pub use detect::{
     CitationKind, DetectedCitation, classify_instr, detect_citations, detect_citations_in_part,
@@ -125,7 +126,9 @@ pub use repair::{
     repair_citations_in_parts_with_options, sanitize_zotero_json_rtf_escapes,
     unwrap_zotero_track_hazards, unwrap_zotero_track_hazards_in_parts,
 };
-pub use unlink::{UnlinkReport, UnlinkScope, unlink_citations};
+pub use unlink::{
+    UnlinkFullReport, UnlinkReport, UnlinkScope, unlink_citations, unlink_citations_full,
+};
 pub use upgrade::{
     RelinkConfidence, RelinkMatchItem, RelinkPlainReport, UpgradeTempReport, UpgradedTempCitation,
     relink_plain_citations, relink_plain_citations_in_parts, upgrade_temp_citations,

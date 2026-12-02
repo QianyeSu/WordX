@@ -995,8 +995,11 @@ pub fn execute_batch_script(
                     .map_err(|e| format!("op[{step_idx}] unlink_citations: {e}"))?;
                 cached_doc = None;
                 details.push(format!(
-                    "unlink_citations (fields={}, sdt={})",
-                    rep.fields_unlinked, rep.sdt_unlinked
+                    "unlink_citations (fields={}, sdt={}, bookmarks={}, prefs={})",
+                    rep.fields_unlinked,
+                    rep.sdt_unlinked,
+                    rep.bookmarks_unlinked,
+                    rep.prefs_removed
                 ));
             }
             BatchOp::FormatText {

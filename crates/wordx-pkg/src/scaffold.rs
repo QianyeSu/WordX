@@ -98,6 +98,39 @@ pub struct NewDocOptions {
     pub force: bool,
 }
 
+/// Core Dublin Core / OOXML document metadata fields for `docProps/core.xml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewDocCoreMetadata {
+    pub title: Option<String>,
+    pub creator: Option<String>,
+    pub subject: Option<String>,
+    pub description: Option<String>,
+    pub keywords: Option<String>,
+}
+
+impl NewDocCoreMetadata {
+    /// Returns `true` if all metadata fields are `None` or whitespace-only.
+    pub fn is_empty(&self) -> bool {
+        let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+        blank(&self.title)
+            && blank(&self.creator)
+            && blank(&self.subject)
+            && blank(&self.description)
+            && blank(&self.keywords)
+    }
+}
+
+/// Extended scaffold options preserving [`NewDocOptions`] while adding core
+/// metadata propagation and empty-body control (used by `--from-md`).
+#[derive(Debug, Clone, Default)]
+pub struct NewDocExtOptions {
+    pub base: NewDocOptions,
+    pub core: NewDocCoreMetadata,
+    /// Omit the trailing blank `<w:p/>` placeholder on `Blank` scaffolds so
+    /// Markdown-populated documents start and end without stray empty paragraphs.
+    pub no_trailing_empty_para: bool,
+}
+
 /// Options controlling `instantiate_from_dotx`.
 #[derive(Debug, Clone, Default)]
 pub struct DotxInstantiateOpts {
@@ -174,7 +207,7 @@ fn render_styles_xml(preset: NewDocPreset) -> String {
         .replace("__SPACE_AFTER__", space_after)
 }
 
-fn render_document_xml(opts: &NewDocOptions) -> String {
+fn render_document_xml_with_opts(opts: &NewDocOptions, no_trailing_empty_para: bool) -> String {
     let (pg_w, pg_h) = opts.paper.dimensions_twips();
     let doc_grid = if opts.preset == NewDocPreset::AcademicZh {
         r#"<w:docGrid w:type="lines" w:linePitch="312"/>"#
@@ -201,7 +234,7 @@ fn render_document_xml(opts: &NewDocOptions) -> String {
         NewDocPreset::Blank => {
             if let Some(t) = title_opt {
                 body.push_str(&build_para(Some("Title"), t, None));
-            } else {
+            } else if !no_trailing_empty_para {
                 body.push_str("<w:p/>");
             }
         }
@@ -291,23 +324,170 @@ fn render_document_xml(opts: &NewDocOptions) -> String {
         .replace("__SECT_PR__", &sect_pr)
 }
 
+fn non_empty_opt(v: &Option<String>) -> Option<&str> {
+    v.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Applies non-empty fields from [`NewDocCoreMetadata`] onto an existing `docProps/core.xml`
+/// string without altering unrelated elements or namespaces.
+pub fn apply_core_metadata_to_xml(core_xml: &str, core: &NewDocCoreMetadata) -> String {
+    let mut updated = core_xml.to_string();
+    if let Some(title) = non_empty_opt(&core.title) {
+        updated = upsert_core_elem(&updated, "dc:title", title);
+    }
+    if let Some(creator) = non_empty_opt(&core.creator) {
+        updated = upsert_core_elem(&updated, "dc:creator", creator);
+        updated = upsert_core_elem(&updated, "cp:lastModifiedBy", creator);
+    }
+    if let Some(subject) = non_empty_opt(&core.subject) {
+        updated = upsert_core_elem(&updated, "dc:subject", subject);
+    }
+    if let Some(description) = non_empty_opt(&core.description) {
+        updated = upsert_core_elem(&updated, "dc:description", description);
+    }
+    if let Some(keywords) = non_empty_opt(&core.keywords) {
+        updated = upsert_core_elem(&updated, "cp:keywords", keywords);
+    }
+    updated
+}
+
+/// Propagates [`NewDocCoreMetadata`] into `docProps/core.xml` inside an open [`crate::DocxPackage`],
+/// creating `docProps/core.xml` (and registering its `[Content_Types].xml` override and
+/// `_rels/.rels` relationship) if missing.
+pub fn apply_core_metadata_to_pkg(
+    pkg: &mut crate::DocxPackage,
+    core: &NewDocCoreMetadata,
+) -> Result<(), PkgError> {
+    if core.is_empty() {
+        return Ok(());
+    }
+    if pkg.has_part("docProps/core.xml") {
+        let existing = pkg.read_part_string("docProps/core.xml")?;
+        let updated = apply_core_metadata_to_xml(&existing, core);
+        if updated != existing {
+            pkg.set_part_string("docProps/core.xml", &updated);
+        }
+        return Ok(());
+    }
+
+    let base_core = CORE_TMPL.replace("__TITLE__", "").replace("__AUTHOR__", "");
+    let updated_core = apply_core_metadata_to_xml(&base_core, core);
+    pkg.set_part_string("docProps/core.xml", &updated_core);
+
+    if pkg.has_part("[Content_Types].xml") {
+        let ct = pkg.read_part_string("[Content_Types].xml")?;
+        if !ct.contains("/docProps/core.xml") {
+            let updated_ct = ct.replace(
+                "</Types>",
+                r#"  <Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/></Types>"#,
+            );
+            pkg.set_part_string("[Content_Types].xml", &updated_ct);
+        }
+    }
+    if pkg.has_part("_rels/.rels") {
+        let rels = pkg.read_part_string("_rels/.rels")?;
+        if !rels.contains("docProps/core.xml") {
+            let updated_rels = rels.replace(
+                "</Relationships>",
+                r#"  <Relationship Id="rIdCore" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#,
+            );
+            pkg.set_part_string("_rels/.rels", &updated_rels);
+        }
+    }
+    Ok(())
+}
+
+/// Trims a trailing empty placeholder paragraph (`<w:p/>` or `<w:p></w:p>`) immediately
+/// preceding `<w:sectPr` or `</w:body>` when preceded by at least one block element.
+pub fn trim_trailing_empty_para_xml(doc_xml: &str) -> String {
+    let Some(body_open) = doc_xml.find("<w:body>") else {
+        return doc_xml.to_string();
+    };
+    let body_start = body_open + "<w:body>".len();
+    let Some(body_end) = doc_xml.rfind("</w:body>") else {
+        return doc_xml.to_string();
+    };
+    if body_end <= body_start {
+        return doc_xml.to_string();
+    }
+    let body = &doc_xml[body_start..body_end];
+    let cut_rel = body.rfind("<w:sectPr").unwrap_or(body.len());
+    let before_sect = &body[..cut_rel];
+    let trimmed = before_sect.trim_end();
+    let suffix_len = trimmed
+        .strip_suffix("<w:p/>")
+        .or_else(|| trimmed.strip_suffix("<w:p></w:p>"))
+        .map(|prefix| prefix.trim_end().len());
+    let Some(prefix_len) = suffix_len else {
+        return doc_xml.to_string();
+    };
+    let prefix = &trimmed[..prefix_len];
+    if !prefix.contains("<w:p") && !prefix.contains("<w:tbl") {
+        return doc_xml.to_string();
+    }
+    let mut out = String::with_capacity(doc_xml.len());
+    out.push_str(&doc_xml[..body_start]);
+    out.push_str(prefix);
+    out.push_str(&body[cut_rel..]);
+    out.push_str(&doc_xml[body_end..]);
+    out
+}
+
 /// Renders a minimal, valid OOXML `.docx` package into raw ZIP bytes.
 pub fn build_scaffold_bytes(opts: &NewDocOptions) -> Result<Vec<u8>, PkgError> {
-    let title_esc = opts
+    build_scaffold_bytes_with_core(opts, &NewDocCoreMetadata::default(), false)
+}
+
+/// Renders a minimal, valid OOXML `.docx` package with extended [`NewDocCoreMetadata`]
+/// propagated into `docProps/core.xml` and optional suppression of the blank scaffold
+/// `<w:p/>` placeholder (`no_trailing_empty_para`).
+pub fn build_scaffold_bytes_with_core(
+    opts: &NewDocOptions,
+    core: &NewDocCoreMetadata,
+    no_trailing_empty_para: bool,
+) -> Result<Vec<u8>, PkgError> {
+    let title_esc = core
         .title
         .as_deref()
+        .or(opts.title.as_deref())
         .map(|s| escape_xml(s.trim()))
         .unwrap_or_default();
-    let author_esc = opts
-        .author
+    let author_esc = core
+        .creator
         .as_deref()
+        .or(opts.author.as_deref())
         .map(|s| escape_xml(s.trim()))
         .unwrap_or_default();
-    let core_xml = CORE_TMPL
+    let mut core_xml = CORE_TMPL
         .replace("__TITLE__", &title_esc)
         .replace("__AUTHOR__", &author_esc);
+    if let Some(subject) = core
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        core_xml = upsert_core_elem(&core_xml, "dc:subject", subject);
+    }
+    if let Some(desc) = core
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        core_xml = upsert_core_elem(&core_xml, "dc:description", desc);
+    }
+    if let Some(kw) = core
+        .keywords
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        core_xml = upsert_core_elem(&core_xml, "cp:keywords", kw);
+    }
+
     let styles_xml = render_styles_xml(opts.preset);
-    let doc_xml = render_document_xml(opts);
+    let doc_xml = render_document_xml_with_opts(opts, no_trailing_empty_para);
 
     let mut buf = Cursor::new(Vec::new());
     {
@@ -331,9 +511,29 @@ pub fn build_scaffold_bytes(opts: &NewDocOptions) -> Result<Vec<u8>, PkgError> {
     Ok(buf.into_inner())
 }
 
+/// Renders a `.docx` scaffold package using [`NewDocExtOptions`].
+pub fn build_scaffold_bytes_with_ext_opts(opts: &NewDocExtOptions) -> Result<Vec<u8>, PkgError> {
+    build_scaffold_bytes_with_core(&opts.base, &opts.core, opts.no_trailing_empty_para)
+}
+
 /// Atomically scaffolds a new `.docx` file at `dest` (refusing to overwrite unless `opts.force`).
 pub fn create_new_docx(dest: &Path, opts: &NewDocOptions) -> Result<NewDocReport, PkgError> {
-    if dest.exists() && !opts.force {
+    create_new_docx_with_ext_opts(
+        dest,
+        &NewDocExtOptions {
+            base: opts.clone(),
+            core: NewDocCoreMetadata::default(),
+            no_trailing_empty_para: false,
+        },
+    )
+}
+
+/// Atomically scaffolds a new `.docx` file at `dest` using [`NewDocExtOptions`].
+pub fn create_new_docx_with_ext_opts(
+    dest: &Path,
+    opts: &NewDocExtOptions,
+) -> Result<NewDocReport, PkgError> {
+    if dest.exists() && !opts.base.force {
         return Err(PkgError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             format!(
@@ -342,12 +542,12 @@ pub fn create_new_docx(dest: &Path, opts: &NewDocOptions) -> Result<NewDocReport
             ),
         )));
     }
-    let bytes = build_scaffold_bytes(opts)?;
+    let bytes = build_scaffold_bytes_with_ext_opts(opts)?;
     atomic::write_bytes_atomic(dest, &bytes, true)?;
     Ok(NewDocReport {
         path: dest.to_path_buf(),
-        preset: opts.preset.as_str().to_string(),
-        paper: opts.paper.as_str().to_string(),
+        preset: opts.base.preset.as_str().to_string(),
+        paper: opts.base.paper.as_str().to_string(),
         bytes_written: bytes.len(),
     })
 }
@@ -1053,5 +1253,57 @@ mod tests {
         assert!(err_vba.to_string().contains("vbaProject"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scaffold_with_core_metadata_no_trailing_empty_para_and_new_styles() {
+        let core = NewDocCoreMetadata {
+            title: Some("Synthetic Title & Notes".to_string()),
+            creator: Some("Alice Researcher".to_string()),
+            subject: Some("Atmospheric Physics".to_string()),
+            description: Some("Summary <abstract>".to_string()),
+            keywords: Some("climate, dynamics".to_string()),
+        };
+        let bytes = build_scaffold_bytes_with_core(&NewDocOptions::default(), &core, true).unwrap();
+        let mut pkg = DocxPackage::from_bytes(bytes).unwrap();
+
+        let doc_xml = pkg.read_part_string("word/document.xml").unwrap();
+        assert!(!doc_xml.contains("<w:p/>"));
+        assert!(doc_xml.contains("<w:body><w:sectPr>"));
+
+        let core_xml = pkg.read_part_string("docProps/core.xml").unwrap();
+        assert!(core_xml.contains("<dc:title>Synthetic Title &amp; Notes</dc:title>"));
+        assert!(core_xml.contains("<dc:creator>Alice Researcher</dc:creator>"));
+        assert!(core_xml.contains("<cp:lastModifiedBy>Alice Researcher</cp:lastModifiedBy>"));
+        assert!(core_xml.contains("<dc:subject>Atmospheric Physics</dc:subject>"));
+        assert!(core_xml.contains("<dc:description>Summary &lt;abstract&gt;</dc:description>"));
+        assert!(core_xml.contains("<cp:keywords>climate, dynamics</cp:keywords>"));
+
+        let styles_xml = pkg.read_part_string("word/styles.xml").unwrap();
+        for sid in [
+            "Heading4", "Heading5", "Heading6", "Quote", "Code", "CodeChar",
+        ] {
+            assert!(
+                styles_xml.contains(&format!(r#"w:styleId="{sid}""#)),
+                "missing style {sid}"
+            );
+        }
+
+        // Verify apply_core_metadata_to_pkg creates core.xml cleanly when missing
+        pkg.remove_part("docProps/core.xml");
+        assert!(!pkg.has_part("docProps/core.xml"));
+        apply_core_metadata_to_pkg(&mut pkg, &core).unwrap();
+        assert!(pkg.has_part("docProps/core.xml"));
+        let rebuilt_core = pkg.read_part_string("docProps/core.xml").unwrap();
+        assert!(rebuilt_core.contains("<dc:subject>Atmospheric Physics</dc:subject>"));
+        assert!(rebuilt_core.contains("<cp:keywords>climate, dynamics</cp:keywords>"));
+
+        // Verify trim_trailing_empty_para_xml trims trailing <w:p/> only when preceded by content
+        let with_trailing = r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:p/><w:sectPr/></w:body></w:document>"#;
+        let trimmed = trim_trailing_empty_para_xml(with_trailing);
+        assert_eq!(
+            trimmed,
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
     }
 }

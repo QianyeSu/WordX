@@ -6,8 +6,8 @@ use quick_xml::events::Event;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use wordx_span::{
-    ByteSpan, DocumentIndex, PatchSet, RunBuilder, escape_xml_attr, escape_xml_text,
-    extract_editable_clusters, extract_para_style_template, space_preserve_attr,
+    ByteSpan, DocumentIndex, PatchSet, RunBuilder, decode_attr_value, escape_xml_attr,
+    escape_xml_text, extract_editable_clusters, extract_para_style_template, space_preserve_attr,
     verify_well_formed_xml,
 };
 
@@ -15,6 +15,7 @@ use crate::{EditOptions, ReviewError, TrackChangeBuilder};
 
 const EMU_PER_INCH: f64 = 914_400.0;
 const EMU_PER_CM: f64 = 360_000.0;
+const EMU_PER_PT: f64 = 12_700.0;
 const DEFAULT_DPI: f64 = 96.0;
 /// ~6.5 inches (standard printable text width on Letter/A4 with 1-inch margins).
 const MAX_TEXTWIDTH_EMU: u64 = 5_943_600;
@@ -363,6 +364,38 @@ impl Default for FigureAuditOptions {
     }
 }
 
+/// Extended audit thresholds controlling [`audit_figures_with_opts`], including accessibility
+/// alt-text (`descr`) and printable-margin overflow checks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FigureAuditExtendedOptions {
+    pub min_dpi: f64,
+    pub require_opaque: bool,
+    pub require_alt_text: bool,
+    pub check_margin_overflow: bool,
+}
+
+impl Default for FigureAuditExtendedOptions {
+    fn default() -> Self {
+        Self {
+            min_dpi: 300.0,
+            require_opaque: false,
+            require_alt_text: true,
+            check_margin_overflow: true,
+        }
+    }
+}
+
+impl From<&FigureAuditOptions> for FigureAuditExtendedOptions {
+    fn from(opts: &FigureAuditOptions) -> Self {
+        Self {
+            min_dpi: opts.min_dpi,
+            require_opaque: opts.require_opaque,
+            require_alt_text: false,
+            check_margin_overflow: true,
+        }
+    }
+}
+
 /// Source-file freshness status relative to `--source-dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -415,6 +448,14 @@ pub struct FigureAuditEntry {
     pub source_status: FigureSourceStatus,
     pub matched_source_path: Option<String>,
     pub matched_source_sha256: Option<String>,
+    #[serde(default)]
+    pub missing_alt_text: bool,
+    #[serde(default)]
+    pub margin_overflow: bool,
+    #[serde(default)]
+    pub actual_width_cm: Option<f64>,
+    #[serde(default)]
+    pub printable_width_cm: Option<f64>,
     pub issues: Vec<FigureAuditIssue>,
 }
 
@@ -429,6 +470,10 @@ pub struct FigureAuditReport {
     pub low_dpi_count: usize,
     pub alpha_count: usize,
     pub distortion_count: usize,
+    #[serde(default)]
+    pub missing_alt_text_count: usize,
+    #[serde(default)]
+    pub margin_overflow_count: usize,
     pub total_issues: usize,
     pub figures: Vec<FigureAuditEntry>,
 }
@@ -534,13 +579,42 @@ fn match_source_candidate<'a>(
 }
 
 /// Audits all DrawingML figures in `doc_xml` against embedded media bytes, optional
-/// `--source-dir` SHA-256 candidates, minimum DPI, aspect ratio tolerance (3%), and PNG alpha channels.
+/// `--source-dir` SHA-256 candidates, minimum DPI, aspect ratio tolerance (3%), PNG alpha channels,
+/// and printable-margin overflow.
 pub fn audit_figures_with_sources<R, B, H>(
     doc_xml: &str,
     rels_xml: Option<&str>,
     source_dir_redacted: Option<String>,
     source_candidates: Option<&[SourceMediaCandidate]>,
     opts: &FigureAuditOptions,
+    read_media: R,
+    sha256_fn: H,
+) -> Result<FigureAuditReport, ReviewError>
+where
+    R: FnMut(&str) -> Option<B>,
+    B: AsRef<[u8]>,
+    H: FnMut(&[u8]) -> String,
+{
+    let ext_opts = FigureAuditExtendedOptions::from(opts);
+    audit_figures_with_opts(
+        doc_xml,
+        rels_xml,
+        source_dir_redacted,
+        source_candidates,
+        &ext_opts,
+        read_media,
+        sha256_fn,
+    )
+}
+
+/// Audits all DrawingML figures in `doc_xml` with full accessibility (`descr`) and
+/// printable-margin overflow diagnostics controlled by [`FigureAuditExtendedOptions`].
+pub fn audit_figures_with_opts<R, B, H>(
+    doc_xml: &str,
+    rels_xml: Option<&str>,
+    source_dir_redacted: Option<String>,
+    source_candidates: Option<&[SourceMediaCandidate]>,
+    opts: &FigureAuditExtendedOptions,
     mut read_media: R,
     mut sha256_fn: H,
 ) -> Result<FigureAuditReport, ReviewError>
@@ -549,20 +623,206 @@ where
     B: AsRef<[u8]>,
     H: FnMut(&[u8]) -> String,
 {
-    let figures = list_figures(doc_xml, rels_xml)?;
+    audit_figures_for_part_internal(
+        "word/document.xml",
+        doc_xml,
+        rels_xml,
+        None,
+        source_dir_redacted,
+        source_candidates,
+        opts,
+        &mut read_media,
+        &mut sha256_fn,
+    )
+}
+
+/// Per-part figure audit entry emitted by [`audit_figures_in_parts`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartFigureAuditEntry {
+    pub part_name: String,
+    #[serde(flatten)]
+    pub entry: FigureAuditEntry,
+}
+
+/// Multi-part aggregate figure audit report covering `word/document.xml`, headers, and footers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PartFigureAuditReport {
+    pub total_figures: usize,
+    pub min_dpi: f64,
+    pub require_opaque: bool,
+    pub require_alt_text: bool,
+    pub check_margin_overflow: bool,
+    pub source_dir: Option<String>,
+    pub stale_count: usize,
+    pub low_dpi_count: usize,
+    pub alpha_count: usize,
+    pub distortion_count: usize,
+    pub missing_alt_text_count: usize,
+    pub margin_overflow_count: usize,
+    pub total_issues: usize,
+    pub figures: Vec<PartFigureAuditEntry>,
+}
+
+/// Audits DrawingML figures across multiple OOXML parts (`(part_name, part_xml, optional_rels_xml)`),
+/// using `word/document.xml` section textwidth as the printable width fallback for headers/footers.
+pub fn audit_figures_in_parts<R, B, H>(
+    parts: &[(&str, &str, Option<&str>)],
+    source_dir_redacted: Option<String>,
+    source_candidates: Option<&[SourceMediaCandidate]>,
+    opts: &FigureAuditExtendedOptions,
+    mut read_media: R,
+    mut sha256_fn: H,
+) -> Result<PartFigureAuditReport, ReviewError>
+where
+    R: FnMut(&str) -> Option<B>,
+    B: AsRef<[u8]>,
+    H: FnMut(&[u8]) -> String,
+{
+    let doc_fallback_width = parts
+        .iter()
+        .find(|(name, _, _)| *name == "word/document.xml")
+        .map(|(_, xml, _)| section_textwidth_emu(xml, None));
+
+    let mut all_figures = Vec::new();
+    let mut stale_count = 0usize;
+    let mut low_dpi_count = 0usize;
+    let mut alpha_count = 0usize;
+    let mut distortion_count = 0usize;
+    let mut missing_alt_text_count = 0usize;
+    let mut margin_overflow_count = 0usize;
+    let mut total_issues = 0usize;
+
+    for &(part_name, part_xml, rels_xml) in parts {
+        let rep = audit_figures_for_part_internal(
+            part_name,
+            part_xml,
+            rels_xml,
+            if part_name == "word/document.xml" {
+                None
+            } else {
+                doc_fallback_width
+            },
+            source_dir_redacted.clone(),
+            source_candidates,
+            opts,
+            &mut read_media,
+            &mut sha256_fn,
+        )?;
+        stale_count += rep.stale_count;
+        low_dpi_count += rep.low_dpi_count;
+        alpha_count += rep.alpha_count;
+        distortion_count += rep.distortion_count;
+        missing_alt_text_count += rep.missing_alt_text_count;
+        margin_overflow_count += rep.margin_overflow_count;
+        total_issues += rep.total_issues;
+        for entry in rep.figures {
+            all_figures.push(PartFigureAuditEntry {
+                part_name: part_name.to_string(),
+                entry,
+            });
+        }
+    }
+
+    Ok(PartFigureAuditReport {
+        total_figures: all_figures.len(),
+        min_dpi: opts.min_dpi,
+        require_opaque: opts.require_opaque,
+        require_alt_text: opts.require_alt_text,
+        check_margin_overflow: opts.check_margin_overflow,
+        source_dir: source_dir_redacted,
+        stale_count,
+        low_dpi_count,
+        alpha_count,
+        distortion_count,
+        missing_alt_text_count,
+        margin_overflow_count,
+        total_issues,
+        figures: all_figures,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_figures_for_part_internal<R, B, H>(
+    part_name: &str,
+    part_xml: &str,
+    rels_xml: Option<&str>,
+    fallback_textwidth_emu: Option<u64>,
+    source_dir_redacted: Option<String>,
+    source_candidates: Option<&[SourceMediaCandidate]>,
+    opts: &FigureAuditExtendedOptions,
+    read_media: &mut R,
+    sha256_fn: &mut H,
+) -> Result<FigureAuditReport, ReviewError>
+where
+    R: FnMut(&str) -> Option<B>,
+    B: AsRef<[u8]>,
+    H: FnMut(&[u8]) -> String,
+{
+    let figures = list_figures_for_part(part_name, part_xml, rels_xml)?;
+    let has_local_sections = part_xml.contains("<w:sectPr");
     let mut entries = Vec::with_capacity(figures.len());
     let mut stale_count = 0usize;
     let mut low_dpi_count = 0usize;
     let mut alpha_count = 0usize;
     let mut distortion_count = 0usize;
+    let mut missing_alt_text_count = 0usize;
+    let mut margin_overflow_count = 0usize;
     let mut total_issues = 0usize;
 
     for fig in figures {
         let mut issues = Vec::new();
-        let width_in = fig.cx_emu.filter(|&v| v > 0).map(|v| v as f64 / 914_400.0);
-        let height_in = fig.cy_emu.filter(|&v| v > 0).map(|v| v as f64 / 914_400.0);
+        let width_in = fig
+            .cx_emu
+            .filter(|&v| v > 0)
+            .map(|v| v as f64 / EMU_PER_INCH);
+        let height_in = fig
+            .cy_emu
+            .filter(|&v| v > 0)
+            .map(|v| v as f64 / EMU_PER_INCH);
+        let missing_alt_text = fig
+            .descr
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        if missing_alt_text {
+            missing_alt_text_count += 1;
+            if opts.require_alt_text {
+                issues.push(FigureAuditIssue {
+                    code: "FIGURE_MISSING_ALT_TEXT".to_string(),
+                    severity: "warning".to_string(),
+                    message:
+                        "drawing is missing non-empty accessibility alt-text (wp:docPr/@descr)"
+                            .to_string(),
+                });
+            }
+        }
 
-        let media_bytes = fig.media_target.as_deref().and_then(&mut read_media);
+        let max_w_emu = if has_local_sections {
+            section_textwidth_emu(part_xml, Some(fig.para_index))
+        } else {
+            fallback_textwidth_emu
+                .unwrap_or_else(|| section_textwidth_emu(part_xml, Some(fig.para_index)))
+        };
+        let printable_width_cm = Some(round2(max_w_emu as f64 / EMU_PER_CM));
+        let actual_width_cm = fig.cx_emu.map(|cx| round2(cx as f64 / EMU_PER_CM));
+        let margin_overflow = fig.cx_emu.is_some_and(|cx| cx > max_w_emu);
+        if margin_overflow {
+            margin_overflow_count += 1;
+            if opts.check_margin_overflow {
+                let cx = fig.cx_emu.unwrap_or(0);
+                let actual_cm = cx as f64 / EMU_PER_CM;
+                let printable_cm = max_w_emu as f64 / EMU_PER_CM;
+                issues.push(FigureAuditIssue {
+                    code: "FIGURE_MARGIN_OVERFLOW".to_string(),
+                    severity: "warning".to_string(),
+                    message: format!(
+                        "drawing width {actual_cm:.2} cm exceeds printable text width {printable_cm:.2} cm ({cx} > {max_w_emu} EMU)"
+                    ),
+                });
+            }
+        }
+
+        let media_bytes = fig.media_target.as_deref().and_then(&mut *read_media);
         let mut format = None;
         let mut is_vector = false;
         let mut width_px = None;
@@ -716,6 +976,10 @@ where
             source_status,
             matched_source_path,
             matched_source_sha256,
+            missing_alt_text,
+            margin_overflow,
+            actual_width_cm,
+            printable_width_cm,
             issues,
         });
     }
@@ -729,6 +993,8 @@ where
         low_dpi_count,
         alpha_count,
         distortion_count,
+        missing_alt_text_count,
+        margin_overflow_count,
         total_issues,
         figures: entries,
     })
@@ -743,6 +1009,7 @@ pub enum FigureWrapMode {
     TopBottom,
     Square,
     Tight,
+    Through,
     Behind,
     InFront,
 }
@@ -754,12 +1021,13 @@ impl FigureWrapMode {
             "top-bottom" | "top_bottom" | "topandbottom" | "top-and-bottom" => Ok(Self::TopBottom),
             "square" => Ok(Self::Square),
             "tight" => Ok(Self::Tight),
+            "through" => Ok(Self::Through),
             "behind" | "behind-text" | "behind_text" => Ok(Self::Behind),
             "in-front" | "in_front" | "infront" | "in-front-of-text" | "infrontoftext" => {
                 Ok(Self::InFront)
             }
             other => Err(ReviewError::Edit(format!(
-                "invalid wrap mode '{other}' (expected inline|top-bottom|square|tight|behind|in-front)"
+                "invalid wrap mode '{other}' (expected inline|top-bottom|square|tight|through|behind|in-front)"
             ))),
         }
     }
@@ -770,6 +1038,7 @@ impl FigureWrapMode {
             Self::TopBottom => "top-bottom",
             Self::Square => "square",
             Self::Tight => "tight",
+            Self::Through => "through",
             Self::Behind => "behind",
             Self::InFront => "in-front",
         }
@@ -916,8 +1185,37 @@ pub struct FigureEntry {
     pub blip_span: Option<ByteSpan>,
 }
 
-/// Parses `word/_rels/document.xml.rels` into `rId -> normalized archive path`.
-pub fn parse_image_rels(rels_xml: &str) -> HashMap<String, String> {
+fn normalize_archive_rel_path(part_name: &str, target: &str) -> String {
+    if let Some(stripped) = target.strip_prefix('/') {
+        return stripped.to_string();
+    }
+    let base_dir = part_name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    if base_dir == "word" && target.starts_with("word/") {
+        return target.to_string();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if !base_dir.is_empty() {
+        for seg in base_dir.split('/') {
+            if !seg.is_empty() && seg != "." {
+                parts.push(seg);
+            }
+        }
+    }
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+/// Parses a part's `.rels` XML (relative to `part_name`, e.g. `word/header1.xml`) into
+/// `rId -> normalized archive path`.
+pub fn resolve_part_image_rels(part_name: &str, rels_xml: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut reader = Reader::from_str(rels_xml);
     loop {
@@ -928,20 +1226,23 @@ pub fn parse_image_rels(rels_xml: &str) -> HashMap<String, String> {
                     let mut target = None;
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
-                            "Id" => id = Some(attr.value.to_string()),
-                            "Target" => target = Some(attr.value.to_string()),
+                            "Id" => {
+                                id = decode_attr_value(&attr)
+                                    .ok()
+                                    .map(|v| v.into_owned())
+                                    .or_else(|| Some(attr.value.to_string()));
+                            }
+                            "Target" => {
+                                target = decode_attr_value(&attr)
+                                    .ok()
+                                    .map(|v| v.into_owned())
+                                    .or_else(|| Some(attr.value.to_string()));
+                            }
                             _ => {}
                         }
                     }
                     if let (Some(rid), Some(t)) = (id, target) {
-                        let norm = if let Some(stripped) = t.strip_prefix('/') {
-                            stripped.to_string()
-                        } else if t.starts_with("word/") {
-                            t
-                        } else {
-                            format!("word/{t}")
-                        };
-                        map.insert(rid, norm);
+                        map.insert(rid, normalize_archive_rel_path(part_name, &t));
                     }
                 }
             }
@@ -952,24 +1253,78 @@ pub fn parse_image_rels(rels_xml: &str) -> HashMap<String, String> {
     map
 }
 
-/// Lists all `<w:drawing>` figures in document order alongside their paragraph indices,
-/// `r:embed` relationship IDs, resolved media paths, and EMU dimensions.
-pub fn list_figures(
-    doc_xml: &str,
+/// Parses `word/_rels/document.xml.rels` into `rId -> normalized archive path`.
+pub fn parse_image_rels(rels_xml: &str) -> HashMap<String, String> {
+    resolve_part_image_rels("word/document.xml", rels_xml)
+}
+
+fn collect_fallback_spans(xml: &str) -> Result<Vec<ByteSpan>, ReviewError> {
+    if !xml.contains("Fallback") {
+        return Ok(Vec::new());
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut spans = Vec::new();
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if e.name().as_ref() == "mc:Fallback" => {
+                if depth == 0 {
+                    start = ev_start;
+                }
+                depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == "mc:Fallback" && depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    spans.push(ByteSpan { start, end: ev_end });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(spans)
+}
+
+fn offset_in_spans(offset: usize, spans: &[ByteSpan]) -> bool {
+    let idx = spans.partition_point(|sp| sp.start <= offset);
+    idx > 0 && offset < spans[idx - 1].end
+}
+
+/// Lists all non-fallback `<w:drawing>` figures in `part_xml` (resolving relationships against
+/// `part_name`, such as `word/document.xml`, `word/header1.xml`, or `word/footer1.xml`).
+pub fn list_figures_for_part(
+    part_name: &str,
+    part_xml: &str,
     rels_xml: Option<&str>,
 ) -> Result<Vec<FigureEntry>, ReviewError> {
-    let index = DocumentIndex::parse(doc_xml)?;
-    let rels_map = rels_xml.map(parse_image_rels).unwrap_or_default();
+    let index = DocumentIndex::parse(part_xml)?;
+    let outer_fallbacks = collect_fallback_spans(part_xml)?;
+    let rels_map = rels_xml
+        .map(|r| resolve_part_image_rels(part_name, r))
+        .unwrap_or_default();
     let mut figures = Vec::new();
 
     for (para_idx, para) in index.paragraphs.iter().enumerate() {
-        let p_xml = para.span.slice(doc_xml);
+        if !outer_fallbacks.is_empty() && offset_in_spans(para.span.start, &outer_fallbacks) {
+            continue;
+        }
+        let p_xml = para.span.slice(part_xml);
         let mut reader = Reader::from_str(p_xml);
         reader.config_mut().trim_text(false);
 
+        let mut fallback_depth = 0usize;
         let mut drawing_depth = 0usize;
         let mut drawing_start = 0usize;
         let mut blip_rid: Option<String> = None;
+        let mut seen_doc_pr = false;
         let mut doc_pr_name: Option<String> = None;
         let mut doc_pr_descr: Option<String> = None;
         let mut primary_cx: Option<u64> = None;
@@ -991,10 +1346,18 @@ pub fn list_figures(
 
             match ev {
                 Event::Eof => break,
+                Event::Start(ref e) if e.name().as_ref() == "mc:Fallback" => {
+                    fallback_depth += 1;
+                }
+                Event::End(ref e) if e.name().as_ref() == "mc:Fallback" && fallback_depth > 0 => {
+                    fallback_depth -= 1;
+                }
+                _ if fallback_depth > 0 => {}
                 Event::Start(ref e) if e.name().as_ref() == "w:drawing" => {
                     if drawing_depth == 0 {
                         drawing_start = ev_start;
                         blip_rid = None;
+                        seen_doc_pr = false;
                         doc_pr_name = None;
                         doc_pr_descr = None;
                         primary_cx = None;
@@ -1069,6 +1432,8 @@ pub fn list_figures(
                         wrap_mode = Some("square".to_string());
                     } else if local.as_ref() == "wrapTight" && wrap_mode.is_none() {
                         wrap_mode = Some("tight".to_string());
+                    } else if local.as_ref() == "wrapThrough" && wrap_mode.is_none() {
+                        wrap_mode = Some("through".to_string());
                     } else if local.as_ref() == "wrapTopAndBottom" && wrap_mode.is_none() {
                         wrap_mode = Some("top-bottom".to_string());
                     } else if local.as_ref() == "blip" {
@@ -1090,14 +1455,21 @@ pub fn list_figures(
                                 blip_rid = Some(attr.value.to_string());
                             }
                         }
-                    } else if local.as_ref() == "docPr" && doc_pr_name.is_none() {
+                    } else if local.as_ref() == "docPr" && !seen_doc_pr {
+                        seen_doc_pr = true;
                         for attr in e.attributes().flatten() {
                             match attr.key.as_ref() {
                                 "name" => {
-                                    doc_pr_name = Some(attr.value.to_string());
+                                    doc_pr_name = decode_attr_value(&attr)
+                                        .ok()
+                                        .map(|v| v.into_owned())
+                                        .or_else(|| Some(attr.value.to_string()));
                                 }
                                 "descr" => {
-                                    doc_pr_descr = Some(attr.value.to_string());
+                                    doc_pr_descr = decode_attr_value(&attr)
+                                        .ok()
+                                        .map(|v| v.into_owned())
+                                        .or_else(|| Some(attr.value.to_string()));
                                 }
                                 _ => {}
                             }
@@ -1145,6 +1517,52 @@ pub fn list_figures(
     }
 
     Ok(figures)
+}
+
+/// Lists all `<w:drawing>` figures in `word/document.xml` (outside `<mc:Fallback>`) alongside
+/// their paragraph indices, `r:embed` relationship IDs, resolved media paths, and EMU dimensions.
+pub fn list_figures(
+    doc_xml: &str,
+    rels_xml: Option<&str>,
+) -> Result<Vec<FigureEntry>, ReviewError> {
+    list_figures_for_part("word/document.xml", doc_xml, rels_xml)
+}
+
+/// A figure entry tagged with its owning OOXML part (e.g. `word/document.xml`, `word/header1.xml`,
+/// `word/footer1.xml`) and global cross-part index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartFigureEntry {
+    pub part_name: String,
+    pub global_index: usize,
+    #[serde(flatten)]
+    pub figure: FigureEntry,
+}
+
+/// Lists non-fallback `<w:drawing>` figures across multiple OOXML parts
+/// (`(part_name, part_xml, optional_rels_xml)`), supporting `word/document.xml`, headers, and footers.
+pub fn list_figures_in_parts(
+    parts: &[(&str, &str, Option<&str>)],
+) -> Result<Vec<PartFigureEntry>, ReviewError> {
+    let mut out = Vec::new();
+    for &(part_name, part_xml, rels_xml) in parts {
+        for figure in list_figures_for_part(part_name, part_xml, rels_xml)? {
+            let global_index = out.len();
+            out.push(PartFigureEntry {
+                part_name: part_name.to_string(),
+                global_index,
+                figure,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Alias for [`list_figures_in_parts`] supporting multi-part figure inspection across
+/// `word/document.xml`, headers, and footers.
+pub fn list_figures_across_parts(
+    parts: &[(&str, &str, Option<&str>)],
+) -> Result<Vec<PartFigureEntry>, ReviewError> {
+    list_figures_in_parts(parts)
 }
 
 /// Ensures `[Content_Types].xml` declares `<Default Extension="svg" ContentType="image/svg+xml"/>`.
@@ -1300,6 +1718,21 @@ fn build_svg_blip_xml(png_rid: Option<&str>, svg_rid: &str) -> String {
     )
 }
 
+fn anchor_wrap_xml(wrap: FigureWrapMode) -> &'static str {
+    match wrap {
+        FigureWrapMode::Inline => "",
+        FigureWrapMode::TopBottom => "<wp:wrapTopAndBottom/>",
+        FigureWrapMode::Square => r#"<wp:wrapSquare wrapText="bothSides"/>"#,
+        FigureWrapMode::Tight => {
+            r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#
+        }
+        FigureWrapMode::Through => {
+            r#"<wp:wrapThrough wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapThrough>"#
+        }
+        FigureWrapMode::Behind | FigureWrapMode::InFront => "<wp:wrapNone/>",
+    }
+}
+
 fn build_drawing_with_blip_xml(
     blip_xml: &str,
     cx_emu: u64,
@@ -1334,15 +1767,7 @@ fn build_drawing_with_blip_xml(
                 "0"
             };
             let align = h_align.as_wp_align();
-            let wrap_xml = match other {
-                FigureWrapMode::Inline => unreachable!(),
-                FigureWrapMode::TopBottom => "<wp:wrapTopAndBottom/>",
-                FigureWrapMode::Square => r#"<wp:wrapSquare wrapText="bothSides"/>"#,
-                FigureWrapMode::Tight => {
-                    r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="0"><wp:start x="0" y="0"/><wp:lineTo x="0" y="21600"/><wp:lineTo x="21600" y="21600"/><wp:lineTo x="21600" y="0"/><wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#
-                }
-                FigureWrapMode::Behind | FigureWrapMode::InFront => "<wp:wrapNone/>",
-            };
+            let wrap_xml = anchor_wrap_xml(other);
             // ECMA-376 CT_Anchor strict child order:
             // simplePos -> positionH -> positionV -> extent -> effectExtent -> wrap* -> docPr -> cNvGraphicFramePr -> graphic
             format!(
@@ -1574,6 +1999,1266 @@ pub fn patch_drawing_dimensions(
         patches.replace(ext.span, replacement);
     }
     Ok(patches.apply(doc_xml)?)
+}
+
+/// Selects a target DrawingML figure by 0-based index, relationship ID (`rId`),
+/// or caption/label match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FigureSelector {
+    Index(usize),
+    Rid(String),
+    Caption(String),
+}
+
+impl FigureSelector {
+    /// Builds a [`FigureSelector`] from optional CLI/MCP selector arguments, ensuring
+    /// exactly one selector is provided.
+    pub fn from_args(
+        idx: Option<usize>,
+        rid: Option<&str>,
+        caption: Option<&str>,
+    ) -> Result<Self, ReviewError> {
+        let mut chosen: Option<Self> = None;
+        let mut count = 0usize;
+
+        if let Some(i) = idx {
+            chosen = Some(Self::Index(i));
+            count += 1;
+        }
+        if let Some(r) = rid.map(str::trim).filter(|s| !s.is_empty()) {
+            chosen = Some(Self::Rid(r.to_string()));
+            count += 1;
+        }
+        if let Some(c) = caption.map(str::trim).filter(|s| !s.is_empty()) {
+            chosen = Some(Self::Caption(c.to_string()));
+            count += 1;
+        }
+
+        match count {
+            0 => Err(ReviewError::Edit(
+                "must specify one figure selector: index, rId, or caption".into(),
+            )),
+            1 => Ok(chosen.unwrap()),
+            _ => Err(ReviewError::Edit(
+                "specify only one figure selector (index, rId, or caption)".into(),
+            )),
+        }
+    }
+}
+
+/// Specification for post-insert DrawingML figure property editing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FigurePropsUpdate {
+    pub descr: Option<String>,
+    pub title: Option<String>,
+    pub width_cm: Option<f64>,
+    pub width_pt: Option<f64>,
+    pub width_in: Option<f64>,
+    pub height_cm: Option<f64>,
+    pub scale: Option<f64>,
+    #[serde(default)]
+    pub allow_overflow: bool,
+    pub wrap: Option<FigureWrapMode>,
+    pub h_align: Option<FigureHAlign>,
+}
+
+/// Compatibility alias for [`FigurePropsUpdate`].
+pub type FigurePropsSpec = FigurePropsUpdate;
+
+/// Structured report returned by [`patch_figure_properties`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigurePropsReport {
+    pub figure_index: usize,
+    pub para_index: usize,
+    pub blip_rid: Option<String>,
+    pub modified: bool,
+    pub descr_updated: bool,
+    pub title_updated: bool,
+    pub resized: bool,
+    pub clamped_to_margin: bool,
+    pub wrap_updated: bool,
+    pub align_updated: bool,
+    pub cx_emu: Option<u64>,
+    pub cy_emu: Option<u64>,
+    pub wrap_mode: Option<String>,
+    pub h_align: Option<String>,
+    pub descr: Option<String>,
+    pub title: Option<String>,
+}
+
+/// Single resized figure record returned by [`fix_figure_margin_overflows`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureOverflowFixItem {
+    pub figure_index: usize,
+    pub para_index: usize,
+    pub old_cx_emu: u64,
+    pub old_cy_emu: u64,
+    pub new_cx_emu: u64,
+    pub new_cy_emu: u64,
+    pub printable_width_emu: u64,
+}
+
+/// Aggregate report returned by [`fix_figure_margin_overflows`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureOverflowFixReport {
+    pub modified: bool,
+    pub fixed_count: usize,
+    pub items: Vec<FigureOverflowFixItem>,
+}
+
+struct DrawingLayoutInfo {
+    container_span: ByteSpan,
+    is_anchor: bool,
+    dist_t: String,
+    dist_b: String,
+    dist_l: String,
+    dist_r: String,
+    relative_height: String,
+    locked: String,
+    layout_in_cell: String,
+    allow_overlap: String,
+    current_wrap: Option<FigureWrapMode>,
+    current_h_align: Option<FigureHAlign>,
+    simple_pos: Option<ByteSpan>,
+    position_h: Option<ByteSpan>,
+    position_v: Option<ByteSpan>,
+    extent: Option<ByteSpan>,
+    effect_extent: Option<ByteSpan>,
+    doc_pr: Option<ByteSpan>,
+    doc_pr_open: Option<ByteSpan>,
+    doc_pr_descr: Option<String>,
+    doc_pr_title: Option<String>,
+    cnv_graphic_frame_pr: Option<ByteSpan>,
+    graphic: Option<ByteSpan>,
+    trailing_children: Vec<ByteSpan>,
+    extent_spans: Vec<ExtentSpan>,
+}
+
+fn inspect_drawing_layout(drawing_xml: &str) -> Result<DrawingLayoutInfo, ReviewError> {
+    let mut reader = Reader::from_str(drawing_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut fallback_depth = 0usize;
+    let mut container_depth = 0usize;
+    let mut container_start = 0usize;
+    let mut container_span: Option<ByteSpan> = None;
+    let mut is_anchor = false;
+    let mut behind_doc = false;
+    let mut dist_t = "0".to_string();
+    let mut dist_b = "0".to_string();
+    let mut dist_l = "0".to_string();
+    let mut dist_r = "0".to_string();
+    let mut relative_height = "251658240".to_string();
+    let mut locked = "0".to_string();
+    let mut layout_in_cell = "1".to_string();
+    let mut allow_overlap = "1".to_string();
+
+    let mut current_wrap: Option<FigureWrapMode> = None;
+    let mut current_h_align: Option<FigureHAlign> = None;
+
+    let mut simple_pos: Option<ByteSpan> = None;
+    let mut position_h: Option<ByteSpan> = None;
+    let mut position_v: Option<ByteSpan> = None;
+    let mut extent: Option<ByteSpan> = None;
+    let mut effect_extent: Option<ByteSpan> = None;
+    let mut doc_pr: Option<ByteSpan> = None;
+    let mut doc_pr_open: Option<ByteSpan> = None;
+    let mut doc_pr_descr: Option<String> = None;
+    let mut doc_pr_title: Option<String> = None;
+    let mut cnv_graphic_frame_pr: Option<ByteSpan> = None;
+    let mut graphic: Option<ByteSpan> = None;
+    let mut trailing_children: Vec<ByteSpan> = Vec::new();
+    let mut extent_spans: Vec<ExtentSpan> = Vec::new();
+
+    let mut child_depth = 0usize;
+    let mut child_start = 0usize;
+    let mut child_local = String::new();
+    let mut in_position_h = false;
+    let mut in_wp_align = false;
+    let mut wp_align_text = String::new();
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) if e.name().as_ref() == "mc:Fallback" => {
+                fallback_depth += 1;
+            }
+            Event::End(ref e) if e.name().as_ref() == "mc:Fallback" && fallback_depth > 0 => {
+                fallback_depth -= 1;
+            }
+            _ if fallback_depth > 0 => {}
+            Event::Start(ref e) => {
+                let local = e.local_name();
+                let local_str = local.as_ref();
+                if container_depth == 0
+                    && container_span.is_none()
+                    && (local_str == "inline" || local_str == "anchor")
+                {
+                    container_depth = 1;
+                    container_start = ev_start;
+                    is_anchor = local_str == "anchor";
+                    if !is_anchor {
+                        current_wrap = Some(FigureWrapMode::Inline);
+                    }
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.as_ref();
+                        let v = decode_attr_value(&attr)
+                            .ok()
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|| attr.value.to_string());
+                        match k {
+                            "distT" => dist_t = v,
+                            "distB" => dist_b = v,
+                            "distL" => dist_l = v,
+                            "distR" => dist_r = v,
+                            "behindDoc" => behind_doc = v.trim() == "1" || v.trim() == "true",
+                            "relativeHeight" => relative_height = v,
+                            "locked" => locked = v,
+                            "layoutInCell" => layout_in_cell = v,
+                            "allowOverlap" => allow_overlap = v,
+                            _ => {}
+                        }
+                    }
+                } else if container_depth > 0 {
+                    container_depth += 1;
+                    if child_depth == 0 {
+                        child_start = ev_start;
+                        child_local.clear();
+                        child_local.push_str(local_str);
+                        if local_str == "positionH" {
+                            in_position_h = true;
+                        } else if local_str == "docPr" {
+                            doc_pr_open = Some(ByteSpan {
+                                start: ev_start,
+                                end: ev_end,
+                            });
+                            for attr in e.attributes().flatten() {
+                                match attr.key.as_ref() {
+                                    "descr" => {
+                                        doc_pr_descr = decode_attr_value(&attr)
+                                            .ok()
+                                            .map(|c| c.into_owned())
+                                            .or_else(|| Some(attr.value.to_string()));
+                                    }
+                                    "title" => {
+                                        doc_pr_title = decode_attr_value(&attr)
+                                            .ok()
+                                            .map(|c| c.into_owned())
+                                            .or_else(|| Some(attr.value.to_string()));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    child_depth += 1;
+                    if in_position_h && local_str == "align" {
+                        in_wp_align = true;
+                        wp_align_text.clear();
+                    }
+                    if matches!(e.name().as_ref(), "wp:extent" | "a:ext") {
+                        let mut cx = None;
+                        let mut cy = None;
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                "cx" => cx = attr.value.parse::<u64>().ok(),
+                                "cy" => cy = attr.value.parse::<u64>().ok(),
+                                _ => {}
+                            }
+                        }
+                        if let (Some(w), Some(h)) = (cx, cy) {
+                            extent_spans.push(ExtentSpan {
+                                span: ByteSpan {
+                                    start: ev_start,
+                                    end: ev_end,
+                                },
+                                tag_name: e.name().as_ref().to_string(),
+                                cx: w,
+                                cy: h,
+                            });
+                        }
+                    }
+                    match local_str {
+                        "wrapNone" if current_wrap.is_none() => {
+                            current_wrap = Some(if behind_doc {
+                                FigureWrapMode::Behind
+                            } else {
+                                FigureWrapMode::InFront
+                            });
+                        }
+                        "wrapSquare" if current_wrap.is_none() => {
+                            current_wrap = Some(FigureWrapMode::Square);
+                        }
+                        "wrapTight" if current_wrap.is_none() => {
+                            current_wrap = Some(FigureWrapMode::Tight);
+                        }
+                        "wrapThrough" if current_wrap.is_none() => {
+                            current_wrap = Some(FigureWrapMode::Through);
+                        }
+                        "wrapTopAndBottom" if current_wrap.is_none() => {
+                            current_wrap = Some(FigureWrapMode::TopBottom);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::Empty(ref e) if container_depth > 0 => {
+                let local = e.local_name();
+                let local_str = local.as_ref();
+                let sp = ByteSpan {
+                    start: ev_start,
+                    end: ev_end,
+                };
+                if child_depth == 0 {
+                    match local_str {
+                        "simplePos" if simple_pos.is_none() => simple_pos = Some(sp),
+                        "positionH" if position_h.is_none() => position_h = Some(sp),
+                        "positionV" if position_v.is_none() => position_v = Some(sp),
+                        "extent" if extent.is_none() => extent = Some(sp),
+                        "effectExtent" if effect_extent.is_none() => effect_extent = Some(sp),
+                        "docPr" if doc_pr.is_none() => {
+                            doc_pr = Some(sp);
+                            doc_pr_open = Some(sp);
+                            for attr in e.attributes().flatten() {
+                                match attr.key.as_ref() {
+                                    "descr" => {
+                                        doc_pr_descr = decode_attr_value(&attr)
+                                            .ok()
+                                            .map(|c| c.into_owned())
+                                            .or_else(|| Some(attr.value.to_string()));
+                                    }
+                                    "title" => {
+                                        doc_pr_title = decode_attr_value(&attr)
+                                            .ok()
+                                            .map(|c| c.into_owned())
+                                            .or_else(|| Some(attr.value.to_string()));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "cNvGraphicFramePr" if cnv_graphic_frame_pr.is_none() => {
+                            cnv_graphic_frame_pr = Some(sp);
+                        }
+                        "wrapNone" if current_wrap.is_none() => {
+                            current_wrap = Some(if behind_doc {
+                                FigureWrapMode::Behind
+                            } else {
+                                FigureWrapMode::InFront
+                            });
+                        }
+                        "wrapSquare" if current_wrap.is_none() => {
+                            current_wrap = Some(FigureWrapMode::Square);
+                        }
+                        "wrapTight" if current_wrap.is_none() => {
+                            current_wrap = Some(FigureWrapMode::Tight);
+                        }
+                        "wrapThrough" if current_wrap.is_none() => {
+                            current_wrap = Some(FigureWrapMode::Through);
+                        }
+                        "wrapTopAndBottom" if current_wrap.is_none() => {
+                            current_wrap = Some(FigureWrapMode::TopBottom);
+                        }
+                        _ if graphic.is_some() => trailing_children.push(sp),
+                        _ => {}
+                    }
+                }
+                if matches!(e.name().as_ref(), "wp:extent" | "a:ext") {
+                    let mut cx = None;
+                    let mut cy = None;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.as_ref() {
+                            "cx" => cx = attr.value.parse::<u64>().ok(),
+                            "cy" => cy = attr.value.parse::<u64>().ok(),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(w), Some(h)) = (cx, cy) {
+                        extent_spans.push(ExtentSpan {
+                            span: sp,
+                            tag_name: e.name().as_ref().to_string(),
+                            cx: w,
+                            cy: h,
+                        });
+                    }
+                }
+            }
+            Event::Text(ref t) if in_wp_align => {
+                wp_align_text.push_str(t.as_ref());
+            }
+            Event::End(ref e) if container_depth > 0 => {
+                let local = e.local_name();
+                let local_str = local.as_ref();
+                if in_wp_align && local_str == "align" {
+                    in_wp_align = false;
+                    current_h_align = FigureHAlign::parse(&wp_align_text).ok();
+                }
+                if child_depth > 0 {
+                    child_depth -= 1;
+                    if child_depth == 0 {
+                        if in_position_h {
+                            in_position_h = false;
+                        }
+                        let sp = ByteSpan {
+                            start: child_start,
+                            end: ev_end,
+                        };
+                        match child_local.as_str() {
+                            "simplePos" if simple_pos.is_none() => simple_pos = Some(sp),
+                            "positionH" if position_h.is_none() => position_h = Some(sp),
+                            "positionV" if position_v.is_none() => position_v = Some(sp),
+                            "extent" if extent.is_none() => extent = Some(sp),
+                            "effectExtent" if effect_extent.is_none() => effect_extent = Some(sp),
+                            "docPr" if doc_pr.is_none() => doc_pr = Some(sp),
+                            "cNvGraphicFramePr" if cnv_graphic_frame_pr.is_none() => {
+                                cnv_graphic_frame_pr = Some(sp);
+                            }
+                            "graphic" if graphic.is_none() => graphic = Some(sp),
+                            _ if graphic.is_some() => trailing_children.push(sp),
+                            _ => {}
+                        }
+                    }
+                }
+                container_depth -= 1;
+                if container_depth == 0 && container_span.is_none() {
+                    container_span = Some(ByteSpan {
+                        start: container_start,
+                        end: ev_end,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let container_span = container_span.ok_or_else(|| {
+        ReviewError::Xml("missing <wp:inline> or <wp:anchor> container inside <w:drawing>".into())
+    })?;
+
+    Ok(DrawingLayoutInfo {
+        container_span,
+        is_anchor,
+        dist_t,
+        dist_b,
+        dist_l,
+        dist_r,
+        relative_height,
+        locked,
+        layout_in_cell,
+        allow_overlap,
+        current_wrap,
+        current_h_align,
+        simple_pos,
+        position_h,
+        position_v,
+        extent,
+        effect_extent,
+        doc_pr,
+        doc_pr_open,
+        doc_pr_descr,
+        doc_pr_title,
+        cnv_graphic_frame_pr,
+        graphic,
+        trailing_children,
+        extent_spans,
+    })
+}
+
+fn find_xml_attr_span(tag: &str, target_attr: &str) -> Option<(usize, usize)> {
+    let bytes = tag.as_bytes();
+    let mut i = 0usize;
+    if bytes.get(i) != Some(&b'<') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/'
+    {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&quote) = bytes.get(i) else {
+            break;
+        };
+        if quote != b'"' && quote != b'\'' {
+            break;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val_end = i + 1;
+        if name == target_attr {
+            return Some((name_start, val_end));
+        }
+        i = val_end;
+    }
+    None
+}
+
+fn drawing_contains_svg_rid(drawing_xml: &str, target_rid: &str) -> bool {
+    let mut reader = Reader::from_str(drawing_xml);
+    let mut fallback_depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "mc:Fallback" => fallback_depth += 1,
+            Ok(Event::End(ref e)) if e.name().as_ref() == "mc:Fallback" && fallback_depth > 0 => {
+                fallback_depth -= 1
+            }
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if fallback_depth == 0 => {
+                if e.local_name().as_ref() == "svgBlip" {
+                    for attr in e.attributes().flatten() {
+                        if (attr.key.as_ref() == "r:embed" || attr.key.as_ref() == "embed")
+                            && attr.value.as_ref() == target_rid
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn label_prefix_match(candidate: &str, query: &str) -> bool {
+    let cand_lower = candidate.trim().to_ascii_lowercase();
+    let q_lower = query.trim().to_ascii_lowercase();
+    if q_lower.is_empty() || !cand_lower.starts_with(&q_lower) {
+        return false;
+    }
+    match cand_lower.as_bytes().get(q_lower.len()).copied() {
+        None => true,
+        Some(b) => !b.is_ascii_alphanumeric(),
+    }
+}
+
+fn collect_figure_caption_candidates<'a>(
+    index: &'a DocumentIndex,
+    fig: &'a FigureEntry,
+) -> Vec<&'a str> {
+    let mut cands = Vec::new();
+    if let Some(p) = index.paragraphs.get(fig.para_index) {
+        let t = p.final_text.trim();
+        if !t.is_empty() {
+            cands.push(t);
+        }
+    }
+    // Check up to 2 paragraphs after (skipping at most 1 blank spacer, stopping before next drawing)
+    for offset in 1..=2 {
+        let Some(p) = index.paragraphs.get(fig.para_index + offset) else {
+            break;
+        };
+        if p.has_drawings {
+            break;
+        }
+        let t = p.final_text.trim();
+        if !t.is_empty() {
+            cands.push(t);
+            break;
+        }
+    }
+    // Check up to 2 paragraphs before (for captions placed above figures)
+    for offset in 1..=2 {
+        if fig.para_index < offset {
+            break;
+        }
+        let Some(p) = index.paragraphs.get(fig.para_index - offset) else {
+            break;
+        };
+        if p.has_drawings {
+            break;
+        }
+        let t = p.final_text.trim();
+        if !t.is_empty() {
+            cands.push(t);
+            break;
+        }
+    }
+    cands
+}
+
+/// Resolves a [`FigureSelector`] against `figures` and `doc_xml`.
+pub fn resolve_figure<'a>(
+    doc_xml: &str,
+    figures: &'a [FigureEntry],
+    selector: &FigureSelector,
+) -> Result<&'a FigureEntry, ReviewError> {
+    match selector {
+        FigureSelector::Index(idx) => figures.get(*idx).ok_or_else(|| {
+            ReviewError::Edit(format!(
+                "figure index {idx} out of range (document contains {} figures)",
+                figures.len()
+            ))
+        }),
+        FigureSelector::Rid(rid) => {
+            let target = rid.trim();
+            let matches: Vec<&FigureEntry> = figures
+                .iter()
+                .filter(|f| {
+                    f.blip_rid.as_deref() == Some(target)
+                        || drawing_contains_svg_rid(f.drawing_span.slice(doc_xml), target)
+                })
+                .collect();
+            match matches.len() {
+                0 => Err(ReviewError::Edit(format!(
+                    "no figure found referencing relationship ID '{target}'"
+                ))),
+                1 => Ok(matches[0]),
+                n => {
+                    let indices: Vec<usize> = matches.iter().map(|f| f.index).collect();
+                    Err(ReviewError::Edit(format!(
+                        "ambiguous relationship ID '{target}' matched {n} figures (indices {indices:?}); target by index instead"
+                    )))
+                }
+            }
+        }
+        FigureSelector::Caption(label) => {
+            let q = label.trim();
+            if q.is_empty() {
+                return Err(ReviewError::Edit("empty figure caption selector".into()));
+            }
+            let index = DocumentIndex::parse(doc_xml)?;
+            let q_lower = q.to_ascii_lowercase();
+
+            let mut exact_matches = Vec::new();
+            let mut prefix_matches = Vec::new();
+            let mut sub_matches = Vec::new();
+
+            for fig in figures {
+                let mut texts: Vec<&str> = Vec::new();
+                if let Some(ref name) = fig.name {
+                    if !name.trim().is_empty() {
+                        texts.push(name.trim());
+                    }
+                }
+                if let Some(ref descr) = fig.descr {
+                    if !descr.trim().is_empty() {
+                        texts.push(descr.trim());
+                    }
+                }
+                texts.extend(collect_figure_caption_candidates(&index, fig));
+
+                if texts.iter().any(|t| t.eq_ignore_ascii_case(q)) {
+                    exact_matches.push(fig);
+                } else if texts.iter().any(|t| label_prefix_match(t, q)) {
+                    prefix_matches.push(fig);
+                } else if texts
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(&q_lower))
+                {
+                    sub_matches.push(fig);
+                }
+            }
+
+            let chosen = if !exact_matches.is_empty() {
+                exact_matches
+            } else if !prefix_matches.is_empty() {
+                prefix_matches
+            } else {
+                sub_matches
+            };
+
+            match chosen.len() {
+                0 => Err(ReviewError::Edit(format!(
+                    "no figure matched caption/label '{q}'"
+                ))),
+                1 => Ok(chosen[0]),
+                n => {
+                    let indices: Vec<usize> = chosen.iter().map(|f| f.index).collect();
+                    Err(ReviewError::Edit(format!(
+                        "ambiguous caption/label '{q}' matched {n} figures (indices {indices:?}); target by index instead"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+fn validate_positive_finite(name: &str, val: f64) -> Result<f64, ReviewError> {
+    if !val.is_finite() || val <= 0.0 {
+        return Err(ReviewError::Edit(format!(
+            "{name} must be a positive finite number (got {val})"
+        )));
+    }
+    Ok(val)
+}
+
+fn compute_resized_emu(
+    cur_cx: Option<u64>,
+    cur_cy: Option<u64>,
+    spec: &FigurePropsUpdate,
+    max_width_emu: u64,
+) -> Result<(Option<(u64, u64)>, bool), ReviewError> {
+    let width_count = usize::from(spec.width_cm.is_some())
+        + usize::from(spec.width_pt.is_some())
+        + usize::from(spec.width_in.is_some());
+    if width_count > 1 {
+        return Err(ReviewError::Edit(
+            "specify at most one of width_cm, width_pt, or width_in".into(),
+        ));
+    }
+    if spec.scale.is_some() && (width_count > 0 || spec.height_cm.is_some()) {
+        return Err(ReviewError::Edit(
+            "cannot combine scale with explicit width or height".into(),
+        ));
+    }
+
+    let explicit_w_emu = if let Some(w) = spec.width_cm {
+        Some(
+            (validate_positive_finite("width_cm", w)? * EMU_PER_CM)
+                .round()
+                .max(1.0) as u64,
+        )
+    } else if let Some(w) = spec.width_pt {
+        Some(
+            (validate_positive_finite("width_pt", w)? * EMU_PER_PT)
+                .round()
+                .max(1.0) as u64,
+        )
+    } else if let Some(w) = spec.width_in {
+        Some(
+            (validate_positive_finite("width_in", w)? * EMU_PER_INCH)
+                .round()
+                .max(1.0) as u64,
+        )
+    } else {
+        None
+    };
+
+    let explicit_h_emu = if let Some(h) = spec.height_cm {
+        Some(
+            (validate_positive_finite("height_cm", h)? * EMU_PER_CM)
+                .round()
+                .max(1.0) as u64,
+        )
+    } else {
+        None
+    };
+
+    let mut target = match (explicit_w_emu, explicit_h_emu, spec.scale) {
+        (None, None, None) => return Ok((None, false)),
+        (Some(w), Some(h), None) => (w, h),
+        (Some(w), None, None) => {
+            let (cx, cy) = match (cur_cx, cur_cy) {
+                (Some(cx), Some(cy)) if cx > 0 && cy > 0 => (cx, cy),
+                _ => {
+                    return Err(ReviewError::Edit(
+                        "cannot compute aspect-preserving height without existing positive figure dimensions"
+                            .into(),
+                    ));
+                }
+            };
+            let aspect = cx as f64 / cy as f64;
+            let h = ((w as f64) / aspect).round().max(1.0) as u64;
+            (w, h)
+        }
+        (None, Some(h), None) => {
+            let (cx, cy) = match (cur_cx, cur_cy) {
+                (Some(cx), Some(cy)) if cx > 0 && cy > 0 => (cx, cy),
+                _ => {
+                    return Err(ReviewError::Edit(
+                        "cannot compute aspect-preserving width without existing positive figure dimensions"
+                            .into(),
+                    ));
+                }
+            };
+            let aspect = cx as f64 / cy as f64;
+            let w = ((h as f64) * aspect).round().max(1.0) as u64;
+            (w, h)
+        }
+        (None, None, Some(s)) => {
+            let scale = validate_positive_finite("scale", s)?;
+            let (cx, cy) = match (cur_cx, cur_cy) {
+                (Some(cx), Some(cy)) if cx > 0 && cy > 0 => (cx, cy),
+                _ => {
+                    return Err(ReviewError::Edit(
+                        "cannot apply scale without existing positive figure dimensions".into(),
+                    ));
+                }
+            };
+            let w = ((cx as f64) * scale).round().max(1.0) as u64;
+            let h = ((cy as f64) * scale).round().max(1.0) as u64;
+            (w, h)
+        }
+        _ => unreachable!(),
+    };
+
+    let mut clamped = false;
+    if !spec.allow_overflow && target.0 > max_width_emu {
+        let ratio = max_width_emu as f64 / target.0 as f64;
+        target.0 = max_width_emu.max(1);
+        target.1 = ((target.1 as f64) * ratio).round().max(1.0) as u64;
+        clamped = true;
+    }
+
+    Ok((Some(target), clamped))
+}
+
+fn queue_doc_pr_attr_patches(
+    patches: &mut PatchSet,
+    base_offset: usize,
+    xml_buf: &str,
+    doc_pr_open: ByteSpan,
+    updates: &[(&str, &str)],
+) -> Result<(), ReviewError> {
+    let tag_slice = doc_pr_open.slice(xml_buf);
+    let mut inserts = String::new();
+    for &(attr_name, val) in updates {
+        let escaped = escape_xml_attr(val);
+        if let Some((a_start, a_end)) = find_xml_attr_span(tag_slice, attr_name) {
+            patches.replace(
+                ByteSpan {
+                    start: base_offset + doc_pr_open.start + a_start,
+                    end: base_offset + doc_pr_open.start + a_end,
+                },
+                format!(r#"{attr_name}="{escaped}""#),
+            );
+        } else {
+            inserts.push_str(&format!(r#" {attr_name}="{escaped}""#));
+        }
+    }
+    if !inserts.is_empty() {
+        let trimmed = tag_slice.trim_end();
+        let rel_insert = if trimmed.ends_with("/>") {
+            trimmed.len() - 2
+        } else if trimmed.ends_with('>') {
+            trimmed.len() - 1
+        } else {
+            return Err(ReviewError::Xml("malformed <wp:docPr> open tag".into()));
+        };
+        patches.insert_at(base_offset + doc_pr_open.start + rel_insert, inserts);
+    }
+    Ok(())
+}
+
+/// Surgically edits post-insert DrawingML figure properties (`descr` alt-text, `title`,
+/// aspect-preserving resize with section margin clamping, and `<wp:inline>` <-> `<wp:anchor>`
+/// wrap/align conversion) via `PatchSet`. Returns `(doc_xml, report)` with `modified == false`
+/// and untouched XML when requested properties already match current state.
+pub fn patch_figure_properties(
+    doc_xml: &str,
+    rels_xml: Option<&str>,
+    selector: &FigureSelector,
+    spec: &FigurePropsUpdate,
+) -> Result<(String, FigurePropsReport), ReviewError> {
+    let figures = list_figures(doc_xml, rels_xml)?;
+    let fig = resolve_figure(doc_xml, &figures, selector)?;
+    let drawing_xml = fig.drawing_span.slice(doc_xml);
+    let layout = inspect_drawing_layout(drawing_xml)?;
+
+    let max_w_emu = section_textwidth_emu(doc_xml, Some(fig.para_index));
+    let (target_dims, clamped_to_margin) =
+        compute_resized_emu(fig.cx_emu, fig.cy_emu, spec, max_w_emu)?;
+
+    let descr_needed = spec
+        .descr
+        .as_deref()
+        .filter(|want| layout.doc_pr_descr.as_deref() != Some(*want));
+    let title_needed = spec
+        .title
+        .as_deref()
+        .filter(|want| layout.doc_pr_title.as_deref() != Some(*want));
+
+    let resized = match target_dims {
+        Some((new_cx, new_cy)) => {
+            !layout.extent_spans.is_empty()
+                && layout
+                    .extent_spans
+                    .iter()
+                    .any(|ext| ext.cx != new_cx || ext.cy != new_cy)
+        }
+        None => false,
+    };
+
+    let target_wrap = spec
+        .wrap
+        .or(layout.current_wrap)
+        .unwrap_or(FigureWrapMode::Inline);
+    if target_wrap == FigureWrapMode::Inline && spec.h_align.is_some() {
+        return Err(ReviewError::Edit(
+            "horizontal alignment (h_align) requires a floating wrap mode (top-bottom|square|tight|through|behind|in-front), not inline".into(),
+        ));
+    }
+
+    let wrap_updated = match spec.wrap {
+        Some(want) => {
+            if want == FigureWrapMode::Inline {
+                layout.is_anchor
+            } else {
+                !layout.is_anchor || layout.current_wrap != Some(want)
+            }
+        }
+        None => false,
+    };
+
+    let align_updated = if target_wrap == FigureWrapMode::Inline {
+        false
+    } else if let Some(want_align) = spec.h_align {
+        layout.current_h_align != Some(want_align) || !layout.is_anchor
+    } else {
+        false
+    };
+
+    let final_cx = target_dims.map(|(w, _)| w).or(fig.cx_emu);
+    let final_cy = target_dims.map(|(_, h)| h).or(fig.cy_emu);
+    let final_descr = spec
+        .descr
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| layout.doc_pr_descr.clone());
+    let final_title = spec
+        .title
+        .as_deref()
+        .map(str::to_string)
+        .or_else(|| layout.doc_pr_title.clone());
+    let final_h_align = if target_wrap == FigureWrapMode::Inline {
+        None
+    } else {
+        spec.h_align
+            .or(layout.current_h_align)
+            .or(Some(FigureHAlign::Center))
+    };
+
+    let descr_updated = descr_needed.is_some();
+    let title_updated = title_needed.is_some();
+    let modified = descr_updated || title_updated || resized || wrap_updated || align_updated;
+
+    let report = FigurePropsReport {
+        figure_index: fig.index,
+        para_index: fig.para_index,
+        blip_rid: fig.blip_rid.clone(),
+        modified,
+        descr_updated,
+        title_updated,
+        resized,
+        clamped_to_margin,
+        wrap_updated,
+        align_updated,
+        cx_emu: final_cx,
+        cy_emu: final_cy,
+        wrap_mode: Some(target_wrap.as_str().to_string()),
+        h_align: final_h_align.map(|a| a.as_wp_align().to_string()),
+        descr: final_descr,
+        title: final_title,
+    };
+
+    if !modified {
+        return Ok((doc_xml.to_string(), report));
+    }
+
+    let mut doc_pr_updates: Vec<(&str, &str)> = Vec::new();
+    if let Some(d) = descr_needed {
+        doc_pr_updates.push(("descr", d));
+    }
+    if let Some(t) = title_needed {
+        doc_pr_updates.push(("title", t));
+    }
+
+    if !wrap_updated {
+        let mut patches = PatchSet::new();
+        let base = fig.drawing_span.start;
+
+        if !doc_pr_updates.is_empty() {
+            let doc_pr_open = layout
+                .doc_pr_open
+                .ok_or_else(|| ReviewError::Xml("missing <wp:docPr> inside <w:drawing>".into()))?;
+            queue_doc_pr_attr_patches(
+                &mut patches,
+                base,
+                drawing_xml,
+                doc_pr_open,
+                &doc_pr_updates,
+            )?;
+        }
+
+        if resized {
+            if let Some((new_cx, new_cy)) = target_dims {
+                for ext in &layout.extent_spans {
+                    let orig = ext.span.slice(drawing_xml);
+                    let close = if orig.trim_end().ends_with("/>") {
+                        "/>"
+                    } else {
+                        ">"
+                    };
+                    patches.replace(
+                        ByteSpan {
+                            start: base + ext.span.start,
+                            end: base + ext.span.end,
+                        },
+                        format!(r#"<{} cx="{new_cx}" cy="{new_cy}"{close}"#, ext.tag_name),
+                    );
+                }
+            }
+        }
+
+        if align_updated {
+            if let Some(want_align) = spec.h_align {
+                let pos_h = layout.position_h.ok_or_else(|| {
+                    ReviewError::Xml("missing <wp:positionH> inside <wp:anchor>".into())
+                })?;
+                patches.replace(
+                    ByteSpan {
+                        start: base + pos_h.start,
+                        end: base + pos_h.end,
+                    },
+                    format!(
+                        r#"<wp:positionH relativeFrom="column"><wp:align>{}</wp:align></wp:positionH>"#,
+                        want_align.as_wp_align()
+                    ),
+                );
+            }
+        }
+
+        let updated = patches.apply(doc_xml)?;
+        return Ok((updated, report));
+    }
+
+    // Wrap conversion path: apply inner edits (docPr/extents) inside `drawing_xml` first,
+    // then rebuild the <wp:inline> / <wp:anchor> container in strict ECMA-376 child order.
+    let mut inner_patches = PatchSet::new();
+    if !doc_pr_updates.is_empty() {
+        let doc_pr_open = layout
+            .doc_pr_open
+            .ok_or_else(|| ReviewError::Xml("missing <wp:docPr> inside <w:drawing>".into()))?;
+        queue_doc_pr_attr_patches(
+            &mut inner_patches,
+            0,
+            drawing_xml,
+            doc_pr_open,
+            &doc_pr_updates,
+        )?;
+    }
+    if resized {
+        if let Some((new_cx, new_cy)) = target_dims {
+            for ext in &layout.extent_spans {
+                let orig = ext.span.slice(drawing_xml);
+                let close = if orig.trim_end().ends_with("/>") {
+                    "/>"
+                } else {
+                    ">"
+                };
+                inner_patches.replace(
+                    ext.span,
+                    format!(r#"<{} cx="{new_cx}" cy="{new_cy}"{close}"#, ext.tag_name),
+                );
+            }
+        }
+    }
+
+    let inner_updated_drawing = if inner_patches.is_empty() {
+        drawing_xml.to_string()
+    } else {
+        inner_patches.apply(drawing_xml)?
+    };
+    let refreshed = inspect_drawing_layout(&inner_updated_drawing)?;
+
+    let extent_xml = refreshed
+        .extent
+        .map(|sp| sp.slice(&inner_updated_drawing))
+        .ok_or_else(|| ReviewError::Xml("missing <wp:extent> inside drawing".into()))?;
+    let effect_extent_xml = refreshed
+        .effect_extent
+        .map(|sp| sp.slice(&inner_updated_drawing))
+        .unwrap_or(r#"<wp:effectExtent l="0" t="0" r="0" b="0"/>"#);
+    let doc_pr_xml = refreshed
+        .doc_pr
+        .map(|sp| sp.slice(&inner_updated_drawing))
+        .ok_or_else(|| ReviewError::Xml("missing <wp:docPr> inside drawing".into()))?;
+    let cnv_xml = refreshed
+        .cnv_graphic_frame_pr
+        .map(|sp| sp.slice(&inner_updated_drawing))
+        .unwrap_or(r#"<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>"#);
+    let graphic_xml = refreshed
+        .graphic
+        .map(|sp| sp.slice(&inner_updated_drawing))
+        .ok_or_else(|| ReviewError::Xml("missing <a:graphic> inside drawing".into()))?;
+
+    let new_container_xml = if target_wrap == FigureWrapMode::Inline {
+        format!(
+            r#"<wp:inline distT="{}" distB="{}" distL="{}" distR="{}">{extent_xml}{effect_extent_xml}{doc_pr_xml}{cnv_xml}{graphic_xml}</wp:inline>"#,
+            escape_xml_attr(&refreshed.dist_t),
+            escape_xml_attr(&refreshed.dist_b),
+            escape_xml_attr(&refreshed.dist_l),
+            escape_xml_attr(&refreshed.dist_r),
+        )
+    } else {
+        let behind_doc = if matches!(target_wrap, FigureWrapMode::Behind) {
+            "1"
+        } else {
+            "0"
+        };
+        let simple_pos_xml = refreshed
+            .simple_pos
+            .map(|sp| sp.slice(&inner_updated_drawing))
+            .unwrap_or(r#"<wp:simplePos x="0" y="0"/>"#);
+        let align_val = final_h_align.unwrap_or(FigureHAlign::Center).as_wp_align();
+        let position_h_xml = if spec.h_align.is_none() {
+            refreshed
+                .position_h
+                .map(|sp| sp.slice(&inner_updated_drawing).to_string())
+                .unwrap_or_else(|| {
+                    format!(
+                        r#"<wp:positionH relativeFrom="column"><wp:align>{align_val}</wp:align></wp:positionH>"#
+                    )
+                })
+        } else {
+            format!(
+                r#"<wp:positionH relativeFrom="column"><wp:align>{align_val}</wp:align></wp:positionH>"#
+            )
+        };
+        let position_v_xml = refreshed
+            .position_v
+            .map(|sp| sp.slice(&inner_updated_drawing))
+            .unwrap_or(
+                r#"<wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV>"#,
+            );
+        let wrap_xml = anchor_wrap_xml(target_wrap);
+        let mut trailing_xml = String::new();
+        for sp in &refreshed.trailing_children {
+            trailing_xml.push_str(sp.slice(&inner_updated_drawing));
+        }
+
+        // ECMA-376 CT_Anchor strict child order:
+        // simplePos -> positionH -> positionV -> extent -> effectExtent -> wrap* -> docPr -> cNvGraphicFramePr -> graphic
+        format!(
+            r#"<wp:anchor distT="{}" distB="{}" distL="{}" distR="{}" simplePos="0" relativeHeight="{}" behindDoc="{behind_doc}" locked="{}" layoutInCell="{}" allowOverlap="{}">{simple_pos_xml}{position_h_xml}{position_v_xml}{extent_xml}{effect_extent_xml}{wrap_xml}{doc_pr_xml}{cnv_xml}{graphic_xml}{trailing_xml}</wp:anchor>"#,
+            escape_xml_attr(&refreshed.dist_t),
+            escape_xml_attr(&refreshed.dist_b),
+            escape_xml_attr(&refreshed.dist_l),
+            escape_xml_attr(&refreshed.dist_r),
+            escape_xml_attr(&refreshed.relative_height),
+            escape_xml_attr(&refreshed.locked),
+            escape_xml_attr(&refreshed.layout_in_cell),
+            escape_xml_attr(&refreshed.allow_overlap),
+        )
+    };
+
+    let mut drawing_patches = PatchSet::new();
+    drawing_patches.replace(refreshed.container_span, new_container_xml);
+    let final_drawing = drawing_patches.apply(&inner_updated_drawing)?;
+
+    let mut doc_patches = PatchSet::new();
+    doc_patches.replace(fig.drawing_span, final_drawing);
+    let updated_doc = doc_patches.apply(doc_xml)?;
+    Ok((updated_doc, report))
+}
+
+/// Alias for [`patch_figure_properties`].
+pub fn patch_figure_props(
+    doc_xml: &str,
+    rels_xml: Option<&str>,
+    selector: &FigureSelector,
+    spec: &FigurePropsSpec,
+) -> Result<(String, FigurePropsReport), ReviewError> {
+    patch_figure_properties(doc_xml, rels_xml, selector, spec)
+}
+
+/// Auto-fix helper that clamps any DrawingML figures wider than `section_textwidth_emu`
+/// down to the printable column width while preserving aspect ratio (zero-touch no-op when
+/// all figures already fit within margins).
+pub fn fix_figure_margin_overflows(
+    doc_xml: &str,
+) -> Result<(String, FigureOverflowFixReport), ReviewError> {
+    let figures = list_figures(doc_xml, None)?;
+    let mut patches = PatchSet::new();
+    let mut items = Vec::new();
+
+    for fig in figures {
+        let (Some(cx), Some(cy)) = (fig.cx_emu, fig.cy_emu) else {
+            continue;
+        };
+        if cx == 0 || cy == 0 || fig.extent_spans.is_empty() {
+            continue;
+        }
+        let max_w = section_textwidth_emu(doc_xml, Some(fig.para_index));
+        if cx <= max_w {
+            continue;
+        }
+        let ratio = max_w as f64 / cx as f64;
+        let new_cx = max_w.max(1);
+        let new_cy = ((cy as f64) * ratio).round().max(1.0) as u64;
+
+        for ext in &fig.extent_spans {
+            let orig = ext.span.slice(doc_xml);
+            let close = if orig.trim_end().ends_with("/>") {
+                "/>"
+            } else {
+                ">"
+            };
+            patches.replace(
+                ext.span,
+                format!(r#"<{} cx="{new_cx}" cy="{new_cy}"{close}"#, ext.tag_name),
+            );
+        }
+
+        items.push(FigureOverflowFixItem {
+            figure_index: fig.index,
+            para_index: fig.para_index,
+            old_cx_emu: cx,
+            old_cy_emu: cy,
+            new_cx_emu: new_cx,
+            new_cy_emu: new_cy,
+            printable_width_emu: max_w,
+        });
+    }
+
+    if items.is_empty() {
+        return Ok((
+            doc_xml.to_string(),
+            FigureOverflowFixReport {
+                modified: false,
+                fixed_count: 0,
+                items,
+            },
+        ));
+    }
+
+    let updated = patches.apply(doc_xml)?;
+    let fixed_count = items.len();
+    Ok((
+        updated,
+        FigureOverflowFixReport {
+            modified: true,
+            fixed_count,
+            items,
+        },
+    ))
 }
 
 /// Inserts a new centered paragraph containing an inline `<w:drawing>` after `after_para_idx`
@@ -2461,5 +4146,421 @@ mod tests {
         assert!(!replaced_fb.contains("srcRect"), "got: {replaced_fb}");
         assert!(replaced_fb.contains(r#"r:embed="rId8""#));
         assert!(replaced_fb.contains("<a:stretch><a:fillRect/></a:stretch>"));
+    }
+
+    #[test]
+    fn list_figures_guards_mc_fallback_and_supports_multipart_headers_footers() {
+        let choice_drawing = build_inline_drawing_xml(
+            "rId4",
+            3_600_000,
+            1_800_000,
+            10,
+            "ChoiceFigure",
+            Some("Primary vector figure"),
+        );
+        let fallback_drawing = build_inline_drawing_xml(
+            "rId99",
+            1_000_000,
+            1_000_000,
+            10,
+            "FallbackFigure",
+            Some("Duplicate fallback"),
+        );
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r><mc:AlternateContent><mc:Choice Requires="w14">{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent></w:r></w:p>"#,
+                r#"<mc:AlternateContent><mc:Choice Requires="w14"><w:p><w:r><w:t>Choice para</w:t></w:r></w:p></mc:Choice><mc:Fallback><w:p><w:r>{fallback}</w:r></w:p></mc:Fallback></mc:AlternateContent>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+            choice = choice_drawing,
+            fallback = fallback_drawing,
+        );
+        let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId4" Type="t" Target="media/image1.png"/><Relationship Id="rId99" Type="t" Target="media/fallback.png"/></Relationships>"#;
+
+        let figs = list_figures(&doc, Some(doc_rels)).unwrap();
+        assert_eq!(figs.len(), 1, "mc:Fallback drawings must not double-count");
+        assert_eq!(figs[0].blip_rid.as_deref(), Some("rId4"));
+        assert_eq!(figs[0].name.as_deref(), Some("ChoiceFigure"));
+
+        let hdr_drawing = build_inline_drawing_xml(
+            "rId1",
+            1_800_000,
+            900_000,
+            11,
+            "HeaderLogo",
+            Some("Header logo"),
+        );
+        let hdr_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r>{hdr_drawing}</w:r></w:p></w:hdr>"#
+        );
+        let hdr_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="t" Target="media/logo.png"/></Relationships>"#;
+
+        let ftr_drawing =
+            build_inline_drawing_xml("rId2", 900_000, 450_000, 12, "FooterSeal", None);
+        let ftr_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r>{ftr_drawing}</w:r></w:p></w:ftr>"#
+        );
+        let ftr_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="t" Target="../word/media/seal.png"/></Relationships>"#;
+
+        let all_parts = list_figures_across_parts(&[
+            ("word/document.xml", &doc, Some(doc_rels)),
+            ("word/header1.xml", &hdr_xml, Some(hdr_rels)),
+            ("word/footer1.xml", &ftr_xml, Some(ftr_rels)),
+        ])
+        .unwrap();
+
+        assert_eq!(all_parts.len(), 3);
+        assert_eq!(all_parts[0].part_name, "word/document.xml");
+        assert_eq!(all_parts[0].global_index, 0);
+        assert_eq!(all_parts[1].part_name, "word/header1.xml");
+        assert_eq!(
+            all_parts[1].figure.media_target.as_deref(),
+            Some("word/media/logo.png")
+        );
+        assert_eq!(all_parts[2].part_name, "word/footer1.xml");
+        assert_eq!(
+            all_parts[2].figure.media_target.as_deref(),
+            Some("word/media/seal.png")
+        );
+    }
+
+    #[test]
+    fn patch_figure_properties_edits_descr_title_resize_and_inline_anchor_with_zero_touch_noop() {
+        let svg_drawing = build_svg_drawing_xml(
+            Some("rId4"),
+            "rId5",
+            3_600_000, // 10 cm
+            1_800_000, // 5 cm (2:1 aspect)
+            1,
+            "Figure 1",
+            None,
+        );
+        // Second figure with caption "Figure 10 | ..." to ensure prefix matching doesn't collide
+        let png_drawing = build_inline_drawing_xml(
+            "rId6",
+            1_800_000,
+            1_800_000,
+            2,
+            "Figure 10",
+            Some("Existing & kept"),
+        );
+
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r>{svg}</w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Figure 1 | Primary circulation schematic.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r>{png}</w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Figure 10 | Appendix panel.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            svg = svg_drawing,
+            png = png_drawing,
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId4" Type="t" Target="media/fig1.png"/><Relationship Id="rId5" Type="t" Target="media/fig1.svg"/><Relationship Id="rId6" Type="t" Target="media/fig10.png"/></Relationships>"#;
+
+        // 1) Target by caption "Figure 1" -> edit descr + title + aspect-preserving width_cm=8.0
+        let (doc1, rep1) = patch_figure_properties(
+            &doc,
+            Some(rels),
+            &FigureSelector::Caption("Figure 1".to_string()),
+            &FigurePropsUpdate {
+                descr: Some("A & B <test> \"alt\"".to_string()),
+                title: Some("Main Schematic".to_string()),
+                width_cm: Some(8.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc1).unwrap();
+        assert!(rep1.modified);
+        assert!(rep1.descr_updated);
+        assert!(rep1.title_updated);
+        assert!(rep1.resized);
+        assert!(!rep1.clamped_to_margin);
+        assert_eq!(rep1.cx_emu, Some(2_880_000)); // 8 cm
+        assert_eq!(rep1.cy_emu, Some(1_440_000)); // 4 cm (2:1 preserved!)
+
+        let figs1 = list_figures(&doc1, Some(rels)).unwrap();
+        assert_eq!(figs1[0].descr.as_deref(), Some(r#"A & B <test> "alt""#));
+        assert_eq!(figs1[0].cx_emu, Some(2_880_000));
+        assert_eq!(figs1[0].cy_emu, Some(1_440_000));
+        // Both <wp:extent> and <a:ext> updated synchronously
+        assert_eq!(figs1[0].extent_spans.len(), 2);
+        assert!(
+            figs1[0]
+                .extent_spans
+                .iter()
+                .all(|e| e.cx == 2_880_000 && e.cy == 1_440_000)
+        );
+        assert!(doc1.contains(r#"<asvg:svgBlip"#));
+
+        // 2) Zero-touch short-circuit when identical properties are requested again!
+        let (doc1_noop, rep1_noop) = patch_figure_properties(
+            &doc1,
+            Some(rels),
+            &FigureSelector::Rid("rId5".to_string()), // matches SVG blip rId too!
+            &FigurePropsUpdate {
+                descr: Some(r#"A & B <test> "alt""#.to_string()),
+                title: Some("Main Schematic".to_string()),
+                width_cm: Some(8.0),
+                wrap: Some(FigureWrapMode::Inline),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rep1_noop.modified);
+        assert_eq!(doc1_noop, doc1);
+
+        // 3) Convert inline -> anchor (square, right) + resize exceeding portrait margin (25 cm -> clamped to 5_731_510 EMU)
+        let (doc2, rep2) = patch_figure_props(
+            &doc1,
+            Some(rels),
+            &FigureSelector::Index(0),
+            &FigurePropsSpec {
+                width_cm: Some(25.0),
+                wrap: Some(FigureWrapMode::Square),
+                h_align: Some(FigureHAlign::Right),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc2).unwrap();
+        assert!(rep2.modified);
+        assert!(rep2.wrap_updated);
+        assert!(rep2.align_updated);
+        assert!(rep2.resized);
+        assert!(rep2.clamped_to_margin);
+        assert_eq!(rep2.cx_emu, Some(5_731_510));
+        assert_eq!(rep2.cy_emu, Some(2_865_755));
+        assert_eq!(rep2.wrap_mode.as_deref(), Some("square"));
+        assert_eq!(rep2.h_align.as_deref(), Some("right"));
+        // SVG payload + docPr descr/title preserved + strict ECMA-376 CT_Anchor child order
+        assert!(doc2.contains(r#"<asvg:svgBlip"#));
+        assert!(doc2.contains(r#"title="Main Schematic""#));
+        let p_simple = doc2.find("<wp:simplePos").unwrap();
+        let p_pos_h = doc2.find("<wp:positionH").unwrap();
+        let p_pos_v = doc2.find("<wp:positionV").unwrap();
+        let p_ext = doc2.find("<wp:extent").unwrap();
+        let p_eff = doc2.find("<wp:effectExtent").unwrap();
+        let p_wrap = doc2.find("<wp:wrapSquare").unwrap();
+        let p_docpr = doc2.find("<wp:docPr").unwrap();
+        let p_cnv = doc2.find("<wp:cNvGraphicFramePr").unwrap();
+        let p_graph = doc2.find("<a:graphic>").unwrap();
+        assert!(p_simple < p_pos_h);
+        assert!(p_pos_h < p_pos_v);
+        assert!(p_pos_v < p_ext);
+        assert!(p_ext < p_eff);
+        assert!(p_eff < p_wrap);
+        assert!(p_wrap < p_docpr);
+        assert!(p_docpr < p_cnv);
+        assert!(p_cnv < p_graph);
+
+        // 4) Switch anchor wrap mode to `through` and align `left`
+        let (doc3, rep3) = patch_figure_properties(
+            &doc2,
+            Some(rels),
+            &FigureSelector::Index(0),
+            &FigurePropsUpdate {
+                wrap: Some(FigureWrapMode::Through),
+                h_align: Some(FigureHAlign::Left),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc3).unwrap();
+        assert!(rep3.modified);
+        assert!(rep3.wrap_updated);
+        assert!(rep3.align_updated);
+        assert!(doc3.contains("<wp:wrapThrough"));
+        assert!(doc3.contains("<wp:align>left</wp:align>"));
+
+        // Zero-touch check on anchor
+        let (doc3_noop, rep3_noop) = patch_figure_properties(
+            &doc3,
+            Some(rels),
+            &FigureSelector::Index(0),
+            &FigurePropsUpdate {
+                wrap: Some(FigureWrapMode::Through),
+                h_align: Some(FigureHAlign::Left),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rep3_noop.modified);
+        assert_eq!(doc3_noop, doc3);
+
+        // 5) Convert anchor -> inline + scale=0.5 (aspect-preserving)
+        let (doc4, rep4) = patch_figure_properties(
+            &doc3,
+            Some(rels),
+            &FigureSelector::Index(0),
+            &FigurePropsUpdate {
+                wrap: Some(FigureWrapMode::Inline),
+                scale: Some(0.5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_well_formed_xml(&doc4).unwrap();
+        assert!(rep4.modified);
+        assert!(rep4.wrap_updated);
+        assert!(rep4.resized);
+        assert_eq!(rep4.wrap_mode.as_deref(), Some("inline"));
+        assert_eq!(rep4.cx_emu, Some(2_865_755));
+        assert_eq!(rep4.cy_emu, Some(1_432_878));
+        assert!(!doc4.contains("<wp:anchor"));
+        assert!(doc4.contains("<wp:inline"));
+        assert!(doc4.contains(r#"<asvg:svgBlip"#));
+        assert!(doc4.contains(r#"title="Main Schematic""#));
+
+        // 6) Resize via width_pt, width_in, height_cm, and allow_overflow=true
+        let (doc5, rep5) = patch_figure_properties(
+            &doc4,
+            Some(rels),
+            &FigureSelector::Index(1),
+            &FigurePropsUpdate {
+                width_pt: Some(144.0), // 2 inches = 1_828_800 EMU
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep5.resized);
+        assert_eq!(rep5.cx_emu, Some(1_828_800));
+        assert_eq!(rep5.cy_emu, Some(1_828_800));
+
+        let (doc6, rep6) = patch_figure_properties(
+            &doc5,
+            Some(rels),
+            &FigureSelector::Index(1),
+            &FigurePropsUpdate {
+                width_in: Some(10.0), // 9_144_000 EMU (> margin), allow_overflow=true
+                allow_overflow: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!rep6.clamped_to_margin);
+        assert_eq!(rep6.cx_emu, Some(9_144_000));
+
+        let (_doc7, rep7) = patch_figure_properties(
+            &doc6,
+            Some(rels),
+            &FigureSelector::Index(1),
+            &FigurePropsUpdate {
+                height_cm: Some(5.0), // 1_800_000 EMU
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep7.cx_emu, Some(1_800_000));
+        assert_eq!(rep7.cy_emu, Some(1_800_000));
+    }
+
+    #[test]
+    fn figure_audit_flags_missing_alt_text_and_margin_overflow_with_autofix() {
+        let mut png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec();
+        png_bytes.extend_from_slice(&2400u32.to_be_bytes());
+        png_bytes.extend_from_slice(&1200u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+
+        // Wide figure (20 cm = 7_200_000 EMU > 5_731_510 EMU printable width) without descr
+        let wide_drawing =
+            build_inline_drawing_xml("rId1", 7_200_000, 3_600_000, 1, "WidePanel", None);
+        // Normal figure (10 cm = 3_600_000 EMU) with empty whitespace descr
+        let ok_drawing =
+            build_inline_drawing_xml("rId1", 3_600_000, 1_800_000, 2, "NormalPanel", Some("   "));
+
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:body>"#,
+                r#"<w:p><w:r>{wide}</w:r></w:p>"#,
+                r#"<w:p><w:r>{ok}</w:r></w:p>"#,
+                r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            wide = wide_drawing,
+            ok = ok_drawing,
+        );
+        let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="t" Target="media/panel.png"/></Relationships>"#;
+
+        // Legacy audit_figures_with_sources reports structured fields + FIGURE_MARGIN_OVERFLOW
+        let rep_legacy = audit_figures_with_sources(
+            &doc,
+            Some(rels),
+            None,
+            None,
+            &FigureAuditOptions {
+                min_dpi: 300.0,
+                require_opaque: false,
+            },
+            |_| Some(png_bytes.as_slice()),
+            |b| format!("len:{}", b.len()),
+        )
+        .unwrap();
+        assert_eq!(rep_legacy.missing_alt_text_count, 2);
+        assert_eq!(rep_legacy.margin_overflow_count, 1);
+        assert!(rep_legacy.figures[0].margin_overflow);
+        assert!(!rep_legacy.figures[1].margin_overflow);
+        assert_eq!(rep_legacy.figures[0].actual_width_cm, Some(20.0));
+        assert_eq!(rep_legacy.figures[0].printable_width_cm, Some(15.92));
+        assert!(
+            rep_legacy.figures[0]
+                .issues
+                .iter()
+                .any(|i| i.code == "FIGURE_MARGIN_OVERFLOW"
+                    && i.message.contains("20.00 cm")
+                    && i.message.contains("15.92 cm"))
+        );
+        assert!(
+            !rep_legacy.figures[1]
+                .issues
+                .iter()
+                .any(|i| i.code == "FIGURE_MISSING_ALT_TEXT"),
+            "legacy options keep FIGURE_MISSING_ALT_TEXT opt-in via audit_figures_with_opts"
+        );
+
+        // Extended audit emits FIGURE_MISSING_ALT_TEXT + FIGURE_MARGIN_OVERFLOW
+        let rep_ext = audit_figures_with_opts(
+            &doc,
+            Some(rels),
+            None,
+            None,
+            &FigureAuditExtendedOptions::default(),
+            |_| Some(png_bytes.as_slice()),
+            |b| format!("len:{}", b.len()),
+        )
+        .unwrap();
+        assert_eq!(rep_ext.missing_alt_text_count, 2);
+        assert_eq!(rep_ext.margin_overflow_count, 1);
+        let codes0: Vec<&str> = rep_ext.figures[0]
+            .issues
+            .iter()
+            .map(|i| i.code.as_str())
+            .collect();
+        assert!(codes0.contains(&"FIGURE_MISSING_ALT_TEXT"));
+        assert!(codes0.contains(&"FIGURE_MARGIN_OVERFLOW"));
+
+        // Auto-fix helper clamps only overflowing figure while preserving aspect ratio
+        let (fixed_doc, fix_rep) = fix_figure_margin_overflows(&doc).unwrap();
+        verify_well_formed_xml(&fixed_doc).unwrap();
+        assert!(fix_rep.modified);
+        assert_eq!(fix_rep.fixed_count, 1);
+        assert_eq!(fix_rep.items[0].new_cx_emu, 5_731_510);
+        assert_eq!(fix_rep.items[0].new_cy_emu, 2_865_755);
+
+        // Second pass is a zero-touch no-op
+        let (fixed_noop, fix_rep_noop) = fix_figure_margin_overflows(&fixed_doc).unwrap();
+        assert!(!fix_rep_noop.modified);
+        assert_eq!(fix_rep_noop.fixed_count, 0);
+        assert_eq!(fixed_noop, fixed_doc);
     }
 }
