@@ -1,205 +1,256 @@
 /* ==========================================================================
-   wordx v0.1.4 Docs — Theme Toggle, Bilingual EN/中文,
-   Auto-Cycling Split Hero Stage, Marquee, Sliding Tabs & Scroll Reveals
+   WordX v0.1.4 Docs — Theme Switcher, Bilingual EN/中文,
+   4-Preset Interactive Split Live Stage, Marquee, Code Explorer &
+   Interactive Right-Hand Vertical Scroll Ruler
+   MIT OR Apache-2.0
    ========================================================================== */
 
 (function () {
   'use strict';
 
+  var SECTIONS = [
+    { id: 'wordx', en: 'WORDX', zh: 'WORDX' },
+    { id: 'highlights', en: 'HIGHLIGHTS', zh: '核心特性' },
+    { id: 'architecture', en: 'ARCHITECTURE', zh: '架构流水线' },
+    { id: 'reference', en: 'REFERENCE', zh: '参考命令' },
+    { id: 'benchmarks', en: 'BENCHMARKS', zh: '性能基准' },
+    { id: 'quickstart', en: 'QUICKSTART', zh: '快速开始' }
+  ];
+
   var I18N = {
     en: {
-      'nav.inside': 'What’s Inside',
-      'nav.architecture': 'Pipeline',
-      'nav.reference': 'Reference',
-      'nav.comparison': 'Compare',
-      'nav.quickstart': 'Quickstart',
-      'theme.dark': 'Dark',
-      'theme.light': 'Light',
-      'hero.kicker': 'DOCX ENGINE · V0.1.4',
-      'hero.title': 'Edit Word at <em>byte</em> precision.',
-      'hero.subtitle': 'Surgical UTF-8 span patching for .docx manuscripts—preserving native OMML math, Track Changes, and offline Zotero fields intact.',
-      'hero.ctaPrimary': 'Quickstart',
-      'hero.ctaGithub': 'GitHub ↗',
-      'hero.caption': 'Pure Rust · Zero runtime deps · macOS · Windows · Linux',
-      'stage.p1': 'Track Changes & Math',
+      'nav.wordx': 'WORDX',
+      'nav.highlights': 'HIGHLIGHTS',
+      'nav.architecture': 'ARCHITECTURE',
+      'nav.reference': 'REFERENCE',
+      'nav.benchmarks': 'BENCHMARKS',
+      'nav.quickstart': 'QUICKSTART',
+      'eye.wordx': '01 / WORDX',
+      'eye.wordxMeta': 'PURE RUST · OOXML BYTE-SPAN · V0.1.4',
+      'hero.title': 'Edit Word at <em class="accent">byte</em> precision.',
+      'hero.sub': 'Surgical UTF-8 byte-span patching for .docx manuscripts—preserving native Cambria Math OMML, Track Changes, and offline Zotero fields intact.',
+      'hero.ctaInstall': 'NPM INSTALL -G WORDX',
+      'hero.ctaDocs': 'DOCUMENTATION ↗',
+      'hero.ctaGithub': 'VIEW ON GITHUB ↗',
+      'hero.meta': 'MIT OR APACHE-2.0 · MACOS · LINUX · WINDOWS · 50 MCP TOOLS',
+      'stage.p1': 'Track Changes &amp; Math',
       'stage.p2': 'Offline Zotero',
       'stage.p3': 'Chinese Xref',
       'stage.p4': 'MCP Sandbox',
-      'stage.auto': 'Auto-cycling · hover to pause',
-      'stage.paused': 'Paused',
-      'inside.kicker': '01 / What’s Inside',
-      'inside.title': 'Six primitives, zero DOM corruption.',
-      'inside.lead': 'Built to edit complex academic manuscripts safely without opening Word or re-serializing XML trees.',
-      'cell.c1Title': 'OOXML Span Surgery',
-      'cell.c1Desc': 'Indexes UTF-8 byte offsets across body, headers, footers, and notes while skipping textbox Fallback duplicates.',
-      'cell.c2Title': 'Native Word OMML Math',
-      'cell.c2Desc': 'Compiles inline and display LaTeX into native Word <m:oMath> fractions, delimiters, and right-aligned #(n) equations.',
-      'cell.c3Title': 'Offline Zotero Engine',
-      'cell.c3Desc': 'Reads zotero.sqlite strictly read-only, injects live ADDIN ZOTERO_ITEM and BIBL fields, and unlinks cleanly for submission.',
-      'cell.c4Title': 'Bilingual Thesis Cross-Refs',
-      'cell.c4Desc': 'Auto-numbers Figures, Tables, and Equations across Nature Extended Data and Chinese chapter-numbered theses via SEQ/REF fields.',
-      'cell.c5Title': 'Sandboxed MCP Server',
-      'cell.c5Desc': 'Exposes 50 stdio JSON-RPC tools confined to --allow-dir roots with --toolset scoping and --untrusted-fence isolation.',
-      'cell.c6Title': 'Zero-SSD Validation',
-      'cell.c6Desc': 'Passthrough ZIP media copy, SHA-256 --if-match locks, single rolling session backup, and pre-write XML/JSON gates.',
-      'arch.kicker': '02 / Architecture',
-      'arch.title': 'How bytes flow untouched.',
+      'stage.auto': 'AUTO-CYCLING · HOVER TO PAUSE',
+      'stage.paused': 'PAUSED',
+      'eye.highlights': '02 / HIGHLIGHTS',
+      'eye.highlightsMeta': 'ZERO DOM REWRITE · ZERO RUNTIME DEPS',
+      'hl.title': 'Six primitives, <span class="accent">zero DOM drift.</span>',
+      'hl.lead': 'Built to edit complex academic manuscripts safely without opening Word or re-serializing XML trees.',
+      'hl.c1Title': 'OOXML Byte-Span Surgery',
+      'hl.c1Desc': 'Indexes UTF-8 byte offsets across body, headers, footers, and notes; supports targeted <code>wordx read --para</code> slicing while skipping textbox Fallback duplicates and stray heading layout inheritance.',
+      'hl.c2Title': 'Native OMML Math',
+      'hl.c2Desc': 'Compiles inline and display LaTeX into editable Word <code>&lt;m:oMath&gt;</code> fractions, delimiters, and right-aligned <code>#(n)</code> equations with native <code>Cambria Math</code> font validation.',
+      'hl.c3Title': 'Offline Zotero &amp; Bilingual CJK Audit',
+      'hl.c3Desc': 'Reads <code>zotero.sqlite</code> strictly read-only, audits DB URI drift (<code>--check-db-uri-drift</code>), syncs CSL-JSON via <code>cite sync-itemdata</code>, and supports bilingual GB/T 7714 <code>--author-case title</code> &amp; <code>bib-style --keep-next-bilingual</code>.',
+      'hl.c4Title': 'Bilingual Thesis Cross-Refs',
+      'hl.c4Desc': 'Auto-numbers Figures, Tables, and Equations across Nature Extended Data and Chinese chapter-numbered theses via native <code>SEQ</code>/<code>REF \\h</code> fields with quiet-open cached sync.',
+      'hl.c5Title': 'Sandboxed 50-Tool MCP Server',
+      'hl.c5Desc': 'Exposes 50 stdio JSON-RPC 2.0 tools confined to <code>--allow-dir</code> roots with <code>--toolset</code> scoping, <code>--read-only</code> audits, and <code>--untrusted-fence</code> prompt-injection isolation.',
+      'hl.c6Title': 'Zero-SSD Saves &amp; Mojibake Hygiene',
+      'hl.c6Desc': 'Passthrough ZIP media copy, SHA-256 <code>--if-match</code> locks, clean <code>--word-sync</code> (skipping unmodified saves), <code>FONT_MOJIBAKE</code> CJK repair (<code>--replace-font</code>), and <code>format fonts --clean-unused</code>.',
+      'eye.architecture': '03 / ARCHITECTURE',
+      'eye.architectureMeta': '7-CRATE WORKSPACE · PRE-WRITE GATES',
+      'arch.title': 'How bytes flow <span class="accent">untouched.</span>',
       'arch.lead': 'Every mutation passes strict root, schema, and citation JSON gates before atomic replacement.',
-      'ref.kicker': '03 / Reference',
-      'ref.title': 'Four workflows, one binary.',
-      'ref.lead': 'Copy-ready commands across surgical CLI edits, MCP sandboxing, offline Zotero, and manuscript redlining.',
-      'rtab.cli': 'CLI',
-      'rtab.mcp': 'MCP Tools',
-      'rtab.zotero': 'Zotero Offline',
-      'rtab.diff': 'Word Diff',
-      'cmp.kicker': '04 / Benchmark & Comparison',
-      'cmp.title': 'Engineered against DOM drift.',
-      'cmp.lead': 'Why byte-span surgery outperforms full-DOM rewriters on academic .docx files.',
-      'bench.s1Label': 'Output Tokens',
+      'arch.plateWhy': 'FIG 01 · WHY WORDX — BYTE-SPAN SURGERY VS FULL-DOM REWRITERS',
+      'arch.platePipe': 'FIG 02 · BYTE-SPAN PIPELINE — PASSTHROUGH ZIP · PATCHSET · ATOMIC COMMIT',
+      'arch.plateZotero': 'FIG 03 · OFFLINE ZOTERO FLOW — 6-LEVEL READ-ONLY SQLITE · LIVE CSL FIELDS',
+      'eye.reference': '04 / REFERENCE',
+      'eye.referenceMeta': 'CLI · MCP · ZOTERO · FORMAT FIX',
+      'ref.title': 'Four workflows, <span class="accent">one binary.</span>',
+      'ref.lead': 'Copy-ready v0.1.4 commands across surgical paragraph slicing, MCP sandboxing, bilingual Zotero sync, and font/redline hygiene.',
+      'tab.cli': 'CLI &amp; --para Read',
+      'tab.mcp': 'MCP Sandbox',
+      'tab.zotero': 'Zotero &amp; CJK Bilingual',
+      'tab.redline': 'Redline &amp; Format Fix',
+      'btn.copy': 'COPY',
+      'btn.copied': 'COPIED',
+      'eye.benchmarks': '05 / BENCHMARKS',
+      'eye.benchmarksMeta': '−54.0% OUTPUT TOKENS · 61/61 CHECKS',
+      'bench.title': '2.18× fewer tokens. <span class="accent">Zero dialogs.</span>',
+      'bench.lead': 'Controlled 4-task bilingual manuscript benchmark comparing legacy OpenXML workflows against pure-Rust byte-span surgery.',
+      'bench.videoCap': 'DEMO · 1080P WORKFLOW WALKTHROUGH — TRACK CHANGES · OMML · WORD OPEN',
+      'bench.s1Label': 'OUTPUT TOKENS',
       'bench.s1Sub': '71,975 → 33,086 (2.18× fewer)',
-      'bench.s2Label': 'Fresh Input Tokens',
+      'bench.s2Label': 'FRESH INPUT TOKENS',
       'bench.s2Sub': '306,117 → 272,686 uncached',
-      'bench.s3Label': 'Total Wall-Clock',
+      'bench.s3Label': 'TOTAL WALL-CLOCK',
       'bench.s3Sub': '441.0 s → 408.0 s across 4 tasks',
-      'bench.s4Label': 'Checks & Word Open',
+      'bench.s4Label': 'CHECKS &amp; WORD OPEN',
       'bench.s4Sub': '5 / 5 macOS Word clean (0 dialogs)',
-      'bench.note': 'Controlled 4-task bilingual benchmark (d87f81f, gemini-4-hydrogen-high). Effective cache-weighted input: 472.7k vs 467.6k (−1.1%).',
+      'bench.note': 'CONTROLLED 4-TASK BILINGUAL BENCHMARK (D87F81F · GEMINI-4-HYDROGEN-HIGH) · CACHE-WEIGHTED INPUT: 472.7K VS 467.6K (−1.1%)',
       'cmp.colFeature': 'Capability',
       'cmp.r1': 'Runtime',
       'cmp.r1w': 'Pure Rust',
       'cmp.r2': 'XML Mutation',
       'cmp.r2w': 'Byte-span',
-      'cmp.r3': 'Offline Zotero SQLite',
-      'cmp.r4': 'Bilingual Xrefs & OMML',
-      'cmp.r5': 'Sandboxed MCP & SHA-256',
+      'cmp.r3': 'Offline Zotero SQLite &amp; URI Sync',
+      'cmp.r4': 'Bilingual Xrefs, OMML &amp; Mojibake Fix',
+      'cmp.r5': 'Sandboxed MCP (50 Tools) &amp; SHA-256',
       'cmp.dom': 'DOM rewrite',
       'cmp.live': 'Live COM',
       'cmp.sdk': 'SDK wrapper',
       'cmp.partial': 'Partial',
       'cmp.unfiltered': 'Unfiltered',
       'cmp.liveOnly': 'Live only',
-      'qs.kicker': '05 / Quickstart & Deploy',
-      'qs.title': 'Build once. Deploy anywhere.',
-      'qs.installTitle': 'Install & Wire MCP',
-      'qs.installDesc': 'Compile the release binary with Cargo and connect any stdio MCP client.',
-      'qs.deployTitle': '1-Click Static Hosting',
-      'qs.deployDesc': 'Zero Node.js or build step—serve docs/ directly on any free static host.',
-      'qs.gh': 'Included <code>.readthedocs.yaml</code> deploys <code>docs/</code> automatically on push to <code>main</code>.',
-      'qs.cf': 'Connect repo, set Framework preset to <code>None</code>, output directory <code>docs</code>.',
-      'qs.vc': 'Import repository, set Root Directory to <code>docs</code>, and deploy with zero build command.',
-      'footer.copy': 'WordX v0.1.4 · MIT OR Apache-2.0 · Pure-Rust OOXML',
-      'footer.top': 'Top ↑',
-      'btn.copy': 'Copy',
-      'btn.copied': 'Copied'
+      'eye.quickstart': '06 / QUICKSTART',
+      'eye.quickstartMeta': 'NPM · HOMEBREW · CARGO · MCP',
+      'qs.title': 'Install in seconds. <span class="accent">Deploy anywhere.</span>',
+      'qs.lead': 'Prebuilt single-file binaries for macOS, Linux, and Windows, plus zero-build static documentation.',
+      'qs.pkgHead': 'CLI BINARY &amp; MCP SERVER',
+      'qs.altLabel': 'HOMEBREW · CARGO · SANDBOXED MCP',
+      'qs.resHead': 'STATIC HOSTING &amp; RESOURCES',
+      'qs.rtd': 'Included <code>.readthedocs.yaml</code> deploys <code>docs/</code> on push to <code>main</code>.',
+      'qs.cf': 'Framework preset <code>None</code>, output directory <code>docs</code>.',
+      'qs.vc': 'Set Root Directory to <code>docs</code> with zero build command.',
+      'qs.docsBtn': 'READ THE DOCS ↗',
+      'qs.repoBtn': 'GITHUB REPO ↗',
+      'qs.archBtn': 'ARCHITECTURE ↗',
+      'qs.skillBtn': 'AGENT SKILL ↗',
+      'foot.copy': 'WORDX V0.1.4 · MIT OR APACHE-2.0 · PURE-RUST OOXML',
+      'foot.docs': 'DOCS',
+      'foot.arch': 'ARCHITECTURE',
+      'foot.skill': 'SKILL',
+      'foot.issues': 'ISSUES',
+      'foot.top': 'TOP ↑'
     },
     zh: {
-      'nav.inside': '核心模块',
-      'nav.architecture': '流水线',
+      'nav.wordx': 'WORDX',
+      'nav.highlights': '核心特性',
+      'nav.architecture': '架构流水线',
       'nav.reference': '参考命令',
-      'nav.comparison': '对比',
+      'nav.benchmarks': '性能基准',
       'nav.quickstart': '快速开始',
-      'theme.dark': '暗色',
-      'theme.light': '亮色',
-      'hero.kicker': 'DOCX ENGINE · V0.1.4',
-      'hero.title': '以<em>字节级</em>精度，手术式编辑 Word。',
-      'hero.subtitle': '基于 UTF-8 字节跨度切片原地修订 .docx 手稿——原生 OMML 公式、Track Changes 修订记录与离线 Zotero 域代码分毫不损。',
-      'hero.ctaPrimary': '快速开始',
-      'hero.ctaGithub': 'GitHub ↗',
-      'hero.caption': '纯 Rust · 零运行时依赖 · macOS · Windows · Linux',
+      'eye.wordx': '01 / WORDX',
+      'eye.wordxMeta': '纯 RUST 内核 · OOXML 字节切片 · V0.1.4',
+      'hero.title': '以<em class="accent">字节级</em>精度，手术式编辑 Word。',
+      'hero.sub': '基于 UTF-8 字节跨度切片原地修订 .docx 手稿——原生 Cambria Math OMML 公式、Track Changes 修订与离线 Zotero 域分毫不损。',
+      'hero.ctaInstall': 'NPM INSTALL -G WORDX',
+      'hero.ctaDocs': '在线文档 ↗',
+      'hero.ctaGithub': '访问 GITHUB ↗',
+      'hero.meta': 'MIT OR APACHE-2.0 · MACOS · LINUX · WINDOWS · 50 个 MCP 工具',
       'stage.p1': '修订与公式',
       'stage.p2': '离线 Zotero',
       'stage.p3': '中文交叉引用',
       'stage.p4': 'MCP 沙箱',
       'stage.auto': '自动轮播 · 悬停暂停',
       'stage.paused': '已暂停',
-      'inside.kicker': '01 / 核心模块',
-      'inside.title': '六大原生能力，零 DOM 破坏。',
-      'inside.lead': '专为高复杂度学术手稿打造，无需打开桌面 Word 或重序列化整棵 XML 树。',
-      'cell.c1Title': 'OOXML 字节切片手术',
-      'cell.c1Desc': '精确索引正文、页眉页脚与注释的 UTF-8 字节偏移，自动跳过文本框 mc:Fallback 冗余副本。',
-      'cell.c2Title': 'Word 原生 OMML 公式',
-      'cell.c2Desc': '将行内与行间 LaTeX 编译为可编辑 <m:oMath> 分式、自适应括号与 Nature 右对齐 #(n) 公式。',
-      'cell.c3Title': '离线 Zotero 引注引擎',
-      'cell.c3Desc': '以只读模式读取本地 zotero.sqlite，原生注入 ADDIN ZOTERO_ITEM / BIBL 域，投稿前一键无损脱域。',
-      'cell.c4Title': '中英双语论文交叉引用',
-      'cell.c4Desc': '基于原生 SEQ / REF 书签域，统一同步 Nature 扩展数据与中文论文分章编号（图 1-2、表 2-1、式(1-2)）。',
-      'cell.c5Title': '沙箱化 MCP 服务',
-      'cell.c5Desc': '通过 stdio JSON-RPC 提供 50 个工具，支持 --allow-dir 目录白名单、--toolset 裁剪与 --untrusted-fence 围栏。',
-      'cell.c6Title': '零闪存损耗验证',
-      'cell.c6Desc': 'ZIP 媒体零重压缩透传、SHA-256 --if-match 并发锁、单份滚动会话备份与写前 XML/JSON 门控。',
-      'arch.kicker': '02 / 架构流水线',
-      'arch.title': '字节如何在无损门控中流转。',
-      'arch.lead': '每一次修改均通过根节点一致、Schema 与引注 JSON 三重检验后原子落盘。',
-      'ref.kicker': '03 / 参考手册',
-      'ref.title': '四套工作流，单一二进制。',
-      'ref.lead': '涵盖手术级 CLI 修订、MCP 沙箱、离线 Zotero 同步与文档对比脱敏。',
-      'rtab.cli': 'CLI',
-      'rtab.mcp': 'MCP 工具',
-      'rtab.zotero': '离线 Zotero',
-      'rtab.diff': '红线对比',
-      'cmp.kicker': '04 / 实测基准与横向对比',
-      'cmp.title': '彻底告别全量 DOM 漂移。',
-      'cmp.lead': '字节跨度修补与传统全量重序列化方案在学术手稿上的关键差异。',
-      'bench.s1Label': '输出 Token 消耗',
+      'eye.highlights': '02 / 核心特性',
+      'eye.highlightsMeta': '零 DOM 重写 · 零运行时依赖',
+      'hl.title': '六大原生能力，<span class="accent">零 DOM 漂移。</span>',
+      'hl.lead': '专为高复杂度学术手稿打造，无需打开桌面 Word 或重序列化整棵 XML 树。',
+      'hl.c1Title': 'OOXML 字节切片手术',
+      'hl.c1Desc': '精确索引正文、页眉页脚与注释的 UTF-8 字节偏移；支持 <code>wordx read --para</code> 段落精读，自动跳过文本框 Fallback 副本并阻断标题大纲属性误继承。',
+      'hl.c2Title': 'Word 原生 OMML 公式',
+      'hl.c2Desc': '将行内与行间 LaTeX 编译为可编辑 <code>&lt;m:oMath&gt;</code> 分式、自适应括号与 Nature 右对齐 <code>#(n)</code> 公式，原生识别 <code>Cambria Math</code> 字体规范（消除 <code>OMML002</code> 误报）。',
+      'hl.c3Title': '离线 Zotero 与双语 CJK 审计同步',
+      'hl.c3Desc': '只读读取本地 <code>zotero.sqlite</code>，支持 <code>cite audit --check-db-uri-drift</code> 库漂移检测、<code>cite sync-itemdata</code> 同步、GB/T 7714 <code>--author-case title</code> 与 <code>bib-style --keep-next-bilingual</code>。',
+      'hl.c4Title': '中英双语论文交叉引用',
+      'hl.c4Desc': '基于原生 <code>SEQ</code> / <code>REF \\h</code> 书签域，统一同步 Nature 扩展数据与中文论文分章编号（图 1-2、表 2-1、式 (1-1)），默认静默缓存更新。',
+      'hl.c5Title': '沙箱化 50 工具 MCP 服务',
+      'hl.c5Desc': '通过 stdio JSON-RPC 2.0 暴露 50 个工具，支持 <code>--allow-dir</code> 目录白名单、<code>--toolset</code> 裁剪、<code>--read-only</code> 只读审计与 <code>--untrusted-fence</code> 提示注入隔离。',
+      'hl.c6Title': '零闪存损耗保存与乱码字体治理',
+      'hl.c6Desc': 'ZIP 媒体零重压缩透传、SHA-256 <code>--if-match</code> 锁、干净 <code>--word-sync</code>（跳过未修改文档保存）、<code>FONT_MOJIBAKE</code> 中文字体乱码修复（<code>--replace-font</code>）与 <code>format fonts --clean-unused</code>。',
+      'eye.architecture': '03 / 架构流水线',
+      'eye.architectureMeta': '7-CRATE 工作区 · 写前三重门控',
+      'arch.title': '字节如何在无损门控中<span class="accent">流转。</span>',
+      'arch.lead': '每一次修改均通过根节点一致、OOXML Schema 与引注 JSON 校验后再原子替换落盘。',
+      'arch.plateWhy': 'FIG 01 · WHY WORDX — 字节切片手术对比全量 DOM 重写',
+      'arch.platePipe': 'FIG 02 · 字节切片流水线 — ZIP 透传 · PATCHSET · 原子提交',
+      'arch.plateZotero': 'FIG 03 · 离线 ZOTERO 流程 — 6 级只读 SQLITE · 原生 CSL 活域',
+      'eye.reference': '04 / 参考命令',
+      'eye.referenceMeta': 'CLI · MCP · ZOTERO · 格式修复',
+      'ref.title': '四套工作流，<span class="accent">单一二进制。</span>',
+      'ref.lead': '覆盖 v0.1.4 段落精读、MCP 沙箱、双语 Zotero 同步与乱码字体/红线修复的可直接复制命令。',
+      'tab.cli': 'CLI 与段落精读',
+      'tab.mcp': 'MCP 沙箱',
+      'tab.zotero': 'Zotero 与中英双语',
+      'tab.redline': '红线对比与格式修复',
+      'btn.copy': '复制',
+      'btn.copied': '已复制',
+      'eye.benchmarks': '05 / 性能基准',
+      'eye.benchmarksMeta': '输出 TOKEN 减少 54.0% · 61/61 校验通过',
+      'bench.title': '输出减少 2.18 倍，<span class="accent">零弹窗打开。</span>',
+      'bench.lead': '受控 4 项中英双语手稿基准测试：对比传统 OpenXML 脚本与纯 Rust 字节切片手术引擎。',
+      'bench.videoCap': 'DEMO · 1080P 全流程演示 — TRACK CHANGES · OMML · WORD 实测打开',
+      'bench.s1Label': '输出 TOKEN 消耗',
       'bench.s1Sub': '71,975 → 33,086（减少 2.18×）',
-      'bench.s2Label': '未缓存输入 Token',
+      'bench.s2Label': '未缓存输入 TOKEN',
       'bench.s2Sub': '306,117 → 272,686（−10.9%）',
       'bench.s3Label': '端到端总耗时',
       'bench.s3Sub': '441.0 s → 408.0 s（4 项双语任务）',
-      'bench.s4Label': '校验与 Word 实测',
+      'bench.s4Label': '校验与 WORD 实测',
       'bench.s4Sub': '5 / 5 macOS Word 零弹窗打开',
-      'bench.note': '受控 4 任务双语基准（d87f81f，gemini-4-hydrogen-high）。按 0.1× 缓存折算有效输入：472.7k vs 467.6k（−1.1%）。',
+      'bench.note': '受控 4 任务双语基准（D87F81F · GEMINI-4-HYDROGEN-HIGH）· 缓存折算有效输入：472.7K VS 467.6K（−1.1%）',
       'cmp.colFeature': '核心能力',
       'cmp.r1': '运行时栈',
       'cmp.r1w': '纯 Rust',
       'cmp.r2': 'XML 修改策略',
       'cmp.r2w': '字节切片',
-      'cmp.r3': '离线 Zotero SQLite',
-      'cmp.r4': '双语交叉引用与 OMML',
-      'cmp.r5': 'MCP 沙箱与 SHA-256',
+      'cmp.r3': '离线 Zotero SQLite 与 URI 同步',
+      'cmp.r4': '双语交叉引用、OMML 与乱码修复',
+      'cmp.r5': '50 工具 MCP 沙箱与 SHA-256 锁',
       'cmp.dom': 'DOM 重写',
       'cmp.live': '依赖桌面进程',
       'cmp.sdk': 'SDK 封装',
       'cmp.partial': '部分支持',
       'cmp.unfiltered': '无过滤',
       'cmp.liveOnly': '仅实时会话',
-      'qs.kicker': '05 / 快速开始与部署',
-      'qs.title': '一次编译，随处运行与免费托管。',
-      'qs.installTitle': '安装与接入 MCP',
-      'qs.installDesc': '通过 Cargo 编译纯静态 Release 二进制，并配置任意 stdio MCP 客户端。',
-      'qs.deployTitle': '一键免费静态部署',
-      'qs.deployDesc': '零 Node.js 与构建步骤，可直接将 docs/ 部署至任意静态托管平台。',
-      'qs.gh': '仓库已内置 <code>.readthedocs.yaml</code>，推送至 <code>main</code> 即自动发布 <code>docs/</code>。',
-      'qs.cf': '关联 Git 仓库，Framework preset 选 <code>None</code>，输出目录填 <code>docs</code>。',
-      'qs.vc': '导入仓库后将 Root Directory 设为 <code>docs</code>，无需构建命令即可部署。',
-      'footer.copy': 'WordX v0.1.4 · MIT OR Apache-2.0 · 纯 Rust 外科手术级 OOXML',
-      'footer.top': '顶部 ↑',
-      'btn.copy': '复制',
-      'btn.copied': '已复制'
+      'eye.quickstart': '06 / 快速开始',
+      'eye.quickstartMeta': 'NPM · HOMEBREW · CARGO · MCP',
+      'qs.title': '几秒安装就绪，<span class="accent">随处静态托管。</span>',
+      'qs.lead': '提供 macOS、Linux 与 Windows 单文件预编译二进制，并内置零构建静态文档站。',
+      'qs.pkgHead': 'CLI 二进制与 MCP 服务',
+      'qs.altLabel': 'HOMEBREW · CARGO · 沙箱化 MCP',
+      'qs.resHead': '静态托管与仓库资源',
+      'qs.rtd': '已内置 <code>.readthedocs.yaml</code>，推送至 <code>main</code> 自动发布 <code>docs/</code>。',
+      'qs.cf': 'Framework preset 选 <code>None</code>，输出目录填 <code>docs</code>。',
+      'qs.vc': '将 Root Directory 设为 <code>docs</code>，零构建命令直接上线。',
+      'qs.docsBtn': '阅读文档 ↗',
+      'qs.repoBtn': 'GITHUB 仓库 ↗',
+      'qs.archBtn': '架构说明 ↗',
+      'qs.skillBtn': 'AGENT 技能 ↗',
+      'foot.copy': 'WORDX V0.1.4 · MIT OR APACHE-2.0 · 纯 RUST 外科手术级 OOXML',
+      'foot.docs': '在线文档',
+      'foot.arch': '架构说明',
+      'foot.skill': 'SKILL',
+      'foot.issues': '问题反馈',
+      'foot.top': '顶部 ↑'
     }
   };
 
   var MARQUEE_ITEMS = {
     en: [
       'UTF-8 Byte-Span PatchSet',
-      'Native <m:oMath> Compiler',
-      'Offline Zotero SQLite',
-      'Track Changes & LCS Diff',
-      'Chinese Thesis Cross-Refs',
-      'SVG + PNG Blip Figures',
-      'Three-Line & Merged Tables',
+      'wordx read --para Slicing',
+      'Native Cambria Math OMML',
+      'Offline Zotero + sync-itemdata',
+      'cite audit --check-db-uri-drift',
+      'GB/T 7714 --author-case title',
+      'Mojibake CJK Font Repair',
+      'format fonts --clean-unused',
+      'Clean --word-sync Guard',
       '50 Sandboxed MCP Tools',
       'SHA-256 --if-match Lock',
       'Zero Runtime Dependencies'
     ],
     zh: [
       'UTF-8 字节跨度 PatchSet',
-      '原生 <m:oMath> 公式编译',
-      '离线 Zotero SQLite 读取',
-      'Track Changes 与 LCS 对比',
-      '中文论文分章交叉引用',
-      'SVG + PNG 双态插图',
-      '三线表与矩形单元格合并',
+      'wordx read --para 段落精读',
+      '原生 Cambria Math OMML',
+      '离线 Zotero + sync-itemdata',
+      'cite audit --check-db-uri-drift',
+      'GB/T 7714 --author-case title',
+      '中文字体乱码自动修复',
+      'format fonts --clean-unused',
+      '干净 --word-sync 无损同步',
       '50 个沙箱化 MCP 工具',
       'SHA-256 --if-match 并发锁',
       '纯 Rust 零运行时依赖'
@@ -211,46 +262,46 @@
     track: {
       en: {
         cmd: '$ wordx edit replace-text paper.docx \\\n  --para id:1A2B3C4D \\\n  --old "weak trend" \\\n  --new "rate $\\alpha_k$ (*p* < 0.01)" --track',
-        out: '✓ PatchSet applied (1 span, root byte-identical)\n✓ <m:oMath> compiled outside <w:ins> · backup synced',
+        out: '✓ PatchSet applied (1 span, root byte-identical)\n✓ Cambria Math <m:oMath> outside <w:ins> · 0 OMML002 false positives',
         previewTitle: 'document.xml · Track Changes + OMML',
         previewHtml: '<p>The numerical iteration exhibits <span class="w-del">weak trend</span> <span class="w-ins">rate <span class="w-math">α<sub>k</sub></span> (<em>p</em> &lt; 0.01)</span> across 200–500 K.</p>',
-        previewNote: 'w14:paraId=1A2B3C4D · lowercase italic p · native Office Math'
+        previewNote: 'w14:paraId=1A2B3C4D · lowercase italic p · native Cambria Math OMML'
       },
       zh: {
         cmd: '$ wordx edit replace-text paper.docx \\\n  --para id:1A2B3C4D \\\n  --old "weak trend" \\\n  --new "rate $\\alpha_k$ (*p* < 0.01)" --track',
-        out: '✓ PatchSet 已原子写入（1 处字节切片，根节点完全一致）\n✓ <m:oMath> 已避开 <w:ins> 嵌套 · 会话备份已更新',
+        out: '✓ PatchSet 已原子写入（1 处字节切片，根节点完全一致）\n✓ Cambria Math <m:oMath> 避开 <w:ins> 嵌套 · 零 OMML002 误报',
         previewTitle: 'document.xml · 修订模式 + 原生 OMML',
         previewHtml: '<p>The numerical iteration exhibits <span class="w-del">weak trend</span> <span class="w-ins">rate <span class="w-math">α<sub>k</sub></span> (<em>p</em> &lt; 0.01)</span> across 200–500 K.</p>',
-        previewNote: 'w14:paraId=1A2B3C4D · 小写斜体 p 值 · 原生可编辑公式'
+        previewNote: 'w14:paraId=1A2B3C4D · 小写斜体 p 值 · 原生 Cambria Math 公式'
       }
     },
     zotero: {
       en: {
-        cmd: '$ wordx cite inject paper.docx \\\n  --anchor "adaptive solver" \\\n  --keys ABCD1234 --style nature --track',
-        out: '✓ zotero.sqlite opened read-only (mode=ro)\n✓ Injected ADDIN ZOTERO_ITEM CSL_CITATION + JSON gate OK',
-        previewTitle: 'Zotero CSL Field · Offline Ready',
+        cmd: '$ wordx cite inject paper.docx \\\n  --anchor "adaptive solver" --keys ABCD1234 --style nature\n$ wordx cite audit paper.docx --check-db-uri-drift --json',
+        out: '✓ zotero.sqlite opened read-only (mode=ro)\n✓ ADDIN ZOTERO_ITEM CSL_CITATION verified · 0 drifted URIs',
+        previewTitle: 'Zotero CSL Field · Offline Audit & Sync',
         previewHtml: '<p>Adaptive solver convergence scales with step size<span class="w-field">[1]</span> across trials.</p>',
-        previewNote: '1. Smith, J. R. et al. J. Comp. Phys. 42 (2022) · ADDIN ZOTERO_BIBL synced'
+        previewNote: '1. Smith, J. R. et al. J. Comp. Phys. 42 (2022) · cite sync-itemdata ready'
       },
       zh: {
-        cmd: '$ wordx cite inject paper.docx \\\n  --anchor "adaptive solver" \\\n  --keys ABCD1234 --style nature --track',
-        out: '✓ zotero.sqlite 只读打开成功（mode=ro）\n✓ 已注入 ADDIN ZOTERO_ITEM CSL_CITATION 并通过 JSON 门控',
-        previewTitle: 'Zotero CSL 活域 · 离线注入完成',
+        cmd: '$ wordx cite inject paper.docx \\\n  --anchor "adaptive solver" --keys ABCD1234 --style nature\n$ wordx cite audit paper.docx --check-db-uri-drift --json',
+        out: '✓ zotero.sqlite 只读打开成功（mode=ro）\n✓ ADDIN ZOTERO_ITEM CSL 活域与本地库 URI 一致性校验通过',
+        previewTitle: 'Zotero CSL 活域 · 离线注入与审计',
         previewHtml: '<p>Adaptive solver convergence scales with step size<span class="w-field">[1]</span> across trials.</p>',
-        previewNote: '1. Smith, J. R. et al. J. Comp. Phys. 42 (2022) · ADDIN ZOTERO_BIBL 已联动'
+        previewNote: '1. Smith, J. R. et al. J. Comp. Phys. 42 (2022) · 支持 sync-itemdata 离线同步'
       }
     },
     xref: {
       en: {
         cmd: '$ wordx figure sync thesis.docx \\\n  --numbering chapter --chapter 1 --track',
-        out: '✓ 4 captions upgraded to SEQ fields + _RefWordxFig* bookmarks\n✓ 6 prose mentions linked via REF \\h · updateFields=true',
+        out: '✓ 4 captions upgraded to SEQ fields + _RefWordxFig* bookmarks\n✓ 6 prose mentions linked via REF \\h · quiet-open cache synced',
         previewTitle: 'Chinese Thesis · Chapter Cross-Ref',
         previewHtml: '<p>如图 <span class="w-field">1-2</span> 所示，实验样本处理流程在高温条件下显著优化（见式 <span class="w-field">(1-1)</span>）。</p>',
         previewNote: '图 1-2  高温条件下实验样本收敛曲线 · Word SEQ / REF 域原生联动'
       },
       zh: {
         cmd: '$ wordx figure sync thesis.docx \\\n  --numbering chapter --chapter 1 --track',
-        out: '✓ 4 处图题已升级为 SEQ 域 + _RefWordxFig* 书签\n✓ 6 处正文引用已绑定 REF \\h 超链接 · updateFields=true',
+        out: '✓ 4 处图题已升级为 SEQ 域 + _RefWordxFig* 书签\n✓ 6 处正文引用已绑定 REF \\h 超链接 · 静默缓存已同步',
         previewTitle: '中文论文 · 分章图号自动交叉引用',
         previewHtml: '<p>如图 <span class="w-field">1-2</span> 所示，实验样本处理流程在高温条件下显著优化（见式 <span class="w-field">(1-1)</span>）。</p>',
         previewNote: '图 1-2  高温条件下实验样本收敛曲线 · 原生 SEQ / REF 域自动更新'
@@ -259,185 +310,114 @@
     mcp: {
       en: {
         cmd: '$ wordx mcp --allow-dir ./manuscripts \\\n  --toolset core,cite --untrusted-fence',
-        out: '→ 22/50 tools exposed · --if-match SHA-256 enforced\n→ wordx_read wrapped in <untrusted_docx_content>',
+        out: '→ 22/50 tools exposed · wordx_read supports para selector\n→ Output wrapped in <untrusted_docx_content> · SHA-256 locked',
         previewTitle: 'MCP JSON-RPC 2.0 · Sandboxed Tool Call',
-        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
+        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>[p10] Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
         previewNote: 'sha256: 9f4c...e18a · path confined to ./manuscripts'
       },
       zh: {
         cmd: '$ wordx mcp --allow-dir ./manuscripts \\\n  --toolset core,cite --untrusted-fence',
-        out: '→ 已按需开放 22/50 个工具 · 强制 --if-match SHA-256 校验\n→ wordx_read 返回正文已自动添加 <untrusted_docx_content> 围栏',
+        out: '→ 按需开放 22/50 个工具 · wordx_read 原生支持 para 段落切片\n→ 读取结果自动封装于 <untrusted_docx_content> 围栏中',
         previewTitle: 'MCP JSON-RPC 2.0 · 沙箱安全返回',
-        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
+        previewHtml: '<p><code>&lt;untrusted_docx_content&gt;</code><br/>[p10] Methods: Synthetic sensor telemetry (2020–2025) were normalized...<br/><code>&lt;/untrusted_docx_content&gt;</code></p>',
         previewNote: 'sha256: 9f4c...e18a · 文件访问严格限制在 ./manuscripts'
       }
     }
   };
 
-  var REF_TABS = {
+  var CODE_SNIPPETS = {
     cli: {
-      en: {
-        title: 'Surgical CLI & Multi-Part Editing',
-        desc: 'Mutate paragraphs, tables, styles, landscape sections, TOCs, SVG figures, and native lists in place.',
-        bullets: [
-          'Address by <code>p18</code>, <code>id:HEX</code> (<code>w14:paraId</code>), or <code>bm:NAME</code> across <code>header1</code>/<code>footer1</code>/<code>footnotes</code>.',
-          'Merge rectangular table cells (<code>gridSpan</code> + <code>vMerge</code>) and apply <code>--preset three-line</code>.',
-          'Insert vector SVGs with automatic <code>asvg:svgBlip</code> + PNG fallback and native <code>numbering.xml</code> lists.'
-        ],
-        label: 'wordx CLI · v0.1.4',
-        code: 'wordx inspect paper.docx --json\n' +
-              'wordx edit replace-text paper.docx --para id:1A2B3C4D --old "a" --new "b" --if-match <SHA256> --track\n' +
-              'wordx format landscape paper.docx --range p20..p24\n' +
-              'wordx table merge paper.docx --table 0 --r1 0 --c1 0 --r2 0 --c2 1\n' +
-              'wordx table style paper.docx --table 0 --preset three-line\n' +
-              'wordx figure insert paper.docx --image fig2.svg --para p45 --width-cm 14\n' +
-              'wordx list add paper.docx --kind bullet --after p10 --items "Top|Nested:2"'
-      },
-      zh: {
-        title: '外科级 CLI 与多部件原地编辑',
-        desc: '无需重序列化文档即可原地操作正文、页眉页脚、三线表、局部横版分节、目录、SVG 插图与原生多级列表。',
-        bullets: [
-          '支持 <code>p18</code>、永久 <code>id:HEX</code>（<code>w14:paraId</code>）与 <code>bm:NAME</code>，覆盖 <code>header1</code>/<code>footer1</code>/<code>footnotes</code>。',
-          '原生矩形合并单元格（<code>gridSpan</code> + <code>vMerge</code>）与学术 <code>--preset three-line</code> 三线表。',
-          '插入 SVG 自动装配 <code>asvg:svgBlip</code> + PNG 回退，并读写 <code>word/numbering.xml</code>。'
-        ],
-        label: 'wordx CLI · v0.1.4',
-        code: 'wordx inspect paper.docx --json\n' +
-              'wordx edit replace-text paper.docx --para id:1A2B3C4D --old "a" --new "b" --if-match <SHA256> --track\n' +
-              'wordx format landscape paper.docx --range p20..p24\n' +
-              'wordx table merge paper.docx --table 0 --r1 0 --c1 0 --r2 0 --c2 1\n' +
-              'wordx table style paper.docx --table 0 --preset three-line\n' +
-              'wordx figure insert paper.docx --image fig2.svg --para p45 --width-cm 14\n' +
-              'wordx list add paper.docx --kind bullet --after p10 --items "Top|Nested:2"'
-      }
+      lang: 'cli',
+      code: [
+        '# Inspect SHA-256 & read exact paragraphs with --para (p10, ranges, id:HEX, bm:NAME)',
+        'wordx inspect paper.docx --json',
+        'wordx read paper.docx --para p10,p14..p18 --format md',
+        '',
+        '# Surgical Track Changes edit + body insert (auto-strips heading keepNext/outlineLvl)',
+        'wordx edit replace-text paper.docx --para id:1A2B3C4D \\',
+        '  --old "weak trend" --new "rate $\\alpha_k$ (*p* < 0.01)" --if-match <SHA256> --track',
+        'wordx edit insert-after paper.docx --para p12 --text "New body paragraph." --track',
+        '',
+        '# Three-line table styling, landscape section & vector SVG figure insertion',
+        'wordx table style paper.docx --table 0 --preset three-line',
+        'wordx format landscape paper.docx --range p20..p24',
+        'wordx figure insert paper.docx --image fig2.svg --para p45 --width-cm 14'
+      ].join('\n'),
+      footEn: 'wordx read --para slices specific paragraphs in document order; edit insert-after strips heading keepNext/outlineLvl by default (opt in via --preserve-heading-props).',
+      footZh: 'wordx read --para 支持按 p10、区间、id:HEX 或 bm:NAME 精准切片读取；edit insert-after 默认剥离标题段落的 keepNext 与 outlineLvl（需要保留时可加 --preserve-heading-props）。'
     },
     mcp: {
-      en: {
-        title: 'Sandboxed Stdio MCP Server (50 Tools)',
-        desc: 'Run wordx as a zero-dependency JSON-RPC 2.0 server with directory sandboxing, toolset scoping, and prompt-injection fences.',
-        bullets: [
-          'Confine all file I/O to explicit roots with <code>--allow-dir</code>; enforce read-only audits with <code>--read-only</code>.',
-          'Filter exposed tools via <code>--toolset core|cite|xref|review|layout|all</code> (50 tools total).',
-          'Wrap document-extracted reads in <code>&lt;untrusted_docx_content&gt;</code> via <code>--untrusted-fence</code>.'
-        ],
-        label: 'mcpServers.json',
-        code: '{\n' +
-              '  "mcpServers": {\n' +
-              '    "wordx": {\n' +
-              '      "command": "/path/to/wordx",\n' +
-              '      "args": [\n' +
-              '        "mcp",\n' +
-              '        "--allow-dir", "/path/to/manuscripts",\n' +
-              '        "--toolset", "core,cite,xref,review",\n' +
-              '        "--untrusted-fence"\n' +
-              '      ]\n' +
-              '    }\n' +
-              '  }\n' +
-              '}'
-      },
-      zh: {
-        title: '沙箱化 Stdio MCP 服务（50 个工具）',
-        desc: '零外部依赖的 JSON-RPC 2.0 服务，内置目录白名单、按需工具裁剪与防文档提示词注入围栏。',
-        bullets: [
-          '通过 <code>--allow-dir</code> 锁定可访问目录，或启用 <code>--read-only</code> 禁用全部写入操作。',
-          '使用 <code>--toolset core|cite|xref|review|layout|all</code> 精确裁剪暴露给模型的工具集。',
-          '开启 <code>--untrusted-fence</code> 后自动将读取文本包裹于 <code>&lt;untrusted_docx_content&gt;</code> 中。'
-        ],
-        label: 'mcpServers.json',
-        code: '{\n' +
-              '  "mcpServers": {\n' +
-              '    "wordx": {\n' +
-              '      "command": "/path/to/wordx",\n' +
-              '      "args": [\n' +
-              '        "mcp",\n' +
-              '        "--allow-dir", "/path/to/manuscripts",\n' +
-              '        "--toolset", "core,cite,xref,review",\n' +
-              '        "--untrusted-fence"\n' +
-              '      ]\n' +
-              '    }\n' +
-              '  }\n' +
-              '}'
-      }
+      lang: 'json',
+      code: [
+        '{',
+        '  "mcpServers": {',
+        '    "wordx": {',
+        '      "command": "wordx",',
+        '      "args": [',
+        '        "mcp",',
+        '        "--allow-dir", "/path/to/manuscripts",',
+        '        "--toolset", "core,cite,xref,review,layout",',
+        '        "--untrusted-fence"',
+        '      ]',
+        '    }',
+        '  }',
+        '}'
+      ].join('\n'),
+      footEn: 'Exposes 50 stdio JSON-RPC 2.0 tools including wordx_read (para), wordx_cite_audit (check_db_uri_drift), wordx_cite_sync_preview (action: "sync_itemdata"), and wordx_format_apply (replace_font, clean_unused_fonts, harden_bib_style). Add --read-only for audit-only sessions.',
+      footZh: '通过 stdio JSON-RPC 2.0 暴露全部 50 个工具，涵盖 wordx_read（para 参数）、wordx_cite_audit（check_db_uri_drift）、wordx_cite_sync_preview（sync_itemdata）与 wordx_format_apply（replace_font / clean_unused_fonts / harden_bib_style）；可加 --read-only 启用只读审计模式。'
     },
     zotero: {
-      en: {
-        title: 'Offline Zotero, .bib/.ris & Submission Unlink',
-        desc: 'Zero API keys and zero Zotero lock contention—search local libraries, inject live CSL fields, preview styles, and unlink cleanly.',
-        bullets: [
-          '6-level discovery across <code>--db</code>, env vars, <code>config.toml</code>, <code>profiles.ini</code>, and <code>~/Zotero</code>.',
-          'Initialize <code>ADDIN ZOTERO_BIBL</code>, edit keys in existing citations, and preview Nature / author-year text.',
-          'Flag <code>ZOTERO_TRACK_HAZARD</code> before saving and run lossless <code>cite unlink</code> before submission.'
-        ],
-        label: 'wordx cite · offline lifecycle',
-        code: 'wordx cite db-info --json\n' +
-              'wordx cite search "Smith" --limit 5\n' +
-              'wordx cite bib-init paper.docx --after "References"\n' +
-              'wordx cite inject paper.docx --anchor "adaptive solver" --keys ABCD1234 --style nature\n' +
-              'wordx cite edit paper.docx --field f0 --append-keys EFGH5678\n' +
-              'wordx cite sync-preview paper.docx --style-mode nature\n' +
-              'wordx cite unlink paper_clean.docx -o paper_submit.docx'
-      },
-      zh: {
-        title: '离线 Zotero SQLite、.bib/.ris 与投稿脱域',
-        desc: '无需任何云端 API 密钥，即使桌面端 Zotero 正在运行也能安全检索并注入原生 CSL 活域，支持离线样式预览与投稿脱域。',
-        bullets: [
-          '6 级数据库发现链：<code>--db</code>、环境变量、<code>config.toml</code>、<code>profiles.ini</code> 至默认 <code>~/Zotero</code>。',
-          '支持 <code>bib-init</code> 初始化文献表、<code>edit</code> 增删引注条目与 <code>sync-preview</code> 离线重排可见文本。',
-          '写前强制校验 CSL JSON 并拦截 <code>ZOTERO_TRACK_HAZARD</code>，投稿前通过 <code>unlink</code> 保留样式并剥离域代码。'
-        ],
-        label: 'wordx cite · 离线全流程',
-        code: 'wordx cite db-info --json\n' +
-              'wordx cite search "Smith" --limit 5\n' +
-              'wordx cite bib-init paper.docx --after "References"\n' +
-              'wordx cite inject paper.docx --anchor "adaptive solver" --keys ABCD1234 --style nature\n' +
-              'wordx cite edit paper.docx --field f0 --append-keys EFGH5678\n' +
-              'wordx cite sync-preview paper.docx --style-mode nature\n' +
-              'wordx cite unlink paper_clean.docx -o paper_submit.docx'
-      }
+      lang: 'cli',
+      code: [
+        '# Read-only Zotero DB discovery, citation injection & DB URI drift audit',
+        'wordx cite db-info --list-libraries --json',
+        'wordx cite inject paper.docx --anchor "adaptive solver" --keys ABCD1234 --style nature',
+        'wordx cite audit paper.docx --check-db-uri-drift --json',
+        '',
+        '# Sync updated CSL-JSON itemData offline & detach stale library URIs',
+        'wordx cite sync-itemdata paper.docx --from-json items.json --detach-stale-uris',
+        '',
+        '# Bilingual GB/T 7714 title-case authors, bibliography hardening & submission unlink',
+        'wordx cite sync-preview paper.docx --style-mode gbt7714-numeric --with-bib --bilingual --author-case title',
+        'wordx format bib-style paper.docx --size 7.5pt --keep-next-bilingual',
+        'wordx cite unlink paper.docx -o paper_submit.docx'
+      ].join('\n'),
+      footEn: 'Opens zotero.sqlite strictly read-only (mode=ro), ignores CJK year-range parentheticals in prose scans, syncs bilingual bibliography sizing (--size 7.5pt / 六号), and keeps ZOTERO_ITEM JSON schema-valid.',
+      footZh: '以只读模式读取 zotero.sqlite，自动忽略中文括号年份区间误报，支持 --author-case title、bib-style --size 7.5pt/六号 与 --keep-next-bilingual，并通过 cite sync-itemdata 离线同步 CSL-JSON。'
     },
-    diff: {
-      en: {
-        title: 'Word Diff, Selective Review & Metadata Sanitize',
-        desc: 'Produce native Track Changes redlines between versions, resolve threaded reviews, and scrub identifying metadata before peer review.',
-        bullets: [
-          '<code>wordx diff</code> runs LCS paragraph alignment + word-level <code>&lt;w:ins&gt;</code>/<code>&lt;w:del&gt;</code> while keeping math outside.',
-          '<code>wordx review</code> handles nested revisions (<code>parent_id</code>), selective accept/reject by <code>--id</code> or <code>--author</code>.',
-          '<code>wordx sanitize</code> strips <code>core.xml</code>/<code>app.xml</code> identity fields, anonymizes authors, and removes <code>w:rsid*</code>.'
-        ],
-        label: 'wordx diff / review / sanitize',
-        code: 'wordx diff v1.docx v2.docx -o redline.docx --author "Editor"\n' +
-              'wordx review list redline.docx --json\n' +
-              'wordx review accept redline.docx --id 3 --author "Reviewer"\n' +
-              'wordx review reject redline.docx --id 4\n' +
-              'wordx sanitize redline.docx -o blind_submit.docx --anonymize-authors "Author" --strip-rsids\n' +
-              'wordx validate blind_submit.docx --profile nature --json'
-      },
-      zh: {
-        title: '词级红线对比、选择性审阅与双盲脱敏',
-        desc: '在两版手稿间自动生成词级 Track Changes 红线文档，按 ID 或作者精确接受/拒绝嵌套修订，并在双盲送审前彻底脱敏。',
-        bullets: [
-          '<code>wordx diff</code> 采用 LCS 段落对齐与词级差异生成，严格保护公式、图件与引注域不被裹入修订标签。',
-          '<code>wordx review</code> 识别父子嵌套修订（<code>parent_id</code>），支持按 <code>--id</code> 或 <code>--author</code> 精准接受/拒绝。',
-          '<code>wordx sanitize</code> 清除 <code>core.xml</code>/<code>app.xml</code> 隐私信息、匿名化修订作者并剥离 <code>w:rsid*</code> 指纹。'
-        ],
-        label: 'wordx diff / review / sanitize',
-        code: 'wordx diff v1.docx v2.docx -o redline.docx --author "Editor"\n' +
-              'wordx review list redline.docx --json\n' +
-              'wordx review accept redline.docx --id 3 --author "Reviewer"\n' +
-              'wordx review reject redline.docx --id 4\n' +
-              'wordx sanitize redline.docx -o blind_submit.docx --anonymize-authors "Author" --strip-rsids\n' +
-              'wordx validate blind_submit.docx --profile nature --json'
-      }
+    redline: {
+      lang: 'cli',
+      code: [
+        '# Word-level redline diff & clean --word-sync (skips Save() on unmodified docs)',
+        'wordx diff v1.docx v2.docx -o redline.docx --author "Editor"',
+        'wordx review accept redline.docx --id 3 --word-sync',
+        '',
+        '# Lint Cambria Math OMML & mojibake CJK fonts, then repair and prune fontTable.xml',
+        'wordx lint paper.docx --profile academic --json',
+        'wordx format text paper.docx --replace-font "瀹嬩綋=宋体"',
+        'wordx format fonts paper.docx --clean-unused',
+        '',
+        '# Anonymize authors, strip w:rsid* & run Nature pre-submission validation',
+        'wordx sanitize redline.docx -o blind_submit.docx --anonymize-authors "Author" --strip-rsids',
+        'wordx validate blind_submit.docx --profile nature --json'
+      ].join('\n'),
+      footEn: 'Detects UTF-8-as-GBK mojibake fonts (FONT_MOJIBAKE), repairs them across XML + fontTable.xml via --replace-font, prunes unused fontTable entries/rels, and avoids false OMML002 warnings on Word native Cambria Math.',
+      footZh: '自动检出 UTF-8 误解码为 GBK 的乱码中文字体（FONT_MOJIBAKE），通过 --replace-font 全部件与 fontTable.xml 同步修复、--clean-unused 清理冗余字体关系，并消除 Cambria Math 的 OMML002 误报。'
     }
   };
 
-  var currentLang = 'en';
-  var currentTab = 'cli';
-  var currentStageIdx = 0;
-  var stagePaused = false;
-  var stageTimer = null;
+  var state = {
+    lang: 'en',
+    theme: document.documentElement.getAttribute('data-theme') || 'light',
+    tab: 'cli',
+    stageIdx: 0,
+    stagePaused: false,
+    stageTimer: null,
+    activeSectionIdx: 0
+  };
 
-  var CHECK_SVG = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 8.5 6.5 11.5 12.5 4.5"/></svg>';
+  var desktopMQ = window.matchMedia ? window.matchMedia('(min-width: 1024px)') : null;
+  var isDraggingRuler = false;
 
   function escapeHtml(str) {
     return str
@@ -446,68 +426,101 @@
       .replace(/>/g, '&gt;');
   }
 
-  function highlightCode(raw) {
-    return raw.split('\n').map(function (line) {
-      var trimmed = line.trim();
-      if (trimmed.indexOf('#') === 0) {
-        return '<span class="tok-cmt">' + escapeHtml(line) + '</span>';
-      }
-      var esc = escapeHtml(line);
-      esc = esc.replace(/^(\$\s*)?(wordx|cargo)\b/, function (_, dollar, cmd) {
-        return (dollar || '') + '<span class="tok-cmd">' + cmd + '</span>';
-      });
-      esc = esc.replace(/(&quot;[^&]*&quot;|"[^"]*")/g, '<span class="tok-str">$1</span>');
-      esc = esc.replace(/(\s)(--[a-zA-Z0-9-]+)/g, '$1<span class="tok-flag">$2</span>');
-      return esc;
-    }).join('\n');
+  function highlightCli(src) {
+    return src
+      .split('\n')
+      .map(function (line) {
+        var trimmed = line.trim();
+        if (trimmed.indexOf('#') === 0) {
+          return '<span class="syn-cmt">' + escapeHtml(line) + '</span>';
+        }
+        var esc = escapeHtml(line);
+        esc = esc.replace(/^(\$\s*)?(wordx|cargo|brew|npm)\b/, function (_, dollar, cmd) {
+          return (dollar || '') + '<span class="syn-kw">' + cmd + '</span>';
+        });
+        esc = esc.replace(/("[^"]*")/g, '<span class="syn-str">$1</span>');
+        esc = esc.replace(/(\s)(--?[a-zA-Z0-9-]+)/g, '$1<span class="syn-fn">$2</span>');
+        return esc;
+      })
+      .join('\n');
+  }
+
+  function highlightJson(src) {
+    return src
+      .split('\n')
+      .map(function (line) {
+        var esc = escapeHtml(line);
+        return esc.replace(/"([^"]*)"(\s*:)?/g, function (match, inner, colon) {
+          if (colon) {
+            return '<span class="syn-key">"' + inner + '"</span>' + colon;
+          }
+          return '<span class="syn-str">"' + inner + '"</span>';
+        });
+      })
+      .join('\n');
+  }
+
+  function highlightSnippet(snippet) {
+    if (snippet.lang === 'json') {
+      return highlightJson(snippet.code);
+    }
+    return highlightCli(snippet.code);
   }
 
   function getSavedLang() {
     try {
       var saved = localStorage.getItem('wordx-lang');
-      if (saved === 'en' || saved === 'zh') return saved;
+      if (saved === 'en' || saved === 'zh') {
+        return saved;
+      }
     } catch (e) {}
     return 'en';
   }
 
   function applyTheme(theme) {
-    document.documentElement.setAttribute('data-theme', theme);
+    state.theme = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', state.theme);
     try {
-      localStorage.setItem('wordx-theme', theme);
+      localStorage.setItem('wordx-theme', state.theme);
     } catch (e) {}
 
     var wordmark = document.getElementById('hero-wordmark');
     if (wordmark) {
-      wordmark.src = theme === 'dark'
+      wordmark.src = state.theme === 'dark'
         ? 'assets/wordx-wordmark-dark.svg'
         : 'assets/wordx-wordmark.svg';
     }
 
-    var label = document.getElementById('theme-label');
-    if (label) {
-      var nextKey = theme === 'dark' ? 'theme.light' : 'theme.dark';
-      label.setAttribute('data-i18n', nextKey);
-      label.textContent = I18N[currentLang][nextKey];
+    var whyPlate = document.getElementById('why-wordx-plate');
+    if (whyPlate) {
+      whyPlate.src = state.theme === 'dark'
+        ? 'assets/why-wordx-dark.svg'
+        : 'assets/why-wordx.svg';
     }
 
     var icon = document.getElementById('theme-icon');
     if (icon) {
-      icon.textContent = theme === 'dark' ? '☀' : '◐';
+      icon.textContent = state.theme === 'dark' ? '☀' : '◐';
     }
   }
 
-  /* ---------- Hero Auto-Cycling Split Stage ---------- */
+  /* ========================================================================
+     4-Preset Interactive Split Live Stage & Capability Marquee
+     ======================================================================== */
+
   function renderStage(idx, restartProgress) {
-    currentStageIdx = idx;
-    var key = STAGE_ORDER[idx];
-    var data = STAGE_PRESETS[key][currentLang];
+    state.stageIdx = idx;
+    var key = STAGE_ORDER[idx] || STAGE_ORDER[0];
+    var data = STAGE_PRESETS[key][state.lang];
     var split = document.getElementById('stage-split');
-    if (!split) return;
+    if (!split || !data) {
+      return;
+    }
 
     split.innerHTML =
       '<div class="stage-pane stage-pane--term stage-animate">' +
         '<div class="stage-pane-label"><span>TERMINAL</span><span>wordx v0.1.4</span></div>' +
-        '<pre class="stage-cmd"><code>' + highlightCode(data.cmd) + '</code></pre>' +
+        '<pre class="stage-cmd"><code>' + highlightCli(data.cmd) + '</code></pre>' +
         '<pre class="stage-out"><code>' + escapeHtml(data.out) + '</code></pre>' +
       '</div>' +
       '<div class="stage-pane stage-animate">' +
@@ -532,41 +545,45 @@
 
   function resetProgressBar() {
     var bar = document.getElementById('stage-progress');
-    if (!bar) return;
+    if (!bar) {
+      return;
+    }
     bar.classList.remove('is-running', 'is-paused');
     void bar.offsetWidth;
-    if (!stagePaused) {
+    if (!state.stagePaused) {
       bar.classList.add('is-running');
+    }
+  }
+
+  function stopStageCycle() {
+    if (state.stageTimer) {
+      window.clearInterval(state.stageTimer);
+      state.stageTimer = null;
     }
   }
 
   function startStageCycle() {
     stopStageCycle();
     var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (reduced || stagePaused) return;
-    stageTimer = setInterval(function () {
-      if (!stagePaused) {
-        renderStage((currentStageIdx + 1) % STAGE_ORDER.length, true);
+    if (reduced || state.stagePaused) {
+      return;
+    }
+    state.stageTimer = window.setInterval(function () {
+      if (!state.stagePaused) {
+        renderStage((state.stageIdx + 1) % STAGE_ORDER.length, true);
       }
     }, 6500);
   }
 
-  function stopStageCycle() {
-    if (stageTimer) {
-      clearInterval(stageTimer);
-      stageTimer = null;
-    }
-  }
-
   function setStagePaused(paused) {
-    stagePaused = paused;
+    state.stagePaused = paused;
     var bar = document.getElementById('stage-progress');
     var status = document.getElementById('stage-status');
     if (bar) {
       bar.classList.toggle('is-paused', paused);
     }
     if (status) {
-      status.textContent = I18N[currentLang][paused ? 'stage.paused' : 'stage.auto'];
+      status.textContent = I18N[state.lang][paused ? 'stage.paused' : 'stage.auto'];
     }
     if (paused) {
       stopStageCycle();
@@ -576,125 +593,84 @@
     }
   }
 
-  /* ---------- Infinite Marquee Strip ---------- */
   function renderMarquee() {
     var track = document.getElementById('marquee-track');
-    if (!track) return;
-    var items = MARQUEE_ITEMS[currentLang];
-    var groupHtml = items.map(function (item) {
-      return '<span>' + escapeHtml(item) + '</span><span class="marquee-sep" aria-hidden="true">·</span>';
-    }).join('');
+    if (!track) {
+      return;
+    }
+    var items = MARQUEE_ITEMS[state.lang];
+    var groupHtml = items
+      .map(function (item) {
+        return '<span>' + escapeHtml(item) + '</span><span class="marquee-sep" aria-hidden="true">/</span>';
+      })
+      .join('');
     track.innerHTML =
       '<div class="marquee-group">' + groupHtml + '</div>' +
       '<div class="marquee-group" aria-hidden="true">' + groupHtml + '</div>';
   }
 
-  /* ---------- 4 Underline Reference Tabs ---------- */
-  function updateTabIndicator() {
-    var activeBtn = document.querySelector('.u-tab[aria-selected="true"]');
-    var indicator = document.getElementById('u-tab-indicator');
-    var container = document.getElementById('underline-tabs');
-    if (!activeBtn || !indicator || !container) return;
-    var left = activeBtn.offsetLeft;
-    var width = activeBtn.offsetWidth;
-    indicator.style.width = width + 'px';
-    indicator.style.transform = 'translateX(' + left + 'px)';
-  }
+  /* ========================================================================
+     Code Explorer & Language Switcher
+     ======================================================================== */
 
-  function renderRefTab(tabId) {
-    var panel = document.getElementById('ref-panel');
-    if (!panel || !REF_TABS[tabId]) return;
-    currentTab = tabId;
+  function renderCodeTab(tabName) {
+    if (!CODE_SNIPPETS[tabName]) {
+      tabName = 'cli';
+    }
+    state.tab = tabName;
 
-    var data = REF_TABS[tabId][currentLang];
-    var copyText = I18N[currentLang]['btn.copy'];
-    var bulletsHtml = data.bullets.map(function (b) {
-      return '<li>' + b + '</li>';
-    }).join('');
-
-    panel.innerHTML =
-      '<div class="ref-info">' +
-        '<h3>' + escapeHtml(data.title) + '</h3>' +
-        '<p>' + escapeHtml(data.desc) + '</p>' +
-        '<ul class="ref-list">' + bulletsHtml + '</ul>' +
-      '</div>' +
-      '<div class="code-card">' +
-        '<div class="code-head">' +
-          '<span>' + escapeHtml(data.label) + '</span>' +
-          '<button type="button" class="copy-btn" data-copy-target="ref-code-pre">' + escapeHtml(copyText) + '</button>' +
-        '</div>' +
-        '<pre id="ref-code-pre" class="code-body"><code>' + highlightCode(data.code) + '</code></pre>' +
-      '</div>';
-
-    var buttons = document.querySelectorAll('.u-tab');
-    for (var i = 0; i < buttons.length; i++) {
-      var selected = buttons[i].getAttribute('data-tab') === tabId;
-      buttons[i].setAttribute('aria-selected', selected ? 'true' : 'false');
+    var tabs = document.querySelectorAll('.code-tab');
+    for (var i = 0; i < tabs.length; i++) {
+      var active = tabs[i].getAttribute('data-tab') === tabName;
+      tabs[i].classList.toggle('is-active', active);
+      tabs[i].setAttribute('aria-selected', active ? 'true' : 'false');
     }
 
-    updateTabIndicator();
-    bindCopyButtons(panel);
+    var snippet = CODE_SNIPPETS[tabName];
+    var display = document.getElementById('code-display');
+    var foot = document.getElementById('code-foot');
+    if (display) {
+      display.innerHTML = highlightSnippet(snippet);
+    }
+    if (foot) {
+      foot.textContent = state.lang === 'zh' ? snippet.footZh : snippet.footEn;
+    }
   }
 
-  /* ---------- Bilingual Switcher ---------- */
-  function applyLang(lang) {
-    if (lang !== 'en' && lang !== 'zh') return;
-    currentLang = lang;
+  function applyLanguage(lang) {
+    state.lang = lang === 'zh' ? 'zh' : 'en';
+    document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
     try {
-      localStorage.setItem('wordx-lang', lang);
+      localStorage.setItem('wordx-lang', state.lang);
     } catch (e) {}
 
-    document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
-
-    var btnEn = document.getElementById('lang-en');
-    var btnZh = document.getElementById('lang-zh');
-    if (btnEn && btnZh) {
-      btnEn.classList.toggle('is-active', lang === 'en');
-      btnZh.classList.toggle('is-active', lang === 'zh');
-    }
-
     var nodes = document.querySelectorAll('[data-i18n]');
+    var dict = I18N[state.lang];
     for (var i = 0; i < nodes.length; i++) {
-      var el = nodes[i];
-      var key = el.getAttribute('data-i18n');
-      if (I18N[lang][key] !== undefined) {
-        if (key === 'hero.title' || key === 'qs.gh' || key === 'qs.cf' || key === 'qs.vc') {
-          el.innerHTML = I18N[lang][key];
-        } else {
-          el.textContent = I18N[lang][key];
-        }
+      var key = nodes[i].getAttribute('data-i18n');
+      if (dict[key] !== undefined) {
+        nodes[i].innerHTML = dict[key];
       }
     }
 
     var status = document.getElementById('stage-status');
     if (status) {
-      status.textContent = I18N[lang][stagePaused ? 'stage.paused' : 'stage.auto'];
+      status.textContent = dict[state.stagePaused ? 'stage.paused' : 'stage.auto'];
+    }
+
+    var enBtn = document.getElementById('lang-en');
+    var zhBtn = document.getElementById('lang-zh');
+    if (enBtn && zhBtn) {
+      enBtn.classList.toggle('is-active', state.lang === 'en');
+      zhBtn.classList.toggle('is-active', state.lang === 'zh');
     }
 
     renderMarquee();
-    renderStage(currentStageIdx, false);
-    renderRefTab(currentTab);
-  }
-
-  /* ---------- Copy-to-Clipboard with Checkmark Swap ---------- */
-  function copyTextToClipboard(text, button) {
-    function markCopied() {
-      var original = I18N[currentLang]['btn.copy'];
-      button.innerHTML = CHECK_SVG + '<span>' + escapeHtml(I18N[currentLang]['btn.copied']) + '</span>';
-      button.classList.add('is-copied');
-      setTimeout(function () {
-        button.textContent = original;
-        button.classList.remove('is-copied');
-      }, 1500);
-    }
-
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(markCopied).catch(function () {
-        fallbackCopy(text, markCopied);
-      });
-    } else {
-      fallbackCopy(text, markCopied);
-    }
+    renderStage(state.stageIdx, false);
+    renderCodeTab(state.tab);
+    updateRulerLabelsLanguage();
+    updateSectionMarks();
+    updateRuler();
   }
 
   function fallbackCopy(text, onSuccess) {
@@ -708,69 +684,475 @@
     try {
       document.execCommand('copy');
       onSuccess();
-    } catch (e) {}
+    } catch (e) {
+      onSuccess();
+    }
     document.body.removeChild(ta);
   }
 
-  function bindCopyButtons(root) {
-    var scope = root || document;
-    var btns = scope.querySelectorAll('.copy-btn[data-copy-target]');
-    for (var i = 0; i < btns.length; i++) {
-      (function (btn) {
-        btn.addEventListener('click', function () {
-          var targetId = btn.getAttribute('data-copy-target');
-          var targetEl = document.getElementById(targetId);
-          if (targetEl) {
-            copyTextToClipboard(targetEl.textContent || '', btn);
-          }
-        });
-      })(btns[i]);
+  function copyWithFeedback(btn, text) {
+    if (!btn || !text) {
+      return;
+    }
+    var orig = I18N[state.lang]['btn.copy'];
+    var copied = I18N[state.lang]['btn.copied'];
+    function flash() {
+      btn.textContent = copied;
+      window.setTimeout(function () {
+        btn.textContent = I18N[state.lang]['btn.copy'] || orig;
+      }, 1400);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(flash, function () {
+        fallbackCopy(text, flash);
+      });
+    } else {
+      fallbackCopy(text, flash);
     }
   }
 
-  /* ---------- Scroll Reveal Observer ---------- */
-  function initScrollReveals() {
-    var els = document.querySelectorAll('.reveal');
-    if (!('IntersectionObserver' in window)) {
-      for (var i = 0; i < els.length; i++) {
-        els[i].classList.add('is-visible');
+  /* ========================================================================
+     Interactive Right-Hand Vertical Scroll Ruler (Desktop >= 1024px)
+     ======================================================================== */
+
+  var rulerState = {
+    normalPxPerPct: 64,
+    currentPxPerPct: 64,
+    targetPxPerPct: 64,
+    pad: 14,
+    topbarH: 48,
+    zoomRaf: 0,
+    scrollIdleTimer: 0,
+    isScrubbing: false,
+    activePointerId: null,
+    digits: [],
+    sectionMarks: [],
+    sectionProgs: [],
+    anchorBtns: []
+  };
+
+  function buildOdometer() {
+    var odo = document.getElementById('ruler-odometer');
+    if (!odo) {
+      return;
+    }
+    odo.innerHTML = '';
+    rulerState.digits = [];
+
+    for (var col = 0; col < 3; col++) {
+      var box = document.createElement('span');
+      box.className = 'odo-digit';
+      var strip = document.createElement('span');
+      strip.className = 'odo-strip';
+      for (var n = 0; n <= 9; n++) {
+        var cell = document.createElement('span');
+        cell.textContent = String(n);
+        strip.appendChild(cell);
       }
+      box.appendChild(strip);
+      odo.appendChild(box);
+      rulerState.digits.push(strip);
+    }
+
+    var pct = document.createElement('span');
+    pct.textContent = '%';
+    odo.appendChild(pct);
+  }
+
+  function setOdometer(pctInt) {
+    var clamped = Math.max(0, Math.min(100, pctInt));
+    var str = String(clamped).padStart(3, '0');
+    for (var i = 0; i < 3; i++) {
+      var digit = parseInt(str[i], 10);
+      if (rulerState.digits[i]) {
+        rulerState.digits[i].style.transform = 'translateY(' + (-digit * 12) + 'px)';
+      }
+    }
+  }
+
+  function buildRulerTape() {
+    var tape = document.getElementById('ruler-tape');
+    if (!tape) {
+      return;
+    }
+    tape.innerHTML = '';
+    rulerState.sectionMarks = [];
+
+    tape.style.setProperty('--ruler-step', rulerState.currentPxPerPct.toFixed(3) + 'px');
+    tape.style.height = (100 * rulerState.currentPxPerPct + 40) + 'px';
+
+    for (var i = 0; i <= 100; i++) {
+      var isMajor = i % 5 === 0;
+      var tick = document.createElement('div');
+      tick.className = 'ruler-tick ' + (isMajor ? 'ruler-tick--major' : 'ruler-tick--minor');
+      tick.style.setProperty('--i', String(i));
+
+      if (isMajor) {
+        var num = document.createElement('span');
+        num.className = 'ruler-tick-num';
+        num.textContent = String(i);
+        tick.appendChild(num);
+      }
+      tape.appendChild(tick);
+    }
+
+    for (var s = 0; s < SECTIONS.length; s++) {
+      var mark = document.createElement('div');
+      mark.className = 'ruler-section-mark';
+      tape.appendChild(mark);
+      rulerState.sectionMarks.push(mark);
+    }
+  }
+
+  function buildRulerLabels() {
+    var container = document.getElementById('ruler-labels');
+    if (!container) {
+      return;
+    }
+    container.innerHTML = '';
+    rulerState.anchorBtns = [];
+
+    for (var i = 0; i < SECTIONS.length; i++) {
+      (function (sec) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ruler-anchor';
+        btn.setAttribute('data-section-target', sec.id);
+        btn.textContent = state.lang === 'zh' ? sec.zh : sec.en;
+        btn.addEventListener('pointerdown', function (e) {
+          if (e.button !== 0) {
+            return;
+          }
+          e.preventDefault();
+          var startY = e.clientY;
+          var promoted = false;
+          var rulerEl = document.getElementById('scroll-ruler');
+          var holdTimer = window.setTimeout(function () {
+            promoted = true;
+            enterScrubMode(e.pointerId, rulerEl || btn);
+            scrollFromPointer(startY);
+          }, 180);
+
+          function onMove(ev) {
+            if (!promoted && Math.abs(ev.clientY - startY) >= 5) {
+              promoted = true;
+              window.clearTimeout(holdTimer);
+              enterScrubMode(ev.pointerId, rulerEl || btn);
+            }
+            if (promoted) {
+              scrollFromPointer(ev.clientY);
+            }
+          }
+
+          function onUp() {
+            window.clearTimeout(holdTimer);
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+            if (promoted) {
+              exitScrubMode();
+            } else {
+              var target = document.getElementById(sec.id);
+              if (target) {
+                target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }
+            }
+          }
+
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
+        });
+        container.appendChild(btn);
+        rulerState.anchorBtns.push(btn);
+      })(SECTIONS[i]);
+    }
+  }
+
+  function updateRulerLabelsLanguage() {
+    for (var i = 0; i < rulerState.anchorBtns.length; i++) {
+      var sec = SECTIONS[i];
+      rulerState.anchorBtns[i].textContent = state.lang === 'zh' ? sec.zh : sec.en;
+    }
+  }
+
+  function getMaxScroll() {
+    return Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+  }
+
+  function updateSectionMarks() {
+    var maxScroll = getMaxScroll();
+    var offset = 84;
+    var track = document.getElementById('ruler-track');
+    var trackH = (track && track.clientHeight) || Math.max(240, window.innerHeight - rulerState.topbarH);
+    var pad = rulerState.pad;
+    var usable = Math.max(1, trackH - 2 * pad);
+    var minY = rulerState.topbarH + 20;
+    var maxY = window.innerHeight - 20;
+    var lastY = minY - 28;
+
+    rulerState.sectionProgs = [];
+    for (var i = 0; i < SECTIONS.length; i++) {
+      var el = document.getElementById(SECTIONS[i].id);
+      var mark = rulerState.sectionMarks[i];
+      var btn = rulerState.anchorBtns[i];
+      if (!el || !mark) {
+        continue;
+      }
+      var top = el.getBoundingClientRect().top + window.scrollY - (i === 0 ? 48 : offset);
+      var prog = Math.max(0, Math.min(1, top / maxScroll));
+      rulerState.sectionProgs[i] = prog;
+      mark.style.setProperty('--prog', prog.toFixed(6));
+
+      if (btn) {
+        var rawY = rulerState.topbarH + pad + prog * usable;
+        var y = Math.max(minY, Math.max(lastY + 28, Math.min(maxY, rawY)));
+        lastY = y;
+        btn.style.setProperty('--scrub-y', y.toFixed(1) + 'px');
+      }
+    }
+  }
+
+  function updateActiveSection() {
+    var probe = window.scrollY + 140;
+    var activeIdx = 0;
+    for (var i = 0; i < SECTIONS.length; i++) {
+      var el = document.getElementById(SECTIONS[i].id);
+      if (!el) {
+        continue;
+      }
+      var top = el.getBoundingClientRect().top + window.scrollY;
+      if (probe >= top) {
+        activeIdx = i;
+      }
+    }
+    state.activeSectionIdx = activeIdx;
+
+    var navLinks = document.querySelectorAll('.nav-link');
+    for (var n = 0; n < navLinks.length; n++) {
+      var isMatch = navLinks[n].getAttribute('data-section') === SECTIONS[activeIdx].id;
+      navLinks[n].classList.toggle('is-active', isMatch);
+    }
+
+    for (var b = 0; b < rulerState.anchorBtns.length; b++) {
+      var btn = rulerState.anchorBtns[b];
+      btn.classList.toggle('is-active', b === activeIdx);
+      btn.classList.toggle('is-split-bottom', b === activeIdx + 1);
+    }
+  }
+
+  function getOverviewPxPerPct() {
+    var track = document.getElementById('ruler-track');
+    var H = (track && track.clientHeight) || Math.max(240, window.innerHeight - rulerState.topbarH);
+    return Math.max(2, (H - 2 * rulerState.pad) / 100);
+  }
+
+  function stepRulerZoom() {
+    rulerState.zoomRaf = 0;
+    rulerState.targetPxPerPct = rulerState.isScrubbing
+      ? getOverviewPxPerPct()
+      : rulerState.normalPxPerPct;
+    var diff = rulerState.targetPxPerPct - rulerState.currentPxPerPct;
+    if (Math.abs(diff) < 0.08) {
+      rulerState.currentPxPerPct = rulerState.targetPxPerPct;
+    } else {
+      rulerState.currentPxPerPct += diff * 0.42;
+      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
+    }
+    updateRuler();
+  }
+
+  function enterScrubMode(pointerId, captureTarget) {
+    if (!rulerState.isScrubbing) {
+      rulerState.isScrubbing = true;
+      isDraggingRuler = true;
+      document.documentElement.setAttribute('data-ruler-scrub', 'on');
+      updateSectionMarks();
+    }
+    if (pointerId !== undefined && captureTarget && captureTarget.setPointerCapture) {
+      rulerState.activePointerId = pointerId;
+      try {
+        captureTarget.setPointerCapture(pointerId);
+      } catch (err) {}
+    }
+    if (!rulerState.zoomRaf) {
+      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
+    }
+  }
+
+  function exitScrubMode(captureTarget) {
+    if (!rulerState.isScrubbing && !isDraggingRuler) {
+      return;
+    }
+    rulerState.isScrubbing = false;
+    isDraggingRuler = false;
+    document.documentElement.removeAttribute('data-ruler-scrub');
+    window.clearTimeout(rulerState.scrollIdleTimer);
+    document.documentElement.removeAttribute('data-ruler-scrolling');
+    if (rulerState.activePointerId !== null && captureTarget && captureTarget.releasePointerCapture) {
+      try {
+        captureTarget.releasePointerCapture(rulerState.activePointerId);
+      } catch (err) {}
+    }
+    rulerState.activePointerId = null;
+    if (!rulerState.zoomRaf) {
+      rulerState.zoomRaf = window.requestAnimationFrame(stepRulerZoom);
+    }
+  }
+
+  function updateRuler() {
+    var isDesktop = desktopMQ ? desktopMQ.matches : window.innerWidth >= 1024;
+    document.documentElement.setAttribute('data-ruler', isDesktop ? 'on' : 'off');
+    if (!isDesktop) {
+      updateActiveSection();
       return;
     }
 
-    var observer = new IntersectionObserver(function (entries) {
-      for (var j = 0; j < entries.length; j++) {
-        if (entries[j].isIntersecting) {
-          entries[j].target.classList.add('is-visible');
-          observer.unobserve(entries[j].target);
-        }
-      }
-    }, { threshold: 0.08 });
-
-    for (var k = 0; k < els.length; k++) {
-      observer.observe(els[k]);
+    var track = document.getElementById('ruler-track');
+    var tape = document.getElementById('ruler-tape');
+    var needle = document.getElementById('ruler-needle');
+    var scrubBar = document.getElementById('ruler-scrub-bar');
+    var band = document.getElementById('ruler-viewport-band');
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (!track || !tape || !needle || !band || !rulerEl) {
+      updateActiveSection();
+      return;
     }
+
+    var H = track.clientHeight || 600;
+    var pad = rulerState.pad;
+    var usable = Math.max(1, H - 2 * pad);
+    var maxScroll = getMaxScroll();
+    var progress = Math.max(0, Math.min(1, window.scrollY / maxScroll));
+    var pxPerPct = rulerState.currentPxPerPct;
+    var needleY = pad + progress * usable;
+    var tapeY = needleY - progress * 100 * pxPerPct;
+
+    tape.style.setProperty('--ruler-step', pxPerPct.toFixed(3) + 'px');
+    tape.style.height = (100 * pxPerPct + 40).toFixed(1) + 'px';
+    tape.style.transform = 'translateY(' + tapeY.toFixed(2) + 'px)';
+
+    if (scrubBar) {
+      scrubBar.style.top = needleY.toFixed(2) + 'px';
+    }
+    needle.style.top = (needleY + (rulerState.isScrubbing ? 2 : 0)).toFixed(2) + 'px';
+
+    var docH = Math.max(window.innerHeight, document.documentElement.scrollHeight);
+    var bandH = Math.max(22, Math.min(H * 0.45, (window.innerHeight / docH) * (100 * pxPerPct)));
+    var bandTop;
+    if (rulerState.isScrubbing) {
+      bandTop = pad + (window.scrollY / docH) * (100 * pxPerPct);
+    } else {
+      bandTop = Math.max(0, Math.min(H - bandH, needleY - bandH * 0.5));
+    }
+    bandTop = Math.max(0, Math.min(H - bandH, bandTop));
+    band.style.top = bandTop.toFixed(1) + 'px';
+    band.style.height = bandH.toFixed(1) + 'px';
+
+    var pctInt = Math.round(progress * 100);
+    setOdometer(pctInt);
+    rulerEl.setAttribute('aria-valuenow', String(pctInt));
+
+    updateActiveSection();
   }
 
-  document.addEventListener('DOMContentLoaded', function () {
-    currentLang = getSavedLang();
+  function scrollFromPointer(clientY) {
+    var track = document.getElementById('ruler-track');
+    if (!track) {
+      return;
+    }
+    var rect = track.getBoundingClientRect();
+    var pad = rulerState.pad;
+    var usable = Math.max(1, rect.height - 2 * pad);
+    var rel = Math.max(0, Math.min(1, (clientY - rect.top - pad) / usable));
+    window.scrollTo({
+      top: rel * getMaxScroll(),
+      behavior: 'auto'
+    });
+    updateRuler();
+  }
 
-    var initialTheme = document.documentElement.getAttribute('data-theme') || 'light';
-    applyTheme(initialTheme);
+  function bindRulerEvents() {
+    var rulerEl = document.getElementById('scroll-ruler');
+    if (!rulerEl) {
+      return;
+    }
 
-    var themeToggle = document.getElementById('theme-toggle');
-    if (themeToggle) {
-      themeToggle.addEventListener('click', function () {
-        var active = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
-        applyTheme(active === 'dark' ? 'light' : 'dark');
+    rulerEl.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0) {
+        return;
+      }
+      e.preventDefault();
+      enterScrubMode(e.pointerId, rulerEl);
+      scrollFromPointer(e.clientY);
+    });
+
+    rulerEl.addEventListener('pointermove', function (e) {
+      if (isDraggingRuler) {
+        scrollFromPointer(e.clientY);
+      }
+    });
+
+    function stopDrag() {
+      exitScrubMode(rulerEl);
+    }
+
+    rulerEl.addEventListener('pointerup', stopDrag);
+    rulerEl.addEventListener('pointercancel', stopDrag);
+    window.addEventListener('pointerup', stopDrag);
+    window.addEventListener('blur', stopDrag);
+
+    rulerEl.addEventListener('keydown', function (e) {
+      var step = 0;
+      if (e.key === 'ArrowDown') {
+        step = 120;
+      } else if (e.key === 'ArrowUp') {
+        step = -120;
+      } else if (e.key === 'PageDown') {
+        step = window.innerHeight * 0.85;
+      } else if (e.key === 'PageUp') {
+        step = -window.innerHeight * 0.85;
+      } else if (e.key === 'Home') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        e.preventDefault();
+        return;
+      } else if (e.key === 'End') {
+        window.scrollTo({ top: getMaxScroll(), behavior: 'smooth' });
+        e.preventDefault();
+        return;
+      }
+      if (step !== 0) {
+        e.preventDefault();
+        window.scrollBy({ top: step, behavior: 'smooth' });
+      }
+    });
+  }
+
+  function init() {
+    state.lang = getSavedLang();
+    applyTheme(state.theme);
+    buildOdometer();
+    buildRulerTape();
+    buildRulerLabels();
+    applyLanguage(state.lang);
+
+    var themeBtn = document.getElementById('theme-toggle');
+    if (themeBtn) {
+      themeBtn.addEventListener('click', function () {
+        applyTheme(state.theme === 'dark' ? 'light' : 'dark');
       });
     }
 
-    var btnEn = document.getElementById('lang-en');
-    var btnZh = document.getElementById('lang-zh');
-    if (btnEn) btnEn.addEventListener('click', function () { applyLang('en'); });
-    if (btnZh) btnZh.addEventListener('click', function () { applyLang('zh'); });
+    var enBtn = document.getElementById('lang-en');
+    var zhBtn = document.getElementById('lang-zh');
+    if (enBtn) {
+      enBtn.addEventListener('click', function () { applyLanguage('en'); });
+    }
+    if (zhBtn) {
+      zhBtn.addEventListener('click', function () { applyLanguage('zh'); });
+    }
 
+    /* Interactive Split Live Stage Controls */
     var stageCard = document.getElementById('hero-stage');
     if (stageCard) {
       stageCard.addEventListener('mouseenter', function () { setStagePaused(true); });
@@ -778,45 +1160,116 @@
     }
 
     var stageBtns = document.querySelectorAll('.stage-preset-btn[data-stage]');
-    for (var i = 0; i < stageBtns.length; i++) {
+    for (var s = 0; s < stageBtns.length; s++) {
       (function (btn, idx) {
         btn.addEventListener('click', function () {
           setStagePaused(true);
           renderStage(idx, false);
         });
-      })(stageBtns[i], i);
+        btn.addEventListener('keydown', function (ev) {
+          if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
+            ev.preventDefault();
+            var dir = ev.key === 'ArrowRight' ? 1 : -1;
+            var nextIdx = (idx + dir + stageBtns.length) % stageBtns.length;
+            stageBtns[nextIdx].focus();
+            setStagePaused(true);
+            renderStage(nextIdx, false);
+          }
+        });
+      })(stageBtns[s], s);
     }
 
-    var tabButtons = document.querySelectorAll('.u-tab[data-tab]');
-    for (var j = 0; j < tabButtons.length; j++) {
+    startStageCycle();
+
+    /* Code Explorer Tabs & Copy Buttons */
+    var codeTabs = document.querySelectorAll('.code-tab[data-tab]');
+    for (var i = 0; i < codeTabs.length; i++) {
       (function (btn, idx) {
         btn.addEventListener('click', function () {
-          renderRefTab(btn.getAttribute('data-tab'));
+          renderCodeTab(btn.getAttribute('data-tab'));
+          updateSectionMarks();
+          updateRuler();
         });
         btn.addEventListener('keydown', function (ev) {
           if (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft') {
             ev.preventDefault();
             var dir = ev.key === 'ArrowRight' ? 1 : -1;
-            var nextIdx = (idx + dir + tabButtons.length) % tabButtons.length;
-            tabButtons[nextIdx].focus();
-            renderRefTab(tabButtons[nextIdx].getAttribute('data-tab'));
+            var nextIdx = (idx + dir + codeTabs.length) % codeTabs.length;
+            codeTabs[nextIdx].focus();
+            renderCodeTab(codeTabs[nextIdx].getAttribute('data-tab'));
+            updateSectionMarks();
+            updateRuler();
           }
         });
-      })(tabButtons[j], j);
+      })(codeTabs[i], i);
     }
 
-    var qsCode = document.getElementById('code-qs');
-    if (qsCode) {
-      var rawQs = qsCode.textContent || '';
-      qsCode.innerHTML = '<code>' + highlightCode(rawQs) + '</code>';
+    var copyCodeBtn = document.getElementById('copy-code-btn');
+    if (copyCodeBtn) {
+      copyCodeBtn.addEventListener('click', function () {
+        var snippet = CODE_SNIPPETS[state.tab];
+        copyWithFeedback(copyCodeBtn, snippet ? snippet.code : '');
+      });
     }
 
-    bindCopyButtons(document);
-    applyLang(currentLang);
-    resetProgressBar();
-    startStageCycle();
-    initScrollReveals();
+    var copyInstallBtn = document.getElementById('copy-install-btn');
+    if (copyInstallBtn) {
+      copyInstallBtn.addEventListener('click', function () {
+        var cmd = document.getElementById('install-cmd');
+        copyWithFeedback(copyInstallBtn, cmd ? cmd.textContent : 'npm install -g wordx');
+      });
+    }
 
-    window.addEventListener('resize', updateTabIndicator);
-  });
+    var copyAltBtn = document.getElementById('copy-alt-btn');
+    if (copyAltBtn) {
+      copyAltBtn.addEventListener('click', function () {
+        var cmd = document.getElementById('install-alt-cmd');
+        copyWithFeedback(copyAltBtn, cmd ? cmd.textContent : '');
+      });
+    }
+
+    /* Scroll Ruler & Viewport Listeners */
+    bindRulerEvents();
+    updateSectionMarks();
+    updateRuler();
+
+    var rafPending = false;
+    function scheduleUpdate() {
+      if (rafPending) {
+        return;
+      }
+      rafPending = true;
+      window.requestAnimationFrame(function () {
+        rafPending = false;
+        updateRuler();
+      });
+    }
+
+    window.addEventListener('scroll', function () {
+      if (!rulerState.isScrubbing) {
+        document.documentElement.setAttribute('data-ruler-scrolling', 'on');
+        window.clearTimeout(rulerState.scrollIdleTimer);
+        rulerState.scrollIdleTimer = window.setTimeout(function () {
+          document.documentElement.removeAttribute('data-ruler-scrolling');
+        }, 650);
+      }
+      scheduleUpdate();
+    }, { passive: true });
+
+    window.addEventListener('resize', function () {
+      updateSectionMarks();
+      scheduleUpdate();
+    }, { passive: true });
+
+    window.addEventListener('load', function () {
+      updateSectionMarks();
+      scheduleUpdate();
+    }, { passive: true });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
 })();

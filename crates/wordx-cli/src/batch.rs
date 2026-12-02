@@ -137,6 +137,8 @@ pub enum BatchOp {
         plain: bool,
         #[serde(default)]
         track: Option<bool>,
+        #[serde(default)]
+        preserve_heading_props: bool,
     },
     InsertBefore {
         #[serde(default)]
@@ -148,6 +150,8 @@ pub enum BatchOp {
         plain: bool,
         #[serde(default)]
         track: Option<bool>,
+        #[serde(default)]
+        preserve_heading_props: bool,
     },
     DeletePara {
         #[serde(default)]
@@ -243,6 +247,8 @@ pub enum BatchOp {
         space_after: Option<f32>,
         #[serde(default)]
         first_line: Option<String>,
+        #[serde(default)]
+        hanging: Option<String>,
         #[serde(default)]
         set_style: Option<String>,
         #[serde(default)]
@@ -861,6 +867,7 @@ pub fn execute_batch_script(
                     },
                     allow_citation_delete: false,
                     word_diff,
+                    preserve_heading_props: false,
                 };
                 let (updated, rep) = if part_path == "word/document.xml" {
                     let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
@@ -898,6 +905,7 @@ pub fn execute_batch_script(
                 text,
                 plain,
                 track,
+                preserve_heading_props,
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
@@ -914,6 +922,7 @@ pub fn execute_batch_script(
                     },
                     allow_citation_delete: false,
                     word_diff: true,
+                    preserve_heading_props,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) =
@@ -929,6 +938,7 @@ pub fn execute_batch_script(
                 text,
                 plain,
                 track,
+                preserve_heading_props,
             } => {
                 let use_track = track.unwrap_or(default_track);
                 track_used |= use_track;
@@ -945,6 +955,7 @@ pub fn execute_batch_script(
                     },
                     allow_citation_delete: false,
                     word_diff: true,
+                    preserve_heading_props,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) =
@@ -971,6 +982,7 @@ pub fn execute_batch_script(
                     mode: RichMode::Plain,
                     allow_citation_delete,
                     word_diff: true,
+                    preserve_heading_props: false,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) = edit_delete_paragraph(doc_xml, idx, &selector, &opts)
@@ -1000,6 +1012,7 @@ pub fn execute_batch_script(
                     },
                     allow_citation_delete: false,
                     word_diff: true,
+                    preserve_heading_props: false,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, _) = table_set_cell(doc_xml, idx, table, row, col, &text, &opts)
@@ -1027,6 +1040,7 @@ pub fn execute_batch_script(
                     },
                     allow_citation_delete: false,
                     word_diff: true,
+                    preserve_heading_props: false,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, _) = table_append_row(doc_xml, idx, table, &cells, &opts)
@@ -1049,6 +1063,7 @@ pub fn execute_batch_script(
                     mode: RichMode::Plain,
                     allow_citation_delete: false,
                     word_diff: true,
+                    preserve_heading_props: false,
                 };
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let (updated, rep) = toggle_checkbox(doc_xml, idx, &label, checked, &opts)
@@ -1152,6 +1167,7 @@ pub fn execute_batch_script(
                 space_before,
                 space_after,
                 first_line,
+                hanging,
                 set_style,
                 suppress_line_numbers,
             } => {
@@ -1180,6 +1196,11 @@ pub fn execute_batch_script(
                     space_before_pt: space_before,
                     space_after_pt: space_after,
                     first_line: first_line
+                        .as_deref()
+                        .map(IndentSpec::parse)
+                        .transpose()
+                        .map_err(|e| format!("op[{step_idx}] format_para: {e}"))?,
+                    hanging: hanging
                         .as_deref()
                         .map(IndentSpec::parse)
                         .transpose()
@@ -2296,5 +2317,118 @@ mod tests {
         assert!(!xml.contains("<w:tcFitText/>"));
         assert!(xml.contains(r#"w:before="0""#));
         assert!(xml.contains(r#"w:after="120""#));
+    }
+
+    #[test]
+    fn batch_issues_271_and_272_mutually_exclusive_indents_and_preserve_heading_props() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_271_272");
+        let dir = _dir_guard.path();
+        let src = dir.join("in.docx");
+        let out_default = dir.join("out_default.docx");
+        let out_preserve = dir.join("out_preserve.docx");
+        crate::commands::apply_new(&src, "blank", "a4", Some("Batch"), Some("Tester"), false)
+            .unwrap();
+        let mut pkg = DocxPackage::open(&src).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>Section One</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        crate::commands::commit_package(&mut pkg, &src, &src, false, CommitOptions::default())
+            .unwrap();
+
+        // Issue #271: format_para rejects mutually exclusive first_line + hanging
+        let bad_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "ops": [
+                {
+                    "op": "format_para",
+                    "para": "p0",
+                    "first_line": "2ch",
+                    "hanging": "2ch"
+                }
+            ]
+        }))
+        .unwrap();
+        let err = execute_batch_script(
+            &src,
+            Some(&out_default),
+            bad_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("mutually exclusive"),
+            "expected mutually exclusive error, got: {err}"
+        );
+
+        // Issue #272: default strips <w:keepNext/> and <w:outlineLvl/>
+        let default_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "ops": [
+                {
+                    "op": "insert_after",
+                    "para": "p0",
+                    "text": "Default Body"
+                }
+            ]
+        }))
+        .unwrap();
+        execute_batch_script(
+            &src,
+            Some(&out_default),
+            default_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        let pkg_def = DocxPackage::open(&out_default).unwrap();
+        let xml_def = pkg_def.read_part_string("word/document.xml").unwrap();
+        let idx_def = DocumentIndex::parse(&xml_def).unwrap();
+        let inserted_def_xml = idx_def.paragraphs[1].span.slice(&xml_def);
+        assert!(!inserted_def_xml.contains("keepNext"), "{inserted_def_xml}");
+        assert!(
+            !inserted_def_xml.contains("outlineLvl"),
+            "{inserted_def_xml}"
+        );
+
+        // Issue #272: preserve_heading_props=true keeps both properties
+        let preserve_script: BatchScript = serde_json::from_value(serde_json::json!({
+            "ops": [
+                {
+                    "op": "insert_after",
+                    "para": "p0",
+                    "text": "Preserved Heading",
+                    "preserve_heading_props": true
+                }
+            ]
+        }))
+        .unwrap();
+        execute_batch_script(
+            &src,
+            Some(&out_preserve),
+            preserve_script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        let pkg_pre = DocxPackage::open(&out_preserve).unwrap();
+        let xml_pre = pkg_pre.read_part_string("word/document.xml").unwrap();
+        let idx_pre = DocumentIndex::parse(&xml_pre).unwrap();
+        let inserted_pre_xml = idx_pre.paragraphs[1].span.slice(&xml_pre);
+        assert!(inserted_pre_xml.contains("keepNext"), "{inserted_pre_xml}");
+        assert!(
+            inserted_pre_xml.contains("outlineLvl"),
+            "{inserted_pre_xml}"
+        );
     }
 }

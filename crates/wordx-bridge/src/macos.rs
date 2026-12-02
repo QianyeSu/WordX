@@ -567,6 +567,40 @@ end timeout"#
     false
 }
 
+fn build_save_and_close_script(abs: &Path, raw_abs: &Path, doc_name: &str) -> String {
+    let find_block = applescript_find_doc_block(abs, raw_abs, doc_name);
+    format!(
+        r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
+    tell application "Microsoft Word"
+        try
+{find_block}
+            if targetDoc is not missing value then
+                set docSaved to false
+                try
+                    if (saved of targetDoc) is true then
+                        set docSaved to true
+                    end if
+                on error
+                    set docSaved to false
+                end try
+                if docSaved is false then
+                    save targetDoc
+                    close targetDoc saving yes
+                else
+                    close targetDoc saving no
+                end if
+                return "CLOSED"
+            else
+                return "NOT_OPEN"
+            end if
+        on error errMsg
+            return "ERR:" & errMsg
+        end try
+    end tell
+end timeout"#
+    )
+}
+
 impl WordBridge for MacOsWordBridge {
     fn is_live(&self) -> bool {
         let out = Command::new("pgrep")
@@ -588,26 +622,7 @@ impl WordBridge for MacOsWordBridge {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| BridgeError::InvalidPath(doc_path.display().to_string()))?;
-        let find_block = applescript_find_doc_block(&abs, &raw_abs, doc_name);
-
-        let script = format!(
-            r#"with timeout of {OSASCRIPT_TIMEOUT_SECS} seconds
-    tell application "Microsoft Word"
-        try
-{find_block}
-            if targetDoc is not missing value then
-                save targetDoc
-                close targetDoc saving yes
-                return "CLOSED"
-            else
-                return "NOT_OPEN"
-            end if
-        on error errMsg
-            return "ERR:" & errMsg
-        end try
-    end tell
-end timeout"#
-        );
+        let script = build_save_and_close_script(&abs, &raw_abs, doc_name);
 
         let out = run_osascript(&script)?;
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1065,6 +1080,62 @@ mod tests {
         assert!(block.contains("full name of d"));
         assert!(block.contains("POSIX path of"));
         assert!(block.contains("/tmp/dir_b/paper.docx"));
+    }
+
+    #[test]
+    fn save_and_close_script_guards_save_on_saved_property() {
+        let script = build_save_and_close_script(
+            Path::new("/tmp/manuscript.docx"),
+            Path::new("/tmp/manuscript.docx"),
+            "manuscript.docx",
+        );
+
+        assert!(script.contains("saved of targetDoc"));
+        assert!(script.contains("return \"CLOSED\""));
+        assert!(script.contains("return \"NOT_OPEN\""));
+
+        let dirty_idx = script
+            .find("if docSaved is false then")
+            .expect("missing dirty branch");
+        let else_idx = script[dirty_idx..]
+            .find("else")
+            .map(|rel| dirty_idx + rel)
+            .expect("missing unmodified else branch");
+        let end_if_idx = script[else_idx..]
+            .find("end if")
+            .map(|rel| else_idx + rel)
+            .expect("missing end if for saved branch");
+
+        let dirty_branch = &script[dirty_idx..else_idx];
+        let clean_branch = &script[else_idx..end_if_idx];
+
+        assert!(
+            dirty_branch.contains("save targetDoc"),
+            "dirty branch must save targetDoc: {dirty_branch}"
+        );
+        assert!(
+            dirty_branch.contains("close targetDoc saving yes"),
+            "dirty branch must close saving yes: {dirty_branch}"
+        );
+        assert!(
+            !dirty_branch.contains("close targetDoc saving no"),
+            "dirty branch must not discard unsaved edits: {dirty_branch}"
+        );
+
+        assert!(
+            !clean_branch.contains("save targetDoc"),
+            "unmodified branch must not call save targetDoc: {clean_branch}"
+        );
+        assert!(
+            clean_branch.contains("close targetDoc saving no"),
+            "unmodified branch must close saving no: {clean_branch}"
+        );
+        assert!(
+            !clean_branch.contains("saving yes"),
+            "unmodified branch must not pass saving yes: {clean_branch}"
+        );
+
+        assert_eq!(script.matches("save targetDoc").count(), 1);
     }
 
     #[test]

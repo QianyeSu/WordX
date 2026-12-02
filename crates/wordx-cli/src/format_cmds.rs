@@ -6,7 +6,8 @@ use wordx_pkg::DocxPackage;
 use wordx_review::format::resolve_scope;
 use wordx_review::numbering::sync_heading_numbering_fonts;
 use wordx_review::{
-    AlignKind, CleanOutlineReport, DocGridKind, FontTableAuditReport, FormatPreset, FormatReport,
+    AlignKind, BibParaHardeningOptions, BibParaHardeningReport, CleanOutlineReport,
+    CleanUnusedFontsReport, DocGridKind, FontTableAuditReport, FormatPreset, FormatReport,
     HardenBibliographyStyleOptions, HardenBibliographyStyleReport, HardenTocStylesOptions,
     HardenTocStylesReport, HeaderFooterKind, HeaderFooterListReport, HeaderFooterSlot, IndentSpec,
     LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, MathFormatOptions, MathFormatReport,
@@ -15,14 +16,15 @@ use wordx_review::{
     SetHeaderFooterResult, SetHeaderFooterSpec, StyleDef, StyleSpec, TextFormatSpec,
     TocInsertOptions, TocKind, UnlinkHeaderFooterResult, WatermarkResult, WatermarkSpec,
     apply_paragraph_style, apply_watermark, audit_font_table, clean_stray_outline_levels,
-    clear_direct_formatting, create_or_update_style, default_minimal_styles_xml,
-    ensure_styles_in_content_types, ensure_styles_in_rels, format_math, format_para, format_preset,
-    format_text, harden_bibliography_styles, harden_toc_styles, insert_section_break,
+    clean_unused_fonts_in_font_table, clear_direct_formatting, create_or_update_style,
+    default_minimal_styles_xml, ensure_styles_in_content_types, ensure_styles_in_rels, format_math,
+    format_para, format_preset, format_text, harden_bibliography_paragraphs_with_opts,
+    harden_bibliography_styles, harden_toc_styles, insert_section_break,
     insert_toc_field_with_opts, inspect_formatting, list_headers_footers, list_sections,
     list_styles, normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value,
-    parse_toc_level_range, resolve_style_id, set_header_footer, set_page_border,
-    set_section_page_numbers, sync_line_number_character_style, unlink_header_footer,
-    update_section_layout, wrap_range_as_landscape_section,
+    parse_toc_level_range, replace_font_in_font_table, replace_font_in_xml, resolve_style_id,
+    set_header_footer, set_page_border, set_section_page_numbers, sync_line_number_character_style,
+    unlink_header_footer, update_section_layout, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 
@@ -186,6 +188,107 @@ pub fn parse_outline_level_opt(raw: &str) -> Result<Option<u8>, String> {
     }
 }
 
+pub fn parse_replace_font_spec(raw: &str) -> Result<(String, String), String> {
+    let Some((from, to)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid --replace-font '{raw}' (expected 'FROM=TO')"
+        ));
+    };
+    if from.trim().is_empty() || to.trim().is_empty() {
+        return Err(format!(
+            "invalid --replace-font '{raw}' (both FROM and TO must be non-empty)"
+        ));
+    }
+    Ok((from.to_string(), to.to_string()))
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReplaceFontDocReport {
+    pub from: String,
+    pub to: String,
+    pub parts_updated: usize,
+    pub total_replacements: usize,
+    pub total_attrs_updated: usize,
+    pub font_table_replacements: usize,
+    pub font_table_duplicates_removed: usize,
+    pub updated_parts: Vec<String>,
+    pub dry_run: bool,
+    pub destination: Option<String>,
+}
+
+fn is_replace_font_xml_part(part: &str) -> bool {
+    matches!(
+        part,
+        "word/document.xml"
+            | "word/styles.xml"
+            | "word/footnotes.xml"
+            | "word/endnotes.xml"
+            | "word/numbering.xml"
+            | "word/comments.xml"
+    ) || ((part.starts_with("word/header") || part.starts_with("word/footer"))
+        && part.ends_with(".xml"))
+}
+
+pub fn apply_replace_font(
+    pkg: &mut DocxPackage,
+    from: &str,
+    to: &str,
+    dry_run: bool,
+) -> Result<ReplaceFontDocReport, String> {
+    if from.trim().is_empty() || to.trim().is_empty() {
+        return Err("both source font 'from' and target font 'to' must be non-empty".to_string());
+    }
+    let mut target_parts: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|p| is_replace_font_xml_part(p))
+        .collect();
+    target_parts.sort();
+
+    let mut report = ReplaceFontDocReport {
+        from: from.to_string(),
+        to: to.to_string(),
+        dry_run,
+        ..Default::default()
+    };
+
+    for part in target_parts {
+        let xml = pkg.read_part_string(&part).map_err(|e| e.to_string())?;
+        let (updated, rep) =
+            replace_font_in_xml(&xml, from, to).map_err(|e| format!("{part}: {e}"))?;
+        if rep.replacements > 0 && updated != xml {
+            report.parts_updated += 1;
+            report.total_replacements += rep.replacements;
+            report.total_attrs_updated += rep.attrs_updated;
+            report.updated_parts.push(part.clone());
+            if !dry_run {
+                pkg.set_part_string(&part, &updated);
+            }
+        }
+    }
+
+    if pkg.has_part("word/fontTable.xml") {
+        let ft_xml = pkg
+            .read_part_string("word/fontTable.xml")
+            .map_err(|e| e.to_string())?;
+        let (updated_ft, rep) = replace_font_in_font_table(&ft_xml, from, to)
+            .map_err(|e| format!("word/fontTable.xml: {e}"))?;
+        if rep.replacements > 0 && updated_ft != ft_xml {
+            report.parts_updated += 1;
+            report.total_replacements += rep.replacements;
+            report.total_attrs_updated += rep.attrs_updated;
+            report.font_table_replacements = rep.replacements;
+            report.font_table_duplicates_removed = rep.fonts_removed_duplicate;
+            report.updated_parts.push("word/fontTable.xml".to_string());
+            if !dry_run {
+                pkg.set_part_string("word/fontTable.xml", &updated_ft);
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[allow(clippy::too_many_arguments, dead_code)]
 pub fn cmd_format_text(
     input: &Path,
@@ -227,6 +330,7 @@ pub fn cmd_format_text(
         highlight,
         false,
         false,
+        None,
         commit,
         json_out,
     )
@@ -253,10 +357,78 @@ pub fn cmd_format_text_with_opts(
     highlight: Option<&str>,
     clear_char_spacing: bool,
     sync_numbering: bool,
+    replace_font: Option<&str>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let dest = output.unwrap_or(input);
+    if let Some(rf_spec) = replace_font {
+        let has_other_text_flags = all
+            || include_tables
+            || range.is_some()
+            || para.is_some()
+            || anchor.is_some()
+            || style.is_some()
+            || font.is_some()
+            || east_asia.is_some()
+            || size.is_some()
+            || color.is_some()
+            || bold.is_some()
+            || italic.is_some()
+            || caps.is_some()
+            || underline.is_some()
+            || highlight.is_some()
+            || clear_char_spacing
+            || sync_numbering;
+        if has_other_text_flags {
+            return Err(
+                "--replace-font operates package-wide and cannot be combined with scope or run-formatting flags"
+                    .to_string(),
+            );
+        }
+        let (from, to) = parse_replace_font_spec(rf_spec)?;
+        let dry_run = commit.dry_run;
+        let has_if_match = commit.expected_sha256.is_some();
+        let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+        let mut rep = apply_replace_font(&mut pkg, &from, &to, dry_run)?;
+        let save_rep = if rep.parts_updated > 0 || output.is_some() || has_if_match {
+            commit_package(&mut pkg, input, dest, false, commit)?
+        } else {
+            None
+        };
+        rep.destination = save_rep.map(|sr| sr.destination.display().to_string());
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        } else if let Some(ref d) = rep.destination {
+            println!(
+                "[OK] Replaced font '{}' -> '{}' ({} element(s), {} attr(s) across {} part(s)) -> {}",
+                rep.from,
+                rep.to,
+                rep.total_replacements,
+                rep.total_attrs_updated,
+                rep.parts_updated,
+                d
+            );
+        } else if dry_run {
+            println!(
+                "[DRY-RUN] Would replace font '{}' -> '{}' ({} element(s), {} attr(s) across {} part(s)).",
+                rep.from,
+                rep.to,
+                rep.total_replacements,
+                rep.total_attrs_updated,
+                rep.parts_updated
+            );
+        } else {
+            println!(
+                "[OK] Font '{}' not found (0 replacement(s), document unchanged).",
+                rep.from
+            );
+        }
+        return Ok(());
+    }
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
     let doc_xml = pkg
         .read_part_string("word/document.xml")
@@ -1096,6 +1268,125 @@ pub fn apply_format_fonts(pkg: &DocxPackage) -> Result<FontTableAuditReport, Str
     .map_err(|e| e.to_string())
 }
 
+fn is_font_reference_xml_part(part: &str) -> bool {
+    matches!(
+        part,
+        "word/document.xml"
+            | "word/styles.xml"
+            | "word/numbering.xml"
+            | "word/footnotes.xml"
+            | "word/endnotes.xml"
+            | "word/comments.xml"
+    ) || ((part.starts_with("word/header")
+        || part.starts_with("word/footer")
+        || part.starts_with("word/theme/"))
+        && part.ends_with(".xml"))
+}
+
+pub fn apply_clean_unused_fonts(
+    pkg: &mut DocxPackage,
+    dry_run: bool,
+) -> Result<CleanUnusedFontsReport, String> {
+    if !pkg.has_part("word/fontTable.xml") {
+        return Ok(CleanUnusedFontsReport {
+            removed_fonts: Vec::new(),
+            kept_fonts: 0,
+            removed_rels: 0,
+        });
+    }
+    let ft_xml = pkg
+        .read_part_string("word/fontTable.xml")
+        .map_err(|e| e.to_string())?;
+    let ft_rels_xml = if pkg.has_part("word/_rels/fontTable.xml.rels") {
+        Some(
+            pkg.read_part_string("word/_rels/fontTable.xml.rels")
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let mut ref_part_names: Vec<String> = pkg
+        .part_names()
+        .into_iter()
+        .filter(|p| is_font_reference_xml_part(p))
+        .collect();
+    ref_part_names.sort();
+    let mut ref_xmls = Vec::with_capacity(ref_part_names.len());
+    for part in &ref_part_names {
+        ref_xmls.push(pkg.read_part_string(part).map_err(|e| e.to_string())?);
+    }
+    let ref_slices: Vec<&str> = ref_xmls.iter().map(String::as_str).collect();
+
+    let (updated_ft, updated_rels, rep) =
+        clean_unused_fonts_in_font_table(&ft_xml, ft_rels_xml.as_deref(), &ref_slices)
+            .map_err(|e| e.to_string())?;
+
+    if !dry_run && (!rep.removed_fonts.is_empty() || rep.removed_rels > 0) {
+        if updated_ft != ft_xml {
+            pkg.set_part_string("word/fontTable.xml", &updated_ft);
+        }
+        if let Some(new_rels) = updated_rels
+            && ft_rels_xml.as_deref() != Some(new_rels.as_str())
+        {
+            pkg.set_part_string("word/_rels/fontTable.xml.rels", &new_rels);
+        }
+    }
+
+    Ok(rep)
+}
+
+pub fn cmd_format_fonts_clean(
+    input: &Path,
+    output: Option<&Path>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let has_if_match = commit.expected_sha256.is_some();
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let rep = apply_clean_unused_fonts(&mut pkg, dry_run)?;
+    let changed = !rep.removed_fonts.is_empty() || rep.removed_rels > 0;
+    let save_rep = if changed || output.is_some() || has_if_match {
+        commit_package(&mut pkg, input, dest, false, commit)?
+    } else {
+        None
+    };
+
+    #[derive(Serialize)]
+    struct CleanUnusedFontsCliReport {
+        #[serde(flatten)]
+        report: CleanUnusedFontsReport,
+        dry_run: bool,
+        destination: Option<String>,
+    }
+    let out = CleanUnusedFontsCliReport {
+        report: rep,
+        dry_run,
+        destination: save_rep.map(|sr| sr.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Cleaned unused fonts (removed={}, kept={}, removed_rels={}){}",
+            out.report.removed_fonts.len(),
+            out.report.kept_fonts,
+            out.report.removed_rels,
+            out.destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 pub fn cmd_format_fonts(path: &Path, json_out: bool) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
     let rep = apply_format_fonts(&pkg)?;
@@ -1723,20 +2014,55 @@ pub struct FormatBibStyleOptions {
     pub space_before_twips: Option<u32>,
     pub space_after_twips: Option<u32>,
     pub line_spacing: Option<String>,
+    pub size: Option<String>,
+    pub keep_next_bilingual: bool,
     pub create_if_missing: Option<bool>,
     pub create_zotero_bibliography: bool,
     pub dry_run: bool,
 }
 
-pub fn apply_format_bib_style(
+#[derive(Debug, Clone, Serialize)]
+pub struct FormatBibStyleFullReport {
+    #[serde(flatten)]
+    pub styles: HardenBibliographyStyleReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paragraphs: Option<BibParaHardeningReport>,
+}
+
+impl FormatBibStyleFullReport {
+    pub fn total_changes(&self) -> usize {
+        self.styles.styles_updated
+            + self.styles.styles_created
+            + self
+                .paragraphs
+                .as_ref()
+                .map_or(0, |p| p.keep_next_added + p.runs_resized + p.paras_resized)
+    }
+}
+
+pub fn parse_bib_size_half_pt(raw: &str) -> Result<u32, String> {
+    let pt = parse_font_size_pt(raw).map_err(|e| e.to_string())?;
+    Ok((pt * 2.0).round().max(1.0) as u32)
+}
+
+pub fn apply_format_bib_style_full(
     pkg: &mut DocxPackage,
     opts: &FormatBibStyleOptions,
-) -> Result<HardenBibliographyStyleReport, String> {
+) -> Result<FormatBibStyleFullReport, String> {
+    let font_size_half_pt = opts
+        .size
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_bib_size_half_pt)
+        .transpose()?;
+
     let mut harden_opts = HardenBibliographyStyleOptions {
         font: opts.latin_font.clone(),
         east_asia_font: opts.cjk_font.clone(),
         space_before_twips: opts.space_before_twips,
         space_after_twips: opts.space_after_twips,
+        font_size_half_pt,
         create_zotero_bibliography: opts.create_zotero_bibliography,
         dry_run: opts.dry_run,
         ..Default::default()
@@ -1760,14 +2086,49 @@ pub fn apply_format_bib_style(
     };
     let (updated_styles, rep) =
         harden_bibliography_styles(&base_styles, &harden_opts).map_err(|e| e.to_string())?;
-    let total_changed = rep.styles_updated + rep.styles_created;
-    if !opts.dry_run && total_changed > 0 && updated_styles != base_styles {
+    let styles_changed = rep.styles_updated + rep.styles_created;
+    if !opts.dry_run && styles_changed > 0 && updated_styles != base_styles {
         pkg.set_part_string("word/styles.xml", &updated_styles);
         if !styles_existed {
             ensure_styles_part_registered(pkg)?;
         }
     }
-    Ok(rep)
+
+    let paragraphs = if (font_size_half_pt.is_some() || opts.keep_next_bilingual)
+        && pkg.has_part("word/document.xml")
+    {
+        let doc_xml = pkg
+            .read_part_string("word/document.xml")
+            .map_err(|e| e.to_string())?;
+        let para_opts = BibParaHardeningOptions {
+            font_size_half_pt,
+            keep_next_bilingual: opts.keep_next_bilingual,
+            dry_run: opts.dry_run,
+        };
+        let (updated_doc, para_rep) =
+            harden_bibliography_paragraphs_with_opts(&doc_xml, &para_opts)
+                .map_err(|e| e.to_string())?;
+        let para_changed =
+            para_rep.keep_next_added + para_rep.runs_resized + para_rep.paras_resized;
+        if !opts.dry_run && para_changed > 0 && updated_doc != doc_xml {
+            pkg.set_part_string("word/document.xml", &updated_doc);
+        }
+        Some(para_rep)
+    } else {
+        None
+    };
+
+    Ok(FormatBibStyleFullReport {
+        styles: rep,
+        paragraphs,
+    })
+}
+
+pub fn apply_format_bib_style(
+    pkg: &mut DocxPackage,
+    opts: &FormatBibStyleOptions,
+) -> Result<HardenBibliographyStyleReport, String> {
+    apply_format_bib_style_full(pkg, opts).map(|f| f.styles)
 }
 
 pub fn cmd_format_bib_style(
@@ -1780,8 +2141,8 @@ pub fn cmd_format_bib_style(
     let dest = output.unwrap_or(input);
     let has_if_match = commit.expected_sha256.is_some();
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
-    let rep = apply_format_bib_style(&mut pkg, opts)?;
-    let total_changed = rep.styles_updated + rep.styles_created;
+    let full = apply_format_bib_style_full(&mut pkg, opts)?;
+    let total_changed = full.total_changes();
     let save_rep = if total_changed > 0 || output.is_some() || has_if_match {
         commit_package(&mut pkg, input, dest, false, commit)?
     } else {
@@ -1791,11 +2152,11 @@ pub fn cmd_format_bib_style(
     #[derive(Serialize)]
     struct BibStyleCliReport {
         #[serde(flatten)]
-        report: HardenBibliographyStyleReport,
+        report: FormatBibStyleFullReport,
         destination: Option<String>,
     }
     let out = BibStyleCliReport {
-        report: rep,
+        report: full,
         destination: save_rep.map(|r| r.destination.display().to_string()),
     };
     if json_out {
@@ -1804,19 +2165,30 @@ pub fn cmd_format_bib_style(
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
         );
     } else {
-        let prefix = if out.report.dry_run {
+        let prefix = if out.report.styles.dry_run {
             "[DRY-RUN]"
         } else {
             "[OK]"
         };
+        let para_note = out
+            .report
+            .paragraphs
+            .as_ref()
+            .map(|p| {
+                format!(
+                    ", bib_paras={}, keep_next_added={}, runs_resized={}, paras_resized={}",
+                    p.bib_paragraphs_scanned, p.keep_next_added, p.runs_resized, p.paras_resized
+                )
+            })
+            .unwrap_or_default();
         println!(
-            "{prefix} Hardened bibliography styles (updated={}, created={}, unchanged={}, hanging={}tw, fonts={}/{}){}",
-            out.report.styles_updated,
-            out.report.styles_created,
-            out.report.unchanged_styles.len(),
-            out.report.hanging_twips,
-            out.report.latin_font,
-            out.report.east_asia_font,
+            "{prefix} Hardened bibliography styles (updated={}, created={}, unchanged={}, hanging={}tw, fonts={}/{}{para_note}){}",
+            out.report.styles.styles_updated,
+            out.report.styles.styles_created,
+            out.report.styles.unchanged_styles.len(),
+            out.report.styles.hanging_twips,
+            out.report.styles.latin_font,
+            out.report.styles.east_asia_font,
             out.destination
                 .as_deref()
                 .map(|d| format!(" -> {d}"))
@@ -2832,6 +3204,7 @@ mod tests {
             None,
             true,
             false,
+            None,
             CommitOptions::default(),
             false,
         )
@@ -2876,5 +3249,195 @@ mod tests {
         assert!(!xml.contains("<w:w w:val="));
         assert!(xml.contains(r#"w:before="0""#));
         assert!(xml.contains(r#"w:after="120""#));
+    }
+
+    #[test]
+    fn issue_276_replace_font_clean_unused_fonts_and_bib_style_size_keep_next_idempotent() {
+        // 1. parse_replace_font_spec validates FROM=TO
+        assert_eq!(
+            parse_replace_font_spec("OldFont=SimSun").unwrap(),
+            ("OldFont".to_string(), "SimSun".to_string())
+        );
+        for bad in [
+            "",
+            "NoEquals",
+            "=SimSun",
+            "OldFont=",
+            "  =SimSun",
+            "OldFont=  ",
+        ] {
+            assert!(
+                parse_replace_font_spec(bad).is_err(),
+                "expected invalid replace-font spec '{bad}'"
+            );
+        }
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_276_test");
+        let dir = _dir_guard.path();
+        let path = dir.join("doc.docx");
+        crate::commands::apply_new(&path, "blank", "a4", Some("Fmt276"), Some("Tester"), false)
+            .unwrap();
+
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="OldFont" w:eastAsia="OldFont"/></w:rPr><w:t>Body</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>参考文献</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t>[1] 赵明, 王伟. 模拟研究[J]. 科学通报, 2024, 69(1): 1-10.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t>Zhao M, Wang W. Synthetic study[J]. Chinese Science Bulletin, 2024, 69(1): 1-10.</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/styles.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:rFonts w:eastAsia="OldFont"/></w:rPr></w:style>"#,
+                r#"</w:styles>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/header1.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="OldFont"/></w:rPr><w:t>Header</w:t></w:r></w:p>"#,
+                r#"</w:hdr>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/comments.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:comment w:id="1" w:author="Tester"><w:p><w:r><w:rPr><w:rFonts w:eastAsia="OldFont"/></w:rPr><w:t>Comment</w:t></w:r></w:p></w:comment>"#,
+                r#"</w:comments>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/fontTable.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+                r#"<w:font w:name="OldFont"/>"#,
+                r#"<w:font w:name="UnusedGhostFont"><w:embedRegular r:id="rIdGhost"/></w:font>"#,
+                r#"</w:fonts>"#,
+            ),
+        );
+        pkg.set_part_string(
+            "word/_rels/fontTable.xml.rels",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+                r#"<Relationship Id="rIdGhost" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/font1.odttf"/>"#,
+                r#"</Relationships>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        // 2. format text --replace-font renames across body, styles, header, and fontTable
+        cmd_format_text_with_opts(
+            &path,
+            None,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some("OldFont=SimSun"),
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+        let pkg_rf = DocxPackage::open(&path).unwrap();
+        assert!(
+            !pkg_rf
+                .read_part_string("word/document.xml")
+                .unwrap()
+                .contains("OldFont")
+        );
+        assert!(
+            pkg_rf
+                .read_part_string("word/styles.xml")
+                .unwrap()
+                .contains("SimSun")
+        );
+        assert!(
+            pkg_rf
+                .read_part_string("word/header1.xml")
+                .unwrap()
+                .contains("SimSun")
+        );
+        assert!(
+            pkg_rf
+                .read_part_string("word/comments.xml")
+                .unwrap()
+                .contains("SimSun")
+        );
+        assert!(
+            !pkg_rf
+                .read_part_string("word/comments.xml")
+                .unwrap()
+                .contains("OldFont")
+        );
+        assert!(
+            pkg_rf
+                .read_part_string("word/fontTable.xml")
+                .unwrap()
+                .contains(r#"w:name="SimSun""#)
+        );
+
+        // 3. format fonts --clean-unused removes UnusedGhostFont and orphaned rel, idempotent on 2nd run
+        cmd_format_fonts_clean(&path, None, CommitOptions::default(), false).unwrap();
+        let mut pkg_clean = DocxPackage::open(&path).unwrap();
+        let ft_after = pkg_clean.read_part_string("word/fontTable.xml").unwrap();
+        assert!(!ft_after.contains("UnusedGhostFont"), "{ft_after}");
+        assert!(ft_after.contains("SimSun"), "{ft_after}");
+        let rels_after = pkg_clean
+            .read_part_string("word/_rels/fontTable.xml.rels")
+            .unwrap();
+        assert!(!rels_after.contains("rIdGhost"), "{rels_after}");
+        let clean2 = apply_clean_unused_fonts(&mut pkg_clean, false).unwrap();
+        assert!(clean2.removed_fonts.is_empty());
+        assert_eq!(clean2.removed_rels, 0);
+        assert!(pkg_clean.modified_part_names().is_empty());
+
+        // 4. format bib-style --size 六号 --keep-next-bilingual applies 15 half-pt + keepNext & is idempotent
+        let bib_opts = FormatBibStyleOptions {
+            latin_font: Some("Times New Roman".to_string()),
+            cjk_font: Some("SimSun".to_string()),
+            hanging_indent: Some("420".to_string()),
+            size: Some("六号".to_string()),
+            keep_next_bilingual: true,
+            ..Default::default()
+        };
+        cmd_format_bib_style(&path, None, &bib_opts, CommitOptions::default(), false).unwrap();
+        let mut pkg_bib = DocxPackage::open(&path).unwrap();
+        let styles_bib = pkg_bib.read_part_string("word/styles.xml").unwrap();
+        assert!(styles_bib.contains(r#"w:sz w:val="15""#), "{styles_bib}");
+        let doc_bib = pkg_bib.read_part_string("word/document.xml").unwrap();
+        assert!(doc_bib.contains(r#"w:sz w:val="15""#), "{doc_bib}");
+        assert!(doc_bib.contains("<w:keepNext/>"), "{doc_bib}");
+
+        // Second pass must be zero-touch
+        let full2 = apply_format_bib_style_full(&mut pkg_bib, &bib_opts).unwrap();
+        assert_eq!(full2.total_changes(), 0, "{full2:?}");
+        assert!(pkg_bib.modified_part_names().is_empty());
     }
 }

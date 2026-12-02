@@ -5,28 +5,30 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::Serialize;
 use wordx_cite::{
-    BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationInsertMode, CitationItemSpec,
-    CitationKind, CiteAuditReport, CiteImportOptions, CiteMergeOptions, CiteMergeReport,
-    CiteRepairReport, CustomXmlCiteMetadata, DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS,
-    EndnoteTempBuilder, ExportedBibReport, MutateCitationResult, PreviewCiteStyle,
-    RelinkPlainReport, RepairOptions, ResolvedCitationItem, StyleInstallReport, StyleListReport,
-    StyleSearchReport, SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport,
+    AuthorCase, BbtClient, BibEntry, BibExportFormat, BibFileBackend, CitationAuditOptions,
+    CitationInsertMode, CitationItemSpec, CitationKind, CiteAuditReport, CiteImportOptions,
+    CiteMergeOptions, CiteMergeReport, CiteRepairReport, CustomXmlCiteMetadata,
+    DEFAULT_BBT_ENDPOINT, DEFAULT_BBT_TIMEOUT_MS, EndnoteTempBuilder, ExportedBibReport,
+    MutateCitationResult, PreviewCiteStyle, RelinkPlainReport, RepairOptions, ResolvedCitationItem,
+    StyleInstallReport, StyleListReport, StyleSearchReport, SyncItemDataOptions,
+    SyncItemDataReport, SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport,
     UnformatEndNoteReport, UpgradeTempReport, ZoteroImportOptions, ZoteroImportReport,
     ZoteroLibraryInfo, ZoteroLiveBuilder, ZoteroPlaceholderBackend, ZoteroPrefs, ZoteroPrefsPatch,
-    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts, build_zotero_bib_field_xml,
-    collect_cited_keys_and_dois, detect_citations_in_part, discover_zotero_styles_dir,
-    ensure_custom_props_in_content_types, ensure_custom_props_in_root_rels, ensure_zotero_prefs,
-    export_embedded_citations_in_parts, format_author_year_items, generate_citation_id,
-    get_csl_style_info, import_bib_files_to_zotero_with_opts, inspect_custom_xml_zotero_metadata,
-    install_csl_style, list_csl_styles, mark_zotero_has_bibliography,
-    merge_zotero_citation_fields_in_parts, mutate_zotero_citation_items_with_specs,
-    parse_bib_export_format, read_zotero_prefs, redact_home_path, relink_plain_citations_in_parts,
-    repair_citations_in_parts_with_options, resolve_journal_style, resolved_item_to_citation_item,
-    scan_word_sources_in_parts, search_csl_styles,
-    sync_zotero_citation_previews_in_parts_with_options, unformat_endnote_citations_in_parts,
+    ZoteroSearchFilter, ZoteroSqliteBackend, audit_citations_in_parts_with_options,
+    build_zotero_bib_field_xml, collect_cited_keys_and_dois, detect_citations_in_part,
+    discover_zotero_styles_dir, ensure_custom_props_in_content_types,
+    ensure_custom_props_in_root_rels, ensure_zotero_prefs, export_embedded_citations_in_parts,
+    format_author_year_items, generate_citation_id, get_csl_style_info,
+    import_bib_files_to_zotero_with_opts, inspect_custom_xml_zotero_metadata, install_csl_style,
+    list_csl_styles, mark_zotero_has_bibliography, merge_zotero_citation_fields_in_parts,
+    mutate_zotero_citation_items_with_specs, parse_bib_export_format, read_zotero_prefs,
+    redact_home_path, relink_plain_citations_in_parts, repair_citations_in_parts_with_options,
+    resolve_journal_style, resolved_item_to_citation_item, scan_word_sources_in_parts,
+    search_csl_styles, sync_zotero_citation_previews_in_parts_with_options,
+    sync_zotero_itemdata_in_parts, unformat_endnote_citations_in_parts,
     upgrade_temp_citations_in_parts, validate_citations, write_zotero_prefs,
 };
-use wordx_pkg::DocxPackage;
+use wordx_pkg::{DocxPackage, decode_xml_bytes_to_string};
 use wordx_review::{
     EditOptions, HardenBibliographyStyleReport, ParaSelector, RichMode, TrackChangeBuilder,
     resolve_paragraph,
@@ -1225,6 +1227,7 @@ pub fn apply_cite_inject_with_bbt_and_library(
         mode: RichMode::Markup,
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
     let mut tb = if track {
         Some(TrackChangeBuilder::new(
@@ -2055,6 +2058,16 @@ pub fn apply_cite_sync_preview_with_options(
     Ok(rep)
 }
 
+pub fn parse_author_case(raw: &str) -> Result<AuthorCase, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "upper" | "uppercase" | "all-caps" | "all_caps" => Ok(AuthorCase::Upper),
+        "title" | "titlecase" | "title-case" | "title_case" => Ok(AuthorCase::Title),
+        other => Err(format!(
+            "unknown author case '{other}' (expected upper|title)"
+        )),
+    }
+}
+
 pub fn apply_cite_sync_preview_with_opts(
     pkg: &mut DocxPackage,
     style_mode: PreviewCiteStyle,
@@ -2066,20 +2079,24 @@ pub fn apply_cite_sync_preview_with_opts(
         SyncPreviewOptions {
             with_bib,
             bilingual: false,
+            author_case: AuthorCase::Upper,
         },
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_cite_sync_preview(
     input: &Path,
     output: Option<&Path>,
     style_mode_raw: &str,
     with_bib: bool,
     bilingual: bool,
+    author_case_raw: &str,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
     let style_mode = parse_preview_cite_style(style_mode_raw)?;
+    let author_case = parse_author_case(author_case_raw)?;
     let dest = output.unwrap_or(input);
     let dry_run = commit.dry_run;
     let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
@@ -2089,6 +2106,7 @@ pub fn cmd_cite_sync_preview(
         SyncPreviewOptions {
             with_bib,
             bilingual,
+            author_case,
         },
     )?;
     let save_rep = commit_package(&mut pkg, input, dest, false, commit)?;
@@ -2122,6 +2140,141 @@ pub fn cmd_cite_sync_preview(
                 c.field_index, c.before, c.after
             );
         }
+    }
+    Ok(())
+}
+
+pub fn parse_csl_json_items_str(raw: &str) -> Result<Vec<serde_json::Value>, String> {
+    let clean = raw.trim_start_matches('\u{FEFF}').trim();
+    if clean.is_empty() {
+        return Err("CSL-JSON input is empty".to_string());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(clean).map_err(|e| format!("invalid CSL-JSON: {e}"))?;
+    match val {
+        serde_json::Value::Array(items) => Ok(items),
+        serde_json::Value::Object(mut map) => match map.remove("items") {
+            Some(serde_json::Value::Array(items)) => Ok(items),
+            _ => Err(
+                "expected CSL-JSON top-level array `[...]` or object `{\"items\": [...]}`"
+                    .to_string(),
+            ),
+        },
+        _ => Err(
+            "expected CSL-JSON top-level array `[...]` or object `{\"items\": [...]}`".to_string(),
+        ),
+    }
+}
+
+pub fn read_csl_json_items_file(path: &Path) -> Result<Vec<serde_json::Value>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("failed to read CSL-JSON '{}': {e}", path.display()))?;
+    let text = decode_xml_bytes_to_string(&path.display().to_string(), bytes)
+        .map_err(|e| format!("failed to decode CSL-JSON '{}': {e}", path.display()))?;
+    parse_csl_json_items_str(&text)
+}
+
+pub fn apply_cite_sync_itemdata(
+    pkg: &mut DocxPackage,
+    csl_json_items: &[serde_json::Value],
+    opts: &SyncItemDataOptions,
+) -> Result<SyncItemDataReport, String> {
+    let mut part_pairs = Vec::new();
+    for fixed in [
+        "word/document.xml",
+        "word/footnotes.xml",
+        "word/endnotes.xml",
+    ] {
+        if pkg.has_part(fixed) {
+            let xml = pkg.read_part_string(fixed).map_err(|e| e.to_string())?;
+            part_pairs.push((fixed.to_string(), xml));
+        }
+    }
+    let parts_ref: Vec<(&str, &str)> = part_pairs
+        .iter()
+        .map(|(n, x)| (n.as_str(), x.as_str()))
+        .collect();
+    let (updated_parts, rep) = sync_zotero_itemdata_in_parts(&parts_ref, csl_json_items, opts)
+        .map_err(|e| e.to_string())?;
+    if !opts.dry_run {
+        for (part_name, updated_xml) in updated_parts {
+            pkg.set_part_string(&part_name, &updated_xml);
+        }
+    }
+    Ok(rep)
+}
+
+#[derive(Debug, Serialize)]
+pub struct CiteSyncItemDataCliReport {
+    #[serde(flatten)]
+    pub report: SyncItemDataReport,
+    pub destination: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_sync_itemdata(
+    input: &Path,
+    output: Option<&Path>,
+    from_json: Option<&Path>,
+    detach_stale_uris: bool,
+    detach_uris: Vec<String>,
+    commit: CommitOptions,
+    json_out: bool,
+) -> Result<(), String> {
+    let clean_detach_uris: Vec<String> = detach_uris
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if from_json.is_none() && !detach_stale_uris && clean_detach_uris.is_empty() {
+        return Err(
+            "specify --from-json <PATH> and/or --detach-stale-uris / --detach-uris".to_string(),
+        );
+    }
+    let csl_items = match from_json {
+        Some(p) => read_csl_json_items_file(p)?,
+        None => Vec::new(),
+    };
+    let dest = output.unwrap_or(input);
+    let dry_run = commit.dry_run;
+    let has_if_match = commit.expected_sha256.is_some();
+    let mut pkg = DocxPackage::open(input).map_err(|e| e.to_string())?;
+    let opts = SyncItemDataOptions {
+        dry_run,
+        detach_stale_uris,
+        detach_uris: clean_detach_uris,
+    };
+    let rep = apply_cite_sync_itemdata(&mut pkg, &csl_items, &opts)?;
+    let changed = rep.fields_updated > 0 || rep.items_updated > 0 || rep.uris_detached > 0;
+    let save_rep = if changed || output.is_some() || has_if_match {
+        commit_package(&mut pkg, input, dest, false, commit)?
+    } else {
+        None
+    };
+
+    let cli_rep = CiteSyncItemDataCliReport {
+        report: rep,
+        destination: save_rep.map(|r| r.destination.display().to_string()),
+    };
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&cli_rep).map_err(|e| e.to_string())?
+        );
+    } else {
+        let prefix = if dry_run { "[DRY-RUN]" } else { "[OK]" };
+        println!(
+            "{prefix} Synced embedded Zotero itemData (fields_scanned={}, fields_updated={}, items_updated={}, uris_detached={}){}",
+            cli_rep.report.fields_scanned,
+            cli_rep.report.fields_updated,
+            cli_rep.report.items_updated,
+            cli_rep.report.uris_detached,
+            cli_rep
+                .destination
+                .as_deref()
+                .map(|d| format!(" -> {d}"))
+                .unwrap_or_default()
+        );
     }
     Ok(())
 }
@@ -2360,6 +2513,7 @@ pub fn apply_cite_audit(
     )
 }
 
+#[allow(dead_code)]
 pub fn apply_cite_audit_in_library(
     pkg: &DocxPackage,
     explicit_db: Option<&Path>,
@@ -2379,6 +2533,7 @@ pub fn apply_cite_audit_in_library(
     Ok(rep)
 }
 
+#[allow(dead_code)]
 pub fn apply_cite_audit_in_library_with_wal(
     pkg: &DocxPackage,
     explicit_db: Option<&Path>,
@@ -2386,6 +2541,27 @@ pub fn apply_cite_audit_in_library_with_wal(
     bib_file: Option<&Path>,
     collection: Option<&str>,
     library: Option<&str>,
+) -> Result<(CiteAuditReport, bool), String> {
+    apply_cite_audit_in_library_with_wal_and_options(
+        pkg,
+        explicit_db,
+        config_override,
+        bib_file,
+        collection,
+        library,
+        CitationAuditOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_cite_audit_in_library_with_wal_and_options(
+    pkg: &DocxPackage,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    collection: Option<&str>,
+    library: Option<&str>,
+    options: CitationAuditOptions,
 ) -> Result<(CiteAuditReport, bool), String> {
     let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
     if bib_file.is_some() && explicit_db.is_some() {
@@ -2418,7 +2594,11 @@ pub fn apply_cite_audit_in_library_with_wal(
         let backend = BibFileBackend::open(bib_path).map_err(|e| e.to_string())?;
         let entries = backend.entries().to_vec();
         (Some(entries.clone()), Some(entries))
-    } else if explicit_db.is_some() || collection.is_some() || clean_library.is_some() {
+    } else if explicit_db.is_some()
+        || collection.is_some()
+        || clean_library.is_some()
+        || options.check_db_uri_drift
+    {
         let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
             .map_err(|e| e.to_string())?;
         wal_warning = backend.wal_uncheckpointed_warning();
@@ -2446,11 +2626,12 @@ pub fn apply_cite_audit_in_library_with_wal(
         (None, None)
     };
 
-    let rep = audit_citations_in_parts(
+    let rep = audit_citations_in_parts_with_options(
         &parts_ref,
         custom_xml.as_deref(),
         library_entries.as_deref(),
         uncited_scope_entries.as_deref(),
+        options,
     )
     .map_err(|e| e.to_string())?;
     Ok((rep, wal_warning))
@@ -2476,6 +2657,7 @@ pub fn cmd_cite_audit(
     )
 }
 
+#[allow(dead_code)]
 pub fn cmd_cite_audit_in_library(
     path: &Path,
     explicit_db: Option<&Path>,
@@ -2485,14 +2667,38 @@ pub fn cmd_cite_audit_in_library(
     library: Option<&str>,
     json_out: bool,
 ) -> Result<(), String> {
+    cmd_cite_audit_in_library_with_options(
+        path,
+        explicit_db,
+        config_override,
+        bib_file,
+        collection,
+        library,
+        CitationAuditOptions::default(),
+        json_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_cite_audit_in_library_with_options(
+    path: &Path,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    collection: Option<&str>,
+    library: Option<&str>,
+    options: CitationAuditOptions,
+    json_out: bool,
+) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let (rep, wal_warning) = apply_cite_audit_in_library_with_wal(
+    let (rep, wal_warning) = apply_cite_audit_in_library_with_wal_and_options(
         &pkg,
         explicit_db,
         config_override,
         bib_file,
         collection,
         library,
+        options,
     )?;
 
     if json_out {
@@ -4610,6 +4816,7 @@ mod tests {
             SyncPreviewOptions {
                 with_bib: true,
                 bilingual: false,
+                author_case: AuthorCase::Upper,
             },
         )
         .unwrap();
@@ -5114,5 +5321,225 @@ mod tests {
 
             drop(writer);
         }
+    }
+
+    #[test]
+    fn issue_276_author_case_db_uri_drift_and_sync_itemdata_cli() {
+        let dir_guard = temp_dir("issue276_cite_cli");
+        let dir = dir_guard.path();
+
+        // 1. parse_author_case & parse_csl_json_items_str (BOM array + {items:[]} + errors)
+        assert_eq!(parse_author_case("upper").unwrap(), AuthorCase::Upper);
+        assert_eq!(parse_author_case("title").unwrap(), AuthorCase::Title);
+        assert!(parse_author_case("mixed").is_err());
+
+        let bom_arr = "\u{FEFF}[{\"id\":\"DRFT0001\",\"language\":\"zh-CN\"}]";
+        assert_eq!(parse_csl_json_items_str(bom_arr).unwrap().len(), 1);
+        let obj_items = r#"{"items":[{"id":"DRFT0001","language":"zh-CN"}]}"#;
+        assert_eq!(parse_csl_json_items_str(obj_items).unwrap().len(), 1);
+        assert!(parse_csl_json_items_str("{}").is_err());
+
+        // 2. Build synthetic SQLite DB with live item DRFT0001 (uppercase ZHAO, no language)
+        let db_path = dir.join("zotero.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(concat!(
+                "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
+                "INSERT INTO settings VALUES ('account', 'userID', '99999');",
+                "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);",
+                "INSERT INTO itemTypes VALUES (1, 'journalArticle');",
+                "CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);",
+                "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, key TEXT, dateModified TEXT);",
+                "INSERT INTO items VALUES (1, 1, 'DRFT0001', '2026-01-01');",
+                "CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);",
+                "INSERT INTO fieldsCombined VALUES (1, 'title'), (2, 'date');",
+                "CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);",
+                "INSERT INTO itemDataValues VALUES (1, 'Synthetic Climate Study'), (2, '2025');",
+                "CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);",
+                "INSERT INTO itemData VALUES (1, 1, 1), (1, 2, 2);",
+                "CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);",
+                "INSERT INTO creatorTypes VALUES (1, 'author');",
+                "CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);",
+                "INSERT INTO creators VALUES (1, 'Ming', 'ZHAO', 0);",
+                "CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);",
+                "INSERT INTO itemCreators VALUES (1, 1, 1, 0);",
+            ))
+            .unwrap();
+        }
+
+        // 3. Build synthetic DOCX with Zotero citation pointing to live DB URI + ZOTERO_BIBL
+        let docx_path = dir.join("manuscript.docx");
+        crate::commands::apply_new(
+            &docx_path,
+            "blank",
+            "a4",
+            Some("Cite276"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+        let cite_json = serde_json::json!({
+            "citationID": "c276test1",
+            "properties": { "formattedCitation": "[1]", "plainCitation": "[1]", "noteIndex": 0 },
+            "citationItems": [{
+                "id": "DRFT0001",
+                "uris": ["http://zotero.org/users/99999/items/DRFT0001"],
+                "itemData": {
+                    "id": "DRFT0001",
+                    "type": "article-journal",
+                    "title": "Synthetic Climate Study",
+                    "language": "zh-CN",
+                    "author": [{ "family": "Zhao", "given": "Ming" }],
+                    "issued": { "date-parts": [[2025]] },
+                    "container-title": "Journal of Tests"
+                }
+            }],
+            "schema": "https://github.com/citation-style-language/schema/raw/master/csl-citation.json"
+        });
+        let instr_cite = format!(
+            " ADDIN ZOTERO_ITEM CSL_CITATION {} ",
+            serde_json::to_string(&cite_json).unwrap()
+        );
+        let instr_bibl =
+            r#" ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY "#;
+        let doc_xml = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Body claim </w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>[1]</w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>Placeholder</w:t></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+            escape_xml_text(&instr_cite),
+            escape_xml_text(instr_bibl),
+        );
+        let mut pkg = DocxPackage::open(&docx_path).unwrap();
+        pkg.set_part_string("word/document.xml", &doc_xml);
+        commit_package(
+            &mut pkg,
+            &docx_path,
+            &docx_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        // 4. cite audit --check-db-uri-drift detects ZOTERO_DB_URI_DRIFT, default does not
+        let pkg_read = DocxPackage::open(&docx_path).unwrap();
+        let (rep_default, _) = apply_cite_audit_in_library_with_wal_and_options(
+            &pkg_read,
+            Some(&db_path),
+            None,
+            None,
+            None,
+            None,
+            CitationAuditOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            !rep_default
+                .findings
+                .iter()
+                .any(|f| f.code == "ZOTERO_DB_URI_DRIFT")
+        );
+        let (rep_drift, _) = apply_cite_audit_in_library_with_wal_and_options(
+            &pkg_read,
+            Some(&db_path),
+            None,
+            None,
+            None,
+            None,
+            CitationAuditOptions {
+                check_db_uri_drift: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            rep_drift
+                .findings
+                .iter()
+                .any(|f| f.code == "ZOTERO_DB_URI_DRIFT"
+                    && f.item_key.as_deref() == Some("DRFT0001")),
+            "expected ZOTERO_DB_URI_DRIFT: {:?}",
+            rep_drift.findings
+        );
+
+        // 5. cite sync-preview --author-case title formats surname in Title Case
+        cmd_cite_sync_preview(
+            &docx_path,
+            None,
+            "gbt7714-numeric",
+            true,
+            false,
+            "title",
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+        let pkg_synced = DocxPackage::open(&docx_path).unwrap();
+        let synced_xml = pkg_synced.read_part_string("word/document.xml").unwrap();
+        assert!(synced_xml.contains("Zhao M"), "{synced_xml}");
+        assert!(!synced_xml.contains("ZHAO M"), "{synced_xml}");
+
+        // 6. cite sync-itemdata reads BOM CSL-JSON, merges fields, detaches stale URI, idempotent
+        let json_path = dir.join("items.json");
+        let payload = format!(
+            "\u{FEFF}{}",
+            serde_json::json!({
+                "items": [{
+                    "id": "DRFT0001",
+                    "type": "article-journal",
+                    "title": "Updated Climate Study",
+                    "language": "zh-CN",
+                    "author": [{ "family": "Zhao", "given": "Ming" }],
+                    "issued": { "date-parts": [[2025]] },
+                    "container-title": "Journal of Tests"
+                }]
+            })
+        );
+        fs::write(&json_path, payload).unwrap();
+
+        cmd_cite_sync_itemdata(
+            &docx_path,
+            None,
+            Some(&json_path),
+            true,
+            Vec::new(),
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+        let mut pkg_after = DocxPackage::open(&docx_path).unwrap();
+        let after_xml = pkg_after.read_part_string("word/document.xml").unwrap();
+        assert!(after_xml.contains("Updated Climate Study"), "{after_xml}");
+        assert!(
+            after_xml.contains("http://zotero.org/users/local/0/items/DRFT0001"),
+            "{after_xml}"
+        );
+
+        // Second sync-itemdata pass is zero-touch idempotent
+        let csl_items = read_csl_json_items_file(&json_path).unwrap();
+        let rep2 = apply_cite_sync_itemdata(
+            &mut pkg_after,
+            &csl_items,
+            &SyncItemDataOptions {
+                dry_run: false,
+                detach_stale_uris: true,
+                detach_uris: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(rep2.fields_updated, 0);
+        assert_eq!(rep2.uris_detached, 0);
+        assert!(pkg_after.modified_part_names().is_empty());
     }
 }

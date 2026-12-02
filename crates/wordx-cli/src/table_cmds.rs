@@ -49,6 +49,7 @@ pub fn apply_table_sync(
         mode: RichMode::Markup,
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
     let (updated, rep) = sync_tables_auto_with_opts(&doc_xml, parsed_scope, &opts, &xref_opts)
         .map_err(|e| e.to_string())?;
@@ -195,6 +196,7 @@ pub fn apply_table_reorder(
         mode: RichMode::Markup,
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
     let (updated, rep) = reorder_tables_by_label(
         &doc_xml,
@@ -439,6 +441,7 @@ pub fn apply_table_insert_row(
         },
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
     let (updated, rep) = table_insert_row(&doc_xml, table_idx, before_row, cells, &opts)
         .map_err(|e| e.to_string())?;
@@ -506,6 +509,7 @@ pub fn apply_table_delete_row_tracked(
         mode: RichMode::Markup,
         allow_citation_delete,
         word_diff: true,
+        preserve_heading_props: false,
     };
     let (updated, rep) =
         table_delete_row_tracked(&doc_xml, table_idx, row_idx, &opts).map_err(|e| e.to_string())?;
@@ -672,6 +676,7 @@ pub fn apply_eq_sync(
         mode: RichMode::Markup,
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
     let (updated, rep) =
         sync_equations_auto_with_opts(&doc_xml, &opts, &xref_opts).map_err(|e| e.to_string())?;

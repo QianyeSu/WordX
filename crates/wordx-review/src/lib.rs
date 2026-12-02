@@ -82,13 +82,14 @@ pub use footnotes::{
     ensure_notes_in_rels, list_notes,
 };
 pub use format::{
-    AlignKind, CleanOutlineReport, CleanedOutlinePara, DocGridKind, EmbeddedFontRef,
-    FontTableAuditReport, FontTableEntry, FormatInspectReport, FormatPreset, FormatReport,
-    IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec, OrientationKind,
-    PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, TextFormatSpec, audit_font_table,
-    clean_stray_outline_levels, format_math, format_page, format_para, format_preset, format_text,
-    inspect_formatting, is_safe_standard_font, normalize_color, parse_font_size_pt,
-    parse_length_twips, parse_pt_value,
+    AlignKind, CleanOutlineReport, CleanUnusedFontsReport, CleanedOutlinePara, DocGridKind,
+    EmbeddedFontRef, FontTableAuditReport, FontTableEntry, FormatInspectReport, FormatPreset,
+    FormatReport, IndentSpec, LineNumberMode, LineNumberStyleSpec, LineSpacingSpec,
+    OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, ReplaceFontReport,
+    TextFormatSpec, audit_font_table, clean_stray_outline_levels, clean_unused_fonts_in_font_table,
+    format_math, format_page, format_para, format_preset, format_text, inspect_formatting,
+    is_safe_standard_font, normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value,
+    replace_font_in_font_table, replace_font_in_xml,
 };
 pub use hyperlinks::{
     AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, UpdateHyperlinkOptions,
@@ -107,7 +108,8 @@ pub use layout::{
 };
 pub use lint::{
     FontAuditReport, FontUsage, LintIssue, LintProfile, LintSeverity, audit_document_fonts,
-    lint_document, lint_document_with_styles, lint_font_table_parts, lint_submission_package_parts,
+    detect_mojibake_font, lint_document, lint_document_with_styles, lint_font_table_parts,
+    lint_mojibake_font_table_xml, lint_mojibake_rfonts_in_xml, lint_submission_package_parts,
 };
 pub use markdown::{
     AppendMarkdownExtOptions, AppendMarkdownExtReport, AppendMarkdownOptions, AppendMarkdownReport,
@@ -158,14 +160,15 @@ pub use stats::{
     sync_app_xml_stats,
 };
 pub use styles::{
-    HardenBibliographyStyleOptions, HardenBibliographyStyleReport, HardenTocStylesOptions,
-    HardenTocStylesReport, StyleDef, StyleImportOptions, StyleImportReport, StyleSpec,
-    TocInsertOptions, TocKind, apply_paragraph_style, clear_direct_formatting,
-    create_or_update_style, default_minimal_styles_xml, ensure_styles_in_content_types,
-    ensure_styles_in_rels, ensure_theme_in_content_types, ensure_theme_in_rels,
-    harden_bibliography_styles, harden_toc_styles, import_styles_xml, insert_toc_field,
-    insert_toc_field_with_opts, list_styles, parse_toc_level_range, resolve_style_id,
-    sync_line_number_character_style,
+    BibParaHardeningOptions, BibParaHardeningReport, HardenBibliographyStyleOptions,
+    HardenBibliographyStyleReport, HardenTocStylesOptions, HardenTocStylesReport, StyleDef,
+    StyleImportOptions, StyleImportReport, StyleSpec, TocInsertOptions, TocKind,
+    apply_paragraph_style, clear_direct_formatting, create_or_update_style,
+    default_minimal_styles_xml, ensure_styles_in_content_types, ensure_styles_in_rels,
+    ensure_theme_in_content_types, ensure_theme_in_rels, harden_bibliography_paragraphs,
+    harden_bibliography_paragraphs_with_opts, harden_bibliography_styles, harden_toc_styles,
+    import_styles_xml, insert_toc_field, insert_toc_field_with_opts, list_styles,
+    parse_toc_level_range, resolve_style_id, sync_line_number_character_style,
 };
 pub use table_edit::{
     CellMarginsSpec, CellVAlign, TableExportFormat, TableExportReport, TableFormulaReport,
@@ -300,6 +303,7 @@ mod tests {
             mode: RichMode::Markup,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (updated, rep) = edit_replace_text(
             doc,
@@ -334,6 +338,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (updated, _) = edit_replace_text(
             doc,
@@ -367,6 +372,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (d1, _) = edit_insert_paragraph(
             doc,

@@ -8,7 +8,10 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use wordx_cite::{ZoteroPrefsPatch, ZoteroSearchFilter, ZoteroSqliteBackend};
+use wordx_cite::{
+    CitationAuditOptions, SyncItemDataOptions, ZoteroPrefsPatch, ZoteroSearchFilter,
+    ZoteroSqliteBackend,
+};
 use wordx_omml::{compile_latex_to_omml, lint_omml};
 use wordx_pkg::{DocxPackage, sha256_hex};
 use wordx_review::{
@@ -31,15 +34,16 @@ use wordx_span::{DocumentIndex, parse_table_structure};
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
     CiteSwitchStyleOptions, ZOTERO_WAL_UNCHECKPOINTED_WARNING,
-    apply_cite_audit_in_library_with_wal, apply_cite_bib_init,
+    apply_cite_audit_in_library_with_wal_and_options, apply_cite_bib_init,
     apply_cite_edit_with_specs_in_library, apply_cite_export_bib, apply_cite_import_with_opts,
     apply_cite_inject_with_bbt_and_library, apply_cite_merge, apply_cite_prefs_get,
     apply_cite_prefs_set, apply_cite_relink, apply_cite_repair_with_options,
     apply_cite_styles_info, apply_cite_styles_install, apply_cite_styles_list,
-    apply_cite_styles_search, apply_cite_switch_style, apply_cite_sync_preview_with_options,
-    apply_cite_unformat_endnote, apply_cite_upgrade_temp_in_library, build_inject_item_specs,
-    list_zotero_libraries, parse_citation_mode, parse_preview_cite_style,
-    resolve_bib_export_format, resolve_inject_display_and_locator_label,
+    apply_cite_styles_search, apply_cite_switch_style, apply_cite_sync_itemdata,
+    apply_cite_sync_preview_with_options, apply_cite_unformat_endnote,
+    apply_cite_upgrade_temp_in_library, build_inject_item_specs, list_zotero_libraries,
+    parse_author_case, parse_citation_mode, parse_csl_json_items_str, parse_preview_cite_style,
+    read_csl_json_items_file, resolve_bib_export_format, resolve_inject_display_and_locator_label,
     search_citations_data_with_bbt_and_library, search_citations_data_with_bbt_library_and_wal,
 };
 use crate::commands::{
@@ -76,13 +80,14 @@ use crate::figure_cmds::{
     rule_to_old_new_pairs,
 };
 use crate::format_cmds::{
-    FormatBibStyleOptions, FormatTocOptions, apply_format_bib_style, apply_format_break,
-    apply_format_clean_outline, apply_format_clear, apply_format_fonts, apply_format_landscape,
-    apply_format_math, apply_format_page_border, apply_format_page_break, apply_format_page_num,
+    FormatBibStyleOptions, FormatTocOptions, apply_clean_unused_fonts, apply_format_bib_style,
+    apply_format_bib_style_full, apply_format_break, apply_format_clean_outline,
+    apply_format_clear, apply_format_fonts, apply_format_landscape, apply_format_math,
+    apply_format_page_border, apply_format_page_break, apply_format_page_num,
     apply_format_page_pkg, apply_format_style_set_with_opts, apply_format_toc_styles,
     apply_format_toc_with_opts, apply_format_watermark, apply_header_footer_list,
-    apply_header_footer_set, apply_header_footer_unlink, build_para_scope, parse_outline_level_opt,
-    parse_tri_bool, parse_twips_or_length,
+    apply_header_footer_set, apply_header_footer_unlink, apply_replace_font, build_para_scope,
+    parse_outline_level_opt, parse_replace_font_spec, parse_tri_bool, parse_twips_or_length,
 };
 use crate::review_cmds::{
     apply_comments_export, apply_comments_resolve, apply_diff, apply_review_accept_all_with_part,
@@ -1100,14 +1105,17 @@ fn tool_is_mutating(name: &str, args: &Value) -> bool {
                 Some("prefs_get" | "styles_list" | "styles_search" | "styles_info")
             ) || (matches!(
                 opt_str(args, "action"),
-                Some("import" | "relink" | "repair")
+                Some("import" | "relink" | "repair" | "sync_itemdata")
             ) && opt_bool(args, "dry_run", false)))
         }
         "wordx_format_apply" => {
-            !(matches!(
-                opt_str(args, "target"),
-                Some("harden_bib_style" | "bib_style")
-            ) && opt_bool(args, "dry_run", false))
+            let fmt_target = opt_str(args, "target").or_else(|| opt_str(args, "action"));
+            let supports_dry_run_ro = matches!(
+                fmt_target,
+                Some("harden_bib_style" | "bib_style" | "clean_unused_fonts" | "replace_font")
+            ) || (fmt_target == Some("text")
+                && opt_str(args, "replace_font").is_some());
+            !(supports_dry_run_ro && opt_bool(args, "dry_run", false))
         }
         "wordx_sanitize" => !opt_bool(args, "inspect_only", false),
         "wordx_export" => {
@@ -1903,6 +1911,7 @@ fn dispatch_tool(
                 return serde_json::to_value(detail).map_err(|e| e.to_string());
             }
             let slice_opts = ReadSliceOptions {
+                para: opt_str(args, "para"),
                 range: opt_str(args, "range"),
                 section: opt_str(args, "section"),
                 inline_tables: opt_bool(args, "inline_tables", false),
@@ -2274,14 +2283,16 @@ fn dispatch_tool(
             };
             let collection = opt_str(args, "collection");
             let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
+            let check_db_uri_drift = opt_bool(args, "check_db_uri_drift", false);
             let cached = doc_cache.get_or_load(&file)?;
-            let (rep, wal_warning) = apply_cite_audit_in_library_with_wal(
+            let (rep, wal_warning) = apply_cite_audit_in_library_with_wal_and_options(
                 &cached.pkg,
                 explicit_db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib_file.as_deref(),
                 collection,
                 library,
+                CitationAuditOptions { check_db_uri_drift },
             )?;
             let mut val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
             if wal_warning && let Some(obj) = val.as_object_mut() {
@@ -2478,6 +2489,7 @@ fn dispatch_tool(
                 },
                 allow_citation_delete: false,
                 word_diff: opt_bool(args, "word_diff", true),
+                preserve_heading_props: false,
             };
 
             if has_textbox_selector {
@@ -2626,6 +2638,7 @@ fn dispatch_tool(
                 },
                 allow_citation_delete: false,
                 word_diff: opt_bool(args, "word_diff", true),
+                preserve_heading_props: opt_bool(args, "preserve_heading_props", false),
             };
             let (updated, rep) = edit_insert_paragraph(
                 &doc_xml,
@@ -2674,6 +2687,7 @@ fn dispatch_tool(
                 mode: RichMode::Plain,
                 allow_citation_delete: opt_bool(args, "allow_citation_delete", false),
                 word_diff: true,
+                preserve_heading_props: false,
             };
             let (updated, rep) = edit_delete_paragraph(&doc_xml, &idx, &selector, &opts)
                 .map_err(|e| e.to_string())?;
@@ -2722,6 +2736,7 @@ fn dispatch_tool(
                         },
                         allow_citation_delete: false,
                         word_diff: true,
+                        preserve_heading_props: false,
                     };
 
                     let (updated, rep) =
@@ -3587,14 +3602,76 @@ fn dispatch_tool(
                 .map(PathBuf::from)
                 .unwrap_or_else(|| input.clone());
             let dry_run = opt_bool(args, "dry_run", false);
-            let target = req_str(args, "target")?;
-            let dest = if dry_run && matches!(target, "harden_bib_style" | "bib_style") {
+            let target = opt_str(args, "target")
+                .or_else(|| opt_str(args, "action"))
+                .ok_or_else(|| "missing required string argument 'target'".to_string())?;
+            let is_replace_font = target == "replace_font"
+                || (target == "text" && opt_str(args, "replace_font").is_some());
+            let dest = if dry_run
+                && (matches!(
+                    target,
+                    "harden_bib_style" | "bib_style" | "clean_unused_fonts"
+                ) || is_replace_font)
+            {
                 dest_raw
             } else {
                 sandbox.check_write_path(&dest_raw)?
             };
 
             let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+            if is_replace_font {
+                let (from, to) = if let Some(spec) = opt_str(args, "replace_font") {
+                    parse_replace_font_spec(spec)?
+                } else {
+                    let from = req_str(args, "from")?;
+                    let to = req_str(args, "to")?;
+                    if from.trim().is_empty() || to.trim().is_empty() {
+                        return Err("both 'from' and 'to' font names must be non-empty".to_string());
+                    }
+                    (from.to_string(), to.to_string())
+                };
+                let mut rep = apply_replace_font(&mut pkg, &from, &to, dry_run)?;
+                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                let has_if_match = commit_opts.expected_sha256.is_some();
+                let sr = if (!dry_run
+                    && (rep.parts_updated > 0 || opt_str(args, "output").is_some()))
+                    || (has_if_match
+                        && (dry_run || rep.parts_updated > 0 || opt_str(args, "output").is_some()))
+                {
+                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                } else {
+                    None
+                };
+                rep.destination = sr.map(|r| r.destination.display().to_string());
+                return Ok(json!({
+                    "action": target,
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": rep.destination
+                }));
+            }
+            if target == "clean_unused_fonts" {
+                let rep = apply_clean_unused_fonts(&mut pkg, dry_run)?;
+                let changed = !rep.removed_fonts.is_empty() || rep.removed_rels > 0;
+                let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                let has_if_match = commit_opts.expected_sha256.is_some();
+                let sr = if (!dry_run && (changed || opt_str(args, "output").is_some()))
+                    || (has_if_match && (dry_run || changed || opt_str(args, "output").is_some()))
+                {
+                    commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                } else {
+                    None
+                };
+                return Ok(json!({
+                    "action": "clean_unused_fonts",
+                    "removed_fonts": rep.removed_fonts,
+                    "kept_fonts": rep.kept_fonts,
+                    "removed_rels": rep.removed_rels,
+                    "report": rep,
+                    "dry_run": dry_run,
+                    "destination": sr.map(|r| r.destination.display().to_string())
+                }));
+            }
             if matches!(target, "harden_bib_style" | "bib_style") {
                 let hanging_indent = match args.get("hanging_indent") {
                     Some(Value::Number(n)) => Some(n.to_string()),
@@ -3603,6 +3680,17 @@ fn dispatch_tool(
                     Some(_) => {
                         return Err(
                             "invalid 'hanging_indent' (expected integer twips or length string)"
+                                .to_string(),
+                        );
+                    }
+                };
+                let size = match args.get("size") {
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(Value::Null) | None => None,
+                    Some(_) => {
+                        return Err(
+                            "invalid 'size' (expected font size string like '7.5pt' or '六号')"
                                 .to_string(),
                         );
                     }
@@ -3630,12 +3718,14 @@ fn dispatch_tool(
                     space_before_twips,
                     space_after_twips,
                     line_spacing: opt_str(args, "line_spacing").map(str::to_string),
+                    size,
+                    keep_next_bilingual: opt_bool(args, "keep_next_bilingual", false),
                     create_if_missing: args.get("create_if_missing").and_then(|v| v.as_bool()),
                     create_zotero_bibliography: opt_bool(args, "create_zotero_bibliography", false),
                     dry_run,
                 };
-                let rep = apply_format_bib_style(&mut pkg, &opts)?;
-                let total_changed = rep.styles_updated + rep.styles_created;
+                let full = apply_format_bib_style_full(&mut pkg, &opts)?;
+                let total_changed = full.total_changes();
                 let commit_opts = mcp_commit_opts(args, cfg, dry_run);
                 let has_if_match = commit_opts.expected_sha256.is_some();
                 let sr = if (!dry_run && (total_changed > 0 || opt_str(args, "output").is_some()))
@@ -3646,14 +3736,21 @@ fn dispatch_tool(
                 } else {
                     None
                 };
-                return Ok(json!({
+                let mut obj = json!({
                     "action": target,
-                    "styles_updated": rep.styles_updated,
-                    "styles_created": rep.styles_created,
-                    "report": rep,
+                    "styles_updated": full.styles.styles_updated,
+                    "styles_created": full.styles.styles_created,
+                    "report": full.styles,
                     "dry_run": dry_run,
                     "destination": sr.map(|r| r.destination.display().to_string())
-                }));
+                });
+                if let (Some(paras), Value::Object(map)) = (full.paragraphs, &mut obj) {
+                    map.insert(
+                        "paragraphs".to_string(),
+                        serde_json::to_value(paras).map_err(|e| e.to_string())?,
+                    );
+                }
+                return Ok(obj);
             }
             let doc_xml = pkg
                 .read_part_string("word/document.xml")
@@ -3682,13 +3779,25 @@ fn dispatch_tool(
                             );
                         }
                     };
+                    let size_pt = match args.get("size") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => {
+                            Some(parse_font_size_pt(s).map_err(|e| e.to_string())?)
+                        }
+                        Some(Value::Number(n)) => {
+                            Some(parse_font_size_pt(&n.to_string()).map_err(|e| e.to_string())?)
+                        }
+                        Some(_) => {
+                            return Err(
+                                "invalid 'size' (expected font size string like '12pt'/'小四' or number)"
+                                    .to_string(),
+                            );
+                        }
+                    };
                     let spec = TextFormatSpec {
                         font: opt_str(args, "font").map(str::to_string),
                         east_asia: opt_str(args, "east_asia").map(str::to_string),
-                        size_pt: opt_str(args, "size")
-                            .map(parse_font_size_pt)
-                            .transpose()
-                            .map_err(|e| e.to_string())?,
+                        size_pt,
                         color: opt_str(args, "color")
                             .map(normalize_color)
                             .transpose()
@@ -4045,13 +4154,24 @@ fn dispatch_tool(
                     let style_id = opt_str(args, "style_id")
                         .or_else(|| opt_str(args, "style"))
                         .ok_or_else(|| "missing 'style_id' for style_set".to_string())?;
+                    let style_size = match args.get("size") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(Value::Number(n)) => Some(n.to_string()),
+                        Some(_) => {
+                            return Err(
+                                "invalid 'size' (expected font size string like '12pt'/'小四' or number)"
+                                    .to_string(),
+                            );
+                        }
+                    };
                     let rep = apply_format_style_set_with_opts(
                         &mut pkg,
                         style_id,
                         opt_str(args, "range"),
                         opt_str(args, "font"),
                         opt_str(args, "east_asia"),
-                        opt_str(args, "size"),
+                        style_size.as_deref(),
                         args.get("bold").and_then(|v| v.as_bool()),
                         args.get("italic").and_then(|v| v.as_bool()),
                         opt_str(args, "color"),
@@ -5617,6 +5737,8 @@ fn dispatch_tool(
                     let dry_run = opt_bool(args, "dry_run", false);
                     let with_bib = opt_bool(args, "with_bib", false);
                     let bilingual = opt_bool(args, "bilingual", false);
+                    let author_case =
+                        parse_author_case(opt_str(args, "author_case").unwrap_or("upper"))?;
                     let mode =
                         parse_preview_cite_style(opt_str(args, "style_mode").unwrap_or("nature"))?;
                     let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
@@ -5626,6 +5748,7 @@ fn dispatch_tool(
                         wordx_cite::SyncPreviewOptions {
                             with_bib,
                             bilingual,
+                            author_case,
                         },
                     )?;
                     let sr = commit_package(
@@ -5636,6 +5759,117 @@ fn dispatch_tool(
                         mcp_commit_opts(args, cfg, dry_run),
                     )?;
                     Ok(json!({
+                        "report": rep,
+                        "dry_run": dry_run,
+                        "destination": sr.map(|r| r.destination.display().to_string())
+                    }))
+                }
+                "sync_itemdata" => {
+                    let dest_raw = opt_str(args, "output")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| input.clone());
+                    let dry_run = opt_bool(args, "dry_run", false);
+                    let dest = if dry_run {
+                        dest_raw
+                    } else {
+                        sandbox.check_write_path(&dest_raw)?
+                    };
+                    let from_json_path = opt_str(args, "from_json");
+                    let items_json_val = args.get("items_json").filter(|v| !v.is_null());
+                    if from_json_path.is_some() && items_json_val.is_some() {
+                        return Err(
+                            "specify either 'from_json' or 'items_json', not both".to_string()
+                        );
+                    }
+                    let csl_items: Vec<Value> = if let Some(path_str) = from_json_path {
+                        let checked = sandbox.check_read_path(Path::new(path_str))?;
+                        read_csl_json_items_file(&checked)?
+                    } else if let Some(val) = items_json_val {
+                        match val {
+                            Value::Array(arr) => arr.clone(),
+                            Value::Object(map) => match map.get("items") {
+                                Some(Value::Array(arr)) => arr.clone(),
+                                _ => {
+                                    return Err(
+                                        "invalid 'items_json' object (expected {\"items\": [...]})"
+                                            .to_string(),
+                                    );
+                                }
+                            },
+                            Value::String(s) => parse_csl_json_items_str(s)?,
+                            _ => {
+                                return Err(
+                                    "invalid 'items_json' (expected array, {\"items\":[...]}, or JSON string)"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let detach_stale_uris = opt_bool(args, "detach_stale_uris", false);
+                    let mut detach_uris = Vec::new();
+                    match args.get("detach_uris") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::Array(arr)) => {
+                            for entry in arr {
+                                let s = entry.as_str().ok_or_else(|| {
+                                    "invalid 'detach_uris' array entry (expected string)"
+                                        .to_string()
+                                })?;
+                                if !s.trim().is_empty() {
+                                    detach_uris.push(s.trim().to_string());
+                                }
+                            }
+                        }
+                        Some(Value::String(s)) => {
+                            for tok in s.split(',') {
+                                if !tok.trim().is_empty() {
+                                    detach_uris.push(tok.trim().to_string());
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            return Err(
+                                "invalid 'detach_uris' (expected string array or comma-separated string)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if from_json_path.is_none()
+                        && items_json_val.is_none()
+                        && !detach_stale_uris
+                        && detach_uris.is_empty()
+                    {
+                        return Err(
+                            "action='sync_itemdata' requires 'from_json', 'items_json', 'detach_stale_uris', or 'detach_uris'"
+                                .to_string(),
+                        );
+                    }
+                    let commit_opts = mcp_commit_opts(args, cfg, dry_run);
+                    let has_if_match = commit_opts.expected_sha256.is_some();
+                    let mut pkg = DocxPackage::open(&input).map_err(|e| e.to_string())?;
+                    let rep = apply_cite_sync_itemdata(
+                        &mut pkg,
+                        &csl_items,
+                        &SyncItemDataOptions {
+                            dry_run,
+                            detach_stale_uris,
+                            detach_uris,
+                        },
+                    )?;
+                    let changed =
+                        rep.fields_updated > 0 || rep.items_updated > 0 || rep.uris_detached > 0;
+                    let sr = if (!dry_run && (changed || opt_str(args, "output").is_some()))
+                        || (has_if_match
+                            && (dry_run || changed || opt_str(args, "output").is_some()))
+                    {
+                        commit_package(&mut pkg, &input, &dest, false, commit_opts)?
+                    } else {
+                        None
+                    };
+                    Ok(json!({
+                        "action": "sync_itemdata",
                         "report": rep,
                         "dry_run": dry_run,
                         "destination": sr.map(|r| r.destination.display().to_string())
@@ -6483,9 +6717,10 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_read",
-            "Read .docx paragraphs, textboxes (textbox=list|read), or template placeholders (template_inspect=true) in compact JSON format with view=final|original|markup, optional part, range, section, inline_tables, include_notes, include_comments, and cursor/byte-budget pagination.",
+            "Read .docx paragraphs, textboxes (textbox=list|read), or template placeholders (template_inspect=true) in compact JSON format with view=final|original|markup, optional part, para, range, section, inline_tables, include_notes, include_comments, and cursor/byte-budget pagination.",
             json!({
                 "file": { "type": "string" },
+                "para": { "type": "string", "description": "Optional paragraph selector (p10, p10,p14, p20-p22, p20..p22, id:<paraId>, bm:<name>); mutually exclusive with range/section" },
                 "range": { "type": "string", "description": "Optional range like p0..p40" },
                 "section": { "type": "string", "description": "Optional heading query to scope read output to a specific section" },
                 "part": { "type": "string", "description": "Optional part: body|header1|footer1|footnotes|endnotes|word/..." },
@@ -6627,14 +6862,15 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_audit",
-            "Deep cross-part citation integrity audit: duplicate citationIDs, orphan fldChars, Track Changes hazards, ZOTERO_PREF_* checks, BCP-47 language tags, modified citation lock states, in-text vs bibliography cross-checks, and missing/stale/uncited reference items (read-only).",
+            "Deep cross-part citation integrity audit: duplicate citationIDs, orphan fldChars, Track Changes hazards, ZOTERO_PREF_* checks, BCP-47 language tags, modified citation lock states, live Zotero DB URI drift (check_db_uri_drift=true), in-text vs bibliography cross-checks, and missing/stale/uncited reference items (read-only).",
             json!({
                 "file": { "type": "string" },
                 "db": { "type": "string" },
                 "bib": { "type": "string" },
                 "library": { "type": "string" },
                 "group": { "type": "string" },
-                "collection": { "type": "string" }
+                "collection": { "type": "string" },
+                "check_db_uri_drift": { "type": "boolean" }
             }),
             &["file"],
         ),
@@ -6727,6 +6963,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "position": { "type": "string", "enum": ["after", "before"] },
                 "plain": { "type": "boolean" },
                 "track": { "type": "boolean" },
+                "preserve_heading_props": { "type": "boolean", "description": "Preserve cloned <w:keepNext/> and <w:outlineLvl> from heading anchors (default false)" },
                 "author": { "type": "string" },
                 "word_sync": { "type": "boolean" },
                 "if_match": { "type": "string" },
@@ -6952,12 +7189,12 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_format_apply",
-            "Apply text/para/page/math formatting, presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC/Bibliography style hardening, or stray outline-level cleanup.",
+            "Apply text/para/page/math formatting, package-wide font rename (replace_font), unused fontTable cleanup (clean_unused_fonts), presets, page breaks, landscape sections, page numbers, style-set, direct-formatting clear, TOC/TOF/LOT fields, TOC/Bibliography style & paragraph hardening, or stray outline-level cleanup.",
             {
                 let mut m = match json!({
                     "file": { "type": "string" },
                     "output": { "type": "string" },
-                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "toc_styles", "bib_style", "harden_bib_style", "clean_outline", "math", "watermark", "page_border"] },
+                    "target": { "type": "string", "enum": ["text", "para", "page", "preset", "page_break", "break", "landscape", "page_num", "style_set", "clear", "toc", "toc_styles", "bib_style", "harden_bib_style", "clean_outline", "clean_unused_fonts", "replace_font", "math", "watermark", "page_border"] },
                     "all": { "type": "boolean" },
                     "include_tables": { "type": "boolean" },
                     "range": { "type": "string" },
@@ -6968,7 +7205,8 @@ fn build_tool_definitions() -> Vec<Value> {
                     "style_id": { "type": "string" },
                     "font": { "type": "string" },
                     "east_asia": { "type": "string" },
-                    "size": { "type": "string" },
+                    "replace_font": { "type": "string" },
+                    "size": { "type": ["string", "number"] },
                     "color": { "type": "string" },
                     "bold": { "type": "boolean" },
                     "italic": { "type": "boolean" },
@@ -6987,6 +7225,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "space_before": { "type": ["number", "string"] },
                     "space_after": { "type": ["number", "string"] },
                     "first_line": { "type": "string" },
+                    "hanging": { "type": "string" },
                     "left_indent": { "type": "string" },
                     "right_indent": { "type": "string" },
                     "set_style": { "type": "string" },
@@ -7054,6 +7293,9 @@ fn build_tool_definitions() -> Vec<Value> {
                     "hanging_indent": { "type": ["integer", "string"] },
                     "space_before_twips": { "type": "integer", "minimum": 0 },
                     "space_after_twips": { "type": "integer", "minimum": 0 },
+                    "keep_next_bilingual": { "type": "boolean" },
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
                     "create_if_missing": { "type": "boolean" },
                     "create_zotero_bibliography": { "type": "boolean" }
                 }) {
@@ -7383,48 +7625,63 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "wordx_cite_sync_preview",
-            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), switch journal citation style one-shot (action=switch_style), repair broken Zotero fields and Track Changes hazards (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), relink plain-text citations to live Zotero fields (action=relink), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), list/search/inspect/install CSL journal styles (action=styles_list|styles_search|styles_info|styles_install), or import .bib/.ris/CSL-JSON files into Zotero Desktop (action=import).",
-            json!({
-                "file": { "type": "string" },
-                "files": { "type": "array", "items": { "type": "string" } },
-                "action": { "type": "string", "enum": ["sync", "switch_style", "prefs_get", "prefs_set", "repair", "upgrade_temp", "relink", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install", "import"] },
-                "output": { "type": "string" },
-                "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
-                "sync_preview": { "type": "boolean" },
-                "with_bib": { "type": "boolean" },
-                "bilingual": { "type": "boolean" },
-                "init_bib_after": { "type": "string" },
-                "word_sync": { "type": "boolean" },
-                "db": { "type": "string" },
-                "bib": { "type": "string" },
-                "library": { "type": "string" },
-                "group": { "type": "string" },
-                "collection": { "type": "string" },
-                "tags": { "type": "array", "items": { "type": "string" } },
-                "port": { "type": "integer" },
-                "skip_duplicates": { "type": "boolean" },
-                "split_cjk_names": { "type": "boolean" },
-                "auto_language": { "type": "boolean" },
-                "unwrap_track_hazards": { "type": "boolean" },
-                "harden_bib_style": { "type": "boolean" },
-                "superscript": { "type": "boolean" },
-                "style": { "type": "string" },
-                "style_ref": { "type": "string" },
-                "styles_dir": { "type": "string" },
-                "query": { "type": "string" },
-                "csl_file": { "type": "string" },
-                "format": { "type": "string" },
-                "builtin_only": { "type": "boolean" },
-                "locale": { "type": "string" },
-                "has_bibliography": { "type": "boolean" },
-                "delay_citation_updates": { "type": "boolean" },
-                "automatic_journal_abbreviations": { "type": "boolean" },
-                "store_references": { "type": "boolean" },
-                "field_type": { "type": "string" },
-                "note_type": { "type": "string" },
-                "if_match": { "type": "string" },
-                "dry_run": { "type": "boolean" }
-            }),
+            "Synchronize Zotero CSL preview text and optional ADDIN ZOTERO_BIBL preview (action=sync), sync embedded Zotero itemData from CSL-JSON and detach stale live DB URIs (action=sync_itemdata), switch journal citation style one-shot (action=switch_style), repair broken Zotero fields and Track Changes hazards (action=repair), upgrade temporary markers to live Zotero fields (action=upgrade_temp), relink plain-text citations to live Zotero fields (action=relink), unformat EndNote fields (action=unformat_endnote), get/set ZOTERO_PREF_* preferences (action=prefs_get|prefs_set), list/search/inspect/install CSL journal styles (action=styles_list|styles_search|styles_info|styles_install), or import .bib/.ris/CSL-JSON files into Zotero Desktop (action=import).",
+            {
+                let mut m = match json!({
+                    "file": { "type": "string" },
+                    "files": { "type": "array", "items": { "type": "string" } },
+                    "action": { "type": "string", "enum": ["sync", "sync_itemdata", "switch_style", "prefs_get", "prefs_set", "repair", "upgrade_temp", "relink", "unformat_endnote", "styles_list", "styles_search", "styles_info", "styles_install", "import"] },
+                    "output": { "type": "string" },
+                    "style_mode": { "type": "string", "enum": ["nature", "author-year", "gbt7714-numeric", "gbt7714-author-year", "ieee", "apa7"] },
+                    "sync_preview": { "type": "boolean" },
+                    "with_bib": { "type": "boolean" },
+                    "bilingual": { "type": "boolean" },
+                    "author_case": { "type": "string", "enum": ["upper", "title"] },
+                    "from_json": { "type": "string" },
+                    "items_json": { "type": ["array", "object", "string"] },
+                    "detach_stale_uris": { "type": "boolean" },
+                    "detach_uris": { "type": ["array", "string"] },
+                    "init_bib_after": { "type": "string" },
+                    "word_sync": { "type": "boolean" },
+                    "db": { "type": "string" },
+                    "bib": { "type": "string" },
+                    "library": { "type": "string" },
+                    "group": { "type": "string" },
+                    "collection": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "port": { "type": "integer" }
+                }) {
+                    Value::Object(map) => map,
+                    _ => unreachable!(),
+                };
+                if let Value::Object(extra) = json!({
+                    "skip_duplicates": { "type": "boolean" },
+                    "split_cjk_names": { "type": "boolean" },
+                    "auto_language": { "type": "boolean" },
+                    "unwrap_track_hazards": { "type": "boolean" },
+                    "harden_bib_style": { "type": "boolean" },
+                    "superscript": { "type": "boolean" },
+                    "style": { "type": "string" },
+                    "style_ref": { "type": "string" },
+                    "styles_dir": { "type": "string" },
+                    "query": { "type": "string" },
+                    "csl_file": { "type": "string" },
+                    "format": { "type": "string" },
+                    "builtin_only": { "type": "boolean" },
+                    "locale": { "type": "string" },
+                    "has_bibliography": { "type": "boolean" },
+                    "delay_citation_updates": { "type": "boolean" },
+                    "automatic_journal_abbreviations": { "type": "boolean" },
+                    "store_references": { "type": "boolean" },
+                    "field_type": { "type": "string" },
+                    "note_type": { "type": "string" },
+                    "if_match": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                }) {
+                    m.extend(extra);
+                }
+                Value::Object(m)
+            },
             &[],
         ),
         tool_def(
@@ -17419,5 +17676,336 @@ mod tests {
         assert!(xml.contains(r#"w:after="120""#));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_issues_271_272_275_276_end_to_end_and_tool_count_50() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 50);
+        let fmt_schema = defs
+            .iter()
+            .find(|d| d["name"] == "wordx_format_apply")
+            .unwrap();
+        assert_eq!(
+            fmt_schema["inputSchema"]["properties"]["from"]["type"],
+            "string"
+        );
+        assert_eq!(
+            fmt_schema["inputSchema"]["properties"]["to"]["type"],
+            "string"
+        );
+        assert!(!tool_is_mutating(
+            "wordx_format_apply",
+            &json!({ "target": "text", "replace_font": "Old=New", "dry_run": true })
+        ));
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_271_276");
+        let dir = _dir_guard.path().to_path_buf();
+        let outside_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_276_outside");
+        let outside_json = outside_guard.path().join("outside_items.json");
+        fs::write(&outside_json, "[]").unwrap();
+
+        let doc_path = dir.join("paper.docx");
+        crate::commands::apply_new(
+            &doc_path,
+            "blank",
+            "a4",
+            Some("MCP276"),
+            Some("Tester"),
+            false,
+        )
+        .unwrap();
+
+        let cite_json = json!({
+            "citationID": "mcp276c1",
+            "properties": { "formattedCitation": "[1]", "plainCitation": "[1]", "noteIndex": 0 },
+            "citationItems": [{
+                "id": "MCPKEY01",
+                "uris": ["http://zotero.org/users/99999/items/MCPKEY01"],
+                "itemData": {
+                    "id": "MCPKEY01",
+                    "type": "article-journal",
+                    "title": "Synthetic MCP Study",
+                    "language": "zh-CN",
+                    "author": [{ "family": "Zhao", "given": "Ming" }],
+                    "issued": { "date-parts": [[2025]] },
+                    "container-title": "Journal of MCP"
+                }
+            }],
+            "schema": "https://github.com/citation-style-language/schema/raw/master/csl-citation.json"
+        });
+        let instr_cite = wordx_span::escape_xml_text(&format!(
+            " ADDIN ZOTERO_ITEM CSL_CITATION {} ",
+            serde_json::to_string(&cite_json).unwrap()
+        ));
+        let instr_bibl = wordx_span::escape_xml_text(
+            r#" ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY "#,
+        );
+        let mut pkg = DocxPackage::open(&doc_path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            &format!(
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                    r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:keepNext/><w:outlineLvl w:val="0"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="GarbledOldFont"/></w:rPr><w:t>Heading One</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>Claim </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[1]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">{}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Placeholder</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:t>参考文献</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:rPr><w:sz w:val="21"/></w:rPr><w:t>[1] 赵明. 模拟测试[J]. 测试学报, 2025.</w:t></w:r></w:p>"#,
+                    r#"<w:p><w:r><w:rPr><w:sz w:val="21"/></w:rPr><w:t>Zhao M. Synthetic test[J]. Journal of Tests, 2025.</w:t></w:r></w:p>"#,
+                    r#"<w:sectPr/></w:body></w:document>"#,
+                ),
+                instr_cite, instr_bibl
+            ),
+        );
+        pkg.set_part_string(
+            "word/fontTable.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+                r#"<w:font w:name="GarbledOldFont"/>"#,
+                r#"<w:font w:name="DeadUnusedFont"/>"#,
+                r#"</w:fonts>"#,
+            ),
+        );
+        commit_package(
+            &mut pkg,
+            &doc_path,
+            &doc_path,
+            false,
+            CommitOptions::default(),
+        )
+        .unwrap();
+
+        // Synthetic SQLite DB for check_db_uri_drift
+        let db_path = dir.join("zotero.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(concat!(
+                "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
+                "INSERT INTO settings VALUES ('account', 'userID', '99999');",
+                "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);",
+                "INSERT INTO itemTypes VALUES (1, 'journalArticle');",
+                "CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);",
+                "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, key TEXT, dateModified TEXT);",
+                "INSERT INTO items VALUES (1, 1, 'MCPKEY01', '2026-01-01');",
+                "CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);",
+                "INSERT INTO fieldsCombined VALUES (1, 'title'), (2, 'date');",
+                "CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);",
+                "INSERT INTO itemDataValues VALUES (1, 'Synthetic MCP Study'), (2, '2025');",
+                "CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);",
+                "INSERT INTO itemData VALUES (1, 1, 1), (1, 2, 2);",
+                "CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);",
+                "INSERT INTO creatorTypes VALUES (1, 'author');",
+                "CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);",
+                "INSERT INTO creators VALUES (1, 'Ming', 'ZHAO', 0);",
+                "CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);",
+                "INSERT INTO itemCreators VALUES (1, 1, 1, 0);",
+            ))
+            .unwrap();
+        }
+
+        let items_json_path = dir.join("items.json");
+        fs::write(
+            &items_json_path,
+            serde_json::to_string(&json!([{
+                "id": "MCPKEY01",
+                "type": "article-journal",
+                "title": "Updated MCP Study",
+                "language": "zh-CN",
+                "author": [{ "family": "Zhao", "given": "Ming" }],
+                "issued": { "date-parts": [[2025]] },
+                "container-title": "Journal of MCP"
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+        let p_s = doc_path.display().to_string();
+        let db_s = db_path.display().to_string();
+        let items_s = items_json_path.display().to_string();
+        let outside_s = outside_json.display().to_string();
+
+        let reqs = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            // 1. Issue #271: mutually exclusive first_line + hanging errors cleanly
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "para", "para": "p0", "first_line": "2ch", "hanging": "2ch" } }
+            }),
+            // 2. Issue #275: wordx_read with para (unsorted with duplicates)
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_read", "arguments": { "file": &p_s, "para": "p3,p0,p0" } }
+            }),
+            // 3. Issue #272: insert_paragraph default strips keepNext/outlineLvl
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_edit_insert_paragraph", "arguments": { "file": &p_s, "para": "p0", "text": "Inserted Body" } }
+            }),
+            // 4. Issue #272: insert_paragraph preserve_heading_props=true keeps keepNext/outlineLvl
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "wordx_edit_insert_paragraph", "arguments": { "file": &p_s, "para": "p0", "text": "Inserted Heading", "preserve_heading_props": true } }
+            }),
+            // 5. Issue #276: format_apply text replace_font
+            json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "text", "replace_font": "GarbledOldFont=SimSun" } }
+            }),
+            // 6. Issue #276: format_apply clean_unused_fonts
+            json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "clean_unused_fonts" } }
+            }),
+            // 7. Issue #276: format_apply harden_bib_style with size + keep_next_bilingual
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "harden_bib_style", "size": "六号", "keep_next_bilingual": true } }
+            }),
+            // 8. Issue #276: cite_audit with check_db_uri_drift=true
+            json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "wordx_cite_audit", "arguments": { "file": &p_s, "db": &db_s, "check_db_uri_drift": true } }
+            }),
+            // 9. Issue #276: cite_sync_preview action=sync with author_case=title
+            json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": &p_s, "action": "sync", "style_mode": "gbt7714-numeric", "with_bib": true, "author_case": "title" } }
+            }),
+            // 10. Issue #276: cite_sync_preview action=sync_itemdata rejects out-of-sandbox from_json
+            json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": &p_s, "action": "sync_itemdata", "from_json": &outside_s } }
+            }),
+            // 11. Issue #276: cite_sync_preview action=sync_itemdata with in-sandbox from_json + detach_stale_uris
+            json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "wordx_cite_sync_preview", "arguments": { "file": &p_s, "action": "sync_itemdata", "from_json": &items_s, "detach_stale_uris": true } }
+            }),
+            // 12. Issue #276: format_apply target=text accepts numeric size (12 -> 24 half-pt)
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "text", "para": "p0", "size": 12 } }
+            }),
+        );
+
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 12);
+
+        let parse_text = |idx: usize| -> Value {
+            serde_json::from_str(resps[idx]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+
+        // 1. Issue #271 error surfaced cleanly
+        let err1 = resps[0]["result"]["content"][0]["text"]
+            .as_str()
+            .or_else(|| resps[0]["error"]["message"].as_str())
+            .unwrap_or("");
+        assert!(
+            resps[0]["result"]["isError"] == json!(true) || resps[0].get("error").is_some(),
+            "expected error for req 1: {}",
+            resps[0]
+        );
+        assert!(err1.contains("mutually exclusive"), "req 1: {}", resps[0]);
+
+        // 2. Issue #275 wordx_read para returns sorted, deduplicated p0, p3
+        let read_val = parse_text(1);
+        let read_items = read_val["items"].as_array().unwrap();
+        assert_eq!(read_items.len(), 2);
+        assert_eq!(read_items[0]["index"], 0);
+        assert_eq!(read_items[1]["index"], 3);
+
+        // 3..9, 11 & 12 succeeded without error
+        for idx in [2, 3, 4, 5, 6, 7, 8, 10, 11] {
+            assert!(
+                resps[idx].get("error").is_none() && resps[idx]["result"]["isError"] != json!(true),
+                "req {} failed: {}",
+                idx + 1,
+                resps[idx]
+            );
+        }
+
+        // 6. clean_unused_fonts removed DeadUnusedFont
+        let clean_val = parse_text(5);
+        assert_eq!(clean_val["removed_fonts"], json!(["DeadUnusedFont"]));
+
+        // 7. harden_bib_style returned paragraphs report with keep_next_added >= 1
+        let bib_val = parse_text(6);
+        assert!(
+            bib_val["paragraphs"]["keep_next_added"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "bib_val={bib_val}"
+        );
+
+        // 8. cite_audit check_db_uri_drift detected ZOTERO_DB_URI_DRIFT
+        let audit_val = parse_text(7);
+        assert!(
+            audit_val["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "ZOTERO_DB_URI_DRIFT"),
+            "audit_val={audit_val}"
+        );
+
+        // 10. out-of-sandbox from_json rejected
+        assert!(
+            resps[9]["result"]["isError"] == json!(true) || resps[9].get("error").is_some(),
+            "expected sandbox error for out-of-sandbox from_json: {}",
+            resps[9]
+        );
+
+        // 11. sync_itemdata updated itemData and detached stale URI
+        let sid_val = parse_text(10);
+        assert_eq!(sid_val["report"]["fields_updated"], 1);
+        assert_eq!(sid_val["report"]["uris_detached"], 1);
+
+        // Verify final XML state on disk
+        let after = DocxPackage::open(&doc_path).unwrap();
+        let final_doc = after.read_part_string("word/document.xml").unwrap();
+        let final_idx = DocumentIndex::parse(&final_doc).unwrap();
+        // p0 = Heading One (size 12 -> 24 half-pt), p1 = Inserted Heading (preserve=true), p2 = Inserted Body (default=false)
+        let p0_xml = final_idx.paragraphs[0].span.slice(&final_doc);
+        assert!(p0_xml.contains(r#"w:sz w:val="24""#), "{p0_xml}");
+        let p1_xml = final_idx.paragraphs[1].span.slice(&final_doc);
+        let p2_xml = final_idx.paragraphs[2].span.slice(&final_doc);
+        assert!(
+            p1_xml.contains("keepNext") && p1_xml.contains("outlineLvl"),
+            "{p1_xml}"
+        );
+        assert!(
+            !p2_xml.contains("keepNext") && !p2_xml.contains("outlineLvl"),
+            "{p2_xml}"
+        );
+        assert!(!final_doc.contains("GarbledOldFont"));
+        assert!(final_doc.contains("SimSun"));
+        assert!(
+            final_doc.contains("Zhao M. Synthetic MCP Study"),
+            "{final_doc}"
+        );
+        assert!(!final_doc.contains("ZHAO M"), "{final_doc}");
+        assert!(final_doc.contains("Updated MCP Study"));
+        assert!(final_doc.contains("http://zotero.org/users/local/0/items/MCPKEY01"));
     }
 }

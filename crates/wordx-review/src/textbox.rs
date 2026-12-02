@@ -614,6 +614,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (updated, rep) = replace_textbox_text(
             PAIRED_DOC,
@@ -670,6 +671,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (updated, rep) = replace_textbox_text(
             &drifted,
@@ -741,6 +743,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (updated, _) = replace_textbox_text(
             PAIRED_DOC,

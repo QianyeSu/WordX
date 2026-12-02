@@ -1551,8 +1551,17 @@ fn ln_rpr_child_rank(name: &str) -> u8 {
         "w:effect" => 28,
         "w:bdr" => 29,
         "w:shd" => 30,
-        "w:vertAlign" => 31,
-        _ => 25,
+        "w:fitText" => 31,
+        "w:vertAlign" => 32,
+        "w:rtl" => 33,
+        "w:cs" => 34,
+        "w:em" => 35,
+        "w:lang" => 36,
+        "w:eastAsianLayout" => 37,
+        "w:specVanish" => 38,
+        "w:oMath" => 39,
+        "w:rPrChange" => 45,
+        _ => 40,
     }
 }
 
@@ -2279,6 +2288,9 @@ pub struct HardenBibliographyStyleOptions {
     /// Optional line spacing specification (`w:line` / `w:lineRule`).
     #[serde(default)]
     pub line_spacing: Option<LineSpacingSpec>,
+    /// Optional font size in half-points (`w:sz` / `w:szCs`, e.g., `15` for 7.5pt / 六号).
+    #[serde(default)]
+    pub font_size_half_pt: Option<u32>,
     /// Create a `"Bibliography"` paragraph style if none is present (defaults to `true`).
     #[serde(default = "default_true")]
     pub create_if_missing: bool,
@@ -2299,6 +2311,7 @@ impl Default for HardenBibliographyStyleOptions {
             space_before_twips: None,
             space_after_twips: None,
             line_spacing: None,
+            font_size_half_pt: None,
             create_if_missing: true,
             create_zotero_bibliography: false,
             dry_run: false,
@@ -2312,6 +2325,8 @@ pub struct HardenBibliographyStyleReport {
     pub latin_font: String,
     pub east_asia_font: String,
     pub hanging_twips: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_half_pt: Option<u32>,
     pub styles_updated: usize,
     pub styles_created: usize,
     pub updated_styles: Vec<String>,
@@ -2521,6 +2536,27 @@ fn ensure_sorted_by_rank(children: &mut Vec<(String, String)>, rank_fn: fn(&str)
     }
 }
 
+fn sz_elem_already_matches(existing: Option<&str>, expected_half_pt: u32) -> bool {
+    let Some(raw) = existing else {
+        return false;
+    };
+    let expected = expected_half_pt.to_string();
+    let mut reader = Reader::from_str(raw);
+    if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+        return read_attr(&e, "w:val").is_some_and(|v| v.trim() == expected);
+    }
+    false
+}
+
+fn validate_font_size_half_pt(sz: u32) -> Result<(), ReviewError> {
+    if sz == 0 || sz > 3276 {
+        return Err(ReviewError::Edit(format!(
+            "invalid font_size_half_pt {sz} (expected 1..=3276 half-points)"
+        )));
+    }
+    Ok(())
+}
+
 fn harden_existing_bib_style_xml(
     existing_style_xml: &str,
     opts: &HardenBibliographyStyleOptions,
@@ -2584,7 +2620,7 @@ fn harden_existing_bib_style_xml(
         upsert_ranked_child(&mut children, "w:pPr", new_ppr, toc_style_child_rank);
     }
 
-    // 2. Harden <w:rPr> in strict CT_RPr order: rFonts (2) -> ...
+    // 2. Harden <w:rPr> in strict CT_RPr order: rFonts (2) -> ... -> sz (24) -> szCs (25)
     let existing_rpr = children
         .iter()
         .find(|(n, _)| n == "w:rPr")
@@ -2602,6 +2638,32 @@ fn harden_existing_bib_style_xml(
     if !rfonts_already_hardened(existing_rfonts, latin_font, east_asia_font) {
         let new_rfonts = merge_rfonts_explicit(existing_rfonts, latin_font, east_asia_font);
         upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, ln_rpr_child_rank);
+    }
+    if let Some(sz) = opts.font_size_half_pt {
+        let existing_sz = rpr_children
+            .iter()
+            .find(|(n, _)| n == "w:sz")
+            .map(|(_, r)| r.as_str());
+        if !sz_elem_already_matches(existing_sz, sz) {
+            upsert_ranked_child(
+                &mut rpr_children,
+                "w:sz",
+                format!(r#"<w:sz w:val="{sz}"/>"#),
+                ln_rpr_child_rank,
+            );
+        }
+        let existing_sz_cs = rpr_children
+            .iter()
+            .find(|(n, _)| n == "w:szCs")
+            .map(|(_, r)| r.as_str());
+        if !sz_elem_already_matches(existing_sz_cs, sz) {
+            upsert_ranked_child(
+                &mut rpr_children,
+                "w:szCs",
+                format!(r#"<w:szCs w:val="{sz}"/>"#),
+                ln_rpr_child_rank,
+            );
+        }
     }
     ensure_sorted_by_rank(&mut rpr_children, ln_rpr_child_rank);
     let rpr_inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
@@ -2641,14 +2703,19 @@ fn build_new_bibliography_style_xml(
         r#"<w:pPr><w:snapToGrid w:val="0"/>{spacing_xml}<w:ind w:left="{hanging}" w:hanging="{hanging}"/></w:pPr>"#
     ));
     let rfonts = merge_rfonts_explicit(None, latin_font, east_asia_font);
-    xml.push_str(&format!("<w:rPr>{rfonts}</w:rPr></w:style>"));
+    let sz_xml = opts
+        .font_size_half_pt
+        .map(|sz| format!(r#"<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/>"#))
+        .unwrap_or_default();
+    xml.push_str(&format!("<w:rPr>{rfonts}{sz_xml}</w:rPr></w:style>"));
     xml
 }
 
 /// Hardens `Bibliography` and/or `Zotero Bibliography` styles in `word/styles.xml`
 /// with `<w:snapToGrid w:val="0"/>`, portable Latin/CJK `<w:rFonts>` (stripping theme
-/// attributes), hanging indentation (`<w:ind w:left="..." w:hanging="..."/>`), and
-/// `<w:spacing>` in strict ECMA-376 `CT_Style` / `CT_PPr` / `CT_RPr` order.
+/// attributes), optional `<w:sz>`/`<w:szCs>` font size, hanging indentation
+/// (`<w:ind w:left="..." w:hanging="..."/>`), and `<w:spacing>` in strict ECMA-376
+/// `CT_Style` / `CT_PPr` / `CT_RPr` order.
 ///
 /// Creates `"Bibliography"` if no bibliography style exists (when `opts.create_if_missing`
 /// is `true`). When all targeted styles are already hardened (`styles_updated == 0` and
@@ -2657,6 +2724,10 @@ pub fn harden_bibliography_styles(
     styles_xml: &str,
     opts: &HardenBibliographyStyleOptions,
 ) -> Result<(String, HardenBibliographyStyleReport), ReviewError> {
+    if let Some(sz) = opts.font_size_half_pt {
+        validate_font_size_half_pt(sz)?;
+    }
+
     let latin_font = opts
         .font
         .as_deref()
@@ -2682,6 +2753,7 @@ pub fn harden_bibliography_styles(
                     latin_font,
                     east_asia_font,
                     hanging_twips: opts.hanging_twips,
+                    font_size_half_pt: opts.font_size_half_pt,
                     dry_run: opts.dry_run,
                     ..Default::default()
                 },
@@ -2805,6 +2877,7 @@ pub fn harden_bibliography_styles(
             latin_font,
             east_asia_font,
             hanging_twips: opts.hanging_twips,
+            font_size_half_pt: opts.font_size_half_pt,
             styles_updated,
             styles_created,
             updated_styles,
@@ -2813,6 +2886,914 @@ pub fn harden_bibliography_styles(
             dry_run: opts.dry_run,
         },
     ))
+}
+
+/// Options controlling [`harden_bibliography_paragraphs_with_opts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BibParaHardeningOptions {
+    /// Optional font size in half-points (`w:sz` / `w:szCs`, e.g., `15` for 7.5pt / 六号)
+    /// synchronized onto bibliography run `<w:rPr>` elements.
+    #[serde(default)]
+    pub font_size_half_pt: Option<u32>,
+    /// When `true`, insert `<w:keepNext/>` on numbered CJK bibliography entries whose
+    /// immediately following paragraph is an unnumbered parallel Latin/English entry.
+    #[serde(default)]
+    pub keep_next_bilingual: bool,
+    /// When `true`, compute the report without mutating `doc_xml`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Summary returned by [`harden_bibliography_paragraphs`] and
+/// [`harden_bibliography_paragraphs_with_opts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BibParaHardeningReport {
+    pub bib_paragraphs_scanned: usize,
+    pub keep_next_added: usize,
+    pub keep_next_para_indices: Vec<usize>,
+    pub runs_resized: usize,
+    pub paras_resized: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_half_pt: Option<u32>,
+    pub keep_next_bilingual: bool,
+    pub dry_run: bool,
+}
+
+fn starts_with_bib_number(trimmed: &str) -> bool {
+    let clean = trimmed
+        .trim_start_matches(['\u{FEFF}', '\u{200B}'])
+        .trim_start();
+    if clean.is_empty() {
+        return false;
+    }
+
+    // Bracketed numeric prefixes: [1], ［1］, 【1】
+    for (open, close) in [('[', ']'), ('［', '］'), ('【', '】')] {
+        if let Some(rest) = clean.strip_prefix(open) {
+            let digits_end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            if (1..=4).contains(&digits_end)
+                && let Some(after_close) = rest[digits_end..].strip_prefix(close)
+            {
+                return !after_close.trim().is_empty();
+            }
+            return false;
+        }
+    }
+
+    // Plain numeric prefixes: `1. `, `1) `, `1、`, `1．`
+    let digits_end = clean
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(clean.len());
+    if !(1..=4).contains(&digits_end) {
+        return false;
+    }
+    let after_digits = &clean[digits_end..];
+    if let Some(rest) = after_digits
+        .strip_prefix('.')
+        .or_else(|| after_digits.strip_prefix(')'))
+    {
+        return rest.starts_with(char::is_whitespace) && !rest.trim().is_empty();
+    }
+    if let Some(rest) = after_digits
+        .strip_prefix('、')
+        .or_else(|| after_digits.strip_prefix('．'))
+    {
+        return !rest.trim().is_empty();
+    }
+    false
+}
+
+fn para_ppr_flags(para_xml: &str) -> (bool, bool) {
+    if !para_xml.contains("<w:pPr") {
+        return (false, false);
+    }
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut ppr_change_depth = 0usize;
+    let mut has_num_pr = false;
+    let mut has_heading_outline = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "w:p" => p_depth += 1,
+                "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                "w:pPrChange" if ppr_depth > 0 => ppr_change_depth += 1,
+                "w:numPr" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                    has_num_pr = true;
+                }
+                "w:outlineLvl" if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                    if read_attr(e, "w:val")
+                        .and_then(|v| v.trim().parse::<u8>().ok())
+                        .is_some_and(|lvl| lvl <= 8)
+                    {
+                        has_heading_outline = true;
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) if p_depth == 1 && ppr_depth == 1 && ppr_change_depth == 0 => {
+                match e.name().as_ref() {
+                    "w:numPr" => has_num_pr = true,
+                    "w:outlineLvl" => {
+                        if read_attr(e, "w:val")
+                            .and_then(|v| v.trim().parse::<u8>().ok())
+                            .is_some_and(|lvl| lvl <= 8)
+                        {
+                            has_heading_outline = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "w:pPrChange" if ppr_change_depth > 0 => ppr_change_depth -= 1,
+                "w:pPr" if p_depth == 1 && ppr_depth > 0 => {
+                    ppr_depth -= 1;
+                    if ppr_depth == 0 {
+                        break;
+                    }
+                }
+                "w:p" => p_depth = p_depth.saturating_sub(1),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    (has_num_pr, has_heading_outline)
+}
+
+fn is_bib_section_heading(trimmed: &str) -> bool {
+    let clean = trimmed.trim_start_matches(['\u{FEFF}', '\u{200B}']).trim();
+    if clean.is_empty()
+        || clean.split_whitespace().count() > 8
+        || clean.chars().count() > 80
+        || clean.contains('(')
+        || clean.contains('（')
+        || clean.ends_with(['.', '!', '?', ';', ',', '。', '！', '？', '；', '，'])
+    {
+        return false;
+    }
+    // Strip optional leading numeric section prefix like `5. References` or `5 References`.
+    let without_num = {
+        let mut rest = clean;
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(0);
+        if digits > 0 && rest[..digits].chars().any(|c| c.is_ascii_digit()) {
+            let tail = &rest[digits..];
+            if tail.starts_with(char::is_whitespace) {
+                rest = tail.trim_start();
+            }
+        }
+        rest
+    };
+    let norm = without_num
+        .trim()
+        .trim_end_matches([':', '：'])
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "references"
+            | "reference"
+            | "bibliography"
+            | "works cited"
+            | "literature cited"
+            | "references cited"
+            | "reference list"
+            | "references and notes"
+            | "method references"
+            | "methods references"
+            | "参考文献"
+    )
+}
+
+fn has_ref_year_or_bib_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "[j]", "[m]", "[c]", "[d]", "[r]", "[s]", "[p]", "[n]", "[eb/ol]", "[j/ol]", "[m/ol]",
+        "doi:", "doi.org/", "et al.",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let b = &bytes[i..i + 4];
+        let is_year_prefix =
+            (b[0] == b'1' && (b[1] == b'8' || b[1] == b'9')) || (b[0] == b'2' && b[1] == b'0');
+        if is_year_prefix && b[2].is_ascii_digit() && b[3].is_ascii_digit() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_post_ref_back_matter_boundary(trimmed: &str, style: Option<&str>, para_xml: &str) -> bool {
+    let clean = trimmed.trim_start_matches(['\u{FEFF}', '\u{200B}']).trim();
+    if clean.is_empty() {
+        return false;
+    }
+    if is_bib_section_heading(clean) {
+        return false;
+    }
+    let (_, has_heading_outline) = para_ppr_flags(para_xml);
+    let style_is_heading_or_title = style.is_some_and(|sid| {
+        if crate::lint::is_reference_or_bibliography_style_name(sid) {
+            return false;
+        }
+        let low = sid.trim().to_ascii_lowercase();
+        crate::stats::infer_heading_level_from_name(sid).is_some()
+            || matches!(low.as_str(), "title" | "subtitle" | "标题" | "副标题")
+    });
+    if has_heading_outline || style_is_heading_or_title {
+        return true;
+    }
+
+    let low = clean.to_ascii_lowercase();
+    if low == "abstract"
+        || low == "english abstract"
+        || low.starts_with("abstract:")
+        || low.starts_with("abstract：")
+        || low.starts_with("abstract—")
+        || low.starts_with("abstract–")
+        || low.starts_with("abstract-")
+        || low == "key words"
+        || low == "keywords"
+        || low.starts_with("key words:")
+        || low.starts_with("key words：")
+        || low.starts_with("keywords:")
+        || low.starts_with("keywords：")
+        || low.starts_with("关键词:")
+        || low.starts_with("关键词：")
+        || low == "acknowledgements"
+        || low == "acknowledgments"
+        || low.starts_with("acknowledgements:")
+        || low.starts_with("acknowledgments:")
+        || low == "致谢"
+        || low == "鸣谢"
+        || low.starts_with("致谢:")
+        || low.starts_with("致谢：")
+        || low == "appendix"
+        || low == "appendices"
+        || low.starts_with("appendix ")
+        || low.starts_with("appendix:")
+        || low.starts_with("附录")
+        || low.starts_with("supplementary ")
+        || low.starts_with("supporting information")
+        || low.starts_with("extended data")
+        || low == "补充材料"
+        || low == "附件"
+        || low == "funding"
+        || low.starts_with("funding:")
+        || low.starts_with("author contributions")
+        || low.starts_with("competing interests")
+        || low.starts_with("data availability")
+        || low.starts_with("基金项目")
+        || low.starts_with("作者简介")
+        || low.starts_with("通讯作者")
+        || low.starts_with("通信作者")
+    {
+        return true;
+    }
+
+    // Author affiliation line like `(1. School of Sciences, Example University, City 100000)`
+    let looks_like_affil_prefix = low.starts_with("(1.")
+        || low.starts_with("（1.")
+        || low.starts_with("(1 ")
+        || low.starts_with("（1 ");
+    if looks_like_affil_prefix && !has_ref_year_or_bib_marker(clean) {
+        let affil_kw = [
+            "university",
+            "institute",
+            "school",
+            "college",
+            "department",
+            "laboratory",
+            "academy",
+            "center",
+            "centre",
+            "observatory",
+            "hospital",
+            "大学",
+            "学院",
+            "研究所",
+            "实验室",
+            "研究院",
+            "中心",
+        ];
+        if affil_kw.iter().any(|kw| low.contains(kw)) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_parallel_latin_bib_entry(trimmed: &str, style: Option<&str>, para_xml: &str) -> bool {
+    let clean = trimmed.trim_start_matches(['\u{FEFF}', '\u{200B}']).trim();
+    if clean.is_empty()
+        || starts_with_bib_number(clean)
+        || para_ppr_flags(para_xml).0
+        || is_bib_section_heading(clean)
+        || is_post_ref_back_matter_boundary(clean, style, para_xml)
+    {
+        return false;
+    }
+    let latin_alpha = clean.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let cjk_chars = clean
+        .chars()
+        .filter(|&c| crate::stats::is_cjk_ideograph(c))
+        .count();
+    latin_alpha >= 10
+        && latin_alpha > cjk_chars.saturating_mul(2)
+        && (clean.contains('.') || has_ref_year_or_bib_marker(clean))
+}
+
+fn locate_bibliography_paragraphs(doc_xml: &str, index: &DocumentIndex) -> BTreeSet<usize> {
+    let mut bib_paras: BTreeSet<usize> = BTreeSet::new();
+    let bib_field_paras = crate::lint::collect_bibliography_field_para_indices(index);
+    let bib_field_end_paras: BTreeSet<usize> = index
+        .fields
+        .iter()
+        .filter(|f| crate::lint::is_bibliography_field_instr(&f.instr_text))
+        .filter_map(|f| f.end_para_idx.or(f.para_idx))
+        .collect();
+
+    let mut in_plain_refs_section = false;
+    let mut saw_numbered_in_plain = false;
+    let mut prev_was_unnumbered_in_plain = false;
+    let mut prev_bib_styled_was_numbered_cjk = false;
+
+    for (pos, p) in index.paragraphs.iter().enumerate() {
+        let p_xml = p.span.slice(doc_xml);
+        let trimmed = p.final_text.trim();
+
+        if bib_field_paras.contains(&p.index) {
+            bib_paras.insert(p.index);
+            prev_bib_styled_was_numbered_cjk = false;
+            if bib_field_end_paras.contains(&p.index) {
+                in_plain_refs_section = false;
+            }
+            continue;
+        }
+
+        let has_bib_style = p
+            .style
+            .as_deref()
+            .is_some_and(crate::lint::is_reference_or_bibliography_style_name);
+        if has_bib_style && !is_bib_section_heading(trimmed) {
+            bib_paras.insert(p.index);
+            prev_bib_styled_was_numbered_cjk = (starts_with_bib_number(trimmed)
+                || para_ppr_flags(p_xml).0)
+                && trimmed.chars().any(crate::stats::is_cjk_ideograph);
+            continue;
+        }
+
+        if prev_bib_styled_was_numbered_cjk {
+            prev_bib_styled_was_numbered_cjk = false;
+            if is_parallel_latin_bib_entry(trimmed, p.style.as_deref(), p_xml) {
+                bib_paras.insert(p.index);
+                continue;
+            }
+        }
+
+        if !p.in_table && !p.in_textbox {
+            if is_bib_section_heading(trimmed) {
+                in_plain_refs_section = true;
+                saw_numbered_in_plain = false;
+                prev_was_unnumbered_in_plain = false;
+                continue;
+            }
+            if in_plain_refs_section {
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_post_ref_back_matter_boundary(trimmed, p.style.as_deref(), p_xml) {
+                    in_plain_refs_section = false;
+                    continue;
+                }
+                let is_numbered = starts_with_bib_number(trimmed) || para_ppr_flags(p_xml).0;
+                if !is_numbered && !has_ref_year_or_bib_marker(trimmed) {
+                    let back_matter_ahead = index
+                        .paragraphs
+                        .iter()
+                        .skip(pos + 1)
+                        .filter(|np| !np.final_text.trim().is_empty())
+                        .take(5)
+                        .any(|np| {
+                            is_post_ref_back_matter_boundary(
+                                np.final_text.trim(),
+                                np.style.as_deref(),
+                                np.span.slice(doc_xml),
+                            )
+                        });
+                    if back_matter_ahead || (saw_numbered_in_plain && prev_was_unnumbered_in_plain)
+                    {
+                        in_plain_refs_section = false;
+                        continue;
+                    }
+                }
+                bib_paras.insert(p.index);
+                if is_numbered {
+                    saw_numbered_in_plain = true;
+                    prev_was_unnumbered_in_plain = false;
+                } else {
+                    prev_was_unnumbered_in_plain = true;
+                }
+            }
+        }
+    }
+
+    bib_paras
+}
+
+fn keep_next_elem_is_enabled(raw: &str) -> bool {
+    let mut reader = Reader::from_str(raw);
+    if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+        return parse_style_on_off(&e);
+    }
+    false
+}
+
+fn patch_para_add_keep_next(
+    doc_xml: &str,
+    para_xml: &str,
+    para_base: usize,
+    patches: &mut PatchSet,
+) -> Result<bool, ReviewError> {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut p_depth = 0usize;
+    let mut p_open_end: Option<usize> = None;
+    let mut p_is_empty = false;
+    let mut ppr_depth = 0usize;
+    let mut ppr_start: Option<usize> = None;
+    let mut ppr_span: Option<ByteSpan> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => match e.name().as_ref() {
+                "w:p" => {
+                    if p_depth == 0 {
+                        p_open_end = Some(para_base + ev_end);
+                    }
+                    p_depth += 1;
+                }
+                "w:pPr" if p_depth == 1 && ppr_span.is_none() => {
+                    if ppr_depth == 0 {
+                        ppr_start = Some(para_base + ev_start);
+                    }
+                    ppr_depth += 1;
+                }
+                _ => {}
+            },
+            Event::Empty(ref e) => match e.name().as_ref() {
+                "w:p" if p_depth == 0 => {
+                    p_is_empty = true;
+                    break;
+                }
+                "w:pPr" if p_depth == 1 && ppr_depth == 0 && ppr_span.is_none() => {
+                    ppr_span = Some(ByteSpan {
+                        start: para_base + ev_start,
+                        end: para_base + ev_end,
+                    });
+                    break;
+                }
+                _ => {}
+            },
+            Event::End(ref e) => match e.name().as_ref() {
+                "w:pPr" if p_depth == 1 && ppr_depth > 0 => {
+                    ppr_depth -= 1;
+                    if ppr_depth == 0 {
+                        if let Some(st) = ppr_start.take() {
+                            ppr_span = Some(ByteSpan {
+                                start: st,
+                                end: para_base + ev_end,
+                            });
+                        }
+                        break;
+                    }
+                }
+                "w:p" => {
+                    p_depth = p_depth.saturating_sub(1);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if p_is_empty {
+        return Ok(false);
+    }
+
+    if let Some(sp) = ppr_span {
+        let existing_ppr = sp.slice(doc_xml);
+        let (ppr_open, mut ppr_children) = parse_direct_children(existing_ppr)?;
+        if let Some((_, raw_kn)) = ppr_children.iter().find(|(n, _)| n == "w:keepNext")
+            && keep_next_elem_is_enabled(raw_kn)
+        {
+            return Ok(false);
+        }
+        upsert_ranked_child(
+            &mut ppr_children,
+            "w:keepNext",
+            "<w:keepNext/>".to_string(),
+            toc_ppr_child_rank,
+        );
+        let inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
+        let new_ppr = format!("{ppr_open}{inner}</w:pPr>");
+        if new_ppr == existing_ppr {
+            return Ok(false);
+        }
+        patches.replace(sp, new_ppr);
+        Ok(true)
+    } else if let Some(open_end) = p_open_end {
+        patches.insert_at(open_end, "<w:pPr><w:keepNext/></w:pPr>");
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn patch_run_rpr_font_size(existing_rpr: &str, sz: u32) -> Result<String, ReviewError> {
+    let (rpr_open, mut rpr_children) = parse_direct_children(existing_rpr)?;
+    let existing_sz = rpr_children
+        .iter()
+        .find(|(n, _)| n == "w:sz")
+        .map(|(_, r)| r.as_str());
+    let mut changed = false;
+    if !sz_elem_already_matches(existing_sz, sz) {
+        upsert_ranked_child(
+            &mut rpr_children,
+            "w:sz",
+            format!(r#"<w:sz w:val="{sz}"/>"#),
+            ln_rpr_child_rank,
+        );
+        changed = true;
+    }
+    let existing_sz_cs = rpr_children
+        .iter()
+        .find(|(n, _)| n == "w:szCs")
+        .map(|(_, r)| r.as_str());
+    if !sz_elem_already_matches(existing_sz_cs, sz) {
+        upsert_ranked_child(
+            &mut rpr_children,
+            "w:szCs",
+            format!(r#"<w:szCs w:val="{sz}"/>"#),
+            ln_rpr_child_rank,
+        );
+        changed = true;
+    }
+    if !changed {
+        return Ok(existing_rpr.to_string());
+    }
+    ensure_sorted_by_rank(&mut rpr_children, ln_rpr_child_rank);
+    let inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
+    Ok(format!("{rpr_open}{inner}</w:rPr>"))
+}
+
+fn patch_para_runs_font_size(
+    doc_xml: &str,
+    para_xml: &str,
+    para_base: usize,
+    sz: u32,
+    field_code_zones: &[(usize, usize)],
+    patches: &mut PatchSet,
+) -> Result<usize, ReviewError> {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut fallback_depth = 0usize;
+    let mut p_depth = 0usize;
+    let mut ppr_depth = 0usize;
+    let mut math_depth = 0usize;
+    let mut del_depth = 0usize;
+    let mut resized = 0usize;
+
+    struct RunScan {
+        run_start: usize,
+        open_tag_end: usize,
+        rpr_depth: usize,
+        rpr_start: Option<usize>,
+        rpr_span: Option<ByteSpan>,
+        has_wt: bool,
+        has_fld_or_instr: bool,
+    }
+    let mut cur_run: Option<RunScan> = None;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Start(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:p" => p_depth += 1,
+                    "w:pPr" if p_depth == 1 => ppr_depth += 1,
+                    "m:oMath" | "m:oMathPara" => math_depth += 1,
+                    "w:del" if p_depth == 1 && ppr_depth == 0 => del_depth += 1,
+                    "w:r"
+                        if p_depth == 1
+                            && ppr_depth == 0
+                            && math_depth == 0
+                            && del_depth == 0
+                            && cur_run.is_none() =>
+                    {
+                        cur_run = Some(RunScan {
+                            run_start: para_base + ev_start,
+                            open_tag_end: para_base + ev_end,
+                            rpr_depth: 0,
+                            rpr_start: None,
+                            rpr_span: None,
+                            has_wt: false,
+                            has_fld_or_instr: false,
+                        });
+                    }
+                    "w:rPr"
+                        if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 =>
+                    {
+                        if let Some(r) = cur_run.as_mut() {
+                            if r.rpr_depth == 0 && r.rpr_span.is_none() {
+                                r.rpr_start = Some(para_base + ev_start);
+                            }
+                            r.rpr_depth += 1;
+                        }
+                    }
+                    "w:t"
+                        if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 =>
+                    {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.has_wt = true;
+                        }
+                    }
+                    "w:fldChar" | "w:instrText" | "w:delInstrText" | "w:drawing"
+                        if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 =>
+                    {
+                        if let Some(r) = cur_run.as_mut() {
+                            r.has_fld_or_instr = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Empty(ref e) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 {
+                    match e.name().as_ref() {
+                        "w:rPr" => {
+                            if let Some(r) = cur_run.as_mut()
+                                && r.rpr_depth == 0
+                                && r.rpr_span.is_none()
+                            {
+                                r.rpr_span = Some(ByteSpan {
+                                    start: para_base + ev_start,
+                                    end: para_base + ev_end,
+                                });
+                            }
+                        }
+                        "w:t" => {
+                            if let Some(r) = cur_run.as_mut() {
+                                r.has_wt = true;
+                            }
+                        }
+                        "w:fldChar" | "w:instrText" | "w:delInstrText" | "w:drawing" => {
+                            if let Some(r) = cur_run.as_mut() {
+                                r.has_fld_or_instr = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::End(ref e) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:p" => p_depth = p_depth.saturating_sub(1),
+                    "w:pPr" if p_depth == 1 => ppr_depth = ppr_depth.saturating_sub(1),
+                    "m:oMath" | "m:oMathPara" => math_depth = math_depth.saturating_sub(1),
+                    "w:del" if p_depth == 1 && ppr_depth == 0 => {
+                        del_depth = del_depth.saturating_sub(1);
+                    }
+                    "w:rPr"
+                        if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 =>
+                    {
+                        if let Some(r) = cur_run.as_mut()
+                            && r.rpr_depth > 0
+                        {
+                            r.rpr_depth -= 1;
+                            if r.rpr_depth == 0
+                                && let Some(rs) = r.rpr_start.take()
+                            {
+                                r.rpr_span = Some(ByteSpan {
+                                    start: rs,
+                                    end: para_base + ev_end,
+                                });
+                            }
+                        }
+                    }
+                    "w:r"
+                        if p_depth == 1 && ppr_depth == 0 && math_depth == 0 && del_depth == 0 =>
+                    {
+                        if let Some(r) = cur_run.take() {
+                            let in_field_code = field_code_zones
+                                .iter()
+                                .any(|&(s, end)| r.run_start >= s && r.run_start < end);
+                            if !r.has_fld_or_instr && r.has_wt && !in_field_code {
+                                if let Some(sp) = r.rpr_span {
+                                    let existing_rpr = sp.slice(doc_xml);
+                                    let new_rpr = patch_run_rpr_font_size(existing_rpr, sz)?;
+                                    if new_rpr != existing_rpr {
+                                        patches.replace(sp, new_rpr);
+                                        resized += 1;
+                                    }
+                                } else {
+                                    patches.insert_at(
+                                        r.open_tag_end,
+                                        format!(
+                                            r#"<w:rPr><w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/></w:rPr>"#
+                                        ),
+                                    );
+                                    resized += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(resized)
+}
+
+/// Surgically hardens bibliography paragraphs in `word/document.xml` via [`PatchSet`]:
+/// - When `opts.keep_next_bilingual` is `true`, inserts `<w:keepNext/>` in strict `CT_PPr`
+///   order on numbered CJK entries whose immediately following paragraph is an unnumbered
+///   parallel Latin/English entry (excluding post-reference back matter).
+/// - When `opts.font_size_half_pt` is `Some(sz)`, synchronizes `<w:sz w:val="{sz}"/>` and
+///   `<w:szCs w:val="{sz}"/>` in strict `CT_RPr` order onto all non-field-code display text
+///   runs inside bibliography paragraphs.
+///
+/// Zero-touch idempotent when all targeted paragraphs and runs already match.
+pub fn harden_bibliography_paragraphs_with_opts(
+    doc_xml: &str,
+    opts: &BibParaHardeningOptions,
+) -> Result<(String, BibParaHardeningReport), ReviewError> {
+    if let Some(sz) = opts.font_size_half_pt {
+        validate_font_size_half_pt(sz)?;
+    }
+
+    if opts.font_size_half_pt.is_none() && !opts.keep_next_bilingual {
+        return Ok((
+            doc_xml.to_string(),
+            BibParaHardeningReport {
+                font_size_half_pt: None,
+                keep_next_bilingual: false,
+                dry_run: opts.dry_run,
+                ..Default::default()
+            },
+        ));
+    }
+
+    let index = DocumentIndex::parse(doc_xml)?;
+    let bib_paras = locate_bibliography_paragraphs(doc_xml, &index);
+    let field_code_zones: Vec<(usize, usize)> = index
+        .fields
+        .iter()
+        .map(|f| {
+            let start = f.begin_run_span.start;
+            let end = f.separate_run_span.map_or(f.full_span.end, |s| s.end);
+            (start, end)
+        })
+        .collect();
+
+    let mut patches = PatchSet::new();
+    let mut keep_next_para_indices = Vec::new();
+    let mut runs_resized = 0usize;
+    let mut paras_resized = 0usize;
+
+    for &p_idx in &bib_paras {
+        let p = &index.paragraphs[p_idx];
+        let p_xml = p.span.slice(doc_xml);
+        let trimmed = p.final_text.trim();
+
+        if opts.keep_next_bilingual {
+            let is_numbered_cjk = (starts_with_bib_number(trimmed) || para_ppr_flags(p_xml).0)
+                && trimmed.chars().any(crate::stats::is_cjk_ideograph);
+            if is_numbered_cjk
+                && let Some(next_p) = index.paragraphs.get(p_idx + 1)
+                && next_p.in_table == p.in_table
+                && next_p.in_textbox == p.in_textbox
+                && bib_paras.contains(&next_p.index)
+                && is_parallel_latin_bib_entry(
+                    next_p.final_text.trim(),
+                    next_p.style.as_deref(),
+                    next_p.span.slice(doc_xml),
+                )
+                && patch_para_add_keep_next(doc_xml, p_xml, p.span.start, &mut patches)?
+            {
+                keep_next_para_indices.push(p_idx);
+            }
+        }
+
+        if let Some(sz) = opts.font_size_half_pt {
+            let resized_in_para = patch_para_runs_font_size(
+                doc_xml,
+                p_xml,
+                p.span.start,
+                sz,
+                &field_code_zones,
+                &mut patches,
+            )?;
+            if resized_in_para > 0 {
+                runs_resized += resized_in_para;
+                paras_resized += 1;
+            }
+        }
+    }
+
+    let updated = if opts.dry_run || patches.is_empty() {
+        doc_xml.to_string()
+    } else {
+        patches.apply(doc_xml)?
+    };
+
+    Ok((
+        updated,
+        BibParaHardeningReport {
+            bib_paragraphs_scanned: bib_paras.len(),
+            keep_next_added: keep_next_para_indices.len(),
+            keep_next_para_indices,
+            runs_resized,
+            paras_resized,
+            font_size_half_pt: opts.font_size_half_pt,
+            keep_next_bilingual: opts.keep_next_bilingual,
+            dry_run: opts.dry_run,
+        },
+    ))
+}
+
+/// Convenience entry point for [`harden_bibliography_paragraphs_with_opts`] with `dry_run: false`.
+pub fn harden_bibliography_paragraphs(
+    doc_xml: &str,
+    font_size_half_pt: Option<u32>,
+    keep_next_bilingual: bool,
+) -> Result<(String, BibParaHardeningReport), ReviewError> {
+    harden_bibliography_paragraphs_with_opts(
+        doc_xml,
+        &BibParaHardeningOptions {
+            font_size_half_pt,
+            keep_next_bilingual,
+            dry_run: false,
+        },
+    )
 }
 
 /// Resolved style metadata extracted from `<w:docDefaults>` and `<w:style>` entries in `word/styles.xml`.
@@ -3698,6 +4679,7 @@ mod tests {
             space_before_twips: Some(0),
             space_after_twips: Some(160),
             line_spacing: Some(LineSpacingSpec::Multiple(1.15)),
+            font_size_half_pt: None,
             create_if_missing: true,
             create_zotero_bibliography: false,
             dry_run: false,
@@ -3720,5 +4702,257 @@ mod tests {
         assert_eq!(crep2.styles_updated, 0);
         assert_eq!(crep2.styles_created, 0);
         assert_eq!(created_again, created);
+    }
+
+    #[test]
+    fn issue_276_harden_bibliography_styles_font_size_strict_ct_rpr_order_and_idempotency() {
+        let styles_in = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Bibliography"><w:name w:val="Bibliography"/><w:rPr><w:color w:val="000000"/><w:sz w:val="21"/><w:lang w:val="en-US" w:eastAsia="zh-CN"/></w:rPr></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="ZoteroBibliography"><w:name w:val="Zotero Bibliography"/><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="SimSun" w:cs="Times New Roman"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+
+        let opts = HardenBibliographyStyleOptions {
+            font_size_half_pt: Some(15), // 7.5pt (六号)
+            ..Default::default()
+        };
+        let (hardened, rep) = harden_bibliography_styles(styles_in, &opts).unwrap();
+        verify_well_formed_xml(&hardened).unwrap();
+        assert_eq!(rep.font_size_half_pt, Some(15));
+        assert_eq!(rep.styles_updated, 2);
+        assert_eq!(rep.styles_created, 0);
+
+        // Verify strict CT_RPr order on Bibliography: rFonts < color < sz < szCs < lang
+        let bib_start = hardened.find(r#"w:styleId="Bibliography""#).unwrap();
+        let bib_end = hardened[bib_start..].find("</w:style>").unwrap() + bib_start;
+        let bib = &hardened[bib_start..bib_end];
+        let pos = |t: &str| bib.find(t).unwrap();
+        assert!(pos("<w:rFonts ") < pos("<w:color "));
+        assert!(pos("<w:color ") < pos(r#"<w:sz w:val="15"/>"#));
+        assert!(pos(r#"<w:sz w:val="15"/>"#) < pos(r#"<w:szCs w:val="15"/>"#));
+        assert!(pos(r#"<w:szCs w:val="15"/>"#) < pos("<w:lang "));
+
+        // Verify ZoteroBibliography also received sz/szCs = 15
+        let zb_start = hardened.find(r#"w:styleId="ZoteroBibliography""#).unwrap();
+        let zb = &hardened[zb_start..];
+        assert!(zb.contains(r#"<w:sz w:val="15"/><w:szCs w:val="15"/>"#));
+
+        // Zero-touch idempotent second pass
+        let (again, rep2) = harden_bibliography_styles(&hardened, &opts).unwrap();
+        assert_eq!(again, hardened);
+        assert_eq!(rep2.styles_updated, 0);
+        assert_eq!(rep2.font_size_half_pt, Some(15));
+
+        // Creating a fresh Bibliography style includes sz/szCs
+        let minimal = r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#;
+        let (created, crep) = harden_bibliography_styles(minimal, &opts).unwrap();
+        assert_eq!(crep.styles_created, 1);
+        assert!(created.contains(r#"<w:sz w:val="15"/><w:szCs w:val="15"/>"#));
+
+        // Invalid half-point size 0 rejected
+        let bad_opts = HardenBibliographyStyleOptions {
+            font_size_half_pt: Some(0),
+            ..Default::default()
+        };
+        assert!(harden_bibliography_styles(styles_in, &bad_opts).is_err());
+    }
+
+    #[test]
+    fn issue_276_harden_bibliography_paragraphs_size_and_keep_next_bilingual_zotero_and_plain() {
+        // 1. Multi-paragraph ADDIN ZOTERO_BIBL with bilingual pairs, monolingual entry, hyperlink, and back matter
+        let zotero_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:body>"#,
+            // p0: Body prose (must remain untouched)
+            r#"<w:p><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Body text before references.</w:t></w:r></w:p>"#,
+            // p1: References heading (must remain untouched)
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>参考文献：</w:t></w:r></w:p>"#,
+            // p2: ZOTERO_BIBL start + [1] Chinese entry (needs keepNext + size 15)
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:spacing w:line="240"/></w:pPr>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL {"uncited":[]} CSL_BIBLIOGRAPHY </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:rPr><w:rFonts w:eastAsia="宋体"/><w:sz w:val="21"/><w:vertAlign w:val="baseline"/></w:rPr><w:t>[1] 张三, 李四. 气候变化研究[J]. 示例学报, 2024, 10(1): 1-8.</w:t></w:r>"#,
+            r#"</w:p>"#,
+            // p3: Unnumbered parallel English entry for [1] (needs size 15, must NOT get keepNext)
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>"#,
+            r#"<w:r><w:t>Zhang S, Li S. Climate change study[J]. Journal of Examples, 2024, 10(1): 1-8. </w:t></w:r>"#,
+            r#"<w:hyperlink r:id="rId1"><w:r><w:rPr><w:i/><w:sz w:val="20"/></w:rPr><w:t>https://doi.org/10.1000/test</w:t></w:r></w:hyperlink>"#,
+            r#"</w:p>"#,
+            // p4: Monolingual English [2] (needs size 15, must NOT get keepNext)
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:rPr><w:sz w:val="21"/></w:rPr><w:t>[2] Smith A, Jones B. Global diagnostics. Nature, 2023, 600: 10-15.</w:t></w:r></w:p>"#,
+            // p5: Numbered Chinese [3] with explicitly disabled keepNext="0" (needs keepNext enabled + size 15)
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:keepNext w:val="0"/><w:ind w:hanging="420"/></w:pPr><w:r><w:t>[3] 王五. 大气环流诊断[J]. 气象示例, 2022, 8(2): 20-30.</w:t></w:r></w:p>"#,
+            // p6: Parallel English for [3] + ZOTERO_BIBL end (needs size 15, must NOT get keepNext)
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>Wang W. Atmospheric circulation diagnostics[J]. Meteo Example, 2022, 8(2): 20-30.</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // p7..p10: Post-bibliography English back matter (must remain 100% untouched!)
+            r#"<w:p><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>Synthetic Regional Climate Analysis</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:sz w:val="21"/></w:rPr><w:t>ZHANG San1, LI Si2*</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:sz w:val="18"/></w:rPr><w:t>(1. School of Sciences, Example University, City 100000, China)</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:sz w:val="21"/></w:rPr><w:t>Abstract: This study evaluates synthetic patterns.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let (updated, rep) = harden_bibliography_paragraphs(zotero_doc, Some(15), true).unwrap();
+        verify_well_formed_xml(&updated).unwrap();
+        let idx = DocumentIndex::parse(&updated).unwrap();
+        assert!(validate_citations(&updated, &idx).is_ok());
+
+        assert_eq!(rep.bib_paragraphs_scanned, 5);
+        assert_eq!(rep.keep_next_added, 2);
+        assert_eq!(rep.keep_next_para_indices, vec![2, 5]);
+        assert_eq!(rep.paras_resized, 5);
+        assert_eq!(rep.runs_resized, 6); // p2(1) + p3(2 incl hyperlink) + p4(1) + p5(1) + p6(1)
+        assert_eq!(rep.font_size_half_pt, Some(15));
+        assert!(rep.keep_next_bilingual);
+
+        // Verify strict CT_PPr order on p2: pStyle < keepNext < spacing
+        let p2_xml = idx.paragraphs[2].span.slice(&updated);
+        assert!(p2_xml.contains("<w:keepNext/>"));
+        assert!(p2_xml.find("<w:pStyle").unwrap() < p2_xml.find("<w:keepNext/>").unwrap());
+        assert!(p2_xml.find("<w:keepNext/>").unwrap() < p2_xml.find("<w:spacing").unwrap());
+        // Verify strict CT_RPr order on p2 text run: rFonts < sz < szCs < vertAlign
+        assert!(p2_xml.find("<w:rFonts").unwrap() < p2_xml.find(r#"<w:sz w:val="15"/>"#).unwrap());
+        assert!(
+            p2_xml.find(r#"<w:sz w:val="15"/>"#).unwrap()
+                < p2_xml.find(r#"<w:szCs w:val="15"/>"#).unwrap()
+        );
+        assert!(
+            p2_xml.find(r#"<w:szCs w:val="15"/>"#).unwrap() < p2_xml.find("<w:vertAlign").unwrap()
+        );
+        // Field code runs must NOT gain <w:rPr>
+        assert!(p2_xml.contains(r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#));
+        assert!(p2_xml.contains(r#"<w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL"#));
+
+        // p3, p4, p6 must NOT have keepNext; p5 must have enabled <w:keepNext/>
+        assert!(!idx.paragraphs[3].span.slice(&updated).contains("keepNext"));
+        assert!(!idx.paragraphs[4].span.slice(&updated).contains("keepNext"));
+        assert!(
+            idx.paragraphs[5]
+                .span
+                .slice(&updated)
+                .contains("<w:keepNext/>")
+        );
+        assert!(
+            !idx.paragraphs[5]
+                .span
+                .slice(&updated)
+                .contains(r#"w:val="0""#)
+        );
+        assert!(!idx.paragraphs[6].span.slice(&updated).contains("keepNext"));
+
+        // Hyperlink run inside p3 resized while preserving italic <w:i/>
+        let p3_xml = idx.paragraphs[3].span.slice(&updated);
+        assert!(p3_xml.contains(r#"<w:rPr><w:i/><w:sz w:val="15"/><w:szCs w:val="15"/></w:rPr>"#));
+
+        // Body prose and post-ref back matter remain untouched
+        assert!(
+            idx.paragraphs[0]
+                .span
+                .slice(&updated)
+                .contains(r#"<w:sz w:val="24"/>"#)
+        );
+        assert!(
+            idx.paragraphs[1]
+                .span
+                .slice(&updated)
+                .contains(r#"<w:sz w:val="28"/>"#)
+        );
+        assert!(
+            idx.paragraphs[7]
+                .span
+                .slice(&updated)
+                .contains(r#"<w:sz w:val="28"/>"#)
+        );
+        assert!(
+            idx.paragraphs[8]
+                .span
+                .slice(&updated)
+                .contains(r#"<w:sz w:val="21"/>"#)
+        );
+        assert!(
+            idx.paragraphs[9]
+                .span
+                .slice(&updated)
+                .contains(r#"<w:sz w:val="18"/>"#)
+        );
+        assert!(
+            idx.paragraphs[10]
+                .span
+                .slice(&updated)
+                .contains(r#"<w:sz w:val="21"/>"#)
+        );
+        assert!(!idx.paragraphs[10].span.slice(&updated).contains("keepNext"));
+
+        // Zero-touch idempotency on second pass
+        let (again, rep2) = harden_bibliography_paragraphs(&updated, Some(15), true).unwrap();
+        assert_eq!(again, updated);
+        assert_eq!(rep2.keep_next_added, 0);
+        assert_eq!(rep2.runs_resized, 0);
+        assert_eq!(rep2.paras_resized, 0);
+
+        // 2. Plain-text References section (no ZOTERO_BIBL, no Bibliography style) stops before back matter
+        let plain_doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>参考文献</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>1. 陈甲, 周乙. 区域降水模拟[J]. 气象科学, 2024, 44(1): 1-9.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Chen J, Zhou Y. Regional precipitation simulation[J]. Journal of Meteorological Sciences, 2024, 44(1): 1-9.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>2. 赵丙. 另一篇中文文献[J]. 示例刊, 2023, 9(2): 5-12.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Regional Precipitation Modeling Study</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>CHEN Jia1, ZHOU Yi2*</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>(1. School of Sciences, Example University, City 100000)</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Abstract: We simulate precipitation events.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let (plain_out, plain_rep) =
+            harden_bibliography_paragraphs(plain_doc, Some(15), true).unwrap();
+        verify_well_formed_xml(&plain_out).unwrap();
+        let pidx = DocumentIndex::parse(&plain_out).unwrap();
+        assert_eq!(plain_rep.bib_paragraphs_scanned, 3);
+        assert_eq!(plain_rep.keep_next_para_indices, vec![1]);
+        assert_eq!(plain_rep.paras_resized, 3);
+        // p1 gets <w:pPr><w:keepNext/></w:pPr>; p3 (last CJK entry before English title) does NOT!
+        assert!(
+            pidx.paragraphs[1]
+                .span
+                .slice(&plain_out)
+                .contains("<w:pPr><w:keepNext/></w:pPr>")
+        );
+        assert!(
+            !pidx.paragraphs[3]
+                .span
+                .slice(&plain_out)
+                .contains("keepNext")
+        );
+        // Post-ref English Title / Authors / Affiliation / Abstract remain untouched
+        for back_i in 4..=7 {
+            assert!(
+                !pidx.paragraphs[back_i]
+                    .span
+                    .slice(&plain_out)
+                    .contains(r#"w:val="15""#),
+                "back-matter p{back_i} should not be resized"
+            );
+        }
+
+        // Dry run returns byte-identical XML while populating counts
+        let (dry_xml, dry_rep) = harden_bibliography_paragraphs_with_opts(
+            plain_doc,
+            &BibParaHardeningOptions {
+                font_size_half_pt: Some(15),
+                keep_next_bilingual: true,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dry_xml, plain_doc);
+        assert!(dry_rep.dry_run);
+        assert_eq!(dry_rep.keep_next_added, 1);
+        assert_eq!(dry_rep.paras_resized, 3);
     }
 }

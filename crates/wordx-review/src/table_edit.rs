@@ -3574,6 +3574,7 @@ pub fn table_merge_cells(
         mode: crate::rich::RichMode::Plain,
         allow_citation_delete: false,
         word_diff: true,
+        preserve_heading_props: false,
     };
 
     for (offset_r, intersecting) in per_row_cells.iter().enumerate() {
@@ -4370,6 +4371,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (out, rep) = toggle_checkbox(doc, &idx, "Consent", true, &opts).unwrap();
         assert_eq!(rep.action, "w14_checkbox");
@@ -4395,6 +4397,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (out, _) = table_set_cell(doc, &idx, 0, 0, 2, "UpdatedCol2", &opts).unwrap();
         let idx2 = DocumentIndex::parse(&out).unwrap();
@@ -4427,6 +4430,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (d1, rep1) =
             table_insert_row(doc, 0, 1, &["Mid1".into(), "Mid2".into()], &opts).unwrap();
@@ -4677,6 +4681,7 @@ mod tests {
             mode: crate::rich::RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
 
         // 1. table_set_cell on outer cell (0,0) preserves nested <w:tbl> verbatim.
@@ -5194,6 +5199,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (updated, _) = table_set_cell(doc, &idx, 0, 0, 0, "Alpha\r\nBeta\r", &opts).unwrap();
         assert!(!updated.contains('\r'));

@@ -8157,6 +8157,7 @@ mod tests {
             mode: RichMode::Markup,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         }
     }
 

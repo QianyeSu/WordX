@@ -87,6 +87,7 @@ pub struct EditOptions {
     pub mode: RichMode,
     pub allow_citation_delete: bool,
     pub word_diff: bool,
+    pub preserve_heading_props: bool,
 }
 
 impl Default for EditOptions {
@@ -98,6 +99,7 @@ impl Default for EditOptions {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         }
     }
 }
@@ -1460,6 +1462,125 @@ fn emit_flat_slice<'a>(
     }
 }
 
+/// Strips heading layout flags (`<w:keepNext>` and `<w:outlineLvl>`) from a cloned
+/// `<w:pPr>...</w:pPr>` fragment, collapsing an empty `<w:pPr></w:pPr>` or `<w:pPr/>`
+/// to an empty string when no other paragraph properties remain.
+fn strip_heading_layout_props(ppr_xml: &str) -> String {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    if ppr_xml.trim().is_empty() {
+        return String::new();
+    }
+
+    let mut reader = Reader::from_str(ppr_xml);
+    reader.config_mut().trim_text(false);
+
+    let mut patches = PatchSet::new();
+    let mut elem_depth: usize = 0;
+    let mut strip_depth: usize = 0;
+    let mut strip_start: usize = 0;
+    let mut has_remaining_child = false;
+    let mut saw_root_ppr = false;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = match reader.read_event() {
+            Ok(Event::Eof) => break,
+            Err(_) => return ppr_xml.to_string(),
+            Ok(ev) => ev,
+        };
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Start(ref e) => {
+                let name = e.name();
+                if elem_depth == 0 {
+                    if name.as_ref() == "w:pPr" {
+                        saw_root_ppr = true;
+                    }
+                    elem_depth = 1;
+                    continue;
+                }
+                if strip_depth > 0 {
+                    strip_depth += 1;
+                } else if saw_root_ppr
+                    && elem_depth == 1
+                    && matches!(name.as_ref(), "w:keepNext" | "w:outlineLvl")
+                {
+                    strip_start = ev_start;
+                    strip_depth = 1;
+                } else if elem_depth == 1 {
+                    has_remaining_child = true;
+                }
+                elem_depth += 1;
+            }
+            Event::Empty(ref e) => {
+                let name = e.name();
+                if elem_depth == 0 {
+                    if name.as_ref() == "w:pPr" {
+                        return String::new();
+                    }
+                    return ppr_xml.to_string();
+                }
+                if strip_depth > 0 {
+                    continue;
+                }
+                if saw_root_ppr
+                    && elem_depth == 1
+                    && matches!(name.as_ref(), "w:keepNext" | "w:outlineLvl")
+                {
+                    patches.delete(ByteSpan {
+                        start: ev_start,
+                        end: ev_end,
+                    });
+                } else if elem_depth == 1 {
+                    has_remaining_child = true;
+                }
+            }
+            Event::End(_) => {
+                if elem_depth == 0 {
+                    continue;
+                }
+                elem_depth -= 1;
+                if strip_depth > 0 {
+                    strip_depth -= 1;
+                    if strip_depth == 0 {
+                        patches.delete(ByteSpan {
+                            start: strip_start,
+                            end: ev_end,
+                        });
+                    }
+                }
+            }
+            Event::Text(ref t) => {
+                if elem_depth == 1
+                    && strip_depth == 0
+                    && !t.as_ref().bytes().all(|b| b.is_ascii_whitespace())
+                {
+                    has_remaining_child = true;
+                }
+            }
+            Event::CData(_) | Event::GeneralRef(_) | Event::Comment(_) => {
+                if elem_depth == 1 && strip_depth == 0 {
+                    has_remaining_child = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if saw_root_ppr && !has_remaining_child {
+        return String::new();
+    }
+    if patches.is_empty() {
+        return ppr_xml.to_string();
+    }
+    patches
+        .apply(ppr_xml)
+        .unwrap_or_else(|_| ppr_xml.to_string())
+}
+
 /// Inserts a new styled paragraph before or after the selected anchor paragraph.
 pub fn edit_insert_paragraph(
     doc_xml: &str,
@@ -1471,6 +1592,11 @@ pub fn edit_insert_paragraph(
 ) -> Result<(String, EditReport), ReviewError> {
     let para = resolve_paragraph(index, selector)?;
     let tpl = extract_para_style_template(para.span.slice(doc_xml));
+    let base_ppr = if opts.preserve_heading_props {
+        tpl.p_pr_xml
+    } else {
+        strip_heading_layout_props(&tpl.p_pr_xml)
+    };
     let date_iso = opts.resolved_date();
 
     let mut tb = if opts.track_changes {
@@ -1485,9 +1611,9 @@ pub fn edit_insert_paragraph(
 
     let ppr_xml = if let Some(tb_ref) = tb.as_mut() {
         let p_rev_id = tb_ref.alloc_id();
-        inject_ppr_revision_marker(&tpl.p_pr_xml, "ins", p_rev_id, &opts.author, &date_iso)
+        inject_ppr_revision_marker(&base_ppr, "ins", p_rev_id, &opts.author, &date_iso)
     } else {
-        tpl.p_pr_xml
+        base_ppr
     };
 
     let body_xml = compile_inline_xml(text, &tpl.run_style, opts.mode, tb.as_mut())?;
@@ -1693,6 +1819,7 @@ mod tests {
             mode: RichMode::Markup,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (updated, rep) = edit_replace_text(
             doc,
@@ -1733,6 +1860,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (updated, rep) = edit_replace_text(
             doc,
@@ -1801,6 +1929,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (u1, _) = edit_replace_text(
             doc,
@@ -1848,6 +1977,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         assert!(
             edit_replace_text(
@@ -1902,6 +2032,7 @@ mod tests {
             mode: RichMode::Markup,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (updated, rep) = edit_replace_text(
             &doc,
@@ -1991,6 +2122,7 @@ mod tests {
             mode: RichMode::Markup,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let new_rich = r"We report *p* < 0.01 metric ($\alpha_{k}$) trends for CO~2~ during 2020–2025 across runs.";
         let (updated, rep) = edit_replace_text(
@@ -2191,6 +2323,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (u_plain, rep) = edit_replace_text(
             &doc,
@@ -2337,6 +2470,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (u_untracked, rep) = edit_replace_text(
             &doc,
@@ -2484,6 +2618,7 @@ mod tests {
             mode: RichMode::Plain,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (u_s_plain, rep_sp) = edit_replace_text(
             &doc_single,
@@ -2639,5 +2774,172 @@ mod tests {
         .unwrap();
         assert!(u_mix.contains("<w:r><w:t>new</w:t></w:r></w:ins>"));
         assert!(!u_mix.contains(&format!("<w:r>{italic_rpr}<w:t>new</w:t></w:r>")));
+    }
+
+    #[test]
+    fn insert_paragraph_strips_heading_layout_props_by_default_and_respects_preserve_flag() {
+        assert!(!EditOptions::default().preserve_heading_props);
+
+        // 1. Heading with pStyle + keepNext + outlineLvl + spacing/ind/jc.
+        let heading_ppr = concat!(
+            r#"<w:pPr>"#,
+            r#"<w:pStyle w:val="Heading1"/>"#,
+            r#"<w:keepNext/>"#,
+            r#"<w:spacing w:before="240" w:after="120"/>"#,
+            r#"<w:ind w:firstLine="480"/>"#,
+            r#"<w:jc w:val="left"/>"#,
+            r#"<w:outlineLvl w:val="1"/>"#,
+            r#"</w:pPr>"#,
+        );
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p>{heading_ppr}<w:r><w:t>Section One</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            heading_ppr = heading_ppr,
+        );
+        let idx = DocumentIndex::parse(&doc).unwrap();
+
+        // Default (preserve_heading_props = false, untracked): strips keepNext & outlineLvl,
+        // keeps pStyle/spacing/ind/jc and leaves anchor heading untouched.
+        let opts_default = EditOptions::default();
+        let (u_default, rep_def) = edit_insert_paragraph(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            "Body paragraph.",
+            &opts_default,
+        )
+        .unwrap();
+        assert_eq!(rep_def.action, "insert_after");
+        wordx_span::verify_well_formed_xml(&u_default).unwrap();
+        let idx_def = DocumentIndex::parse(&u_default).unwrap();
+        assert_eq!(idx_def.paragraphs.len(), 2);
+        assert_eq!(idx_def.paragraphs[1].final_text, "Body paragraph.");
+        let anchor_xml = idx_def.paragraphs[0].span.slice(&u_default);
+        let inserted_xml = idx_def.paragraphs[1].span.slice(&u_default);
+        assert!(anchor_xml.contains("<w:keepNext/>"));
+        assert!(anchor_xml.contains(r#"<w:outlineLvl w:val="1"/>"#));
+        assert!(!inserted_xml.contains("w:keepNext"));
+        assert!(!inserted_xml.contains("w:outlineLvl"));
+        assert!(inserted_xml.contains(r#"<w:pStyle w:val="Heading1"/>"#));
+        assert!(inserted_xml.contains(r#"<w:spacing w:before="240" w:after="120"/>"#));
+        assert!(inserted_xml.contains(r#"<w:ind w:firstLine="480"/>"#));
+        assert!(inserted_xml.contains(r#"<w:jc w:val="left"/>"#));
+
+        // Tracked mode (preserve_heading_props = false, track_changes = true): strips heading
+        // props cleanly before injecting <w:rPr><w:ins .../></w:rPr>.
+        let opts_tracked = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-03T00:00:00Z".to_string()),
+            ..EditOptions::default()
+        };
+        let (u_tracked, _) = edit_insert_paragraph(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            "Tracked body paragraph.",
+            &opts_tracked,
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_xml(&u_tracked).unwrap();
+        let idx_tr = DocumentIndex::parse(&u_tracked).unwrap();
+        assert_eq!(idx_tr.paragraphs.len(), 2);
+        assert_eq!(idx_tr.paragraphs[1].final_text, "Tracked body paragraph.");
+        let inserted_tr = idx_tr.paragraphs[1].span.slice(&u_tracked);
+        assert!(!inserted_tr.contains("w:keepNext"));
+        assert!(!inserted_tr.contains("w:outlineLvl"));
+        assert!(inserted_tr.contains(r#"<w:pStyle w:val="Heading1"/>"#));
+        assert!(inserted_tr.contains("<w:rPr><w:ins "));
+        let (accepted, _) = crate::accept::accept_all_revisions(&u_tracked, &idx_tr).unwrap();
+        assert_eq!(
+            DocumentIndex::parse(&accepted).unwrap().paragraphs[1].final_text,
+            "Tracked body paragraph."
+        );
+
+        // Opt-in preserve_heading_props = true retains both <w:keepNext/> and <w:outlineLvl/>.
+        let opts_preserve = EditOptions {
+            preserve_heading_props: true,
+            ..EditOptions::default()
+        };
+        let (u_keep, _) = edit_insert_paragraph(
+            &doc,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            "Subheading",
+            &opts_preserve,
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_xml(&u_keep).unwrap();
+        let idx_keep = DocumentIndex::parse(&u_keep).unwrap();
+        let inserted_keep = idx_keep.paragraphs[1].span.slice(&u_keep);
+        assert!(inserted_keep.contains("<w:keepNext/>"));
+        assert!(inserted_keep.contains(r#"<w:outlineLvl w:val="1"/>"#));
+    }
+
+    #[test]
+    fn insert_paragraph_collapses_empty_ppr_after_stripping_heading_props_including_open_close() {
+        // Heading whose <w:pPr> has only open/close heading layout flags.
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:keepNext w:val="1"></w:keepNext><w:outlineLvl w:val="1"></w:outlineLvl></w:pPr><w:r><w:t>Heading</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        let (u_untracked, _) = edit_insert_paragraph(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            "Plain body.",
+            &EditOptions::default(),
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_xml(&u_untracked).unwrap();
+        let idx_u = DocumentIndex::parse(&u_untracked).unwrap();
+        let ins_u = idx_u.paragraphs[1].span.slice(&u_untracked);
+        assert!(!ins_u.contains("<w:pPr"));
+        assert!(!ins_u.contains("w:keepNext"));
+        assert!(!ins_u.contains("w:outlineLvl"));
+        assert!(ins_u.starts_with("<w:p><w:r>"));
+
+        let opts_tracked = EditOptions {
+            track_changes: true,
+            author: "Reviewer".to_string(),
+            date_iso: Some("2026-12-03T00:00:00Z".to_string()),
+            ..EditOptions::default()
+        };
+        let (u_tracked, _) = edit_insert_paragraph(
+            doc,
+            &idx,
+            &ParaSelector::Index(0),
+            false,
+            "Tracked plain body.",
+            &opts_tracked,
+        )
+        .unwrap();
+        wordx_span::verify_well_formed_xml(&u_tracked).unwrap();
+        let idx_t = DocumentIndex::parse(&u_tracked).unwrap();
+        let ins_t = idx_t.paragraphs[1].span.slice(&u_tracked);
+        assert!(!ins_t.contains("w:keepNext"));
+        assert!(!ins_t.contains("w:outlineLvl"));
+        assert!(ins_t.starts_with("<w:p><w:pPr><w:rPr><w:ins "));
+
+        // Direct checks on strip_heading_layout_props edge cases.
+        assert_eq!(strip_heading_layout_props(""), "");
+        assert_eq!(strip_heading_layout_props("<w:pPr/>"), "");
+        assert_eq!(strip_heading_layout_props("<w:pPr></w:pPr>"), "");
+        let spaced_ppr = r#"<w:pPr> <w:keepNext/> <w:outlineLvl w:val="1"/> </w:pPr>"#;
+        assert_eq!(strip_heading_layout_props(spaced_ppr), "");
+        let body_ppr = r#"<w:pPr><w:pStyle w:val="BodyText"/><w:ind w:firstLine="420"/></w:pPr>"#;
+        assert_eq!(strip_heading_layout_props(body_ppr), body_ppr);
     }
 }

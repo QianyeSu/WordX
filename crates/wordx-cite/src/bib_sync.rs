@@ -29,6 +29,17 @@ pub enum PreviewCiteStyle {
     Apa7,
 }
 
+/// Surname casing convention for GB/T 7714 bibliography author names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorCase {
+    /// ALL-CAPS surnames (`ZHAO C Y`, default GB/T 7714-2015 convention).
+    #[default]
+    Upper,
+    /// Title-case surnames (`Zhao C Y`, `Ouyang X Y`, `Smith-Jones A B`).
+    Title,
+}
+
 /// Options controlling `sync_zotero_citation_previews_with_options` and
 /// `sync_zotero_citation_previews_in_parts_with_options`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +48,8 @@ pub struct SyncPreviewOptions {
     pub with_bib: bool,
     #[serde(default)]
     pub bilingual: bool,
+    #[serde(default)]
+    pub author_case: AuthorCase,
 }
 
 /// A single citation field updated during `sync_zotero_citation_previews`.
@@ -1102,6 +1115,7 @@ pub fn sync_zotero_citation_previews_with_opts(
         SyncPreviewOptions {
             with_bib,
             bilingual: false,
+            author_case: AuthorCase::default(),
         },
     )
 }
@@ -1158,6 +1172,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_opts(
         SyncPreviewOptions {
             with_bib,
             bilingual: false,
+            author_case: AuthorCase::default(),
         },
     )
 }
@@ -1170,6 +1185,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
 ) -> Result<(Vec<(String, String)>, SyncPreviewReport), CiteError> {
     let with_bib = opts.with_bib;
     let bilingual = opts.bilingual;
+    let author_case = opts.author_case;
     struct ParsedPartField {
         part_idx: usize,
         field: wordx_span::FieldSpan,
@@ -1327,7 +1343,13 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
     let mut bib_entries_updated = 0usize;
     let doc_has_grid = parts.iter().any(|(_, xml)| xml.contains("<w:docGrid"));
     if with_bib && !bib_fields.is_empty() {
-        let bib_lines = format_bibliography_entries(&unique_refs, style_mode, &disambig, bilingual);
+        let bib_lines = format_bibliography_entries(
+            &unique_refs,
+            style_mode,
+            &disambig,
+            bilingual,
+            author_case,
+        );
         for bf in bib_fields {
             let (Some(sep), Some(end)) = (bf.field.separate_run_span, bf.field.end_run_span) else {
                 continue;
@@ -2162,17 +2184,59 @@ fn format_initials(given: &str, with_dots: bool) -> String {
     parts.join(" ")
 }
 
-fn format_gbt_author(a: &ParsedAuthor) -> String {
+fn title_case_surname_segment(seg: &str) -> String {
+    if seg.is_empty() {
+        return String::new();
+    }
+    let has_upper = seg.chars().any(char::is_uppercase);
+    let has_lower = seg.chars().any(char::is_lowercase);
+    if has_upper && has_lower && seg.chars().next().is_some_and(char::is_uppercase) {
+        return seg.to_string();
+    }
+    let mut out = String::with_capacity(seg.len());
+    let mut chars = seg.chars();
+    if let Some(first) = chars.next() {
+        for uc in first.to_uppercase() {
+            out.push(uc);
+        }
+        for ch in chars {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+fn format_surname_with_case(family: &str, author_case: AuthorCase) -> String {
+    match author_case {
+        AuthorCase::Upper => family.to_ascii_uppercase(),
+        AuthorCase::Title => {
+            let mut out = String::with_capacity(family.len());
+            let mut seg_start = 0usize;
+            for (idx, ch) in family.char_indices() {
+                if matches!(ch, '-' | '\'' | '\u{2019}' | ' ') {
+                    out.push_str(&title_case_surname_segment(&family[seg_start..idx]));
+                    out.push(ch);
+                    seg_start = idx + ch.len_utf8();
+                }
+            }
+            out.push_str(&title_case_surname_segment(&family[seg_start..]));
+            out
+        }
+    }
+}
+
+fn format_gbt_author(a: &ParsedAuthor, author_case: AuthorCase) -> String {
     if a.is_cjk {
         a.in_text_name()
-    } else if a.given.is_empty() {
-        a.family.to_ascii_uppercase()
     } else {
-        format!(
-            "{} {}",
-            a.family.to_ascii_uppercase(),
-            format_initials(&a.given, false)
-        )
+        let fam = format_surname_with_case(&a.family, author_case);
+        if a.given.is_empty() {
+            fam
+        } else {
+            format!("{fam} {}", format_initials(&a.given, false))
+        }
     }
 }
 
@@ -2212,14 +2276,22 @@ fn gbt_doc_type_marker(data: &Value) -> &'static str {
     }
 }
 
-fn format_bib_authors(authors: &[ParsedAuthor], style: PreviewCiteStyle) -> String {
+fn format_bib_authors(
+    authors: &[ParsedAuthor],
+    style: PreviewCiteStyle,
+    author_case: AuthorCase,
+) -> String {
     if authors.is_empty() {
         return "Unknown".to_string();
     }
     let is_cjk = authors.iter().any(|a| a.is_cjk);
     match style {
         PreviewCiteStyle::Gbt7714Numeric | PreviewCiteStyle::Gbt7714AuthorYear => {
-            let shown: Vec<String> = authors.iter().take(3).map(format_gbt_author).collect();
+            let shown: Vec<String> = authors
+                .iter()
+                .take(3)
+                .map(|a| format_gbt_author(a, author_case))
+                .collect();
             let mut s = shown.join(", ");
             if authors.len() > 3 {
                 s.push_str(if is_cjk { ", 等" } else { ", et al." });
@@ -2279,6 +2351,7 @@ fn format_bibliography_entries(
     style: PreviewCiteStyle,
     disambig: &CiteDisambiguation,
     bilingual: bool,
+    author_case: AuthorCase,
 ) -> Vec<String> {
     let mut ordered: Vec<&UniqueRef> = unique_refs.iter().collect();
     if matches!(
@@ -2324,7 +2397,7 @@ fn format_bibliography_entries(
         .map(|u| {
             let data = u.item.get("itemData").unwrap_or(&u.item);
             let authors = extract_parsed_authors(&u.item);
-            let author_str = format_bib_authors(&authors, style);
+            let author_str = format_bib_authors(&authors, style, author_case);
             let title = extract_title(&u.item);
             let year = disambig
                 .years
@@ -2384,6 +2457,7 @@ fn format_bibliography_entries(
                             &volume,
                             &issue,
                             &page,
+                            author_case,
                         )
                     {
                         out.push_str(&format!(" {parallel}"));
@@ -2414,6 +2488,7 @@ fn format_bibliography_entries(
                             &volume,
                             &issue,
                             &page,
+                            author_case,
                         )
                     {
                         out.push_str(&format!(" {parallel}"));
@@ -2990,7 +3065,7 @@ fn patch_bibliography_style_snap_to_grid(styles_xml: &str) -> Option<String> {
     Some(updated)
 }
 
-fn format_original_author_token(token: &str) -> Option<String> {
+fn format_original_author_token(token: &str, author_case: AuthorCase) -> Option<String> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return None;
@@ -3012,7 +3087,7 @@ fn format_original_author_token(token: &str) -> Option<String> {
             given: eff_given.to_string(),
             is_cjk: contains_cjk(eff_family) || contains_cjk(eff_given),
         };
-        return Some(format_gbt_author(&parsed));
+        return Some(format_gbt_author(&parsed, author_case));
     }
     if let Some((raw_family, raw_given)) = trimmed.split_once(',') {
         let family = raw_family.trim();
@@ -3023,13 +3098,29 @@ fn format_original_author_token(token: &str) -> Option<String> {
                 given: given.to_string(),
                 is_cjk: contains_cjk(family) || contains_cjk(given),
             };
-            return Some(format_gbt_author(&parsed));
+            return Some(format_gbt_author(&parsed, author_case));
+        }
+    }
+    if author_case == AuthorCase::Title && !contains_cjk(trimmed) {
+        let mut words = trimmed.split_whitespace();
+        if let Some(first) = words.next() {
+            let first_is_all_upper = first.chars().count() >= 2
+                && first.chars().any(char::is_alphabetic)
+                && !first.chars().any(char::is_lowercase);
+            if first_is_all_upper {
+                let mut rebuilt = format_surname_with_case(first, AuthorCase::Title);
+                for rest in words {
+                    rebuilt.push(' ');
+                    rebuilt.push_str(rest);
+                }
+                return Some(rebuilt);
+            }
         }
     }
     Some(trimmed.to_string())
 }
 
-fn format_bilingual_gbt_authors(raw: &str) -> Option<String> {
+fn format_bilingual_gbt_authors(raw: &str, author_case: AuthorCase) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if raw.contains(';') {
         for chunk in raw.split(';') {
@@ -3039,17 +3130,17 @@ fn format_bilingual_gbt_authors(raw: &str) -> Option<String> {
             }
             if chunk.matches("||").count() > 1 {
                 for sub in chunk.split(',') {
-                    if let Some(fmt) = format_original_author_token(sub) {
+                    if let Some(fmt) = format_original_author_token(sub, author_case) {
                         parts.push(fmt);
                     }
                 }
-            } else if let Some(fmt) = format_original_author_token(chunk) {
+            } else if let Some(fmt) = format_original_author_token(chunk, author_case) {
                 parts.push(fmt);
             }
         }
     } else {
         for chunk in raw.split(',') {
-            if let Some(fmt) = format_original_author_token(chunk) {
+            if let Some(fmt) = format_original_author_token(chunk, author_case) {
                 parts.push(fmt);
             }
         }
@@ -3118,6 +3209,7 @@ fn format_bilingual_gbt_parallel(
     volume: &str,
     issue: &str,
     page: &str,
+    author_case: AuthorCase,
 ) -> Option<String> {
     let mut orig_author = data
         .get("original-author")
@@ -3159,7 +3251,7 @@ fn format_bilingual_gbt_parallel(
 
     let tr_author = orig_author
         .as_deref()
-        .and_then(format_bilingual_gbt_authors)
+        .and_then(|raw| format_bilingual_gbt_authors(raw, author_case))
         .unwrap_or_else(|| fallback_author.to_string());
     let tr_title = orig_title.unwrap_or_else(|| fallback_title.to_string());
     let tr_container = orig_container.unwrap_or_else(|| fallback_container.to_string());
@@ -3909,6 +4001,7 @@ mod tests {
             SyncPreviewOptions {
                 with_bib: true,
                 bilingual: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3970,6 +4063,7 @@ mod tests {
             SyncPreviewOptions {
                 with_bib: true,
                 bilingual: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4311,6 +4405,7 @@ mod tests {
             SyncPreviewOptions {
                 with_bib: true,
                 bilingual: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4345,6 +4440,7 @@ mod tests {
             SyncPreviewOptions {
                 with_bib: true,
                 bilingual: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4438,6 +4534,7 @@ mod tests {
             SyncPreviewOptions {
                 with_bib: true,
                 bilingual: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4470,6 +4567,7 @@ mod tests {
             SyncPreviewOptions {
                 with_bib: true,
                 bilingual: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4499,11 +4597,129 @@ mod tests {
             SyncPreviewOptions {
                 with_bib: true,
                 bilingual: false,
+                ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(rep2.fields_updated, 0);
         assert_eq!(rep2.bib_entries_updated, 0);
         assert!(parts_out2.is_empty());
+    }
+
+    #[test]
+    fn gbt7714_bilingual_respects_author_case_upper_and_title_including_hyphenated_surnames() {
+        let mut zh_bilingual = rich_entry(
+            "ZHCASE1",
+            "article-journal",
+            "区域水文变化特征分析",
+            &[("赵", "春燕"), ("欧阳", "小宇"), ("张", "三")],
+            "地理学报",
+            "2024",
+            "79",
+            "3",
+            "500-512",
+        );
+        zh_bilingual.csl_json["note"] = json!(concat!(
+            "original-author: ZHAO || Chun Yan\n",
+            "original-author: OUYANG || Xiao-Yu\n",
+            "original-author: SMITH-JONES || Alice Bob\n",
+            "original-title: Regional hydrological change analysis\n",
+            "original-container-title: Acta Geographica Sinica",
+        ));
+
+        let mut zh_freeform = rich_entry(
+            "ZHCASE2",
+            "article-journal",
+            "自由格式作者大小写测试",
+            &[("李", "四")],
+            "科学通报",
+            "2023",
+            "68",
+            "2",
+            "20-28",
+        );
+        zh_freeform.csl_json["note"] = json!(concat!(
+            "original-author: ZHAO C Y, SMITH-JONES A B\n",
+            "original-title: Freeform original author casing check\n",
+            "original-container-title: Chinese Science Bulletin",
+        ));
+
+        let en_hyphen = rich_entry(
+            "ENCASE3",
+            "article-journal",
+            "Coupled Ocean-Atmosphere Modes",
+            &[("SMITH-JONES", "Alice Bob"), ("Ouyang", "Xiao Yu")],
+            "Journal of Synthetic Science",
+            "2024",
+            "15",
+            "1",
+            "1-12",
+        );
+
+        let f1 = ZoteroLiveBuilder::build_field_xml(
+            "cidCase1",
+            &[zh_bilingual, zh_freeform, en_hyphen],
+            "?",
+            false,
+        )
+        .unwrap();
+        let bib = build_zotero_bib_field_xml(&RunStyle::default());
+        let doc = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{f1}</w:p><w:p>{bib}</w:p></w:body></w:document>"#
+        );
+
+        // Default AuthorCase::Upper preserves ZHAO C Y / OUYANG X Y / SMITH-JONES A B
+        let (upper_doc, _) = sync_zotero_citation_previews_with_options(
+            &doc,
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: true,
+                author_case: AuthorCase::Upper,
+            },
+        )
+        .unwrap();
+        let upper_idx = DocumentIndex::parse(&upper_doc).unwrap();
+        assert!(validate_citations(&upper_doc, &upper_idx).is_ok());
+        let upper_bib = &upper_idx.fields[1].display_text;
+        assert!(
+            upper_bib.contains("ZHAO C Y, OUYANG X Y, SMITH-JONES A B."),
+            "upper_bib={upper_bib}"
+        );
+        assert!(
+            upper_bib.contains("(ZHAO C Y, SMITH-JONES A B. Freeform original author casing check"),
+            "upper_bib={upper_bib}"
+        );
+        assert!(
+            upper_bib.contains("[3] SMITH-JONES A B, OUYANG X Y."),
+            "upper_bib={upper_bib}"
+        );
+
+        // AuthorCase::Title produces Zhao C Y / Ouyang X Y / Smith-Jones A B
+        let (title_doc, _) = sync_zotero_citation_previews_with_options(
+            &doc,
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: true,
+                author_case: AuthorCase::Title,
+            },
+        )
+        .unwrap();
+        let title_idx = DocumentIndex::parse(&title_doc).unwrap();
+        assert!(validate_citations(&title_doc, &title_idx).is_ok());
+        let title_bib = &title_idx.fields[1].display_text;
+        assert!(
+            title_bib.contains("Zhao C Y, Ouyang X Y, Smith-Jones A B."),
+            "title_bib={title_bib}"
+        );
+        assert!(
+            title_bib.contains("(Zhao C Y, Smith-Jones A B. Freeform original author casing check"),
+            "title_bib={title_bib}"
+        );
+        assert!(
+            title_bib.contains("[3] Smith-Jones A B, Ouyang X Y."),
+            "title_bib={title_bib}"
+        );
     }
 }
