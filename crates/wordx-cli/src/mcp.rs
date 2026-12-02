@@ -23,14 +23,15 @@ use wordx_review::{
     format_text, inspect_formatting, list_bookmarks, list_figures, list_hyperlinks, list_notes,
     list_numbered_paragraphs, list_sections, list_styles, list_textboxes, list_xrefs,
     normalize_color, parse_comment_export_format, parse_comments_full, parse_csv_f64_values,
-    parse_csv_strings, parse_font_size_pt, parse_length_twips, read_textbox, sdt_get, sdt_list,
-    table_append_row, table_export, table_set_cell, toggle_checkbox,
+    parse_csv_strings, parse_font_size_pt, parse_length_twips, parse_pt_value, read_textbox,
+    sdt_get, sdt_list, table_append_row, table_export, table_set_cell, toggle_checkbox,
 };
 use wordx_span::{DocumentIndex, parse_table_structure};
 
 use crate::batch::{BatchOp, BatchScript, execute_batch_script};
 use crate::cite_cmds::{
-    CiteSwitchStyleOptions, apply_cite_audit_in_library, apply_cite_bib_init,
+    CiteSwitchStyleOptions, ZOTERO_WAL_UNCHECKPOINTED_WARNING,
+    apply_cite_audit_in_library_with_wal, apply_cite_bib_init,
     apply_cite_edit_with_specs_in_library, apply_cite_export_bib, apply_cite_import_with_opts,
     apply_cite_inject_with_bbt_and_library, apply_cite_merge, apply_cite_prefs_get,
     apply_cite_prefs_set, apply_cite_relink, apply_cite_repair_with_options,
@@ -39,7 +40,7 @@ use crate::cite_cmds::{
     apply_cite_unformat_endnote, apply_cite_upgrade_temp_in_library, build_inject_item_specs,
     list_zotero_libraries, parse_citation_mode, parse_preview_cite_style,
     resolve_bib_export_format, resolve_inject_display_and_locator_label,
-    search_citations_data_with_bbt_and_library,
+    search_citations_data_with_bbt_and_library, search_citations_data_with_bbt_library_and_wal,
 };
 use crate::commands::{
     CommitOptions, ReadSliceOptions, ReadView, StatsCliReport, apply_cite_unlink, apply_merge,
@@ -2240,7 +2241,7 @@ fn dispatch_tool(
                 tags: parse_str_list_arg(args, "tag"),
                 item_types: parse_str_list_arg(args, "type"),
             };
-            let (source, hits) = search_citations_data_with_bbt_and_library(
+            let (source, hits, wal_warning) = search_citations_data_with_bbt_library_and_wal(
                 query,
                 limit,
                 explicit_db.as_deref(),
@@ -2251,7 +2252,15 @@ fn dispatch_tool(
                 bbt_url,
                 library,
             )?;
-            Ok(json!({ "source": source, "hits": hits }))
+            if wal_warning {
+                Ok(json!({
+                    "source": source,
+                    "hits": hits,
+                    "warnings": [ZOTERO_WAL_UNCHECKPOINTED_WARNING]
+                }))
+            } else {
+                Ok(json!({ "source": source, "hits": hits }))
+            }
         }
         "wordx_cite_audit" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -2266,7 +2275,7 @@ fn dispatch_tool(
             let collection = opt_str(args, "collection");
             let library = opt_str(args, "library").or_else(|| opt_str(args, "group"));
             let cached = doc_cache.get_or_load(&file)?;
-            let rep = apply_cite_audit_in_library(
+            let (rep, wal_warning) = apply_cite_audit_in_library_with_wal(
                 &cached.pkg,
                 explicit_db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
@@ -2274,7 +2283,14 @@ fn dispatch_tool(
                 collection,
                 library,
             )?;
-            serde_json::to_value(rep).map_err(|e| e.to_string())
+            let mut val = serde_json::to_value(rep).map_err(|e| e.to_string())?;
+            if wal_warning && let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "warnings".to_string(),
+                    json!([ZOTERO_WAL_UNCHECKPOINTED_WARNING]),
+                );
+            }
+            Ok(val)
         }
         "wordx_figure_list" => {
             let file = sandbox.check_read_path(Path::new(req_str(args, "file")?))?;
@@ -3064,6 +3080,7 @@ fn dispatch_tool(
                         opt_u32_arg("margin_bottom")?,
                         opt_u32_arg("margin_left")?,
                         opt_u32_arg("margin_right")?,
+                        args.get("fit_text").and_then(|v| v.as_bool()),
                     )?;
                     let rep = apply_table_props(&mut pkg, table, &spec)?;
                     let save_rep = commit_package(&mut pkg, &input, &dest, false, commit_opts)?;
@@ -3695,6 +3712,7 @@ fn dispatch_tool(
                                 Some(h.to_string())
                             }
                         }),
+                        clear_char_spacing: opt_bool(args, "clear_char_spacing", false),
                     };
                     let (updated, rep) =
                         format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
@@ -3762,6 +3780,20 @@ fn dispatch_tool(
                             );
                         }
                     };
+                    let parse_opt_pt_arg = |field: &str| -> Result<Option<f32>, String> {
+                        match args.get(field) {
+                            None | Some(Value::Null) => Ok(None),
+                            Some(Value::Number(n)) => parse_pt_value(&n.to_string())
+                                .map(Some)
+                                .map_err(|e| e.to_string()),
+                            Some(Value::String(s)) => {
+                                parse_pt_value(s).map(Some).map_err(|e| e.to_string())
+                            }
+                            Some(_) => Err(format!(
+                                "invalid '{field}' (expected non-negative number or pt string like '0pt')"
+                            )),
+                        }
+                    };
                     let spec = ParaFormatSpec {
                         align: opt_str(args, "align")
                             .map(AlignKind::parse)
@@ -3771,14 +3803,8 @@ fn dispatch_tool(
                             .map(LineSpacingSpec::parse)
                             .transpose()
                             .map_err(|e| e.to_string())?,
-                        space_before_pt: args
-                            .get("space_before")
-                            .and_then(|v| v.as_f64())
-                            .map(|pt| pt as f32),
-                        space_after_pt: args
-                            .get("space_after")
-                            .and_then(|v| v.as_f64())
-                            .map(|pt| pt as f32),
+                        space_before_pt: parse_opt_pt_arg("space_before")?,
+                        space_after_pt: parse_opt_pt_arg("space_after")?,
                         first_line: opt_str(args, "first_line")
                             .map(IndentSpec::parse)
                             .transpose()
@@ -6747,6 +6773,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "cols": { "type": ["array", "string"] },
                     "tbl_header": { "type": "boolean" },
                     "cant_split": { "type": "boolean" },
+                    "fit_text": { "type": "boolean" },
                     "repeat_header": { "type": "boolean" },
                     "shading": { "type": "string" },
                     "v_align": { "type": "string", "enum": ["top", "center", "bottom"] },
@@ -6948,6 +6975,7 @@ fn build_tool_definitions() -> Vec<Value> {
                     "caps": { "type": ["boolean", "string"] },
                     "underline": { "type": "string" },
                     "highlight": { "type": "string" },
+                    "clear_char_spacing": { "type": "boolean" },
                     "sync_numbering": { "type": "boolean" },
                     "align": { "type": "string" },
                     "line_spacing": { "type": "string" }
@@ -6956,8 +6984,8 @@ fn build_tool_definitions() -> Vec<Value> {
                     _ => unreachable!(),
                 };
                 if let Value::Object(extra) = json!({
-                    "space_before": { "type": "number" },
-                    "space_after": { "type": "number" },
+                    "space_before": { "type": ["number", "string"] },
+                    "space_after": { "type": ["number", "string"] },
                     "first_line": { "type": "string" },
                     "left_indent": { "type": "string" },
                     "right_indent": { "type": "string" },
@@ -7664,7 +7692,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(&outside_file, b"outside").unwrap();
         let outside_s = outside_file.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
 
         let input_lines = format!(
@@ -7997,7 +8025,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: vec!["layout".to_string()],
@@ -8110,7 +8138,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
@@ -8243,7 +8271,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: Vec::new(),
@@ -8398,7 +8426,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: Vec::new(),
@@ -8614,7 +8642,7 @@ mod tests {
         assert!(bounded.total_bytes <= first_bytes + 1);
 
         // Server integration: read (miss/cache) -> edit (invalidate) -> read (fresh content)
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p1_str = p1.display().to_string();
@@ -9144,7 +9172,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: Vec::new(),
@@ -9282,7 +9310,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p_s = docx_path.display().to_string();
@@ -9357,7 +9385,7 @@ mod tests {
         let out_docx = dir.join("zh.docx");
         let p_s = out_docx.display().to_string();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
 
@@ -9783,7 +9811,7 @@ mod tests {
         let outside_file = _outside_guard.path().join("outside.docx");
         fs::write(&outside_file, b"outside").unwrap();
         let outside_s = outside_file.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
@@ -9962,7 +9990,7 @@ mod tests {
 
         let good_sha = sha256_file_hex(&docx_path).unwrap();
         let bad_sha = "0".repeat(64);
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p = docx_path.display().to_string();
@@ -10069,7 +10097,7 @@ mod tests {
         let docx_path = dir.join("cols.docx");
         apply_new(&docx_path, "blank", "a4", Some("Sample Title"), None, true).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p_s = docx_path.display().to_string();
@@ -10155,7 +10183,7 @@ mod tests {
         let sha = sha256_file_hex(&path).unwrap();
         let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
@@ -10437,7 +10465,7 @@ mod tests {
         apply_new(&base_path, "blank", "a4", Some("Base Title"), None, true).unwrap();
         apply_new(&part_path, "blank", "a4", Some("Part Title"), None, true).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
 
@@ -10564,7 +10592,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p_s = docx_path.display().to_string();
@@ -10670,7 +10698,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p_s = docx_path.display().to_string();
@@ -10823,7 +10851,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p = docx_path.display().to_string();
@@ -11026,7 +11054,7 @@ mod tests {
         let sha = sha256_file_hex(&path).unwrap();
         let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: vec!["core".to_string(), "review".to_string()],
@@ -11137,7 +11165,7 @@ mod tests {
         commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
         let sha = sha256_file_hex(&path).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: vec!["core".to_string(), "review".to_string()],
@@ -11266,7 +11294,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p = docx_path.display().to_string();
@@ -11406,7 +11434,7 @@ mod tests {
         let sha = sha256_file_hex(&path).unwrap();
         let bad_sha = "0".repeat(64);
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
 
@@ -11560,7 +11588,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p = docx_path.display().to_string();
@@ -11679,7 +11707,7 @@ mod tests {
         let sha = sha256_file_hex(&path).unwrap();
         let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
@@ -11813,7 +11841,7 @@ mod tests {
 
         let sha1 = sha256_file_hex(&path).unwrap();
         let bad_sha = "0".repeat(64);
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
 
@@ -11918,7 +11946,7 @@ mod tests {
         let p = path.display().to_string();
 
         apply_new(&path, "blank", "a4", None, None, true).unwrap();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
 
@@ -12128,7 +12156,7 @@ mod tests {
         // Unbindable port 0 for offline BBT fallback check (avoids ephemeral drop/rebind TOCTOU).
         let closed_addr = "127.0.0.1:0";
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
         let p = docx_path.display().to_string();
@@ -12240,7 +12268,7 @@ mod tests {
         commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
 
         let p = path.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
 
@@ -12300,7 +12328,7 @@ mod tests {
         apply_new(&path, "blank", "a4", None, None, true).unwrap();
         let sha = sha256_file_hex(&path).unwrap();
         let bad_sha = "0".repeat(64);
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
 
@@ -12435,7 +12463,7 @@ mod tests {
 
         let sha = sha256_file_hex(&target).unwrap();
         let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions {
             toolsets: vec!["core".to_string()],
@@ -12572,7 +12600,7 @@ mod tests {
         .unwrap();
         let sha = sha256_file_hex(&path).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
 
@@ -12684,7 +12712,7 @@ mod tests {
         apply_new(&path, "blank", "a4", Some("WM Test"), Some("Tester"), false).unwrap();
         let sha0 = sha256_file_hex(&path).unwrap();
         let p = path.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
 
@@ -12774,7 +12802,7 @@ mod tests {
 
         let sd = styles_dir.display().to_string();
         let cf = nature_csl.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
 
@@ -13091,7 +13119,7 @@ mod tests {
         .unwrap();
         let sha0 = sha256_file_hex(&src_path).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
 
@@ -13423,7 +13451,7 @@ mod tests {
         .unwrap();
         let sha0 = sha256_file_hex(&doc_path).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
         let doc_s = doc_path.display().to_string();
@@ -13527,7 +13555,7 @@ mod tests {
         .unwrap();
         let sha0 = sha256_file_hex(&src_path).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
 
@@ -13742,7 +13770,7 @@ mod tests {
         let cfg = WordxConfig::default();
 
         // Untrusted fence on list/inspect + stale if_match + valid update_data
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let fenced_opts = McpOptions {
             untrusted_fence: true,
             toolsets: Vec::new(),
@@ -14101,7 +14129,7 @@ mod tests {
         let dotx_s = dotx_path.display().to_string();
         let out_s = out_doc.display().to_string();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions {
             untrusted_fence: true,
             toolsets: Vec::new(),
@@ -14328,7 +14356,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
         let p = src_path.display().to_string();
@@ -14561,7 +14589,7 @@ mod tests {
         .unwrap();
         let sha0 = sha256_file_hex(&doc_path).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
         let doc_s = doc_path.display().to_string();
@@ -14832,7 +14860,7 @@ mod tests {
         )
         .unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
         let base_s = base_p.display().to_string();
@@ -15001,7 +15029,7 @@ mod tests {
         .unwrap();
         let ed_sha0 = sha256_file_hex(&ed_path).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
         let main_s = main_path.display().to_string();
@@ -15184,7 +15212,7 @@ mod tests {
         .unwrap();
         let sha0 = sha256_file_hex(&tracked).unwrap();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
         let tracked_s = tracked.display().to_string();
@@ -15335,7 +15363,7 @@ mod tests {
         apply_new(&doc, "nature", "a4", Some("Title"), Some("Author"), false).unwrap();
 
         let p = doc.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let req = json!({
             "jsonrpc": "2.0",
@@ -15398,7 +15426,7 @@ mod tests {
         let p = doc.display().to_string();
         let tracked_out = dir.join("tracked.docx").display().to_string();
         let converted_out = dir.join("converted.docx").display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let opts = McpOptions::default();
         let cfg = WordxConfig::default();
 
@@ -15866,7 +15894,7 @@ mod tests {
         let tpl_s = tpl_json.display().to_string();
         let csv8_s = csv_utf8_bom.display().to_string();
         let csv16_s = csv_utf16_bom.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
 
         let reqs = format!(
@@ -15955,7 +15983,7 @@ mod tests {
         let src_s = src.display().to_string();
         let existing_s = existing_out.display().to_string();
         let fresh_s = fresh_out.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
 
         // 1. Per-call `overwrite: false` blocks existing `output`, allows new `output`.
@@ -16703,7 +16731,7 @@ mod tests {
         }
 
         let p = path.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
 
         let reqs = format!(
@@ -16899,7 +16927,7 @@ mod tests {
         let p = path.display().to_string();
         let db_s = db_path.display().to_string();
         let bib_s = bib_path.display().to_string();
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
 
         let reqs = format!(
@@ -17071,7 +17099,7 @@ mod tests {
         fs::write(&img_path, &png_bytes).unwrap();
         let img_s = img_path.display().to_string();
 
-        let sandbox = McpSandbox::new(&[dir.clone()], false).unwrap();
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
         let cfg = WordxConfig::default();
         let opts = McpOptions::default();
 
@@ -17294,6 +17322,101 @@ mod tests {
             serde_json::from_str(resps2[1]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(v_val["ok"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_keeps_exact_50_tools_and_wires_fit_text_clear_char_spacing_and_pt_strings() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 50);
+
+        let table_edit_schema = defs
+            .iter()
+            .find(|d| d["name"] == "wordx_table_edit")
+            .expect("wordx_table_edit tool");
+        assert_eq!(
+            table_edit_schema["inputSchema"]["properties"]["fit_text"]["type"],
+            "boolean"
+        );
+
+        let format_apply_schema = defs
+            .iter()
+            .find(|d| d["name"] == "wordx_format_apply")
+            .expect("wordx_format_apply tool");
+        assert_eq!(
+            format_apply_schema["inputSchema"]["properties"]["clear_char_spacing"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            format_apply_schema["inputSchema"]["properties"]["space_before"]["type"],
+            json!(["number", "string"])
+        );
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_mcp_v14_wire");
+        let dir = _dir_guard.path().to_path_buf();
+        let path = dir.join("doc.docx");
+        crate::commands::apply_new(&path, "blank", "a4", Some("MCP"), Some("Tester"), false)
+            .unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:rPr><w:spacing w:val="20"/><w:w w:val="80"/></w:rPr><w:t>P0</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:rPr><w:spacing w:val="15"/></w:rPr><w:t>P1</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:t>C0</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        let sandbox = McpSandbox::new(std::slice::from_ref(&dir), false).unwrap();
+        let opts = McpOptions::default();
+        let cfg = WordxConfig::default();
+        let p_s = path.display().to_string();
+        let reqs = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "wordx_table_edit", "arguments": { "file": &p_s, "action": "props", "table": 0, "rows": "0-0", "fit_text": false } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "text", "para": "p0,p1", "clear_char_spacing": true } }
+            }),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "wordx_format_apply", "arguments": { "file": &p_s, "target": "para", "range": "p0-p1", "space_before": "0pt", "space_after": "6pt" } }
+            }),
+        );
+        let mut out = Vec::new();
+        run_mcp_server_with_opts(
+            Cursor::new(reqs.as_bytes()),
+            &mut out,
+            &sandbox,
+            &opts,
+            &cfg,
+        )
+        .unwrap();
+        let resps: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(resps.len(), 3);
+        for (i, r) in resps.iter().enumerate() {
+            assert!(r.get("error").is_none(), "req {i} failed: {r}");
+        }
+
+        let after = DocxPackage::open(&path).unwrap();
+        let xml = after.read_part_string("word/document.xml").unwrap();
+        assert!(!xml.contains("<w:tcFitText/>"));
+        assert!(!xml.contains("<w:spacing w:val="));
+        assert!(!xml.contains("<w:w w:val="));
+        assert!(xml.contains(r#"w:before="0""#));
+        assert!(xml.contains(r#"w:after="120""#));
 
         let _ = fs::remove_dir_all(&dir);
     }

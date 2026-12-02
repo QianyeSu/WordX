@@ -19,10 +19,10 @@ use wordx_review::{
     ensure_styles_in_content_types, ensure_styles_in_rels, format_math, format_para, format_preset,
     format_text, harden_bibliography_styles, harden_toc_styles, insert_section_break,
     insert_toc_field_with_opts, inspect_formatting, list_headers_footers, list_sections,
-    list_styles, normalize_color, parse_font_size_pt, parse_length_twips, parse_toc_level_range,
-    resolve_style_id, set_header_footer, set_page_border, set_section_page_numbers,
-    sync_line_number_character_style, unlink_header_footer, update_section_layout,
-    wrap_range_as_landscape_section,
+    list_styles, normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value,
+    parse_toc_level_range, resolve_style_id, set_header_footer, set_page_border,
+    set_section_page_numbers, sync_line_number_character_style, unlink_header_footer,
+    update_section_layout, wrap_range_as_landscape_section,
 };
 use wordx_span::DocumentIndex;
 
@@ -66,6 +66,25 @@ pub fn build_para_scope(
         Ok(ParaScope::Range(s, e))
     } else if let Some(st) = style {
         Ok(ParaScope::Style(st.to_string()))
+    } else if let (Some(p), None) = (para, anchor) {
+        if p.contains(',') {
+            let mut selectors = Vec::new();
+            for part in p.split(',') {
+                let tok = part.trim();
+                if tok.is_empty() {
+                    return Err(format!("invalid empty selector in --para list '{p}'"));
+                }
+                selectors
+                    .push(ParaSelector::from_args(Some(tok), None).map_err(|e| e.to_string())?);
+            }
+            if selectors.is_empty() {
+                return Err(format!("invalid empty --para list '{p}'"));
+            }
+            Ok(ParaScope::List(selectors))
+        } else {
+            let sel = ParaSelector::from_args(Some(p), None).map_err(|e| e.to_string())?;
+            Ok(ParaScope::Single(sel))
+        }
     } else {
         let sel = ParaSelector::from_args(para, anchor).map_err(|e| e.to_string())?;
         Ok(ParaScope::Single(sel))
@@ -207,6 +226,7 @@ pub fn cmd_format_text(
         underline,
         highlight,
         false,
+        false,
         commit,
         json_out,
     )
@@ -231,6 +251,7 @@ pub fn cmd_format_text_with_opts(
     caps: Option<&str>,
     underline: Option<&str>,
     highlight: Option<&str>,
+    clear_char_spacing: bool,
     sync_numbering: bool,
     commit: CommitOptions,
     json_out: bool,
@@ -282,6 +303,7 @@ pub fn cmd_format_text_with_opts(
                 Some(h.to_string())
             }
         }),
+        clear_char_spacing,
     };
 
     let (updated, rep) = format_text(&doc_xml, &idx, &scope, &spec).map_err(|e| e.to_string())?;
@@ -352,8 +374,8 @@ pub fn cmd_format_para(
     style: Option<&str>,
     align: Option<&str>,
     line_spacing: Option<&str>,
-    space_before: Option<f32>,
-    space_after: Option<f32>,
+    space_before: Option<&str>,
+    space_after: Option<&str>,
     first_line: Option<&str>,
     hanging: Option<&str>,
     left_indent: Option<&str>,
@@ -416,8 +438,8 @@ pub fn cmd_format_para_with_opts(
     style: Option<&str>,
     align: Option<&str>,
     line_spacing: Option<&str>,
-    space_before: Option<f32>,
-    space_after: Option<f32>,
+    space_before: Option<&str>,
+    space_after: Option<&str>,
     first_line: Option<&str>,
     hanging: Option<&str>,
     left_indent: Option<&str>,
@@ -461,8 +483,14 @@ pub fn cmd_format_para_with_opts(
             .map(LineSpacingSpec::parse)
             .transpose()
             .map_err(|e| e.to_string())?,
-        space_before_pt: space_before,
-        space_after_pt: space_after,
+        space_before_pt: space_before
+            .map(parse_pt_value)
+            .transpose()
+            .map_err(|e| e.to_string())?,
+        space_after_pt: space_after
+            .map(parse_pt_value)
+            .transpose()
+            .map_err(|e| e.to_string())?,
         first_line: first_line
             .map(IndentSpec::parse)
             .transpose()
@@ -2731,5 +2759,122 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn build_para_scope_and_cli_format_options_wire_list_pt_and_clear_char_spacing() {
+        match build_para_scope(20, false, false, None, Some("p0,p2"), None, None).unwrap() {
+            ParaScope::List(sels) => {
+                assert!(matches!(
+                    sels.as_slice(),
+                    [ParaSelector::Index(0), ParaSelector::Index(2)]
+                ));
+            }
+            other => panic!("expected ParaScope::List, got {other:?}"),
+        }
+        match build_para_scope(20, false, false, None, Some("p10, id:ABCD1234"), None, None)
+            .unwrap()
+        {
+            ParaScope::List(sels) => {
+                assert_eq!(sels.len(), 2);
+                assert!(matches!(sels[0], ParaSelector::Index(10)));
+                assert!(matches!(&sels[1], ParaSelector::ParaId(id) if id == "ABCD1234"));
+            }
+            other => panic!("expected ParaScope::List, got {other:?}"),
+        }
+        assert!(matches!(
+            build_para_scope(20, false, false, None, Some("p10"), None, None).unwrap(),
+            ParaScope::Single(ParaSelector::Index(10))
+        ));
+        for bad in ["p10,", ",p10", "p10,,p13", ","] {
+            assert!(
+                build_para_scope(20, false, false, None, Some(bad), None, None).is_err(),
+                "expected error for --para '{bad}'"
+            );
+        }
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_fmt_v14");
+        let dir = _dir_guard.path();
+        let path = dir.join("fmt.docx");
+        crate::commands::apply_new(&path, "blank", "a4", Some("Fmt"), Some("Tester"), false)
+            .unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:rPr><w:spacing w:val="20"/><w:w w:val="80"/></w:rPr><w:t>First</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Second</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:rPr><w:spacing w:val="15"/></w:rPr><w:t>Third</w:t></w:r></w:p>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        cmd_format_text_with_opts(
+            &path,
+            None,
+            false,
+            false,
+            None,
+            Some("p0,p2"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        cmd_format_para_with_opts(
+            &path,
+            None,
+            false,
+            false,
+            Some("p1-p2"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("0pt"),
+            Some("6pt"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_after = DocxPackage::open(&path).unwrap();
+        let xml = pkg_after.read_part_string("word/document.xml").unwrap();
+        assert!(!xml.contains("<w:spacing w:val="));
+        assert!(!xml.contains("<w:w w:val="));
+        assert!(xml.contains(r#"w:before="0""#));
+        assert!(xml.contains(r#"w:after="120""#));
     }
 }

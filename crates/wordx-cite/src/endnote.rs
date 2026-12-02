@@ -883,7 +883,7 @@ pub(crate) fn extract_4digit_year(raw: &str) -> Option<String> {
         if win.iter().all(|b| b.is_ascii_digit()) {
             if let Ok(s) = std::str::from_utf8(win) {
                 if let Ok(y) = s.parse::<u16>() {
-                    if (1800..=2100).contains(&y) {
+                    if (1000..=2100).contains(&y) {
                         return Some(s.to_string());
                     }
                 }
@@ -1041,5 +1041,14 @@ mod tests {
             strip_doi_prefix("HTTPS://DOI.ORG/10.1000/test.2026"),
             "10.1000/test.2026"
         );
+    }
+
+    #[test]
+    fn extract_4digit_year_accepts_pre_1800_historical_years() {
+        assert_eq!(extract_4digit_year("1735").as_deref(), Some("1735"));
+        assert_eq!(extract_4digit_year("1687-07-05").as_deref(), Some("1687"));
+        assert_eq!(extract_4digit_year("1000").as_deref(), Some("1000"));
+        assert_eq!(extract_4digit_year("0999"), None);
+        assert_eq!(extract_4digit_year("2101"), None);
     }
 }

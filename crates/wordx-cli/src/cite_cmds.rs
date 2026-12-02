@@ -40,6 +40,8 @@ use wordx_span::{
 use crate::commands::{CommitOptions, commit_package};
 use crate::format_cmds::{FormatBibStyleOptions, apply_format_bib_style};
 
+pub const ZOTERO_WAL_UNCHECKPOINTED_WARNING: &str = "zotero.sqlite has an uncheckpointed -wal while opened with immutable=1 fallback so recently imported items may not appear yet";
+
 #[derive(Debug, Serialize)]
 pub struct CiteInjectReport {
     pub part: String,
@@ -164,6 +166,32 @@ pub fn search_citations_data_with_bbt_and_library(
     bbt_endpoint: Option<&str>,
     library: Option<&str>,
 ) -> Result<(String, Vec<BibEntry>), String> {
+    let (source_path, hits, _) = search_citations_data_with_bbt_library_and_wal(
+        query,
+        limit,
+        explicit_db,
+        config_override,
+        bib_file,
+        filter,
+        use_bbt,
+        bbt_endpoint,
+        library,
+    )?;
+    Ok((source_path, hits))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_citations_data_with_bbt_library_and_wal(
+    query: &str,
+    limit: usize,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    filter: &ZoteroSearchFilter,
+    use_bbt: bool,
+    bbt_endpoint: Option<&str>,
+    library: Option<&str>,
+) -> Result<(String, Vec<BibEntry>, bool), String> {
     let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
     if use_bbt {
         if bib_file.is_some() {
@@ -179,7 +207,7 @@ pub fn search_citations_data_with_bbt_and_library(
                 Duration::from_millis(DEFAULT_BBT_TIMEOUT_MS),
             );
             match client.search_entries(query, limit) {
-                Ok(hits) => return Ok((format!("bbt:{}", client.endpoint()), hits)),
+                Ok(hits) => return Ok((format!("bbt:{}", client.endpoint()), hits, false)),
                 Err(bbt_err) => {
                     let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
                         .map_err(|sql_err| {
@@ -190,7 +218,11 @@ pub fn search_citations_data_with_bbt_and_library(
                         .map_err(|sql_err| {
                             format!("Better BibTeX RPC failed ({bbt_err}); SQLite fallback failed: {sql_err}")
                         })?;
-                    return Ok((backend.db_path().display().to_string(), hits));
+                    return Ok((
+                        backend.db_path().display().to_string(),
+                        hits,
+                        backend.wal_uncheckpointed_warning(),
+                    ));
                 }
             }
         }
@@ -227,14 +259,18 @@ pub fn search_citations_data_with_bbt_and_library(
             });
             hits.truncate(limit.max(1));
         }
-        return Ok((backend.path().display().to_string(), hits));
+        return Ok((backend.path().display().to_string(), hits, false));
     }
     let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
         .map_err(|e| e.to_string())?;
     let hits = backend
         .search_entries_in_library(query, limit, filter, clean_library)
         .map_err(|e| e.to_string())?;
-    Ok((backend.db_path().display().to_string(), hits))
+    Ok((
+        backend.db_path().display().to_string(),
+        hits,
+        backend.wal_uncheckpointed_warning(),
+    ))
 }
 
 #[allow(dead_code)]
@@ -292,6 +328,10 @@ pub fn cmd_cite_db_info_with_opts(
             info.citable_items, info.total_items
         );
         println!("Immutable Mode: {}", info.immutable_fallback);
+        println!("WAL Snapshot  : {}", info.wal_snapshot);
+        if info.wal_uncheckpointed_warning {
+            println!("WAL Warning   : {}", info.wal_uncheckpointed_warning);
+        }
         println!("Libraries     : {}", libs.len());
         for lib in &libs {
             let group_note = lib
@@ -329,6 +369,10 @@ pub fn cmd_cite_db_info_with_opts(
             info.citable_items, info.total_items
         );
         println!("Immutable Mode: {}", info.immutable_fallback);
+        println!("WAL Snapshot  : {}", info.wal_snapshot);
+        if info.wal_uncheckpointed_warning {
+            println!("WAL Warning   : {}", info.wal_uncheckpointed_warning);
+        }
     }
     Ok(())
 }
@@ -402,7 +446,7 @@ pub fn cmd_cite_search_with_bbt_and_library(
     if list_libraries {
         return cmd_cite_list_libraries(explicit_db, config_override, json_out);
     }
-    let (source_path, hits) = search_citations_data_with_bbt_and_library(
+    let (source_path, hits, wal_warning) = search_citations_data_with_bbt_library_and_wal(
         query,
         limit,
         explicit_db,
@@ -420,6 +464,9 @@ pub fn cmd_cite_search_with_bbt_and_library(
             serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
         );
     } else {
+        if wal_warning {
+            eprintln!("[WARNING] {ZOTERO_WAL_UNCHECKPOINTED_WARNING}");
+        }
         println!("Found {} item(s) in {}:", hits.len(), source_path);
         for entry in &hits {
             let doi = entry
@@ -2321,6 +2368,25 @@ pub fn apply_cite_audit_in_library(
     collection: Option<&str>,
     library: Option<&str>,
 ) -> Result<CiteAuditReport, String> {
+    let (rep, _) = apply_cite_audit_in_library_with_wal(
+        pkg,
+        explicit_db,
+        config_override,
+        bib_file,
+        collection,
+        library,
+    )?;
+    Ok(rep)
+}
+
+pub fn apply_cite_audit_in_library_with_wal(
+    pkg: &DocxPackage,
+    explicit_db: Option<&Path>,
+    config_override: Option<&Path>,
+    bib_file: Option<&Path>,
+    collection: Option<&str>,
+    library: Option<&str>,
+) -> Result<(CiteAuditReport, bool), String> {
     let clean_library = library.map(str::trim).filter(|s| !s.is_empty());
     if bib_file.is_some() && explicit_db.is_some() {
         return Err("specify either --db or --bib, not both".to_string());
@@ -2347,6 +2413,7 @@ pub fn apply_cite_audit_in_library(
         None
     };
 
+    let mut wal_warning = false;
     let (library_entries, uncited_scope_entries) = if let Some(bib_path) = bib_file {
         let backend = BibFileBackend::open(bib_path).map_err(|e| e.to_string())?;
         let entries = backend.entries().to_vec();
@@ -2354,6 +2421,7 @@ pub fn apply_cite_audit_in_library(
     } else if explicit_db.is_some() || collection.is_some() || clean_library.is_some() {
         let backend = ZoteroSqliteBackend::discover_and_open(explicit_db, config_override)
             .map_err(|e| e.to_string())?;
+        wal_warning = backend.wal_uncheckpointed_warning();
         let matched_entries = if let Some(lib) = clean_library {
             backend
                 .all_citable_entries_in_library(Some(lib))
@@ -2378,13 +2446,14 @@ pub fn apply_cite_audit_in_library(
         (None, None)
     };
 
-    audit_citations_in_parts(
+    let rep = audit_citations_in_parts(
         &parts_ref,
         custom_xml.as_deref(),
         library_entries.as_deref(),
         uncited_scope_entries.as_deref(),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok((rep, wal_warning))
 }
 
 #[allow(dead_code)]
@@ -2417,7 +2486,7 @@ pub fn cmd_cite_audit_in_library(
     json_out: bool,
 ) -> Result<(), String> {
     let pkg = DocxPackage::open(path).map_err(|e| e.to_string())?;
-    let rep = apply_cite_audit_in_library(
+    let (rep, wal_warning) = apply_cite_audit_in_library_with_wal(
         &pkg,
         explicit_db,
         config_override,
@@ -2427,11 +2496,29 @@ pub fn cmd_cite_audit_in_library(
     )?;
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+        if wal_warning {
+            let mut val = serde_json::to_value(&rep).map_err(|e| e.to_string())?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "warnings".to_string(),
+                    serde_json::json!([ZOTERO_WAL_UNCHECKPOINTED_WARNING]),
+                );
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+            );
+        }
         return Ok(());
+    }
+
+    if wal_warning {
+        eprintln!("[WARNING] {ZOTERO_WAL_UNCHECKPOINTED_WARNING}");
     }
 
     let status = if rep.is_clean { "[OK]" } else { "[WARN]" };
@@ -2919,7 +3006,11 @@ pub fn cmd_cite_export_bib(
             out_path.display()
         );
         for w in &rep.warnings {
-            println!("  [WARNING] {w}");
+            if w == ZOTERO_WAL_UNCHECKPOINTED_WARNING {
+                eprintln!("[WARNING] {w}");
+            } else {
+                println!("  [WARNING] {w}");
+            }
         }
     } else {
         crate::output::write_stdout_str(&rep.content)
@@ -3169,7 +3260,11 @@ pub fn cmd_cite_upgrade_temp_in_library(
                 .unwrap_or_default()
         );
         for w in &rep.warnings {
-            println!("  [WARNING] {w}");
+            if w == ZOTERO_WAL_UNCHECKPOINTED_WARNING {
+                eprintln!("[WARNING] {w}");
+            } else {
+                println!("  [WARNING] {w}");
+            }
         }
     }
     Ok(())
@@ -3363,7 +3458,11 @@ pub fn cmd_cite_unformat_endnote(
                 .unwrap_or_default()
         );
         for w in &rep.warnings {
-            println!("  [WARNING] {w}");
+            if w == ZOTERO_WAL_UNCHECKPOINTED_WARNING {
+                eprintln!("[WARNING] {w}");
+            } else {
+                println!("  [WARNING] {w}");
+            }
         }
     }
     Ok(())
@@ -3526,7 +3625,21 @@ pub fn apply_cite_import_with_opts(
     files: &[std::path::PathBuf],
     opts: &CiteImportOptions,
 ) -> Result<ZoteroImportReport, String> {
-    import_bib_files_to_zotero_with_opts(files, opts).map_err(|e| e.to_string())
+    let mut rep = import_bib_files_to_zotero_with_opts(files, opts).map_err(|e| e.to_string())?;
+    if opts.skip_duplicates
+        && rep.sqlite_db.is_some()
+        && let Ok(backend) =
+            ZoteroSqliteBackend::discover_and_open(opts.db.as_deref(), opts.config_db.as_deref())
+        && backend.wal_uncheckpointed_warning()
+        && !rep
+            .warnings
+            .iter()
+            .any(|w| w == ZOTERO_WAL_UNCHECKPOINTED_WARNING)
+    {
+        rep.warnings
+            .push(ZOTERO_WAL_UNCHECKPOINTED_WARNING.to_string());
+    }
+    Ok(rep)
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
@@ -3593,7 +3706,11 @@ pub fn cmd_cite_import_with_opts(
             );
         }
         for w in &rep.warnings {
-            println!("  [WARNING] {w}");
+            if w == ZOTERO_WAL_UNCHECKPOINTED_WARNING {
+                eprintln!("[WARNING] {w}");
+            } else {
+                println!("  [WARNING] {w}");
+            }
         }
     }
     Ok(())
@@ -3886,7 +4003,11 @@ pub fn cmd_cite_switch_style(
             println!("  saved -> {dest_str}");
         }
         for w in &rep.warnings {
-            println!("  [WARNING] {w}");
+            if w == ZOTERO_WAL_UNCHECKPOINTED_WARNING {
+                eprintln!("[WARNING] {w}");
+            } else {
+                println!("  [WARNING] {w}");
+            }
         }
     }
     Ok(())
@@ -4897,5 +5018,101 @@ mod tests {
         .unwrap();
         assert_eq!(relink_again.markers_relinked, 0);
         assert!(!props_again);
+    }
+
+    #[test]
+    fn cite_wal_snapshot_and_warning_wiring_surface_live_wal_items() {
+        let dir = temp_dir("wal_snap_cli");
+        let db_path = dir.join("zotero.sqlite");
+        {
+            let writer = rusqlite::Connection::open(&db_path).unwrap();
+            writer
+                .execute_batch(concat!(
+                    "PRAGMA journal_mode = WAL;",
+                    "PRAGMA wal_autocheckpoint = 0;",
+                    "CREATE TABLE settings (setting TEXT, key TEXT, value TEXT);",
+                    "INSERT INTO settings VALUES ('account', 'userID', '11111111');",
+                    "CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT);",
+                    "INSERT INTO itemTypes VALUES (1, 'journalArticle');",
+                    "CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);",
+                    "CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, key TEXT, dateModified TEXT);",
+                    "INSERT INTO items VALUES (1, 1, 'BASE0001', '2026-01-01');",
+                    "CREATE TABLE fieldsCombined (fieldID INTEGER PRIMARY KEY, fieldName TEXT);",
+                    "INSERT INTO fieldsCombined VALUES (1, 'title'), (2, 'date');",
+                    "CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT);",
+                    "INSERT INTO itemDataValues VALUES (1, 'Base Paper'), (2, '2025');",
+                    "CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);",
+                    "INSERT INTO itemData VALUES (1, 1, 1), (1, 2, 2);",
+                    "CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);",
+                    "INSERT INTO creatorTypes VALUES (1, 'author');",
+                    "CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);",
+                    "INSERT INTO creators VALUES (1, 'Ada', 'Lovelace', 0);",
+                    "CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);",
+                    "INSERT INTO itemCreators VALUES (1, 1, 1, 0);"
+                ))
+                .unwrap();
+
+            // Hold an exclusive WAL lock (like Zotero) so direct ?mode=ro fails while WAL contains UNCKPT01.
+            writer
+                .execute_batch(
+                    "
+                    PRAGMA locking_mode = EXCLUSIVE;
+                    BEGIN IMMEDIATE;
+                    INSERT INTO items VALUES (2, 1, 'UNCKPT01', '2026-02-01');
+                    INSERT INTO itemDataValues VALUES (3, 'Uncheckpointed Live Paper');
+                    INSERT INTO itemData VALUES (2, 1, 3), (2, 2, 2);
+                    INSERT INTO itemCreators VALUES (2, 1, 1, 0);
+                    COMMIT;
+                    ",
+                )
+                .unwrap();
+
+            let backend = ZoteroSqliteBackend::discover_and_open(Some(&db_path), None).unwrap();
+            let info = backend.db_info().unwrap();
+            assert!(info.wal_snapshot);
+            assert!(!info.wal_uncheckpointed_warning);
+            assert_eq!(info.citable_items, 2);
+
+            cmd_cite_db_info_with_opts(Some(&db_path), None, false, false).unwrap();
+            cmd_cite_db_info_with_opts(Some(&db_path), None, true, false).unwrap();
+
+            let (_, hits, wal_warn) = search_citations_data_with_bbt_library_and_wal(
+                "Uncheckpointed",
+                10,
+                Some(&db_path),
+                None,
+                None,
+                &ZoteroSearchFilter::default(),
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!wal_warn);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].key, "UNCKPT01");
+
+            let docx_path = dir.join("wal_audit.docx");
+            crate::commands::apply_new(
+                &docx_path,
+                "blank",
+                "a4",
+                Some("Wal"),
+                Some("Tester"),
+                false,
+            )
+            .unwrap();
+            let pkg = DocxPackage::open(&docx_path).unwrap();
+            let (audit_rep, audit_wal_warn) =
+                apply_cite_audit_in_library_with_wal(&pkg, Some(&db_path), None, None, None, None)
+                    .unwrap();
+            assert!(audit_rep.library_checked);
+            assert!(!audit_wal_warn);
+
+            assert!(ZOTERO_WAL_UNCHECKPOINTED_WARNING.contains("immutable=1"));
+            assert!(ZOTERO_WAL_UNCHECKPOINTED_WARNING.contains("-wal"));
+
+            drop(writer);
+        }
     }
 }

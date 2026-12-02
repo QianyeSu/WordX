@@ -47,6 +47,21 @@ pub fn parse_font_size_pt(raw: &str) -> Result<f32, ReviewError> {
     Ok(pt)
 }
 
+/// Parses a non-negative finite point value (`0`, `6`, `12.5`, `6PT`, `12.5 pt`).
+pub fn parse_pt_value(raw: &str) -> Result<f32, ReviewError> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let num_str = lower.strip_suffix("pt").unwrap_or(lower.as_str()).trim();
+    let pt = num_str
+        .parse::<f32>()
+        .map_err(|_| ReviewError::Edit(format!("invalid point value '{raw}'")))?;
+    if !pt.is_finite() || pt < 0.0 || pt.is_sign_negative() {
+        return Err(ReviewError::Edit(format!(
+            "point value '{raw}' must be a finite non-negative number"
+        )));
+    }
+    Ok(pt)
+}
+
 pub fn pt_to_half_pt(pt: f32) -> u16 {
     (pt * 2.0).round().max(1.0) as u16
 }
@@ -332,6 +347,7 @@ pub enum ParaScope {
     All { include_tables: bool },
     Range(usize, usize),
     Single(ParaSelector),
+    List(Vec<ParaSelector>),
     Style(String),
 }
 
@@ -349,6 +365,13 @@ pub fn resolve_scope(index: &DocumentIndex, scope: &ParaScope) -> Result<Vec<usi
             Ok((s..e).collect())
         }
         ParaScope::Single(sel) => Ok(vec![resolve_paragraph(index, sel)?.index]),
+        ParaScope::List(selectors) => {
+            let mut ids = BTreeSet::new();
+            for sel in selectors {
+                ids.insert(resolve_paragraph(index, sel)?.index);
+            }
+            Ok(ids.into_iter().collect())
+        }
         ParaScope::Style(st) => {
             let ids: Vec<usize> = index
                 .paragraphs
@@ -377,6 +400,7 @@ pub struct TextFormatSpec {
     pub caps: Option<Option<bool>>,
     pub underline: Option<Option<String>>,
     pub highlight: Option<Option<String>>,
+    pub clear_char_spacing: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1493,8 +1517,27 @@ pub(crate) fn patch_rpr_xml(
         }
     }
 
+    if spec.clear_char_spacing {
+        children.retain(|c| c.name != "w:spacing" && c.name != "w:w");
+    }
+
     let inner: String = children.into_iter().map(|c| c.raw_xml).collect();
     Ok(format!("<w:rPr>{inner}</w:rPr>"))
+}
+
+fn apply_left_indent(attrs: &mut Vec<(String, String)>, indent: IndentSpec) {
+    match indent {
+        IndentSpec::Twips(t) => {
+            attrs.retain(|(k, _)| k != "w:leftChars");
+            upsert_attr(attrs, "w:left", &t.to_string());
+        }
+        IndentSpec::Chars(ch) => {
+            let ch_units = (ch * 100.0).round() as u32;
+            let twips = (ch * 240.0).round() as u32;
+            upsert_attr(attrs, "w:leftChars", &ch_units.to_string());
+            upsert_attr(attrs, "w:left", &twips.to_string());
+        }
+    }
 }
 
 /// Surgically updates paragraph-level properties (`<w:pPr>`) across `scope`,
@@ -1685,17 +1728,18 @@ fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, Re
                     upsert_attr(&mut attrs, "w:hanging", &twips.to_string());
                 }
             }
-        }
-        if let Some(li) = spec.left_indent {
-            match li {
-                IndentSpec::Twips(t) => upsert_attr(&mut attrs, "w:left", &t.to_string()),
-                IndentSpec::Chars(ch) => {
-                    let ch_units = (ch * 100.0).round() as u32;
-                    let twips = (ch * 240.0).round() as u32;
-                    upsert_attr(&mut attrs, "w:leftChars", &ch_units.to_string());
-                    upsert_attr(&mut attrs, "w:left", &twips.to_string());
+            if spec.left_indent.is_none() {
+                let left_missing_or_zero = match attrs.iter().find(|(k, _)| k == "w:left") {
+                    None => true,
+                    Some((_, v)) => v.trim() == "0",
+                };
+                if left_missing_or_zero {
+                    apply_left_indent(&mut attrs, hg);
                 }
             }
+        }
+        if let Some(li) = spec.left_indent {
+            apply_left_indent(&mut attrs, li);
         }
         if let Some(ri) = spec.right_indent {
             match ri {
@@ -3279,5 +3323,184 @@ mod tests {
         assert_eq!(noop_xml, cleaned_xml);
         assert_eq!(noop_rep.cleaned_count, 0);
         assert_eq!(noop_rep.preserved_heading_count, 4);
+    }
+
+    #[test]
+    fn clear_char_spacing_strips_spacing_and_w_only_when_enabled() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:spacing w:before="120" w:after="120"/></w:pPr>"#,
+            r#"<w:r><w:rPr><w:b/><w:spacing w:val="20"/><w:w w:val="120"/><w:sz w:val="24"/></w:rPr><w:t>Expanded</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:spacing w:val="-10"></w:spacing><w:w w:val="90"/></w:rPr><w:t>Condensed</w:t></w:r>"#,
+            r#"<w:r><w:rPr><w:i/></w:rPr><w:t>Normal</w:t></w:r>"#,
+            r#"<w:r><w:t>Plain</w:t></w:r>"#,
+            r#"</w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let (updated, rep) = format_text(
+            doc,
+            &idx,
+            &ParaScope::Range(0, 1),
+            &TextFormatSpec {
+                clear_char_spacing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.items_updated, 2);
+        // Paragraph-level <w:spacing> in <w:pPr> must remain untouched.
+        assert!(updated.contains(r#"<w:pPr><w:spacing w:before="120" w:after="120"/></w:pPr>"#));
+        // Run-level <w:spacing> and <w:w> are stripped while keeping <w:b/> and <w:sz/>.
+        assert!(updated.contains(r#"<w:rPr><w:b/><w:sz w:val="24"/></w:rPr><w:t>Expanded</w:t>"#));
+        assert!(updated.contains(r#"<w:rPr></w:rPr><w:t>Condensed</w:t>"#));
+        assert!(updated.contains(r#"<w:rPr><w:i/></w:rPr><w:t>Normal</w:t>"#));
+        // Plain run without <w:rPr> must not acquire an empty <w:rPr>.
+        assert!(updated.contains(r#"<w:r><w:t>Plain</w:t></w:r>"#));
+        assert!(!updated.contains(r#"<w:w "#));
+
+        // Second pass is an idempotent no-op.
+        let idx2 = DocumentIndex::parse(&updated).unwrap();
+        let (noop, rep2) = format_text(
+            &updated,
+            &idx2,
+            &ParaScope::Range(0, 1),
+            &TextFormatSpec {
+                clear_char_spacing: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep2.items_updated, 0);
+        assert_eq!(noop, updated);
+    }
+
+    #[test]
+    fn hanging_indent_auto_sets_left_when_missing_or_zero_and_honors_explicit_left() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:ind w:firstLine="480"/></w:pPr><w:r><w:t>p0 missing left</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:ind w:left="0" w:leftChars="0"/></w:pPr><w:r><w:t>p1 zero left</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:ind w:left="720"/></w:pPr><w:r><w:t>p2 existing nonzero left</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>p3 chars auto left</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:ind w:left="420"/></w:pPr><w:r><w:t>p4 explicit zero override</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        // p0..p3 with hanging=Twips(420) and left_indent=None
+        let (d1, rep1) = format_para(
+            doc,
+            &idx,
+            &ParaScope::Range(0, 3),
+            &ParaFormatSpec {
+                hanging: Some(IndentSpec::Twips(420)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep1.items_updated, 3);
+        let idx1 = DocumentIndex::parse(&d1).unwrap();
+        let p0 = idx1.paragraphs[0].span.slice(&d1);
+        let p1 = idx1.paragraphs[1].span.slice(&d1);
+        let p2 = idx1.paragraphs[2].span.slice(&d1);
+        assert!(p0.contains(r#"w:hanging="420""#) && p0.contains(r#"w:left="420""#));
+        assert!(!p0.contains("w:firstLine"));
+        assert!(p1.contains(r#"w:hanging="420""#) && p1.contains(r#"w:left="420""#));
+        assert!(!p1.contains("w:leftChars"));
+        assert!(p2.contains(r#"w:hanging="420""#) && p2.contains(r#"w:left="720""#));
+
+        // p3 with hanging=Chars(2.0) and left_indent=None
+        let (d2, _) = format_para(
+            &d1,
+            &idx1,
+            &ParaScope::Range(3, 4),
+            &ParaFormatSpec {
+                hanging: Some(IndentSpec::Chars(2.0)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let idx2 = DocumentIndex::parse(&d2).unwrap();
+        let p3 = idx2.paragraphs[3].span.slice(&d2);
+        assert!(p3.contains(r#"w:hangingChars="200""#));
+        assert!(p3.contains(r#"w:hanging="480""#));
+        assert!(p3.contains(r#"w:leftChars="200""#));
+        assert!(p3.contains(r#"w:left="480""#));
+
+        // p4 with explicit left_indent=Some(Twips(0)) must honor w:left="0"
+        let (d3, _) = format_para(
+            &d2,
+            &idx2,
+            &ParaScope::Range(4, 5),
+            &ParaFormatSpec {
+                hanging: Some(IndentSpec::Twips(420)),
+                left_indent: Some(IndentSpec::Twips(0)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let idx3 = DocumentIndex::parse(&d3).unwrap();
+        let p4 = idx3.paragraphs[4].span.slice(&d3);
+        assert!(p4.contains(r#"w:hanging="420""#));
+        assert!(p4.contains(r#"w:left="0""#));
+    }
+
+    #[test]
+    fn resolve_scope_list_sorts_deduplicates_and_errors_on_bad_selector() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Alpha</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Beta</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Gamma</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+
+        let resolved = resolve_scope(
+            &idx,
+            &ParaScope::List(vec![
+                ParaSelector::Index(2),
+                ParaSelector::Index(0),
+                ParaSelector::Anchor("Gamma".to_string()),
+                ParaSelector::Index(0),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(resolved, vec![0, 2]);
+
+        let empty = resolve_scope(&idx, &ParaScope::List(vec![])).unwrap();
+        assert!(empty.is_empty());
+
+        let err = resolve_scope(
+            &idx,
+            &ParaScope::List(vec![
+                ParaSelector::Index(0),
+                ParaSelector::Anchor("Missing".to_string()),
+            ]),
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn parse_pt_value_accepts_valid_and_rejects_invalid_inputs() {
+        assert_eq!(parse_pt_value("0").unwrap(), 0.0);
+        assert_eq!(parse_pt_value("6").unwrap(), 6.0);
+        assert_eq!(parse_pt_value(" 12.5 ").unwrap(), 12.5);
+        assert_eq!(parse_pt_value("0pt").unwrap(), 0.0);
+        assert_eq!(parse_pt_value("6PT").unwrap(), 6.0);
+        assert_eq!(parse_pt_value("12.5 pt").unwrap(), 12.5);
+        assert_eq!(parse_pt_value(" 3.25 Pt ").unwrap(), 3.25);
+
+        for bad in [
+            "", "-1", "-0", "-0.5pt", "NaN", "nan", "inf", "-inf", "Infinity", "pt", "12px",
+            "12ptpt", "abc", "1e40",
+        ] {
+            assert!(
+                parse_pt_value(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
     }
 }

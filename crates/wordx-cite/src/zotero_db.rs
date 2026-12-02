@@ -33,6 +33,10 @@ pub struct ZoteroDbInfo {
     pub citable_items: usize,
     pub total_items: usize,
     pub immutable_fallback: bool,
+    #[serde(default)]
+    pub wal_snapshot: bool,
+    #[serde(default)]
+    pub wal_uncheckpointed_warning: bool,
 }
 
 /// Metadata parsed from Zotero 7's `extra` field ("cheater syntax") lines.
@@ -567,6 +571,144 @@ fn build_sqlite_ro_uri(path: &Path, immutable: bool) -> String {
     encoded
 }
 
+const WAL_HEADER_BYTES: u64 = 32;
+const MAX_WAL_SNAPSHOT_DB_BYTES: u64 = 256 * 1024 * 1024;
+
+struct TempSnapshotDir(PathBuf);
+
+impl TempSnapshotDir {
+    fn create_unique() -> Result<Self, CiteError> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir().join(format!(
+            "wordx_zotero_wal_snap_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempSnapshotDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wal_sidecar_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+#[cfg(unix)]
+fn ensure_temp_file_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path)
+        && meta.permissions().readonly()
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_temp_file_writable(_path: &Path) {}
+
+fn try_open_wal_snapshot(
+    db_path: &Path,
+    wal_path: &Path,
+) -> Result<(Connection, TempSnapshotDir), CiteError> {
+    let snapshot_dir = TempSnapshotDir::create_unique()?;
+    let db_name = db_path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("zotero.sqlite"));
+    let tmp_db = snapshot_dir.0.join(db_name);
+    let mut wal_name = db_name.to_os_string();
+    wal_name.push("-wal");
+    let tmp_wal = snapshot_dir.0.join(wal_name);
+
+    fs::copy(db_path, &tmp_db)?;
+    fs::copy(wal_path, &tmp_wal)?;
+    ensure_temp_file_writable(&tmp_db);
+    ensure_temp_file_writable(&tmp_wal);
+
+    // Declare `conn` after `snapshot_dir` so any early error drops `conn` before removing the dir.
+    let conn = Connection::open_with_flags(
+        &tmp_db,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch("PRAGMA wal_autocheckpoint = 0;\nPRAGMA query_only = ON;")?;
+    conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))?;
+    Ok((conn, snapshot_dir))
+}
+
+type OpenedZoteroDb = (Connection, bool, bool, bool, Option<TempSnapshotDir>);
+
+fn wal_snapshot_allowed_from_env(val: Option<&str>) -> bool {
+    val != Some("1")
+}
+
+fn open_zotero_readonly_with_wal_snapshot(path: &Path) -> Result<OpenedZoteroDb, CiteError> {
+    open_zotero_readonly_with_wal_snapshot_opt(path, true)
+}
+
+fn open_zotero_readonly_with_wal_snapshot_opt(
+    path: &Path,
+    allow_snapshot: bool,
+) -> Result<OpenedZoteroDb, CiteError> {
+    if !path.is_file() {
+        return Err(CiteError::ZoteroDbNotFound(path.display().to_string()));
+    }
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+
+    // (a) Try normal read-only open against the live database first.
+    let uri_ro = build_sqlite_ro_uri(path, false);
+    if let Ok(conn) = Connection::open_with_flags(&uri_ro, flags) {
+        let _ = conn.busy_timeout(Duration::from_millis(300));
+        if conn
+            .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+            .is_ok()
+        {
+            return Ok((conn, false, false, false, None));
+        }
+    }
+
+    // (b) If live read-only fails and an uncheckpointed -wal exists, snapshot DB + WAL to temp_dir.
+    let wal_path = wal_sidecar_path(path);
+    let has_active_wal = fs::metadata(&wal_path)
+        .map(|m| m.is_file() && m.len() > WAL_HEADER_BYTES)
+        .unwrap_or(false);
+    let main_db_within_limit = fs::metadata(path)
+        .map(|m| m.len() <= MAX_WAL_SNAPSHOT_DB_BYTES)
+        .unwrap_or(false);
+    let env_val = env::var("WORDX_NO_WAL_SNAPSHOT").ok();
+    let snapshot_enabled = allow_snapshot && wal_snapshot_allowed_from_env(env_val.as_deref());
+
+    if has_active_wal
+        && main_db_within_limit
+        && snapshot_enabled
+        && let Ok((conn, snapshot_dir)) = try_open_wal_snapshot(path, &wal_path)
+    {
+        return Ok((conn, false, true, false, Some(snapshot_dir)));
+    }
+
+    // (c) Fall back to immutable=1 (live DB directory stays untouched; active WAL frames are unseen).
+    let uri_imm = build_sqlite_ro_uri(path, true);
+    let conn = Connection::open_with_flags(&uri_imm, flags)?;
+    let _ = conn.busy_timeout(Duration::from_millis(300));
+    conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))?;
+    Ok((conn, true, false, has_active_wal, None))
+}
+
 /// Opens a Zotero SQLite database strictly read-only, falling back to
 /// `immutable=1` if Zotero desktop holds a WAL lock or read-only directory.
 pub fn open_zotero_readonly(path: &Path) -> Result<(Connection, bool), CiteError> {
@@ -609,7 +751,10 @@ pub struct ZoteroSqliteBackend {
     db_path: PathBuf,
     source: String,
     conn: Connection,
+    _snapshot_dir: Option<TempSnapshotDir>,
     immutable_fallback: bool,
+    wal_snapshot: bool,
+    wal_uncheckpointed_warning: bool,
     user_id: Option<String>,
     local_user_key: Option<String>,
     has_libraries_table: bool,
@@ -621,8 +766,30 @@ pub struct ZoteroSqliteBackend {
 impl ZoteroSqliteBackend {
     /// Opens a specific `zotero.sqlite` file (or folder containing it) read-only.
     pub fn open(path: &Path, source: impl Into<String>) -> Result<Self, CiteError> {
+        Self::open_inner(path, source, true)
+    }
+
+    #[cfg(test)]
+    fn open_with_snapshot_opt(
+        path: &Path,
+        source: impl Into<String>,
+        allow_snapshot: bool,
+    ) -> Result<Self, CiteError> {
+        Self::open_inner(path, source, allow_snapshot)
+    }
+
+    fn open_inner(
+        path: &Path,
+        source: impl Into<String>,
+        allow_snapshot: bool,
+    ) -> Result<Self, CiteError> {
         let db_path = resolve_db_candidate(path);
-        let (conn, immutable_fallback) = open_zotero_readonly(&db_path)?;
+        let (conn, immutable_fallback, wal_snapshot, wal_uncheckpointed_warning, snapshot_dir) =
+            if allow_snapshot {
+                open_zotero_readonly_with_wal_snapshot(&db_path)?
+            } else {
+                open_zotero_readonly_with_wal_snapshot_opt(&db_path, false)?
+            };
         let (user_id, local_user_key) = read_account_settings(&conn);
         let has_libraries_table = table_exists(&conn, "libraries");
         let has_groups_table = table_exists(&conn, "groups");
@@ -633,7 +800,10 @@ impl ZoteroSqliteBackend {
             db_path,
             source: source.into(),
             conn,
+            _snapshot_dir: snapshot_dir,
             immutable_fallback,
+            wal_snapshot,
+            wal_uncheckpointed_warning,
             user_id,
             local_user_key,
             has_libraries_table,
@@ -658,6 +828,19 @@ impl ZoteroSqliteBackend {
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    pub fn wal_snapshot(&self) -> bool {
+        self.wal_snapshot
+    }
+
+    pub fn wal_uncheckpointed_warning(&self) -> bool {
+        self.wal_uncheckpointed_warning
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_dir_path(&self) -> Option<&Path> {
+        self._snapshot_dir.as_ref().map(|d| d.0.as_path())
     }
 
     /// Returns diagnostic information about the discovered Zotero database.
@@ -696,6 +879,8 @@ impl ZoteroSqliteBackend {
             citable_items: citable_items.max(0) as usize,
             total_items: total_items.max(0) as usize,
             immutable_fallback: self.immutable_fallback,
+            wal_snapshot: self.wal_snapshot,
+            wal_uncheckpointed_warning: self.wal_uncheckpointed_warning,
         })
     }
 
@@ -3724,5 +3909,151 @@ user_pref("extensions.zotero.dataDir", "/Volumes/SSD/Zotero");
             .all_citable_entries_in_library(Some("Nonexistent Group"))
             .unwrap_err();
         assert!(err.to_string().contains("not found"));
+    }
+
+    fn setup_exclusive_wal_with_uncheckpointed_item(db_file: &Path) -> Connection {
+        create_sample_zotero_db(db_file);
+
+        let writer = Connection::open(db_file).unwrap();
+        writer
+            .execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA wal_autocheckpoint = 0;
+                PRAGMA locking_mode = EXCLUSIVE;
+                BEGIN IMMEDIATE;
+                INSERT INTO items VALUES (20, 1, '2026-03-01', '2026-03-01', 'UNCKPT01');
+                INSERT INTO itemDataValues VALUES
+                    (401, 'Uncheckpointed WAL Study'),
+                    (402, '2026'),
+                    (403, '10.1000/unckpt.2026');
+                INSERT INTO itemData VALUES (20, 1, 401), (20, 2, 402), (20, 3, 403);
+                INSERT INTO creators VALUES (202, 'Ada', 'Lovelace', 0);
+                INSERT INTO itemCreators VALUES (20, 202, 1, 0);
+                COMMIT;
+                ",
+            )
+            .unwrap();
+        writer
+    }
+
+    #[test]
+    fn wal_snapshot_reads_uncheckpointed_items_under_exclusive_lock_and_cleans_up() {
+        let dir = make_temp_dir("wal_snapshot_live");
+        let db_file = dir.join("zotero.sqlite");
+        let writer = setup_exclusive_wal_with_uncheckpointed_item(&db_file);
+
+        let wal_file = wal_sidecar_path(&db_file);
+        let wal_len = fs::metadata(&wal_file).unwrap().len();
+        assert!(
+            wal_len > WAL_HEADER_BYTES,
+            "expected active WAL > 32B, got {wal_len}"
+        );
+
+        // Legacy open_zotero_readonly falls back to immutable=1 and misses the uncheckpointed item.
+        let (legacy_conn, legacy_imm) = open_zotero_readonly(&db_file).unwrap();
+        assert!(legacy_imm);
+        let legacy_count: i64 = legacy_conn
+            .query_row(
+                "SELECT COUNT(*) FROM items WHERE key = 'UNCKPT01'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_count, 0);
+        drop(legacy_conn);
+
+        // ZoteroSqliteBackend::open snapshots DB + WAL to a private temp dir and reads UNCKPT01.
+        let backend = ZoteroSqliteBackend::open(&db_file, "wal-snap-test").unwrap();
+        assert!(!backend.immutable_fallback);
+        assert!(backend.wal_snapshot());
+        assert!(!backend.wal_uncheckpointed_warning());
+
+        let info = backend.db_info().unwrap();
+        assert!(!info.immutable_fallback);
+        assert!(info.wal_snapshot);
+        assert!(!info.wal_uncheckpointed_warning);
+        assert_eq!(info.citable_items, 2);
+
+        let hits = backend.get_by_keys(&["ABCD1234", "UNCKPT01"]).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1].key, "UNCKPT01");
+        assert_eq!(hits[1].title, "Uncheckpointed WAL Study");
+        assert_eq!(hits[1].first_author, "Lovelace");
+
+        // Snapshot connection enforces query_only = ON.
+        assert!(
+            backend
+                .conn
+                .execute_batch("CREATE TABLE should_fail (x INT);")
+                .is_err()
+        );
+
+        let snap_dir = backend.snapshot_dir_path().unwrap().to_path_buf();
+        assert!(snap_dir.is_dir());
+        assert!(snap_dir.join("zotero.sqlite").is_file());
+        assert!(snap_dir.join("zotero.sqlite-wal").is_file());
+
+        // Live -wal was not modified/checkpointed.
+        assert_eq!(fs::metadata(&wal_file).unwrap().len(), wal_len);
+
+        // Dropping backend closes SQLite connection first, then removes TempSnapshotDir.
+        drop(backend);
+        assert!(
+            !snap_dir.exists(),
+            "snapshot temp dir should be deleted on drop: {}",
+            snap_dir.display()
+        );
+
+        drop(writer);
+    }
+
+    #[test]
+    fn wal_snapshot_disabled_sets_uncheckpointed_warning_and_uses_immutable_fallback() {
+        assert!(!wal_snapshot_allowed_from_env(Some("1")));
+        assert!(wal_snapshot_allowed_from_env(Some("0")));
+        assert!(wal_snapshot_allowed_from_env(None));
+
+        let dir = make_temp_dir("wal_snapshot_disabled");
+        let db_file = dir.join("zotero.sqlite");
+        let writer = setup_exclusive_wal_with_uncheckpointed_item(&db_file);
+
+        let backend =
+            ZoteroSqliteBackend::open_with_snapshot_opt(&db_file, "no-snap", false).unwrap();
+        assert!(backend.immutable_fallback);
+        assert!(!backend.wal_snapshot());
+        assert!(backend.wal_uncheckpointed_warning());
+        assert!(backend.snapshot_dir_path().is_none());
+
+        let info = backend.db_info().unwrap();
+        assert!(info.immutable_fallback);
+        assert!(!info.wal_snapshot);
+        assert!(info.wal_uncheckpointed_warning);
+        assert_eq!(info.citable_items, 1);
+
+        // Immutable fallback reads only the main DB file, not uncheckpointed WAL items.
+        assert!(matches!(
+            backend.get_by_keys(&["UNCKPT01"]),
+            Err(CiteError::ItemKeyNotFound(_))
+        ));
+        assert_eq!(backend.get_by_keys(&["ABCD1234"]).unwrap().len(), 1);
+
+        // Serde backward-compatibility: older JSON without new fields defaults both to false.
+        let legacy_json = json!({
+            "db_path": "/tmp/zotero.sqlite",
+            "source": "test",
+            "user_id": null,
+            "local_user_key": null,
+            "schema_version": 120,
+            "citable_items": 1,
+            "total_items": 3,
+            "immutable_fallback": true
+        });
+        let parsed: ZoteroDbInfo = serde_json::from_value(legacy_json).unwrap();
+        assert!(!parsed.wal_snapshot);
+        assert!(!parsed.wal_uncheckpointed_warning);
+
+        drop(backend);
+        drop(writer);
     }
 }

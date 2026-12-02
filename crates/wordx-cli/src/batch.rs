@@ -8,8 +8,8 @@ use wordx_review::{
     LineSpacingSpec, MetaSetSpec, OrientationKind, PageLayoutSpec, PaperKind, ParaFormatSpec,
     ParaSelector, RichMode, TextFormatSpec, accept_all_revisions, edit_delete_paragraph,
     edit_insert_paragraph, edit_replace_text, format_page, format_para, format_preset, format_text,
-    normalize_color, parse_font_size_pt, parse_length_twips, table_append_row, table_set_cell,
-    toggle_checkbox,
+    normalize_color, parse_font_size_pt, parse_length_twips, parse_pt_value, table_append_row,
+    table_set_cell, toggle_checkbox,
 };
 use wordx_span::DocumentIndex;
 
@@ -39,9 +39,63 @@ use crate::format_cmds::{
 use crate::review_cmds::{apply_comments_resolve, apply_review_accept, apply_review_reject};
 use crate::table_cmds::{
     apply_eq_link, apply_eq_sync, apply_table_delete_row_with_opts, apply_table_insert_row,
-    apply_table_link, apply_table_merge, apply_table_reorder, apply_table_split, apply_table_style,
-    apply_table_sync, apply_table_widths,
+    apply_table_link, apply_table_merge, apply_table_props, apply_table_reorder, apply_table_split,
+    apply_table_style, apply_table_sync, apply_table_widths, build_table_props_spec,
+    parse_usize_list,
 };
+
+fn deserialize_opt_pt_value<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => {
+            let raw = n.to_string();
+            parse_pt_value(&raw)
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
+        Some(serde_json::Value::String(s)) => parse_pt_value(&s)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        Some(_) => Err(serde::de::Error::custom(
+            "expected non-negative number or pt string (e.g. \"0pt\", \"6pt\")",
+        )),
+    }
+}
+
+fn deserialize_opt_usize_list<'de, D>(deserializer: D) -> Result<Option<Vec<usize>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item.as_u64().ok_or_else(|| {
+                    serde::de::Error::custom("index array entries must be non-negative integers")
+                })?;
+                let idx = usize::try_from(n)
+                    .map_err(|_| serde::de::Error::custom("index value overflow"))?;
+                out.push(idx);
+            }
+            if out.is_empty() {
+                return Err(serde::de::Error::custom("index array cannot be empty"));
+            }
+            Ok(Some(out))
+        }
+        Some(serde_json::Value::String(s)) => parse_usize_list(&s, "indices")
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        Some(_) => Err(serde::de::Error::custom(
+            "expected integer array or range string (e.g. \"1-6\", \"0,2-4\")",
+        )),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct BatchScript {
@@ -163,6 +217,8 @@ pub enum BatchOp {
         bold: Option<bool>,
         #[serde(default)]
         italic: Option<bool>,
+        #[serde(default)]
+        clear_char_spacing: bool,
     },
     FormatPara {
         #[serde(default)]
@@ -181,9 +237,9 @@ pub enum BatchOp {
         align: Option<String>,
         #[serde(default)]
         line_spacing: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_opt_pt_value")]
         space_before: Option<f32>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_opt_pt_value")]
         space_after: Option<f32>,
         #[serde(default)]
         first_line: Option<String>,
@@ -540,6 +596,38 @@ pub enum BatchOp {
         widths: Vec<u32>,
         #[serde(default)]
         percent: bool,
+    },
+    TableProps {
+        #[serde(default)]
+        table: usize,
+        #[serde(default, deserialize_with = "deserialize_opt_usize_list")]
+        rows: Option<Vec<usize>>,
+        #[serde(default, deserialize_with = "deserialize_opt_usize_list")]
+        cols: Option<Vec<usize>>,
+        #[serde(default)]
+        tbl_header: Option<bool>,
+        #[serde(default)]
+        cant_split: Option<bool>,
+        #[serde(default)]
+        shading: Option<String>,
+        #[serde(default)]
+        v_align: Option<String>,
+        #[serde(default)]
+        h_align: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        margin: Option<u32>,
+        #[serde(default)]
+        margin_top: Option<u32>,
+        #[serde(default)]
+        margin_bottom: Option<u32>,
+        #[serde(default)]
+        margin_left: Option<u32>,
+        #[serde(default)]
+        margin_right: Option<u32>,
+        #[serde(default)]
+        fit_text: Option<bool>,
     },
     ListAdd {
         #[serde(default = "default_bullet_kind")]
@@ -1015,6 +1103,7 @@ pub fn execute_batch_script(
                 color,
                 bold,
                 italic,
+                clear_char_spacing,
             } => {
                 let (doc_xml, idx) = ensure_doc_cache(&pkg, &mut cached_doc)?;
                 let scope = build_para_scope(
@@ -1042,6 +1131,7 @@ pub fn execute_batch_script(
                         .map_err(|e| format!("op[{step_idx}] format_text: {e}"))?,
                     bold,
                     italic,
+                    clear_char_spacing,
                     ..Default::default()
                 };
                 let (updated, rep) = format_text(doc_xml, idx, &scope, &spec)
@@ -1743,6 +1833,48 @@ pub fn execute_batch_script(
                 cached_doc = None;
                 details.push(format!("table_widths t{table} ({} cols)", widths.len()));
             }
+            BatchOp::TableProps {
+                table,
+                rows,
+                cols,
+                tbl_header,
+                cant_split,
+                shading,
+                v_align,
+                h_align,
+                preset,
+                margin,
+                margin_top,
+                margin_bottom,
+                margin_left,
+                margin_right,
+                fit_text,
+            } => {
+                let spec = build_table_props_spec(
+                    rows,
+                    cols,
+                    tbl_header,
+                    cant_split,
+                    shading.as_deref(),
+                    v_align.as_deref(),
+                    h_align.as_deref(),
+                    preset.as_deref(),
+                    margin,
+                    margin_top,
+                    margin_bottom,
+                    margin_left,
+                    margin_right,
+                    fit_text,
+                )
+                .map_err(|e| format!("op[{step_idx}] table_props: {e}"))?;
+                let rep = apply_table_props(&mut pkg, table, &spec)
+                    .map_err(|e| format!("op[{step_idx}] table_props: {e}"))?;
+                cached_doc = None;
+                details.push(format!(
+                    "table_props t{table} ({} updates)",
+                    rep.replacements
+                ));
+            }
             BatchOp::ListAdd { kind, after, items } => {
                 let parsed = parse_list_items_input(&items, "|")
                     .map_err(|e| format!("op[{step_idx}] list_add: {e}"))?;
@@ -2097,5 +2229,72 @@ mod tests {
         let hf = crate::format_cmds::apply_header_footer_list(&pkg).unwrap();
         assert!(!hf.sections[0].headers.is_empty());
         assert!(!hf.sections[0].footers.is_empty());
+    }
+
+    #[test]
+    fn batch_supports_table_props_fit_text_clear_char_spacing_and_pt_strings() {
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_batch_v14");
+        let dir = _dir_guard.path();
+        let src = dir.join("in.docx");
+        let out = dir.join("out.docx");
+        crate::commands::apply_new(&src, "blank", "a4", Some("Batch"), Some("Tester"), false)
+            .unwrap();
+        let mut pkg = DocxPackage::open(&src).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:rPr><w:spacing w:val="20"/><w:w w:val="90"/></w:rPr><w:t>Lead</w:t></w:r></w:p>"#,
+                r#"<w:tbl><w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+                r#"<w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        crate::commands::commit_package(&mut pkg, &src, &src, false, CommitOptions::default())
+            .unwrap();
+
+        let script: BatchScript = serde_json::from_value(serde_json::json!({
+            "track_changes": false,
+            "ops": [
+                {
+                    "op": "format_text",
+                    "para": "p0",
+                    "clear_char_spacing": true
+                },
+                {
+                    "op": "format_para",
+                    "para": "p0",
+                    "space_before": "0pt",
+                    "space_after": 6
+                },
+                {
+                    "op": "table_props",
+                    "table": 0,
+                    "rows": "0-0",
+                    "fit_text": false
+                }
+            ]
+        }))
+        .unwrap();
+
+        let rep = execute_batch_script(
+            &src,
+            Some(&out),
+            script,
+            None,
+            "Tester",
+            None,
+            CommitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.ops_executed, 3);
+
+        let pkg_out = DocxPackage::open(&out).unwrap();
+        let xml = pkg_out.read_part_string("word/document.xml").unwrap();
+        assert!(!xml.contains("<w:spacing w:val="));
+        assert!(!xml.contains("<w:w w:val="));
+        assert!(!xml.contains("<w:tcFitText/>"));
+        assert!(xml.contains(r#"w:before="0""#));
+        assert!(xml.contains(r#"w:after="120""#));
     }
 }

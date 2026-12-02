@@ -2098,29 +2098,59 @@ pub fn parse_range(range: Option<&str>, total: usize) -> Result<(usize, usize), 
         return Ok((0, total));
     };
     let clean = r.trim();
+    if clean.is_empty() {
+        return Err("invalid range '' (expected p0..p10 or p0-p10)".to_string());
+    }
+    let parse_idx = |raw: &str| -> Result<usize, String> {
+        let t = raw.trim();
+        let num = t
+            .strip_prefix('p')
+            .or_else(|| t.strip_prefix('P'))
+            .unwrap_or(t);
+        num.parse::<usize>()
+            .map_err(|_| format!("invalid range '{clean}' (expected p0..p10 or p0-p10)"))
+    };
     if let Some((a, b)) = clean.split_once("..") {
-        let start = a
-            .trim()
-            .trim_start_matches('p')
-            .parse::<usize>()
-            .map_err(|_| format!("invalid range start '{a}'"))?;
+        if a.trim().is_empty() && b.trim().is_empty() {
+            return Err(format!(
+                "invalid range '{clean}' (expected p0..p10 or p0-p10)"
+            ));
+        }
+        let start = if a.trim().is_empty() {
+            0
+        } else {
+            parse_idx(a)?
+        };
         let end = if b.trim().is_empty() {
             total
         } else {
-            b.trim()
-                .trim_start_matches('p')
-                .parse::<usize>()
-                .map_err(|_| format!("invalid range end '{b}'"))?
-                .saturating_add(1)
+            let end_incl = parse_idx(b)?;
+            if end_incl < start {
+                return Err(format!(
+                    "invalid range '{clean}' (start {start} > end {end_incl}; expected p0..p10 or p0-p10)"
+                ));
+            }
+            end_incl.saturating_add(1)
         };
         Ok((start.min(total), end.min(total)))
+    } else if let Some((a, b)) = clean.split_once('-') {
+        if a.trim().is_empty() || b.trim().is_empty() {
+            return Err(format!(
+                "invalid range '{clean}' (expected p0..p10 or p0-p10)"
+            ));
+        }
+        let start = parse_idx(a)?;
+        let end_incl = parse_idx(b)?;
+        if end_incl < start {
+            return Err(format!(
+                "invalid range '{clean}' (start {start} > end {end_incl}; expected p0..p10 or p0-p10)"
+            ));
+        }
+        Ok((start.min(total), end_incl.saturating_add(1).min(total)))
     } else {
-        let single = clean
-            .trim_start_matches('p')
-            .parse::<usize>()
-            .map_err(|_| format!("invalid paragraph index '{clean}'"))?;
+        let single = parse_idx(clean)?;
         let start = single.min(total);
-        Ok((start, (single + 1).min(total)))
+        Ok((start, single.saturating_add(1).min(total)))
     }
 }
 
@@ -8282,6 +8312,28 @@ mod tests {
         let rep2 = apply_cite_unlink(&mut pkg_noop, UnlinkScope::Zotero).unwrap();
         assert_eq!(rep2, UnlinkFullReport::default());
         assert!(pkg_noop.modified_part_names().is_empty());
+    }
+
+    #[test]
+    fn parse_range_supports_dotdot_and_hyphen_inclusive_forms() {
+        assert_eq!(parse_range(Some("p157..p186"), 200).unwrap(), (157, 187));
+        assert_eq!(parse_range(Some("157..186"), 200).unwrap(), (157, 187));
+        assert_eq!(parse_range(Some("p10.."), 25).unwrap(), (10, 25));
+        assert_eq!(parse_range(Some("..p10"), 25).unwrap(), (0, 11));
+        assert_eq!(parse_range(Some("p157-p186"), 200).unwrap(), (157, 187));
+        assert_eq!(parse_range(Some("157-186"), 200).unwrap(), (157, 187));
+        assert_eq!(parse_range(Some("p1-p3"), 10).unwrap(), (1, 4));
+        assert_eq!(parse_range(Some("p5"), 10).unwrap(), (5, 6));
+
+        for bad in [
+            "", "..", "-1", "p10-", "-p10", "p10-p5", "p1..foo", "p1-p2-p3",
+        ] {
+            let err = parse_range(Some(bad), 20).unwrap_err();
+            assert!(
+                err.contains("p0..p10 or p0-p10"),
+                "expected syntax hint for '{bad}', got '{err}'"
+            );
+        }
     }
 }
 

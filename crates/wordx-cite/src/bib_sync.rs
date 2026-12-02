@@ -1337,6 +1337,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
             let run_style = extract_field_run_style(bf.field.full_span.slice(part_xml));
             let rpr = RunBuilder::from_style("", &run_style).build_rpr_xml();
             let same_para = bf.field.para_idx == bf.field.end_para_idx;
+            let multi_para = bib_lines.len() > 1;
 
             if part_has_grid {
                 if let Some(p_idx) = bf.field.para_idx
@@ -1351,9 +1352,7 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                 }
             }
 
-            let mut para_ppr = if same_para {
-                String::new()
-            } else {
+            let mut para_ppr = if multi_para || !same_para {
                 extract_bib_para_ppr_template(
                     part_xml,
                     &part_para_spans[bf.part_idx],
@@ -1361,8 +1360,10 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                     sep.end,
                     end.start,
                 )
+            } else {
+                String::new()
             };
-            if !same_para && part_has_grid {
+            if (multi_para || !same_para) && part_has_grid {
                 para_ppr = ensure_ppr_snap_to_grid_zero(&para_ppr);
             }
 
@@ -1382,12 +1383,12 @@ pub fn sync_zotero_citation_previews_in_parts_with_options(
                         )
                     })
                     .collect();
-                let joiner = if same_para {
-                    format!("<w:r>{rpr}<w:br/></w:r>")
+                if multi_para {
+                    let joiner = format!("</w:p><w:p>{para_ppr}");
+                    runs.join(&joiner)
                 } else {
-                    format!("</w:p><w:p>{para_ppr}")
-                };
-                runs.join(&joiner)
+                    runs.into_iter().next().unwrap_or_default()
+                }
             };
             if sep.end <= end.start && &part_xml[sep.end..end.start] != replacement_xml {
                 part_patches[bf.part_idx].replace(
@@ -2554,8 +2555,10 @@ pub(crate) fn build_field_xml_from_payload(
 }
 
 pub(crate) fn extract_field_run_style(field_xml: &str) -> RunStyle {
-    let mut reader = Reader::from_str(field_xml);
+    let wrapped = format!("<w:p>{field_xml}</w:p>");
+    let mut reader = Reader::from_str(&wrapped);
     reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
 
     let mut fallback_depth = 0usize;
     let mut del_depth = 0usize;
@@ -3564,6 +3567,8 @@ mod tests {
         assert!(gbt_doc.contains("[J]"));
         assert!(gbt_doc.contains("[M]"));
         assert!(gbt_doc.contains("[C]"));
+        assert!(!gbt_doc.contains("<w:br/>"));
+        assert_eq!(g_idx.paragraphs.len(), 4);
 
         // Re-running is a clean no-op
         let (_, gbt_noop) = sync_zotero_citation_previews_with_opts(
@@ -3583,6 +3588,8 @@ mod tests {
         assert_eq!(ieee_rep.bib_entries_updated, 3);
         let i_idx = DocumentIndex::parse(&ieee_doc).unwrap();
         assert!(validate_citations(&ieee_doc, &i_idx).is_ok());
+        assert!(!ieee_doc.contains("<w:br/>"));
+        assert_eq!(i_idx.paragraphs.len(), 4);
         assert_eq!(i_idx.fields[0].display_text, "[1]");
         assert_eq!(i_idx.fields[1].display_text, "[1]\u{2013}[3]");
         assert_eq!(i_idx.fields[2].display_text, "[1], [3]");
@@ -4365,5 +4372,138 @@ mod tests {
         assert!(ay_bib.contains(
             "(SMITH A, JONES B, LEE C, et al., 2024c. Parallel comma-separated check[J]. Nature Climate, 14(2): 10-20.)"
         ));
+    }
+
+    #[test]
+    fn single_para_zotero_bibl_expands_to_multi_para_and_is_idempotent() {
+        let e1 = rich_entry(
+            "SP1",
+            "article-journal",
+            "First Synthetic Study",
+            &[("Alpha", "Ann")],
+            "Synthetic Journal",
+            "2021",
+            "10",
+            "1",
+            "1-10",
+        );
+        let e2 = rich_entry(
+            "SP2",
+            "article-journal",
+            "Second Synthetic Study",
+            &[("Beta", "Ben")],
+            "Synthetic Journal",
+            "2022",
+            "11",
+            "2",
+            "11-20",
+        );
+        let e3 = rich_entry(
+            "SP3",
+            "article-journal",
+            "Third Synthetic Study",
+            &[("Gamma", "Gia")],
+            "Synthetic Journal",
+            "2023",
+            "12",
+            "3",
+            "21-30",
+        );
+
+        let f_single =
+            ZoteroLiveBuilder::build_field_xml("cidSP1", std::slice::from_ref(&e1), "[1]", false)
+                .unwrap();
+        let bibl = build_zotero_bib_field_xml(&RunStyle::default());
+        let host_ppr = concat!(
+            r#"<w:pPr><w:pStyle w:val="Bibliography"/><w:spacing w:line="312" w:lineRule="exact"/>"#,
+            r#"<w:ind w:hanging="420"/><w:pPrChange w:id="12" w:author="Editor" w:date="2026-01-01T00:00:00Z"><w:pPr/></w:pPrChange></w:pPr>"#,
+        );
+
+        // Single entry stays single-paragraph with zero <w:br/>
+        let doc_one = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Body </w:t></w:r>{f_single}</w:p>"#,
+                r#"<w:p>{host_ppr}{bibl}</w:p>"#,
+                r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr></w:body></w:document>"#,
+            ),
+            f_single = f_single,
+            host_ppr = host_ppr,
+            bibl = bibl,
+        );
+        let (one_updated, one_rep) = sync_zotero_citation_previews_with_options(
+            &doc_one,
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(one_rep.bib_entries_updated, 1);
+        assert!(!one_updated.contains("<w:br/>"));
+        let one_idx = DocumentIndex::parse(&one_updated).unwrap();
+        assert!(validate_citations(&one_updated, &one_idx).is_ok());
+        assert_eq!(one_idx.paragraphs.len(), 2);
+        assert_eq!(one_idx.fields[1].para_idx, one_idx.fields[1].end_para_idx);
+
+        // Multi-entry single-para host expands to one <w:p> per entry
+        let f_multi =
+            ZoteroLiveBuilder::build_field_xml("cidSP3", &[e1, e2, e3], "?", false).unwrap();
+        let doc_multi = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t>Body </w:t></w:r>{f_multi}</w:p>"#,
+                r#"<w:p>{host_ppr}{bibl}</w:p>"#,
+                r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr></w:body></w:document>"#,
+            ),
+            f_multi = f_multi,
+            host_ppr = host_ppr,
+            bibl = bibl,
+        );
+
+        let (parts_out, rep1) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", &doc_multi)],
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep1.bib_entries_updated, 3);
+        let expanded = &parts_out[0].1;
+        assert!(!expanded.contains("<w:br/>"));
+        assert_eq!(
+            expanded
+                .matches(r#"<w:pStyle w:val="Bibliography"/>"#)
+                .count(),
+            3
+        );
+        assert_eq!(expanded.matches(r#"<w:ind w:hanging="420"/>"#).count(), 3);
+        assert_eq!(expanded.matches(r#"<w:snapToGrid w:val="0"/>"#).count(), 3);
+        assert_eq!(expanded.matches("<w:pPrChange").count(), 1);
+
+        let idx = DocumentIndex::parse(expanded).unwrap();
+        assert!(validate_citations(expanded, &idx).is_ok());
+        assert_eq!(idx.paragraphs.len(), 4);
+        assert_eq!(idx.fields[1].para_idx, Some(1));
+        assert_eq!(idx.fields[1].end_para_idx, Some(3));
+
+        // Second sync on expanded multi-paragraph ZOTERO_BIBL must be idempotent
+        let (parts_out2, rep2) = sync_zotero_citation_previews_in_parts_with_options(
+            &[("word/document.xml", expanded)],
+            PreviewCiteStyle::Gbt7714Numeric,
+            SyncPreviewOptions {
+                with_bib: true,
+                bilingual: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep2.fields_updated, 0);
+        assert_eq!(rep2.bib_entries_updated, 0);
+        assert!(parts_out2.is_empty());
     }
 }

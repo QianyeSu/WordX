@@ -3371,11 +3371,17 @@ fn extract_bibl_entry_key_or_uri(
 fn extract_rendered_bibl_lines(fragment: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
-    let mut reader = Reader::from_str(fragment);
+    // Multi-paragraph ZOTERO_BIBL slices open mid-paragraph-1 after fldChar separate
+    // and end mid-paragraph-N before fldChar end. Wrapping in <w:p>...</w:p> balances
+    // the outer paragraph boundary so quick_xml does not raise UnmatchedEndTag on </w:p>.
+    let wrapped = format!("<w:p>{fragment}</w:p>");
+    let mut reader = Reader::from_str(&wrapped);
     reader.config_mut().trim_text(false);
+    reader.config_mut().check_end_names = false;
     let mut in_wt = false;
     let mut fallback_depth = 0usize;
     let mut del_depth = 0usize;
+    let mut ppr_depth = 0usize;
 
     loop {
         match reader.read_event() {
@@ -3390,9 +3396,10 @@ fn extract_rendered_bibl_lines(fragment: &str) -> Vec<String> {
                     continue;
                 }
                 match qn.as_ref() {
-                    "w:del" => del_depth += 1,
-                    "w:t" if del_depth == 0 => in_wt = true,
-                    "w:br" if del_depth == 0 => {
+                    "w:pPr" => ppr_depth += 1,
+                    "w:del" if ppr_depth == 0 => del_depth += 1,
+                    "w:t" if ppr_depth == 0 && del_depth == 0 => in_wt = true,
+                    "w:br" if ppr_depth == 0 && del_depth == 0 => {
                         let t = cur.trim();
                         if !t.is_empty() {
                             lines.push(t.to_string());
@@ -3402,13 +3409,19 @@ fn extract_rendered_bibl_lines(fragment: &str) -> Vec<String> {
                     _ => {}
                 }
             }
-            Ok(Event::Empty(ref e)) if fallback_depth == 0 && del_depth == 0 => {
-                if matches!(e.name().as_ref(), "w:br" | "w:cr") {
-                    let t = cur.trim();
-                    if !t.is_empty() {
-                        lines.push(t.to_string());
+            Ok(Event::Empty(ref e)) if fallback_depth == 0 && del_depth == 0 && ppr_depth == 0 => {
+                match e.name().as_ref() {
+                    "w:br" | "w:cr" | "w:p" => {
+                        let t = cur.trim();
+                        if !t.is_empty() {
+                            lines.push(t.to_string());
+                        }
+                        cur.clear();
                     }
-                    cur.clear();
+                    "w:tab" if !cur.is_empty() && !cur.ends_with(char::is_whitespace) => {
+                        cur.push(' ');
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
@@ -3429,9 +3442,11 @@ fn extract_rendered_bibl_lines(fragment: &str) -> Vec<String> {
                     continue;
                 }
                 match qn.as_ref() {
+                    "w:pPr" => ppr_depth = ppr_depth.saturating_sub(1),
                     "w:t" => in_wt = false,
-                    "w:del" => del_depth = del_depth.saturating_sub(1),
+                    "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
                     "w:p" => {
+                        in_wt = false;
                         let t = cur.trim();
                         if !t.is_empty() {
                             lines.push(t.to_string());
@@ -4503,5 +4518,200 @@ mod tests {
                     .as_deref()
                     .is_some_and(|v| v.contains("Zhou Q."))
         }));
+    }
+
+    #[test]
+    fn audit_extracts_all_entries_from_multi_para_zotero_bibl() {
+        // Edge-case check on raw multi-paragraph fragment:
+        // opens mid-paragraph-1, has <w:pPr><w:tabs><w:tab.../></w:tabs></w:pPr>,
+        // <w:p/> empty paragraph, <w:tab/> in run, <w:del>, and trailing run before end.
+        let fragment = concat!(
+            r#"<w:r><w:t>[1]</w:t><w:tab/><w:t>Alpha A. (2020). First Study.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:tabs><w:tab w:val="left" w:pos="420"/></w:tabs></w:pPr><w:r><w:t>[2] Beta B. (2021). Second Study.</w:t></w:r></w:p>"#,
+            r#"<w:p/>"#,
+            r#"<w:p><w:r><w:t>[3] Gamma G. (2022). Third Study.</w:t></w:r><w:del w:id="1" w:author="Ed" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>Removed</w:delText></w:r></w:del></w:p>"#,
+            r#"<w:p><w:r><w:t>[4] Delta D. (2023). Fourth Study.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>[5] Epsilon E. (2024). Fifth Study.</w:t></w:r>"#,
+        );
+        let parsed = extract_rendered_bibl_lines(fragment);
+        assert_eq!(parsed.len(), 5, "parsed lines: {parsed:?}");
+        assert_eq!(parsed[0], "[1] Alpha A. (2020). First Study.");
+        assert_eq!(parsed[4], "[5] Epsilon E. (2024). Fifth Study.");
+
+        // Full audit with 6 cited entries and a native multi-paragraph 6-entry ZOTERO_BIBL
+        let authors = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"];
+        let mut entries = Vec::new();
+        let mut fields_xml = String::new();
+        let mut bibl_paragraphs = String::new();
+
+        for (idx, family) in authors.iter().enumerate() {
+            let num = idx + 1;
+            let key = format!("MPKEY{num:02}");
+            let title = format!("Synthetic Multi Paragraph Study {num}");
+            let year = format!("{}", 2019 + idx);
+            let mut entry = make_entry(&key, &title, &year, num as i64);
+            entry.first_author = (*family).to_string();
+            entry.csl_json["author"] = json!([{ "family": family, "given": "Alex" }]);
+            entry.csl_json["language"] = json!("en");
+
+            let fld = ZoteroLiveBuilder::build_field_xml(
+                &format!("cidMP{num}"),
+                &[entry.clone()],
+                &format!("[{num}]"),
+                false,
+            )
+            .unwrap();
+            fields_xml.push_str(&fld);
+            entries.push(entry);
+
+            let line_text = format!("[{num}] {family} A. ({year}). {title}.");
+            if idx == 0 {
+                let bibl_instr = wordx_span::escape_xml_text(
+                    r#" ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY "#,
+                );
+                bibl_paragraphs.push_str(&format!(
+                    concat!(
+                        r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>"#,
+                        r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                        r#"<w:r><w:instrText xml:space="preserve">{bibl_instr}</w:instrText></w:r>"#,
+                        r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                        r#"<w:r><w:t>{line_text}</w:t></w:r></w:p>"#,
+                    ),
+                    bibl_instr = bibl_instr,
+                    line_text = line_text,
+                ));
+            } else if idx + 1 < authors.len() {
+                bibl_paragraphs.push_str(&format!(
+                    r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>{line_text}</w:t></w:r></w:p>"#
+                ));
+            } else {
+                bibl_paragraphs.push_str(&format!(
+                    r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>{line_text}</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+                ));
+            }
+        }
+
+        let doc = wrap_doc(&format!(
+            "<w:body><w:p>{fields_xml}</w:p>{bibl_paragraphs}</w:body>"
+        ));
+        let (custom, _) = ensure_zotero_prefs(
+            None,
+            Some("http://www.zotero.org/styles/nature"),
+            "sess_mp_bib",
+        )
+        .unwrap();
+        let custom_bib = custom
+            .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
+
+        let rep = audit_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            Some(&custom_bib),
+            Some(&entries),
+            Some(&entries),
+        )
+        .unwrap();
+
+        assert!(
+            rep.is_clean,
+            "expected clean audit, got: {:?}",
+            rep.findings
+        );
+        assert!(!rep.findings.iter().any(
+            |f| f.code == "ZOTERO_BIBL_MISSING_CITED" || f.code == "ZOTERO_BIBL_UNCITED_ENTRY"
+        ));
+    }
+
+    #[test]
+    fn end_to_end_sync_with_bib_expands_single_para_and_passes_audit_cleanly() {
+        let specs = [
+            ("E2E01", "Alpha", "Ocean Heat Transport", "2020"),
+            ("E2E02", "Beta", "Atmospheric Boundary Layer", "2021"),
+            ("E2E03", "Gamma", "Tropical Convection Variability", "2022"),
+            ("E2E04", "Delta", "Polar Vortex Coupling", "2023"),
+            ("E2E05", "Epsilon", "Monsoon Precipitation Trends", "2024"),
+        ];
+
+        let mut entries = Vec::new();
+        let mut fields_xml = String::new();
+        for (idx, (key, family, title, year)) in specs.iter().enumerate() {
+            let mut entry = make_entry(key, title, year, (idx + 1) as i64);
+            entry.first_author = (*family).to_string();
+            entry.csl_json["author"] = json!([{ "family": family, "given": "Sam" }]);
+            entry.csl_json["container-title"] = json!("Journal of Synthetic Science");
+            entry.csl_json["volume"] = json!("15");
+            entry.csl_json["issue"] = json!("2");
+            entry.csl_json["page"] = json!("100-115");
+            entry.csl_json["language"] = json!("en");
+
+            let fld = ZoteroLiveBuilder::build_field_xml(
+                &format!("cidE2E{}", idx + 1),
+                &[entry.clone()],
+                "?",
+                false,
+            )
+            .unwrap();
+            fields_xml.push_str(&fld);
+            entries.push(entry);
+        }
+
+        let bibl = crate::backend::build_zotero_bib_field_xml(&wordx_span::RunStyle::default());
+        let raw_doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p>{fields_xml}</w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/><w:ind w:hanging="420"/></w:pPr>{bibl}</w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            fields_xml = fields_xml,
+            bibl = bibl,
+        );
+
+        let (synced_doc, sync_rep) = crate::bib_sync::sync_zotero_citation_previews_with_options(
+            &raw_doc,
+            crate::bib_sync::PreviewCiteStyle::Gbt7714Numeric,
+            crate::bib_sync::SyncPreviewOptions {
+                with_bib: true,
+                bilingual: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(sync_rep.bib_entries_updated, 5);
+        assert!(!synced_doc.contains("<w:br/>"));
+        let idx = DocumentIndex::parse(&synced_doc).unwrap();
+        assert_eq!(idx.paragraphs.len(), 6);
+
+        let (custom, _) = ensure_zotero_prefs(
+            None,
+            Some("http://www.zotero.org/styles/china-national-standard-gb-t-7714-2015-numeric"),
+            "sess_e2e_bib",
+        )
+        .unwrap();
+        let custom_bib = custom
+            .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
+
+        let audit_rep = audit_citations_in_parts(
+            &[("word/document.xml", &synced_doc)],
+            Some(&custom_bib),
+            Some(&entries),
+            Some(&entries),
+        )
+        .unwrap();
+
+        assert!(
+            audit_rep.is_clean,
+            "expected clean end-to-end audit, got: {:?}",
+            audit_rep.findings
+        );
+        assert_eq!(audit_rep.total_citations, 5);
+        assert_eq!(audit_rep.total_bibliographies, 1);
     }
 }

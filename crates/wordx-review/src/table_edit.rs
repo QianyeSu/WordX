@@ -1904,6 +1904,8 @@ pub struct TablePropsSpec {
     pub preset: Option<TablePreset>,
     /// Table-level `<w:tblCellMar>` cell padding in twips.
     pub cell_margins: Option<CellMarginsSpec>,
+    /// Enable (`Some(true)`) or disable (`Some(false)`) `<w:tcFitText/>` on targeted cells.
+    pub fit_text: Option<bool>,
 }
 
 fn ppr_child_rank(name: &str) -> u8 {
@@ -2202,9 +2204,10 @@ pub fn table_set_props(
         && spec.h_align.is_none()
         && spec.preset.is_none()
         && spec.cell_margins.is_none()
+        && spec.fit_text.is_none()
     {
         return Err(ReviewError::Edit(
-            "specify at least one property to update (tbl_header, cant_split, shading, v_align, h_align, preset, or cell_margins)".to_string(),
+            "specify at least one property to update (tbl_header, cant_split, shading, v_align, h_align, preset, cell_margins, or fit_text)".to_string(),
         ));
     }
 
@@ -2468,9 +2471,11 @@ pub fn table_set_props(
         updates += 1;
     }
 
-    // 3. Cell-level borders (from preset), <w:shd/>, <w:vAlign/>, and cell <w:pPr><w:jc/>.
-    let apply_cell_filter_props =
-        normalized_shading.is_some() || spec.v_align.is_some() || cell_scoped_h_align.is_some();
+    // 3. Cell-level borders (from preset), <w:shd/>, <w:tcFitText/>, <w:vAlign/>, and cell <w:pPr><w:jc/>.
+    let apply_cell_filter_props = normalized_shading.is_some()
+        || spec.v_align.is_some()
+        || cell_scoped_h_align.is_some()
+        || spec.fit_text.is_some();
     if spec.preset.is_some() || apply_cell_filter_props {
         let mut target_row_flags = vec![false; rows.len()];
         match &spec.rows {
@@ -2521,9 +2526,13 @@ pub fn table_set_props(
                     preset_cell_borders_xml(p, r_idx, rows.len(), has_existing_borders)
                 });
                 let touch_tc_pr = preset_borders.is_some()
-                    || (in_cell_filter && (normalized_shading.is_some() || spec.v_align.is_some()));
+                    || (in_cell_filter
+                        && (normalized_shading.is_some()
+                            || spec.v_align.is_some()
+                            || spec.fit_text.is_some()));
 
                 if touch_tc_pr {
+                    let mut tc_pr_changed = false;
                     if let Some(borders_xml) = preset_borders {
                         upsert_ranked_child(
                             &mut tc_pr_children,
@@ -2531,20 +2540,30 @@ pub fn table_set_props(
                             borders_xml,
                             tc_pr_child_rank,
                         );
+                        tc_pr_changed = true;
                     }
                     if in_cell_filter {
                         if let Some(ref shd) = normalized_shading {
                             match shd {
-                                Some(hex) => upsert_ranked_child(
-                                    &mut tc_pr_children,
-                                    "w:shd",
-                                    format!(
-                                        r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#,
-                                        escape_xml_attr(hex)
-                                    ),
-                                    tc_pr_child_rank,
-                                ),
-                                None => tc_pr_children.retain(|(n, _)| n != "w:shd"),
+                                Some(hex) => {
+                                    upsert_ranked_child(
+                                        &mut tc_pr_children,
+                                        "w:shd",
+                                        format!(
+                                            r#"<w:shd w:val="clear" w:color="auto" w:fill="{}"/>"#,
+                                            escape_xml_attr(hex)
+                                        ),
+                                        tc_pr_child_rank,
+                                    );
+                                    tc_pr_changed = true;
+                                }
+                                None => {
+                                    let before = tc_pr_children.len();
+                                    tc_pr_children.retain(|(n, _)| n != "w:shd");
+                                    if tc_pr_children.len() != before {
+                                        tc_pr_changed = true;
+                                    }
+                                }
                             }
                         }
                         if let Some(va) = spec.v_align {
@@ -2554,20 +2573,45 @@ pub fn table_set_props(
                                 format!(r#"<w:vAlign w:val="{}"/>"#, va.as_w_val()),
                                 tc_pr_child_rank,
                             );
+                            tc_pr_changed = true;
+                        }
+                        if let Some(fit) = spec.fit_text {
+                            if fit {
+                                let already_fit = tc_pr_children
+                                    .iter()
+                                    .any(|(n, raw)| n == "w:tcFitText" && raw == "<w:tcFitText/>");
+                                if !already_fit {
+                                    upsert_ranked_child(
+                                        &mut tc_pr_children,
+                                        "w:tcFitText",
+                                        "<w:tcFitText/>".to_string(),
+                                        tc_pr_child_rank,
+                                    );
+                                    tc_pr_changed = true;
+                                }
+                            } else {
+                                let before = tc_pr_children.len();
+                                tc_pr_children.retain(|(n, _)| n != "w:tcFitText");
+                                if tc_pr_children.len() != before {
+                                    tc_pr_changed = true;
+                                }
+                            }
                         }
                     }
 
-                    let rebuilt = render_tc_pr(&tc_pr_children);
-                    match (tc_pr_span, rebuilt.is_empty()) {
-                        (Some(sp), true) => patches.delete(sp),
-                        (Some(sp), false) => patches.replace(sp, rebuilt),
-                        (None, true) => {}
-                        (None, false) => {
-                            let tc_open_end = cell.span.start + tc_open_tag.len();
-                            patches.insert_at(tc_open_end, rebuilt);
+                    if tc_pr_changed {
+                        let rebuilt = render_tc_pr(&tc_pr_children);
+                        match (tc_pr_span, rebuilt.is_empty()) {
+                            (Some(sp), true) => patches.delete(sp),
+                            (Some(sp), false) => patches.replace(sp, rebuilt),
+                            (None, true) => {}
+                            (None, false) => {
+                                let tc_open_end = cell.span.start + tc_open_tag.len();
+                                patches.insert_at(tc_open_end, rebuilt);
+                            }
                         }
+                        updates += 1;
                     }
-                    updates += 1;
                 }
 
                 if in_cell_filter {
@@ -5162,5 +5206,105 @@ mod tests {
         assert!(!with_csv.contains('\r'));
         assert!(with_csv.contains("<w:t>C1</w:t>"));
         assert!(with_csv.contains("<w:t>C2</w:t>"));
+    }
+
+    #[test]
+    fn issue_267_table_props_fit_text_schema_order_and_idempotency() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+            r#"<w:tr>"#,
+            r#"<w:tc><w:tcPr><w:tcW w:w="3000" w:type="dxa"/><w:textDirection w:val="lrTb"/><w:vAlign w:val="center"/><w:hideMark/></w:tcPr><w:p><w:r><w:t>指标</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:tcPr><w:tcFitText w:val="1"/></w:tcPr><w:p><w:r><w:t>数值</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>备注</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"</w:tbl></w:body></w:document>"#,
+        );
+
+        // 1. Set fit_text = Some(true) on col 0 and col 2; verify strict CT_TcPr order:
+        //    w:tcW < w:textDirection < w:tcFitText < w:vAlign < w:hideMark.
+        let (fitted, rep_set) = table_set_props(
+            doc,
+            0,
+            &TablePropsSpec {
+                rows: Some(vec![0]),
+                cols: Some(vec![0, 2]),
+                fit_text: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_set.replacements, 2);
+
+        let idx_f = DocumentIndex::parse(&fitted).unwrap();
+        let rows_f = parse_table_structure(&fitted, idx_f.tables[0].span).unwrap();
+        let c0_xml = rows_f[0].cells[0].span.slice(&fitted);
+        let pos = |s: &str, pat: &str| s.find(pat).expect(pat);
+        assert!(pos(c0_xml, "<w:tcW") < pos(c0_xml, "<w:textDirection"));
+        assert!(pos(c0_xml, "<w:textDirection") < pos(c0_xml, "<w:tcFitText/>"));
+        assert!(pos(c0_xml, "<w:tcFitText/>") < pos(c0_xml, "<w:vAlign"));
+        assert!(pos(c0_xml, "<w:vAlign") < pos(c0_xml, "<w:hideMark/>"));
+        // Col 1 untouched (still has w:val="1") and col 2 gained <w:tcPr><w:tcFitText/></w:tcPr>.
+        assert!(
+            rows_f[0].cells[1]
+                .span
+                .slice(&fitted)
+                .contains(r#"<w:tcFitText w:val="1"/>"#)
+        );
+        assert!(
+            rows_f[0].cells[2]
+                .span
+                .slice(&fitted)
+                .contains("<w:tcPr><w:tcFitText/></w:tcPr>")
+        );
+
+        // 2. Idempotent re-apply of fit_text = Some(true) on cols [0, 2] performs 0 edits.
+        let (fitted_again, rep_idemp_set) = table_set_props(
+            &fitted,
+            0,
+            &TablePropsSpec {
+                rows: Some(vec![0]),
+                cols: Some(vec![0, 2]),
+                fit_text: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_idemp_set.replacements, 0);
+        assert_eq!(fitted_again, fitted);
+
+        // 3. Clear fit_text = Some(false) across all cells:
+        //    - col 0 keeps sibling tcPr properties without <w:tcFitText/>
+        //    - col 1 (had <w:tcFitText w:val="1"/>) & col 2 drop empty <w:tcPr> completely.
+        let (cleared, rep_clear) = table_set_props(
+            &fitted,
+            0,
+            &TablePropsSpec {
+                fit_text: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_clear.replacements, 3);
+        assert!(!cleared.contains("tcFitText"));
+        let idx_c = DocumentIndex::parse(&cleared).unwrap();
+        let rows_c = parse_table_structure(&cleared, idx_c.tables[0].span).unwrap();
+        let c0_c = rows_c[0].cells[0].span.slice(&cleared);
+        assert!(c0_c.contains("<w:textDirection"));
+        assert!(c0_c.contains("<w:vAlign"));
+        assert!(!rows_c[0].cells[1].span.slice(&cleared).contains("<w:tcPr"));
+        assert!(!rows_c[0].cells[2].span.slice(&cleared).contains("<w:tcPr"));
+
+        // 4. Idempotent re-apply of fit_text = Some(false) performs 0 edits.
+        let (cleared_again, rep_idemp_clear) = table_set_props(
+            &cleared,
+            0,
+            &TablePropsSpec {
+                fit_text: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_idemp_clear.replacements, 0);
+        assert_eq!(cleared_again, cleared);
     }
 }
