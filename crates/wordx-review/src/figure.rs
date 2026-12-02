@@ -3650,6 +3650,7 @@ mod tests {
             mode: crate::RichMode::Markup,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let rule = RenumberRule::Shift { from: 3, delta: 1 };
         let (out, rep) = renumber_figures(doc, &rule, &opts).unwrap();
@@ -3757,6 +3758,7 @@ mod tests {
             mode: crate::RichMode::Markup,
             allow_citation_delete: false,
             word_diff: true,
+            preserve_heading_props: false,
         };
         let (out, rep) =
             renumber_figures(doc, &RenumberRule::Shift { from: 2, delta: 3 }, &opts).unwrap();

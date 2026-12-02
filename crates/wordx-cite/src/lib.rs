@@ -8,6 +8,7 @@ pub mod custom_props;
 pub mod detect;
 pub mod endnote;
 pub mod export;
+pub mod itemdata_sync;
 pub mod repair;
 pub mod unlink;
 pub mod upgrade;
@@ -66,10 +67,11 @@ use thiserror::Error;
 
 pub use audit::{
     AuditFieldError, AuditFinding, AuditOrphanFldChar, AuditPrefIssue, AuditTrackHazard,
-    CitationLocation, CiteAuditReport, DuplicateBibliographyWork, DuplicateCitationId,
-    MissingCitedItem, NakedSuperscriptItem, StaleCitedItem, SuperscriptFinding,
-    SuperscriptIssueKind, UncitedLibraryItem, audit_citations_in_parts,
-    collect_cited_keys_and_dois, scan_superscript_findings_in_part,
+    CitationAuditOptions, CitationLocation, CiteAuditReport, DuplicateBibliographyWork,
+    DuplicateCitationId, MissingCitedItem, NakedSuperscriptItem, StaleCitedItem,
+    SuperscriptFinding, SuperscriptIssueKind, UncitedLibraryItem, audit_citations_in_parts,
+    audit_citations_in_parts_with_options, collect_cited_keys_and_dois,
+    scan_superscript_findings_in_part,
 };
 pub use backend::{
     BibEntry, CitationBackend, CitationInsertMode, CitationItemSpec, EndnoteTempBuilder,
@@ -82,12 +84,13 @@ pub use bib_file::{
     unescape_latex,
 };
 pub use bib_sync::{
-    CiteMergeOptions, CiteMergeReport, CiteMergedGroup, MutateCitationResult, PreviewCiteStyle,
-    SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport, ZoteroTrackChangeHazard,
-    detect_zotero_track_changes_hazards, format_author_year_items, merge_zotero_citation_fields,
-    merge_zotero_citation_fields_in_parts, mutate_zotero_citation_items,
-    mutate_zotero_citation_items_with_specs, sync_zotero_citation_previews,
-    sync_zotero_citation_previews_in_parts, sync_zotero_citation_previews_in_parts_with_options,
+    AuthorCase, CiteMergeOptions, CiteMergeReport, CiteMergedGroup, MutateCitationResult,
+    PreviewCiteStyle, SyncPreviewItem, SyncPreviewOptions, SyncPreviewReport,
+    ZoteroTrackChangeHazard, detect_zotero_track_changes_hazards, format_author_year_items,
+    merge_zotero_citation_fields, merge_zotero_citation_fields_in_parts,
+    mutate_zotero_citation_items, mutate_zotero_citation_items_with_specs,
+    sync_zotero_citation_previews, sync_zotero_citation_previews_in_parts,
+    sync_zotero_citation_previews_in_parts_with_options,
     sync_zotero_citation_previews_in_parts_with_opts, sync_zotero_citation_previews_with_options,
     sync_zotero_citation_previews_with_opts,
 };
@@ -117,6 +120,9 @@ pub use endnote::{
 pub use export::{
     BibExportFormat, ExportedBibReport, export_embedded_citations,
     export_embedded_citations_in_parts, parse_bib_export_format,
+};
+pub use itemdata_sync::{
+    SyncItemDataEntryResult, SyncItemDataOptions, SyncItemDataReport, sync_zotero_itemdata_in_parts,
 };
 pub use repair::{
     CiteRepairReport, CiteRepairResult, ModifiedLockCitation, NormalizedDisplayRun,

@@ -54,9 +54,22 @@ fn attr_is_on(e: &BytesStart<'_>) -> bool {
 }
 
 fn collect_non_cambria_fonts(e: &BytesStart<'_>, skip_east_asia: bool) -> Vec<String> {
+    let mut ascii_is_cambria = false;
+    let mut hansi_is_cambria = false;
+    let mut cs_tnr_idx: Option<usize> = None;
     let mut bad = Vec::new();
+
     for a in e.attributes().flatten() {
         let k = a.key.as_ref();
+        let val = a.value.trim();
+        if k == "w:ascii" && val.eq_ignore_ascii_case("Cambria Math") {
+            ascii_is_cambria = true;
+            continue;
+        }
+        if k == "w:hAnsi" && val.eq_ignore_ascii_case("Cambria Math") {
+            hansi_is_cambria = true;
+            continue;
+        }
         let is_font_attr = matches!(
             k,
             "w:ascii" | "w:hAnsi" | "w:cs" | "w:asciiTheme" | "w:hAnsiTheme" | "w:csTheme"
@@ -64,11 +77,20 @@ fn collect_non_cambria_fonts(e: &BytesStart<'_>, skip_east_asia: bool) -> Vec<St
         if !is_font_attr {
             continue;
         }
-        let val = a.value.trim().to_string();
         if !val.is_empty() && !val.eq_ignore_ascii_case("Cambria Math") {
+            if k == "w:cs" && val.eq_ignore_ascii_case("Times New Roman") {
+                cs_tnr_idx = Some(bad.len());
+            }
             bad.push(format!("{k}=\"{val}\""));
         }
     }
+
+    // Microsoft Word natively emits `w:cs="Times New Roman"` alongside
+    // `w:ascii="Cambria Math"` and `w:hAnsi="Cambria Math"` on standard OMML runs.
+    if let Some(idx) = cs_tnr_idx.filter(|_| ascii_is_cambria && hansi_is_cambria) {
+        bad.remove(idx);
+    }
+
     bad
 }
 
@@ -1038,5 +1060,73 @@ mod tests {
         let (updated2, rep2) = normalize_omml_xml(&updated, &opts).unwrap();
         assert_eq!(updated2, updated);
         assert_eq!(rep2.total_patches, 0);
+    }
+
+    #[test]
+    fn lint_omml_allows_native_word_cs_times_new_roman_with_cambria_math() {
+        let native_word = concat!(
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<m:f><m:fPr><m:ctrlPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Times New Roman"/></w:rPr></m:ctrlPr></m:fPr>"#,
+            r#"<m:num><m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Times New Roman"/></w:rPr><m:t>x</m:t></m:r></m:num>"#,
+            r#"<m:den><m:r><w:rPr><w:rFonts w:cs="times new roman" w:hAnsi="CAMBRIA MATH" w:ascii="cambria math"/></w:rPr><m:t>y</m:t></m:r></m:den>"#,
+            r#"</m:f>"#,
+            r#"<m:r><m:rPr><m:nor/></m:rPr><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:eastAsia="宋体" w:cs="Times New Roman"/></w:rPr><m:t>note</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        let native_issues = lint_omml(native_word);
+        assert!(
+            native_issues.is_empty(),
+            "unexpected OMML issues: {native_issues:?}"
+        );
+
+        // Non-Cambria ascii/hAnsi still triggers OMML002.
+        let tnr_ascii = concat!(
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman"/></w:rPr><m:t>x</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        let tnr_issues = lint_omml(tnr_ascii);
+        assert_eq!(tnr_issues.iter().filter(|i| i.code == "OMML002").count(), 1);
+
+        // Non-Times New Roman w:cs (e.g. Arial / SimSun) still triggers OMML002.
+        let arial_cs = concat!(
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Arial"/></w:rPr><m:t>x</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="SimSun"/></w:rPr><m:t>y</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        let arial_issues = lint_omml(arial_cs);
+        assert_eq!(
+            arial_issues.iter().filter(|i| i.code == "OMML002").count(),
+            2
+        );
+
+        // Standalone w:cs="Times New Roman" without both ascii+hAnsi Cambria Math still triggers OMML002.
+        let standalone_cs = concat!(
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<m:r><w:rPr><w:rFonts w:cs="Times New Roman"/></w:rPr><m:t>x</m:t></m:r>"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:cs="Times New Roman"/></w:rPr><m:t>y</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        let standalone_issues = lint_omml(standalone_cs);
+        assert_eq!(
+            standalone_issues
+                .iter()
+                .filter(|i| i.code == "OMML002")
+                .count(),
+            2
+        );
+
+        // Non-Cambria w:eastAsia on a non-prose math run still triggers OMML002 without blaming w:cs.
+        let bad_ea = concat!(
+            r#"<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<m:r><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" w:cs="Times New Roman" w:eastAsia="SimSun"/></w:rPr><m:t>x</m:t></m:r>"#,
+            r#"</m:oMath>"#,
+        );
+        let bad_ea_issues = lint_omml(bad_ea);
+        assert_eq!(bad_ea_issues.len(), 1);
+        assert_eq!(bad_ea_issues[0].code, "OMML002");
+        assert!(bad_ea_issues[0].message.contains(r#"w:eastAsia="SimSun""#));
+        assert!(!bad_ea_issues[0].message.contains("Times New Roman"));
     }
 }

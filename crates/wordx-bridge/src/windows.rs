@@ -621,28 +621,46 @@ pub(crate) fn build_save_and_close_script(abs_str: &str, name: &str) -> String {
         r#"{PS_UTF8_PRELUDE}
 $ErrorActionPreference = 'Stop'
 $word = $null
-{acquire_block}
-if ($null -eq $word) {{ Write-Output 'NOT_OPEN'; exit 0 }}
-$targetFull = '{full_path}'
-$targetName = '{name}'
 $doc = $null
-{find_block}
-if ($null -eq $doc) {{ Write-Output 'NOT_OPEN'; exit 0 }}
-if ($doc.ReadOnly) {{
-    throw "WORDX_READONLY: Document '$($doc.Name)' is open Read-Only in Word (dismiss Protected View or unlock the file before saving)."
-}}
-if (-not [string]::IsNullOrEmpty($doc.Path)) {{
-    try {{
-        $doc.Save()
-    }} catch {{
-        if ($doc.FullName -match '^https?://' -or $doc.Path -match '^https?://') {{
-            throw "WORDX_ONEDRIVE_LOCK: Failed to save OneDrive/SharePoint document '$($doc.FullName)' (pause OneDrive AutoSave or close the file in Word): $($_.Exception.Message)"
+$d = $null
+$result = 'NOT_OPEN'
+try {{
+    {acquire_block}
+    if ($null -ne $word) {{
+        $targetFull = '{full_path}'
+        $targetName = '{name}'
+        {find_block}
+        if ($null -ne $doc) {{
+            if ($doc.ReadOnly) {{
+                throw "WORDX_READONLY: Document '$($doc.Name)' is open Read-Only in Word (dismiss Protected View or unlock the file before saving)."
+            }}
+            if (-not $doc.Saved) {{
+                if (-not [string]::IsNullOrEmpty($doc.Path)) {{
+                    try {{
+                        $doc.Save()
+                    }} catch {{
+                        if ($doc.FullName -match '^https?://' -or $doc.Path -match '^https?://') {{
+                            throw "WORDX_ONEDRIVE_LOCK: Failed to save OneDrive/SharePoint document '$($doc.FullName)' (pause OneDrive AutoSave or close the file in Word): $($_.Exception.Message)"
+                        }}
+                        throw
+                    }}
+                }}
+                try {{ $doc.Close([ref]-1) }} catch {{ try {{ $doc.Close(-1) }} catch {{ $doc.Close() }} }}
+            }} else {{
+                try {{ $doc.Close([ref]0) }} catch {{ try {{ $doc.Close(0) }} catch {{ $doc.Close() }} }}
+            }}
+            $result = 'CLOSED'
         }}
-        throw
     }}
+}} finally {{
+    $d = $null
+    if ($null -ne $doc) {{ try {{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($doc) }} catch {{}}; $doc = $null }}
+    if ($null -ne $word) {{ try {{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) }} catch {{}}; $word = $null }}
+    [GC]::Collect()
+    [GC]::WaitForPendingFinalizers()
+    [GC]::Collect()
 }}
-$doc.Close()
-Write-Output 'CLOSED'
+Write-Output $result
 "#,
         full_path = escape_ps_single(abs_str),
         name = escape_ps_single(name),
@@ -1086,10 +1104,12 @@ mod tests {
         let s_close = build_save_and_close_script(r"C:\OneDrive\paper.docx", "paper.docx");
         assert!(s_close.starts_with(PS_UTF8_PRELUDE));
         assert!(s_close.contains("$doc.ReadOnly"));
+        assert!(s_close.contains("$doc.Saved"));
         assert!(s_close.contains("[string]::IsNullOrEmpty($doc.Path)"));
         assert!(s_close.contains("^https?://"));
         assert!(s_close.contains("WORDX_READONLY:"));
         assert!(s_close.contains("WORDX_ONEDRIVE_LOCK:"));
+        assert!(s_close.contains("finally"));
 
         let s_reopen = build_reopen_script(r"C:\docs\paper.docx");
         assert!(s_reopen.starts_with(PS_UTF8_PRELUDE));
@@ -1189,6 +1209,87 @@ mod tests {
                 "{label} missing bounded created WINWORD.EXE teardown wait"
             );
         }
+    }
+
+    #[test]
+    fn save_and_close_script_guards_save_on_saved_property() {
+        let script = build_save_and_close_script(r"C:\OneDrive\paper.docx", "paper.docx");
+
+        let readonly_idx = script
+            .find("if ($doc.ReadOnly)")
+            .expect("missing ReadOnly guard");
+        let dirty_idx = script
+            .find("if (-not $doc.Saved)")
+            .expect("missing dirty Saved branch");
+        assert!(
+            readonly_idx < dirty_idx,
+            "ReadOnly check must precede Saved check"
+        );
+
+        let else_idx = script[dirty_idx..]
+            .find("} else {")
+            .map(|rel| dirty_idx + rel)
+            .expect("missing unmodified else branch");
+        let closed_idx = script[else_idx..]
+            .find("$result = 'CLOSED'")
+            .map(|rel| else_idx + rel)
+            .expect("missing CLOSED status assignment");
+
+        let dirty_branch = &script[dirty_idx..else_idx];
+        let clean_branch = &script[else_idx..closed_idx];
+
+        assert!(
+            dirty_branch.contains("[string]::IsNullOrEmpty($doc.Path)"),
+            "dirty branch must guard Save() on non-empty Path: {dirty_branch}"
+        );
+        assert!(
+            dirty_branch.contains("$doc.Save()"),
+            "dirty branch must call $doc.Save(): {dirty_branch}"
+        );
+        assert!(
+            dirty_branch.contains("WORDX_ONEDRIVE_LOCK:"),
+            "dirty branch must preserve OneDrive lock handling: {dirty_branch}"
+        );
+        assert!(
+            dirty_branch.contains("$doc.Close([ref]-1)"),
+            "dirty branch must close with [ref]-1 (wdSaveChanges): {dirty_branch}"
+        );
+        assert!(
+            dirty_branch.contains("$doc.Close(-1)") && dirty_branch.contains("$doc.Close()"),
+            "dirty branch must keep late-bound Close fallbacks: {dirty_branch}"
+        );
+        assert!(
+            !dirty_branch.contains("$doc.Close([ref]0)") && !dirty_branch.contains("$doc.Close(0)"),
+            "dirty branch must not pass wdDoNotSaveChanges: {dirty_branch}"
+        );
+
+        assert!(
+            !clean_branch.contains("$doc.Save()"),
+            "unmodified branch must not call $doc.Save(): {clean_branch}"
+        );
+        assert!(
+            clean_branch.contains("$doc.Close([ref]0)"),
+            "unmodified branch must close with [ref]0 (wdDoNotSaveChanges): {clean_branch}"
+        );
+        assert!(
+            clean_branch.contains("$doc.Close(0)") && clean_branch.contains("$doc.Close()"),
+            "unmodified branch must keep late-bound Close fallbacks: {clean_branch}"
+        );
+        assert!(
+            !clean_branch.contains("-1"),
+            "unmodified branch must not pass wdSaveChanges (-1): {clean_branch}"
+        );
+
+        assert_eq!(script.matches("$doc.Save()").count(), 1);
+        assert!(script.contains("finally {"));
+        assert!(script.contains("FinalReleaseComObject($doc)"));
+        assert!(script.contains("FinalReleaseComObject($word)"));
+        assert!(script.contains("$doc = $null"));
+        assert!(script.contains("$word = $null"));
+        assert!(script.contains("[GC]::Collect()"));
+        assert!(script.contains("[GC]::WaitForPendingFinalizers()"));
+        assert!(!script.contains("$word.Quit"));
+        assert!(!script.contains("New-Object -ComObject Word.Application"));
     }
 
     #[test]

@@ -1548,6 +1548,11 @@ pub fn format_para(
     scope: &ParaScope,
     spec: &ParaFormatSpec,
 ) -> Result<(String, FormatReport), ReviewError> {
+    if spec.first_line.is_some() && spec.hanging.is_some() {
+        return Err(ReviewError::Edit(
+            "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
+        ));
+    }
     let target_indices = resolve_scope(index, scope)?;
     let mut patches = PatchSet::new();
     let mut updated_paras = 0usize;
@@ -1605,6 +1610,11 @@ pub fn format_para(
 }
 
 fn patch_ppr_xml(existing_ppr: &str, spec: &ParaFormatSpec) -> Result<String, ReviewError> {
+    if spec.first_line.is_some() && spec.hanging.is_some() {
+        return Err(ReviewError::Edit(
+            "--first-line and --hanging are mutually exclusive; specify at most one".to_string(),
+        ));
+    }
     let mut children = parse_direct_children(existing_ppr, "w:pPr")?;
 
     if let Some(ref st) = spec.set_style {
@@ -2807,6 +2817,581 @@ pub fn audit_font_table(
     })
 }
 
+fn render_start_tag(name: &str, attrs: &[(String, String)]) -> String {
+    let mut s = format!("<{name}");
+    for (k, v) in attrs {
+        s.push(' ');
+        s.push_str(k);
+        s.push_str(r#"=""#);
+        s.push_str(&escape_xml_attr(v));
+        s.push('"');
+    }
+    s.push('>');
+    s
+}
+
+/// Summary returned by [`replace_font_in_xml`] and [`replace_font_in_font_table`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceFontReport {
+    /// Number of XML elements updated (`<w:rFonts>` in story/style parts, or `<w:font>` renamed/deduplicated in `word/fontTable.xml`).
+    pub replacements: usize,
+    /// Number of individual font attributes (`w:ascii`, `w:hAnsi`, `w:eastAsia`, `w:cs`, or `w:name`) rewritten.
+    pub attrs_updated: usize,
+    /// Number of redundant `<w:font>` elements deleted from `word/fontTable.xml` because `to` already existed.
+    pub fonts_removed_duplicate: usize,
+    pub from: String,
+    pub to: String,
+}
+
+/// Surgically renames exact matching font values on `<w:rFonts>` attributes
+/// (`w:ascii`, `w:hAnsi`, `w:eastAsia`, `w:cs`) inside an OOXML part via [`PatchSet`],
+/// leaving XML comments, Zotero fields, unrelated attributes, and the root tag untouched.
+pub fn replace_font_in_xml(
+    xml: &str,
+    from: &str,
+    to: &str,
+) -> Result<(String, ReplaceFontReport), ReviewError> {
+    if from.trim().is_empty() {
+        return Err(ReviewError::Edit(
+            "source font name 'from' cannot be empty".to_string(),
+        ));
+    }
+    if to.trim().is_empty() {
+        return Err(ReviewError::Edit(
+            "target font name 'to' cannot be empty".to_string(),
+        ));
+    }
+    if from == to {
+        return Ok((
+            xml.to_string(),
+            ReplaceFontReport {
+                replacements: 0,
+                attrs_updated: 0,
+                fonts_removed_duplicate: 0,
+                from: from.to_string(),
+                to: to.to_string(),
+            },
+        ));
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut patches = PatchSet::new();
+    let mut replacements = 0usize;
+    let mut attrs_updated = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        let (e, is_empty) = match ev {
+            Event::Eof => break,
+            Event::Start(e) => (e, false),
+            Event::Empty(e) => (e, true),
+            _ => continue,
+        };
+        let qn = e.name();
+        if font_local_name(qn.as_ref()) != "rFonts" {
+            continue;
+        }
+
+        let mut rebuilt_attrs: Vec<(String, String)> = Vec::new();
+        let mut tag_hits = 0usize;
+        for attr in e.attributes().flatten() {
+            let k = attr.key.as_ref();
+            let decoded = wordx_span::decode_attr_value(&attr)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| attr.value.to_string());
+            if matches!(k, "w:ascii" | "w:hAnsi" | "w:eastAsia" | "w:cs") && decoded == from {
+                rebuilt_attrs.push((k.to_string(), to.to_string()));
+                tag_hits += 1;
+            } else {
+                rebuilt_attrs.push((k.to_string(), decoded));
+            }
+        }
+
+        if tag_hits > 0 {
+            let tag_name = qn.as_ref();
+            let rebuilt = if is_empty {
+                render_empty_tag(tag_name, &rebuilt_attrs)
+            } else {
+                render_start_tag(tag_name, &rebuilt_attrs)
+            };
+            patches.replace(
+                ByteSpan {
+                    start: ev_start,
+                    end: ev_end,
+                },
+                rebuilt,
+            );
+            replacements += 1;
+            attrs_updated += tag_hits;
+        }
+    }
+
+    let updated = if patches.is_empty() {
+        xml.to_string()
+    } else {
+        patches.apply(xml)?
+    };
+
+    Ok((
+        updated,
+        ReplaceFontReport {
+            replacements,
+            attrs_updated,
+            fonts_removed_duplicate: 0,
+            from: from.to_string(),
+            to: to.to_string(),
+        },
+    ))
+}
+
+/// Surgically renames `<w:font w:name="from">` to `w:name="to"` in `word/fontTable.xml` via
+/// [`PatchSet`], or deletes the redundant `<w:font w:name="from">...</w:font>` element if a
+/// `<w:font w:name="to">` declaration already exists.
+pub fn replace_font_in_font_table(
+    ft_xml: &str,
+    from: &str,
+    to: &str,
+) -> Result<(String, ReplaceFontReport), ReviewError> {
+    if from.trim().is_empty() {
+        return Err(ReviewError::Edit(
+            "source font name 'from' cannot be empty".to_string(),
+        ));
+    }
+    if to.trim().is_empty() {
+        return Err(ReviewError::Edit(
+            "target font name 'to' cannot be empty".to_string(),
+        ));
+    }
+    if from == to {
+        return Ok((
+            ft_xml.to_string(),
+            ReplaceFontReport {
+                replacements: 0,
+                attrs_updated: 0,
+                fonts_removed_duplicate: 0,
+                from: from.to_string(),
+                to: to.to_string(),
+            },
+        ));
+    }
+
+    struct FontDeclSpan {
+        name: String,
+        tag_name: String,
+        open_span: ByteSpan,
+        full_span: ByteSpan,
+        is_empty: bool,
+        attrs: Vec<(String, String)>,
+    }
+
+    let mut reader = Reader::from_str(ft_xml);
+    reader.config_mut().trim_text(false);
+    let mut decls: Vec<FontDeclSpan> = Vec::new();
+    let mut cur_font: Option<FontDeclSpan> = None;
+    let mut font_depth = 0usize;
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e)
+                if cur_font.is_none() && font_local_name(e.name().as_ref()) == "font" =>
+            {
+                let mut attrs = Vec::new();
+                let mut font_name = String::new();
+                for attr in e.attributes().flatten() {
+                    let k = attr.key.as_ref().to_string();
+                    let v = wordx_span::decode_attr_value(&attr)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| attr.value.to_string());
+                    if font_local_name(&k) == "name" {
+                        font_name = v.clone();
+                    }
+                    attrs.push((k, v));
+                }
+                let span = ByteSpan {
+                    start: ev_start,
+                    end: ev_end,
+                };
+                decls.push(FontDeclSpan {
+                    name: font_name,
+                    tag_name: e.name().as_ref().to_string(),
+                    open_span: span,
+                    full_span: span,
+                    is_empty: true,
+                    attrs,
+                });
+            }
+            Event::Start(ref e) => {
+                if cur_font.is_none() && font_local_name(e.name().as_ref()) == "font" {
+                    let mut attrs = Vec::new();
+                    let mut font_name = String::new();
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.as_ref().to_string();
+                        let v = wordx_span::decode_attr_value(&attr)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| attr.value.to_string());
+                        if font_local_name(&k) == "name" {
+                            font_name = v.clone();
+                        }
+                        attrs.push((k, v));
+                    }
+                    cur_font = Some(FontDeclSpan {
+                        name: font_name,
+                        tag_name: e.name().as_ref().to_string(),
+                        open_span: ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        full_span: ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        is_empty: false,
+                        attrs,
+                    });
+                    font_depth = 1;
+                } else if cur_font.is_some() {
+                    font_depth += 1;
+                }
+            }
+            Event::End(_) if cur_font.is_some() => {
+                font_depth = font_depth.saturating_sub(1);
+                if font_depth == 0
+                    && let Some(mut decl) = cur_font.take()
+                {
+                    decl.full_span.end = ev_end;
+                    decls.push(decl);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut target_exists = decls.iter().any(|d| d.name.eq_ignore_ascii_case(to));
+    let mut patches = PatchSet::new();
+    let mut replacements = 0usize;
+    let mut attrs_updated = 0usize;
+    let mut fonts_removed_duplicate = 0usize;
+
+    for decl in decls {
+        if decl.name != from {
+            continue;
+        }
+        if target_exists {
+            patches.delete(decl.full_span);
+            replacements += 1;
+            fonts_removed_duplicate += 1;
+        } else {
+            let mut new_attrs = decl.attrs;
+            for (k, v) in &mut new_attrs {
+                if font_local_name(k) == "name" {
+                    *v = to.to_string();
+                }
+            }
+            let rebuilt = if decl.is_empty {
+                render_empty_tag(&decl.tag_name, &new_attrs)
+            } else {
+                render_start_tag(&decl.tag_name, &new_attrs)
+            };
+            patches.replace(decl.open_span, rebuilt);
+            replacements += 1;
+            attrs_updated += 1;
+            target_exists = true;
+        }
+    }
+
+    let updated = if patches.is_empty() {
+        ft_xml.to_string()
+    } else {
+        patches.apply(ft_xml)?
+    };
+
+    Ok((
+        updated,
+        ReplaceFontReport {
+            replacements,
+            attrs_updated,
+            fonts_removed_duplicate,
+            from: from.to_string(),
+            to: to.to_string(),
+        },
+    ))
+}
+
+/// Summary returned by [`clean_unused_fonts_in_font_table`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanUnusedFontsReport {
+    pub removed_fonts: Vec<String>,
+    pub kept_fonts: usize,
+    pub removed_rels: usize,
+}
+
+fn collect_referenced_fonts_from_xml(
+    xml: &str,
+    out_lower: &mut BTreeSet<String>,
+) -> Result<(), ReviewError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    loop {
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let e = match ev {
+            Event::Eof => break,
+            Event::Start(e) | Event::Empty(e) => e,
+            _ => continue,
+        };
+        let qn = e.name();
+        let ln = font_local_name(qn.as_ref());
+        match ln {
+            "rFonts" => {
+                for attr in e.attributes().flatten() {
+                    if matches!(
+                        attr.key.as_ref(),
+                        "w:ascii" | "w:hAnsi" | "w:eastAsia" | "w:cs"
+                    ) {
+                        let decoded = wordx_span::decode_attr_value(&attr)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| attr.value.to_string());
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            out_lower.insert(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            "altName" => {
+                for attr in e.attributes().flatten() {
+                    if font_local_name(attr.key.as_ref()) == "val" {
+                        let decoded = wordx_span::decode_attr_value(&attr)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| attr.value.to_string());
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            out_lower.insert(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            "latin" | "ea" | "cs" | "font" => {
+                for attr in e.attributes().flatten() {
+                    if font_local_name(attr.key.as_ref()) == "typeface" {
+                        let decoded = wordx_span::decode_attr_value(&attr)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| attr.value.to_string());
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty()
+                            && !trimmed.starts_with("+mj-")
+                            && !trimmed.starts_with("+mn-")
+                        {
+                            out_lower.insert(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Removes unreferenced `<w:font>` entries from `word/fontTable.xml` via [`PatchSet`] and
+/// prunes any orphaned embedded-font relationships from `word/_rels/fontTable.xml.rels`.
+///
+/// Fonts referenced in any part of `reference_xmls` (`w:rFonts` attributes, `<w:altName>`,
+/// or DrawingML/theme `typeface` attributes) are preserved along with their embedded font
+/// relationships. Returns byte-identical XML when no unused fonts are found.
+pub fn clean_unused_fonts_in_font_table(
+    ft_xml: &str,
+    ft_rels_xml: Option<&str>,
+    reference_xmls: &[&str],
+) -> Result<(String, Option<String>, CleanUnusedFontsReport), ReviewError> {
+    let mut referenced_lower: BTreeSet<String> = BTreeSet::new();
+    for xml in reference_xmls {
+        collect_referenced_fonts_from_xml(xml, &mut referenced_lower)?;
+    }
+
+    struct FontTableSpanEntry {
+        name: String,
+        span: ByteSpan,
+        embed_rel_ids: Vec<String>,
+    }
+
+    let mut reader = Reader::from_str(ft_xml);
+    reader.config_mut().trim_text(false);
+    let mut entries: Vec<FontTableSpanEntry> = Vec::new();
+    let mut cur_entry: Option<FontTableSpanEntry> = None;
+    let mut font_depth = 0usize;
+
+    let extract_embed_rid = |e: &quick_xml::events::BytesStart<'_>| -> Option<String> {
+        for attr in e.attributes().flatten() {
+            let ak = attr.key.as_ref();
+            if ak == "r:id" || font_local_name(ak) == "id" {
+                let decoded = wordx_span::decode_attr_value(&attr)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| attr.value.to_string());
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    loop {
+        let ev_start = reader.buffer_position() as usize;
+        let ev = reader
+            .read_event()
+            .map_err(|e| ReviewError::Xml(e.to_string()))?;
+        let ev_end = reader.buffer_position() as usize;
+
+        match ev {
+            Event::Eof => break,
+            Event::Empty(ref e) => {
+                let qn = e.name();
+                let ln = font_local_name(qn.as_ref());
+                if cur_entry.is_none() && ln == "font" {
+                    let mut font_name = String::new();
+                    for attr in e.attributes().flatten() {
+                        if font_local_name(attr.key.as_ref()) == "name" {
+                            font_name = wordx_span::decode_attr_value(&attr)
+                                .map(|c| c.trim().to_string())
+                                .unwrap_or_else(|_| attr.value.trim().to_string());
+                        }
+                    }
+                    entries.push(FontTableSpanEntry {
+                        name: font_name,
+                        span: ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        embed_rel_ids: Vec::new(),
+                    });
+                } else if let Some(ref mut entry) = cur_entry {
+                    if matches!(
+                        ln,
+                        "embedRegular" | "embedBold" | "embedItalic" | "embedBoldItalic"
+                    ) && let Some(rid) = extract_embed_rid(e)
+                    {
+                        entry.embed_rel_ids.push(rid);
+                    }
+                }
+            }
+            Event::Start(ref e) => {
+                let qn = e.name();
+                let ln = font_local_name(qn.as_ref());
+                if cur_entry.is_none() && ln == "font" {
+                    let mut font_name = String::new();
+                    for attr in e.attributes().flatten() {
+                        if font_local_name(attr.key.as_ref()) == "name" {
+                            font_name = wordx_span::decode_attr_value(&attr)
+                                .map(|c| c.trim().to_string())
+                                .unwrap_or_else(|_| attr.value.trim().to_string());
+                        }
+                    }
+                    cur_entry = Some(FontTableSpanEntry {
+                        name: font_name,
+                        span: ByteSpan {
+                            start: ev_start,
+                            end: ev_end,
+                        },
+                        embed_rel_ids: Vec::new(),
+                    });
+                    font_depth = 1;
+                } else if let Some(ref mut entry) = cur_entry {
+                    if matches!(
+                        ln,
+                        "embedRegular" | "embedBold" | "embedItalic" | "embedBoldItalic"
+                    ) && let Some(rid) = extract_embed_rid(e)
+                    {
+                        entry.embed_rel_ids.push(rid);
+                    }
+                    font_depth += 1;
+                }
+            }
+            Event::End(_) if cur_entry.is_some() => {
+                font_depth = font_depth.saturating_sub(1);
+                if font_depth == 0
+                    && let Some(mut entry) = cur_entry.take()
+                {
+                    entry.span.end = ev_end;
+                    entries.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    let mut removed_fonts = Vec::new();
+    let mut kept_fonts = 0usize;
+    let mut kept_rel_ids: BTreeSet<String> = BTreeSet::new();
+    let mut candidate_removed_rel_ids: BTreeSet<String> = BTreeSet::new();
+
+    for entry in entries {
+        let keep =
+            entry.name.is_empty() || referenced_lower.contains(&entry.name.to_ascii_lowercase());
+        if keep {
+            kept_fonts += 1;
+            for rid in entry.embed_rel_ids {
+                kept_rel_ids.insert(rid);
+            }
+        } else {
+            patches.delete(entry.span);
+            removed_fonts.push(entry.name);
+            for rid in entry.embed_rel_ids {
+                candidate_removed_rel_ids.insert(rid);
+            }
+        }
+    }
+
+    let orphaned_rel_ids: BTreeSet<String> = candidate_removed_rel_ids
+        .difference(&kept_rel_ids)
+        .cloned()
+        .collect();
+
+    let updated_ft = if patches.is_empty() {
+        ft_xml.to_string()
+    } else {
+        patches.apply(ft_xml)?
+    };
+
+    let (updated_rels, removed_rels) = match ft_rels_xml {
+        Some(rels) if !orphaned_rel_ids.is_empty() => {
+            let (pruned, cnt) =
+                crate::sanitize::prune_unused_media_rels_in_xml(rels, &orphaned_rel_ids)?;
+            (Some(pruned), cnt)
+        }
+        Some(rels) => (Some(rels.to_string()), 0),
+        None => (None, 0),
+    };
+
+    Ok((
+        updated_ft,
+        updated_rels,
+        CleanUnusedFontsReport {
+            removed_fonts,
+            kept_fonts,
+            removed_rels,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3502,5 +4087,179 @@ mod tests {
                 "expected '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn issue_271_format_para_rejects_mutually_exclusive_first_line_and_hanging() {
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:pPr><w:ind w:firstLine="480"/></w:pPr><w:r><w:t>Body paragraph.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx = DocumentIndex::parse(doc).unwrap();
+        let err = format_para(
+            doc,
+            &idx,
+            &ParaScope::Range(0, 1),
+            &ParaFormatSpec {
+                first_line: Some(IndentSpec::Chars(2.0)),
+                hanging: Some(IndentSpec::Twips(420)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--first-line"), "unexpected error: {msg}");
+        assert!(msg.contains("--hanging"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("mutually exclusive"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn issue_276_replace_font_in_xml_preserves_comments_zotero_and_root_tag() {
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="w14" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml">"#,
+            r#"<w:body>"#,
+            r#"<!-- <w:rFonts w:eastAsia="瀹嬩綋"/> -->"#,
+            r#"<w:p><w:pPr><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="瀹嬩綋" w:cs="瀹嬩綋" w:hint="eastAsia"/></w:rPr></w:pPr>"#,
+            r#"<w:r><w:rPr><w:rFonts w:ascii="瀹嬩綋" w:eastAsia="瀹嬩綋"/></w:rPr><w:t>测试正文</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_ITEM CSL_CITATION {"note":"瀹嬩綋"} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[1]</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"</w:p></w:body></w:document>"#,
+        );
+
+        let (updated, rep) = replace_font_in_xml(doc, "瀹嬩綋", "宋体").unwrap();
+        assert_eq!(rep.replacements, 2);
+        assert_eq!(rep.attrs_updated, 4);
+        assert_eq!(rep.fonts_removed_duplicate, 0);
+        assert_eq!(rep.from, "瀹嬩綋");
+        assert_eq!(rep.to, "宋体");
+        // Comment and Zotero field instruction must remain intact.
+        assert!(updated.contains(r#"<!-- <w:rFonts w:eastAsia="瀹嬩綋"/> -->"#));
+        assert!(updated.contains(r#"{"note":"瀹嬩綋"}"#));
+        // Unrelated attribute w:hint preserved and font renamed.
+        assert!(updated.contains(
+            r#"<w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体" w:cs="宋体" w:hint="eastAsia"/>"#
+        ));
+        assert!(updated.contains(r#"<w:rFonts w:ascii="宋体" w:eastAsia="宋体"/>"#));
+        assert!(DocumentIndex::parse(&updated).is_ok());
+
+        // Idempotent second pass makes zero edits.
+        let (again, rep2) = replace_font_in_xml(&updated, "瀹嬩綋", "宋体").unwrap();
+        assert_eq!(again, updated);
+        assert_eq!(rep2.replacements, 0);
+        assert_eq!(rep2.attrs_updated, 0);
+
+        // Rejects empty source/target.
+        assert!(replace_font_in_xml(doc, "", "宋体").is_err());
+        assert!(replace_font_in_xml(doc, "瀹嬩綋", " ").is_err());
+    }
+
+    #[test]
+    fn issue_276_replace_font_in_font_table_renames_or_deduplicates_cleanly() {
+        // Case 1: Target font absent -> renames w:name in place preserving children.
+        let ft_rename = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:font w:name="Times New Roman"><w:charset w:val="00"/></w:font>"#,
+            r#"<w:font w:name="瀹嬩綋"><w:charset w:val="86"/><w:family w:val="auto"/></w:font>"#,
+            r#"</w:fonts>"#,
+        );
+        let (renamed, rep1) = replace_font_in_font_table(ft_rename, "瀹嬩綋", "宋体").unwrap();
+        assert_eq!(rep1.replacements, 1);
+        assert_eq!(rep1.attrs_updated, 1);
+        assert_eq!(rep1.fonts_removed_duplicate, 0);
+        assert!(renamed.contains(
+            r#"<w:font w:name="宋体"><w:charset w:val="86"/><w:family w:val="auto"/></w:font>"#
+        ));
+        assert!(!renamed.contains("瀹嬩綋"));
+
+        // Case 2: Target font already exists -> deletes redundant garbled <w:font> entry.
+        let ft_dedup = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:font w:name="宋体"><w:charset w:val="86"/></w:font>"#,
+            r#"<w:font w:name="瀹嬩綋"><w:charset w:val="86"/><w:family w:val="auto"/></w:font>"#,
+            r#"<w:font w:name="Times New Roman"/>"#,
+            r#"</w:fonts>"#,
+        );
+        let (deduped, rep2) = replace_font_in_font_table(ft_dedup, "瀹嬩綋", "宋体").unwrap();
+        assert_eq!(rep2.replacements, 1);
+        assert_eq!(rep2.attrs_updated, 0);
+        assert_eq!(rep2.fonts_removed_duplicate, 1);
+        assert!(!deduped.contains("瀹嬩綋"));
+        assert_eq!(deduped.matches(r#"w:name="宋体""#).count(), 1);
+        assert!(deduped.contains(r#"<w:font w:name="Times New Roman"/>"#));
+
+        // Idempotent second pass.
+        let (again, rep3) = replace_font_in_font_table(&deduped, "瀹嬩綋", "宋体").unwrap();
+        assert_eq!(again, deduped);
+        assert_eq!(rep3.replacements, 0);
+        assert_eq!(rep3.fonts_removed_duplicate, 0);
+    }
+
+    #[test]
+    fn issue_276_clean_unused_fonts_removes_unreferenced_entries_and_orphaned_rels() {
+        let ft_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#,
+            r#"<w:font w:name="Times New Roman"><w:charset w:val="00"/></w:font>"#,
+            r#"<w:font w:name="UsedEmbed"><w:embedRegular r:id="rId1" w:fontKey="{1111}"/></w:font>"#,
+            r#"<w:font w:name="UnusedGhost"><w:charset w:val="86"/></w:font>"#,
+            r#"<w:font w:name="UnusedEmbed"><w:embedRegular r:id="rId2" w:fontKey="{2222}"/><w:embedBold r:id="rId3"/></w:font>"#,
+            r#"<w:font w:name="宋体"/>"#,
+            r#"</w:fonts>"#,
+        );
+        let ft_rels_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/font1.odttf"/>"#,
+            r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/font2.odttf"/>"#,
+            r#"<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/font3.odttf"/>"#,
+            r#"</Relationships>"#,
+        );
+        let doc_xml = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体"/></w:rPr><w:t>Hello 测试</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let styles_xml = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Custom"><w:rPr><w:rFonts w:ascii="UsedEmbed"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+
+        let (cleaned_ft, cleaned_rels, rep) =
+            clean_unused_fonts_in_font_table(ft_xml, Some(ft_rels_xml), &[doc_xml, styles_xml])
+                .unwrap();
+
+        assert_eq!(rep.removed_fonts, vec!["UnusedGhost", "UnusedEmbed"]);
+        assert_eq!(rep.kept_fonts, 3);
+        assert_eq!(rep.removed_rels, 2);
+        assert!(cleaned_ft.contains(r#"w:name="Times New Roman""#));
+        assert!(cleaned_ft.contains(r#"w:name="UsedEmbed""#));
+        assert!(cleaned_ft.contains(r#"w:name="宋体""#));
+        assert!(!cleaned_ft.contains("UnusedGhost"));
+        assert!(!cleaned_ft.contains("UnusedEmbed"));
+
+        let rels_out = cleaned_rels.as_deref().unwrap();
+        assert!(rels_out.contains(r#"Id="rId1""#));
+        assert!(!rels_out.contains(r#"Id="rId2""#));
+        assert!(!rels_out.contains(r#"Id="rId3""#));
+
+        // Zero-touch idempotent second pass.
+        let (again_ft, again_rels, rep2) = clean_unused_fonts_in_font_table(
+            &cleaned_ft,
+            cleaned_rels.as_deref(),
+            &[doc_xml, styles_xml],
+        )
+        .unwrap();
+        assert_eq!(again_ft, cleaned_ft);
+        assert_eq!(again_rels, cleaned_rels);
+        assert!(rep2.removed_fonts.is_empty());
+        assert_eq!(rep2.kept_fonts, 3);
+        assert_eq!(rep2.removed_rels, 0);
     }
 }

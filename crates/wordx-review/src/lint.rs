@@ -1275,6 +1275,12 @@ pub fn lint_document_with_settings(
     let font_audit = finalize_font_audit(font_acc);
     issues.extend(font_audit.drift_warnings);
 
+    // FONT_MOJIBAKE: UTF-8-as-GBK garbled CJK font names in document.xml / styles.xml.
+    issues.extend(lint_mojibake_rfonts_in_xml("word/document.xml", xml, true));
+    if let Some(sxml) = styles_xml {
+        issues.extend(lint_mojibake_rfonts_in_xml("word/styles.xml", sxml, false));
+    }
+
     // PAG001 / PAG002: Heading keepNext and widow/orphan control checks resolving styles.xml basedOn chains.
     check_pagination_rules(xml, styles_xml, index, &mut issues);
 
@@ -1640,8 +1646,214 @@ pub fn lint_submission_package_parts(
     issues
 }
 
-/// Checks `word/fontTable.xml` embedded font integrity (`FONT001`) across all profiles
-/// and unembedded non-standard font usage (`FONT002`) under `LintProfile::Submission`.
+/// Detects known UTF-8-as-GBK garbled CJK font names (mojibake) and returns the
+/// canonical Chinese font name replacement when matched.
+pub fn detect_mojibake_font(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    match trimmed {
+        "瀹嬩綋" => Some("宋体"),
+        "榛戜綋" => Some("黑体"),
+        "妤蜂綋" => Some("楷体"),
+        "浠垮畫" => Some("仿宋"),
+        "寰蒋闆呴粦" => Some("微软雅黑"),
+        "鍗庢枃涓畫" => Some("华文中宋"),
+        "鍗庢枃瀹嬩綋" => Some("华文宋体"),
+        "鍗庢枃妤蜂綋" => Some("华文楷体"),
+        "鍗庢枃浠垮畫" => Some("华文仿宋"),
+        "绛夌嚎" => Some("等线"),
+        "闅朵功" => Some("隶书"),
+        "骞煎渾" => Some("幼圆"),
+        _ if trimmed.starts_with("鏂板畫浣") => Some("新宋体"),
+        _ => None,
+    }
+}
+
+struct MojibakeAccum {
+    suggested: &'static str,
+    occurrences: usize,
+    first_para_idx: Option<usize>,
+    first_snippet: String,
+}
+
+fn finalize_mojibake_issues(
+    part_name: &str,
+    acc: BTreeMap<String, MojibakeAccum>,
+) -> Vec<LintIssue> {
+    acc.into_iter()
+        .map(|(garbled, data)| LintIssue {
+            code: "FONT_MOJIBAKE".to_string(),
+            severity: LintSeverity::Warning,
+            para_idx: data.first_para_idx,
+            message: format!(
+                "{part_name}: mojibake font '{garbled}' ({} occurrence(s)) likely garbled from '{}'; fix with `wordx format text <file> --replace-font \"{garbled}={}\"`",
+                data.occurrences, data.suggested, data.suggested
+            ),
+            snippet: data.first_snippet,
+        })
+        .collect()
+}
+
+/// Scans `w:rFonts` (`w:ascii`, `w:hAnsi`, `w:eastAsia`, `w:cs`) attributes in an OOXML
+/// part and emits one `FONT_MOJIBAKE` warning per distinct garbled font with occurrence
+/// count and suggested replacement.
+pub fn lint_mojibake_rfonts_in_xml(part_name: &str, xml: &str, is_doc: bool) -> Vec<LintIssue> {
+    if !xml.contains("rFonts") {
+        return Vec::new();
+    }
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut fallback_depth = 0usize;
+    let mut p_stack: Vec<usize> = Vec::new();
+    let mut next_para_idx = 0usize;
+    let mut acc: BTreeMap<String, MojibakeAccum> = BTreeMap::new();
+
+    let mut record_rfonts = |e: &quick_xml::events::BytesStart<'_>, para_idx: Option<usize>| {
+        for attr in e.attributes().flatten() {
+            let slot_key = match attr.key.as_ref() {
+                "w:ascii" => "w:ascii",
+                "w:hAnsi" => "w:hAnsi",
+                "w:eastAsia" => "w:eastAsia",
+                "w:cs" => "w:cs",
+                _ => continue,
+            };
+            let decoded = wordx_span::decode_attr_value(&attr)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| attr.value.to_string());
+            let trimmed = decoded.trim();
+            if let Some(suggested) = detect_mojibake_font(trimmed) {
+                let entry = acc
+                    .entry(trimmed.to_string())
+                    .or_insert_with(|| MojibakeAccum {
+                        suggested,
+                        occurrences: 0,
+                        first_para_idx: para_idx,
+                        first_snippet: format!(r#"{slot_key}="{trimmed}""#),
+                    });
+                entry.occurrences += 1;
+            }
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth += 1;
+                    continue;
+                }
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match qn.as_ref() {
+                    "w:p" if is_doc => {
+                        p_stack.push(next_para_idx);
+                        next_para_idx += 1;
+                    }
+                    "w:rFonts" => {
+                        record_rfonts(
+                            e,
+                            if is_doc {
+                                p_stack.last().copied()
+                            } else {
+                                None
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    "w:p" if is_doc => {
+                        next_para_idx += 1;
+                    }
+                    "w:rFonts" => {
+                        record_rfonts(
+                            e,
+                            if is_doc {
+                                p_stack.last().copied()
+                            } else {
+                                None
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let qn = e.name();
+                if qn.as_ref() == "mc:Fallback" {
+                    fallback_depth = fallback_depth.saturating_sub(1);
+                } else if fallback_depth == 0 && is_doc && qn.as_ref() == "w:p" {
+                    p_stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    finalize_mojibake_issues(part_name, acc)
+}
+
+/// Scans `<w:font w:name="..."/>` declarations in `word/fontTable.xml` and emits one
+/// `FONT_MOJIBAKE` warning per distinct garbled font with occurrence count and suggested fix.
+pub fn lint_mojibake_font_table_xml(part_name: &str, ft_xml: &str) -> Vec<LintIssue> {
+    if !ft_xml.contains("font") {
+        return Vec::new();
+    }
+    let mut reader = Reader::from_str(ft_xml);
+    reader.config_mut().trim_text(false);
+    let mut acc: BTreeMap<String, MojibakeAccum> = BTreeMap::new();
+
+    loop {
+        let e = match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => e,
+            _ => continue,
+        };
+        let qn = e.name();
+        let ln = qn
+            .as_ref()
+            .rsplit_once(':')
+            .map_or(qn.as_ref(), |(_, tail)| tail);
+        if ln != "font" {
+            continue;
+        }
+        for attr in e.attributes().flatten() {
+            let ak = attr.key.as_ref();
+            let aln = ak.rsplit_once(':').map_or(ak, |(_, tail)| tail);
+            if aln != "name" {
+                continue;
+            }
+            let decoded = wordx_span::decode_attr_value(&attr)
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| attr.value.to_string());
+            let trimmed = decoded.trim();
+            if let Some(suggested) = detect_mojibake_font(trimmed) {
+                let entry = acc
+                    .entry(trimmed.to_string())
+                    .or_insert_with(|| MojibakeAccum {
+                        suggested,
+                        occurrences: 0,
+                        first_para_idx: None,
+                        first_snippet: format!(r#"w:font w:name="{trimmed}""#),
+                    });
+                entry.occurrences += 1;
+            }
+        }
+    }
+
+    finalize_mojibake_issues(part_name, acc)
+}
+
+/// Checks `word/fontTable.xml` embedded font integrity (`FONT001`) and UTF-8-as-GBK
+/// mojibake font declarations (`FONT_MOJIBAKE`) across all profiles, plus unembedded
+/// non-standard font usage (`FONT002`) under `LintProfile::Submission`.
 pub fn lint_font_table_parts(
     font_table_xml: Option<&str>,
     font_table_rels_xml: Option<&str>,
@@ -1691,6 +1903,10 @@ pub fn lint_font_table_parts(
                 snippet: font.clone(),
             });
         }
+    }
+
+    if let Some(ft_xml) = font_table_xml {
+        issues.extend(lint_mojibake_font_table_xml("word/fontTable.xml", ft_xml));
     }
 
     issues
@@ -6480,6 +6696,148 @@ mod tests {
         assert!(
             clean_issues.iter().all(|i| i.code != "CJK_TABLE_FIT_TEXT"),
             "{clean_issues:?}"
+        );
+    }
+
+    #[test]
+    fn issue_276_font_mojibake_detects_all_gbk_garbled_fonts_across_doc_styles_and_font_table() {
+        let cases = [
+            ("瀹嬩綋", "宋体"),
+            ("榛戜綋", "黑体"),
+            ("妤蜂綋", "楷体"),
+            ("浠垮畫", "仿宋"),
+            ("寰蒋闆呴粦", "微软雅黑"),
+            ("鍗庢枃涓畫", "华文中宋"),
+            ("鍗庢枃瀹嬩綋", "华文宋体"),
+            ("鍗庢枃妤蜂綋", "华文楷体"),
+            ("鍗庢枃浠垮畫", "华文仿宋"),
+            ("绛夌嚎", "等线"),
+            ("闅朵功", "隶书"),
+            ("骞煎渾", "幼圆"),
+            ("鏂板畫浣", "新宋体"),
+            ("鏂板畫浣?", "新宋体"),
+        ];
+        for (garbled, expected) in cases {
+            assert_eq!(
+                detect_mojibake_font(garbled),
+                Some(expected),
+                "failed mapping for {garbled}"
+            );
+        }
+        assert_eq!(detect_mojibake_font("宋体"), None);
+        assert_eq!(detect_mojibake_font("Times New Roman"), None);
+
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="瀹嬩綋" w:eastAsia="瀹嬩綋"/></w:rPr><w:t>第一段</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:eastAsia="瀹嬩綋" w:cs="榛戜綋"/></w:rPr><w:t>第二段</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:rPr><w:rFonts w:eastAsia="鏂板畫浣搱"/></w:rPr><w:t>第三段</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:styleId="Normal"><w:rPr><w:rFonts w:eastAsia="瀹嬩綋" w:hAnsi="妤蜂綋"/></w:rPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let ft_xml = concat!(
+            r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:font w:name="Times New Roman"/>"#,
+            r#"<w:font w:name="瀹嬩綋"><w:charset w:val="86"/></w:font>"#,
+            r#"<w:font w:name="寰蒋闆呴粦"/>"#,
+            r#"</w:fonts>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        for prof in [
+            LintProfile::General,
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            let doc_styles_issues: Vec<_> =
+                lint_document_with_styles(doc, Some(styles), &idx, prof)
+                    .into_iter()
+                    .filter(|i| i.code == "FONT_MOJIBAKE")
+                    .collect();
+            // 3 distinct garbled fonts in document.xml + 2 distinct garbled fonts in styles.xml = 5
+            assert_eq!(
+                doc_styles_issues.len(),
+                5,
+                "expected 5 FONT_MOJIBAKE issues for {prof:?}: {doc_styles_issues:?}"
+            );
+            assert!(
+                doc_styles_issues
+                    .iter()
+                    .all(|i| i.severity == LintSeverity::Warning)
+            );
+            // Document "瀹嬩綋" occurs 3 times (ascii + eastAsia in p0, eastAsia in p1)
+            assert!(doc_styles_issues.iter().any(|i| {
+                i.para_idx == Some(0)
+                    && i.message.contains("word/document.xml")
+                    && i.message.contains("瀹嬩綋")
+                    && i.message.contains("3 occurrence(s)")
+                    && i.message.contains("宋体")
+                    && i.message
+                        .contains(r#"wordx format text <file> --replace-font "瀹嬩綋=宋体""#)
+            }));
+            // Prefix "鏂板畫浣搱" -> "新宋体"
+            assert!(doc_styles_issues.iter().any(|i| {
+                i.para_idx == Some(2)
+                    && i.message.contains("鏂板畫浣搱")
+                    && i.message.contains("新宋体")
+            }));
+            // Styles "妤蜂綋" -> "楷体"
+            assert!(doc_styles_issues.iter().any(|i| {
+                i.para_idx.is_none()
+                    && i.message.contains("word/styles.xml")
+                    && i.message.contains("妤蜂綋")
+                    && i.message.contains("楷体")
+            }));
+
+            let ft_issues: Vec<_> = lint_font_table_parts(
+                Some(ft_xml),
+                None,
+                doc,
+                Some(styles),
+                &["word/document.xml".to_string()],
+                prof,
+            )
+            .into_iter()
+            .filter(|i| i.code == "FONT_MOJIBAKE")
+            .collect();
+            assert_eq!(ft_issues.len(), 2, "{ft_issues:?}");
+            assert!(ft_issues.iter().any(|i| {
+                i.message.contains("word/fontTable.xml")
+                    && i.message.contains("瀹嬩綋")
+                    && i.message.contains("宋体")
+            }));
+            assert!(ft_issues.iter().any(|i| {
+                i.message.contains("word/fontTable.xml")
+                    && i.message.contains("寰蒋闆呴粦")
+                    && i.message.contains("微软雅黑")
+            }));
+        }
+
+        // Clean fonts produce zero FONT_MOJIBAKE issues.
+        let clean_doc = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:eastAsia="宋体"/></w:rPr><w:t>正常中文</w:t></w:r></w:p></w:body></w:document>"#;
+        let clean_ft = r#"<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:font w:name="Times New Roman"/><w:font w:name="宋体"/></w:fonts>"#;
+        let clean_idx = DocumentIndex::parse(clean_doc).unwrap();
+        assert!(
+            lint_document(clean_doc, &clean_idx, LintProfile::Academic)
+                .iter()
+                .all(|i| i.code != "FONT_MOJIBAKE")
+        );
+        assert!(
+            lint_font_table_parts(
+                Some(clean_ft),
+                None,
+                clean_doc,
+                None,
+                &[],
+                LintProfile::Academic
+            )
+            .iter()
+            .all(|i| i.code != "FONT_MOJIBAKE")
         );
     }
 }

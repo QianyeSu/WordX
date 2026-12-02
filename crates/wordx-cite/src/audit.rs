@@ -11,8 +11,9 @@ use crate::backend::BibEntry;
 use crate::bib_sync::contains_revision_tag;
 use crate::custom_props::read_zotero_prefs;
 use crate::detect::{CitationKind, classify_instr, extract_zotero_json_slice};
+use crate::itemdata_sync::{is_live_zotero_uri, rewrite_live_zotero_uri_to_local};
 use crate::validate::validate_citations;
-use crate::zotero_db::{is_unsplit_cjk_personal_name, normalize_doi_value};
+use crate::zotero_db::{is_unsplit_cjk_personal_name, normalize_doi_value, parse_zotero_extra};
 
 /// Location of a citation or field inside an OOXML package part.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,6 +331,16 @@ pub fn collect_cited_keys_and_dois(
     Ok((keys, dois))
 }
 
+/// Options controlling [`audit_citations_in_parts_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CitationAuditOptions {
+    /// Emit `ZOTERO_DB_URI_DRIFT` warnings when live Zotero DB URIs (`users/<uid>/items/<KEY>`
+    /// or `groups/<gid>/items/<KEY>`) resolve to library entries whose metadata diverges from
+    /// embedded `itemData` (`language`, `original-*` in `note`, author count, or surname casing).
+    #[serde(default)]
+    pub check_db_uri_drift: bool,
+}
+
 /// Audits citations across all document/note/header/footer XML parts, optional
 /// `docProps/custom.xml`, optional reference `library_entries` (for missing/stale checks),
 /// and optional `uncited_scope_entries` (collection or `.bib`/`.ris` entries for uncited checks).
@@ -338,6 +349,24 @@ pub fn audit_citations_in_parts(
     custom_xml: Option<&str>,
     library_entries: Option<&[BibEntry]>,
     uncited_scope_entries: Option<&[BibEntry]>,
+) -> Result<CiteAuditReport, CiteError> {
+    audit_citations_in_parts_with_options(
+        parts,
+        custom_xml,
+        library_entries,
+        uncited_scope_entries,
+        CitationAuditOptions::default(),
+    )
+}
+
+/// Same as [`audit_citations_in_parts`], with explicit [`CitationAuditOptions`]
+/// (such as `check_db_uri_drift`).
+pub fn audit_citations_in_parts_with_options(
+    parts: &[(&str, &str)],
+    custom_xml: Option<&str>,
+    library_entries: Option<&[BibEntry]>,
+    uncited_scope_entries: Option<&[BibEntry]>,
+    options: CitationAuditOptions,
 ) -> Result<CiteAuditReport, CiteError> {
     let mut parts_scanned = Vec::with_capacity(parts.len());
     let mut total_citations = 0usize;
@@ -374,6 +403,7 @@ pub fn audit_citations_in_parts(
     let mut lang_tracker = LanguageAuditTracker::default();
     let mut bib_crosscheck = BibCrossCheckTracker::default();
     let mut lock_findings: Vec<AuditFinding> = Vec::new();
+    let mut db_uri_drift_map: BTreeMap<(String, String), AuditFinding> = BTreeMap::new();
     let mut modified_lock_count = 0usize;
 
     for &(part_name, xml) in parts {
@@ -498,6 +528,7 @@ pub fn audit_citations_in_parts(
                     val,
                     &location,
                     library_entries.is_some(),
+                    options.check_db_uri_drift,
                     &lib_by_uri,
                     &lib_by_key,
                     &mut unique_cited_identities,
@@ -505,6 +536,7 @@ pub fn audit_citations_in_parts(
                     &mut cited_uris,
                     &mut missing_map,
                     &mut stale_map,
+                    &mut db_uri_drift_map,
                     &mut dup_work_tracker,
                     &mut hygiene_tracker,
                     &mut lang_tracker,
@@ -598,6 +630,7 @@ pub fn audit_citations_in_parts(
         audit_zotero_preferences_with_locale(custom_xml, zotero_items_count, zotero_bibs_count);
 
     let mut findings = lock_findings;
+    findings.extend(db_uri_drift_map.into_values());
     findings.extend(lang_tracker.into_findings(style_id.as_deref(), prefs_locale.as_deref()));
     findings.extend(bib_crosscheck.into_findings(&cited_keys, &cited_uris));
 
@@ -746,6 +779,7 @@ const AFFILIATION_KEYWORDS: &[&str] = &[
     "department",
     "institute",
     "laboratory",
+    "key lab",
     "college",
     "school of",
     "academy of",
@@ -758,8 +792,11 @@ const AFFILIATION_KEYWORDS: &[&str] = &[
     "大学",
     "学院",
     "研究所",
+    "研究院",
     "实验室",
+    "重点实验室",
     "通讯作者",
+    "通信作者",
     "邮箱",
 ];
 
@@ -769,15 +806,58 @@ struct RunPiece {
     is_superscript: bool,
 }
 
-fn is_affiliation_paragraph(para_idx: usize, para_text: &str, seen_body_section: bool) -> bool {
-    let lower = para_text.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+fn is_corresponding_marker(c: char) -> bool {
+    matches!(c, '*' | '†' | '‡' | '§' | '∗' | '✉')
+}
+
+fn looks_like_affiliation_block(para_text: &str) -> bool {
+    let trimmed = para_text.trim();
+    if trimmed.is_empty() {
         return false;
     }
+    let lower = trimmed.to_ascii_lowercase();
     if lower.contains('@') {
         return true;
     }
-    if para_idx < 30 && !seen_body_section {
+    if !AFFILIATION_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        return false;
+    }
+    if (trimmed.starts_with('(') && trimmed.ends_with(')'))
+        || (trimmed.starts_with('（') && trimmed.ends_with('）'))
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let digit_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 && digit_len <= 2 {
+        let rest = &trimmed[digit_len..];
+        if rest.starts_with('.')
+            || rest.starts_with('、')
+            || rest.starts_with(')')
+            || rest.starts_with('）')
+            || rest.starts_with(' ')
+            || rest.starts_with('\t')
+            || rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase() || contains_cjk_ideograph(rest))
+        {
+            return true;
+        }
+    }
+    trimmed.starts_with(|c: char| matches!(c, '①'..='⑩') || is_corresponding_marker(c))
+}
+
+fn is_affiliation_paragraph(para_idx: usize, para_text: &str, seen_body_section: bool) -> bool {
+    let trimmed = para_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if looks_like_affiliation_block(trimmed) {
+        return true;
+    }
+    if para_idx < 30 && !seen_body_section && !ends_with_prose_sentence(trimmed) {
+        let lower = trimmed.to_ascii_lowercase();
         return AFFILIATION_KEYWORDS.iter().any(|kw| lower.contains(kw));
     }
     false
@@ -803,48 +883,233 @@ fn ends_with_prose_sentence(para_text: &str) -> bool {
     !(char_len == 1 && prev_word.chars().all(|c| c.is_ascii_uppercase()))
 }
 
+fn is_title_or_heading_style(style: Option<&str>) -> bool {
+    style.is_some_and(|st| {
+        let sl = st.to_ascii_lowercase();
+        sl.starts_with("title")
+            || sl.starts_with("subtitle")
+            || sl.starts_with("heading")
+            || sl.contains("title")
+    })
+}
+
+fn all_sups_look_like_affiliation_indices(runs: &[RunPiece]) -> bool {
+    let mut saw_sup = false;
+    for r in runs {
+        if !r.is_superscript {
+            continue;
+        }
+        let t = r.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        saw_sup = true;
+        if t.contains('[') || t.contains(']') || is_missing_citation_placeholder(t) {
+            return false;
+        }
+        if t.chars().count() > 12 {
+            return false;
+        }
+        for part in t.split(|c: char| {
+            matches!(
+                c,
+                ',' | '，' | ';' | '；' | ' ' | '-' | '\u{2013}' | '\u{2014}' | '\u{2212}'
+            ) || is_corresponding_marker(c)
+        }) {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Ok(n) = p.parse::<usize>() {
+                if n == 0 || n > 25 {
+                    return false;
+                }
+            } else if p.chars().count() == 1
+                && p.chars().all(|c| matches!(c, 'a'..='j' | 'A'..='J'))
+            {
+                // Single-letter affiliation tag (a, b, ...)
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_sup
+}
+
+fn is_cjk_personal_name_token(s: &str) -> bool {
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let count = compact.chars().count();
+    (2..=4).contains(&count)
+        && compact.chars().all(|c| {
+            matches!(
+                c as u32,
+                0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+            )
+        })
+}
+
+fn is_latin_personal_name_chunk(s: &str) -> bool {
+    const PARTICLES: &[&str] = &[
+        "de", "del", "della", "da", "di", "du", "la", "le", "van", "von", "der", "den", "ter",
+        "ten", "al", "el", "bin", "ibn",
+    ];
+    let words: Vec<&str> = s.split_whitespace().filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    let mut has_cap_word = false;
+    for w in &words {
+        if w.chars()
+            .any(|c| c.is_ascii_digit() || matches!(c, ':' | '?' | '!' | '(' | ')' | '[' | ']'))
+        {
+            return false;
+        }
+        let clean = w.trim_end_matches('.');
+        if clean.is_empty() {
+            return false;
+        }
+        let Some(first) = clean.chars().next() else {
+            return false;
+        };
+        if first.is_uppercase() {
+            if !clean
+                .chars()
+                .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '\u{2019}' | '.'))
+            {
+                return false;
+            }
+            has_cap_word = true;
+        } else if PARTICLES.contains(&clean.to_ascii_lowercase().as_str()) {
+            // Nobiliary particle allowed alongside a capitalized surname.
+        } else {
+            return false;
+        }
+    }
+    has_cap_word
+}
+
+fn strip_edge_conjunction(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "and" {
+            return "";
+        }
+        if lower.starts_with("and ") && trimmed.is_char_boundary(4) {
+            s = &trimmed[4..];
+            continue;
+        }
+        if lower.ends_with(" and") && trimmed.is_char_boundary(trimmed.len() - 4) {
+            s = &trimmed[..trimmed.len() - 4];
+            continue;
+        }
+        return trimmed;
+    }
+}
+
+fn parse_personal_name_segment(raw: &str) -> Option<usize> {
+    let cleaned = strip_edge_conjunction(raw.trim().trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(c, ',' | '，' | '、' | ';' | '；' | '&' | '·')
+            || is_corresponding_marker(c)
+    }));
+    if cleaned.is_empty() {
+        return Some(0);
+    }
+    let normalized = cleaned
+        .replace(" and ", ",")
+        .replace(" AND ", ",")
+        .replace(" And ", ",");
+    let mut total = 0usize;
+    for part in normalized.split(|c: char| matches!(c, ',' | '，' | '、' | ';' | '；' | '&')) {
+        let p = strip_edge_conjunction(
+            part.trim()
+                .trim_matches(|c: char| is_corresponding_marker(c) || c.is_whitespace()),
+        );
+        if p.is_empty() {
+            continue;
+        }
+        if contains_cjk_ideograph(p) {
+            let ws_tokens: Vec<&str> = p.split_whitespace().collect();
+            if ws_tokens.len() == 2
+                && ws_tokens
+                    .iter()
+                    .all(|t| t.chars().count() == 1 && contains_cjk_ideograph(t))
+            {
+                total += 1;
+            } else if ws_tokens.iter().all(|t| is_cjk_personal_name_token(t)) {
+                total += ws_tokens.len();
+            } else {
+                return None;
+            }
+        } else if is_latin_personal_name_chunk(p) {
+            total += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+fn count_personal_names_in_byline(runs: &[RunPiece]) -> Option<usize> {
+    let mut total_names = 0usize;
+    for r in runs {
+        if r.is_superscript {
+            continue;
+        }
+        let n = parse_personal_name_segment(&r.text)?;
+        total_names += n;
+    }
+    (total_names > 0).then_some(total_names)
+}
+
 fn is_author_list_paragraph(
+    part_name: &str,
     para_idx: usize,
     para_text: &str,
     runs: &[RunPiece],
     seen_body_section: bool,
+    prev_non_empty: Option<&wordx_span::ParagraphSpan>,
+    next_non_empty: Option<&wordx_span::ParagraphSpan>,
 ) -> bool {
-    if seen_body_section || para_idx >= 15 || ends_with_prose_sentence(para_text) {
+    if ends_with_prose_sentence(para_text) {
         return false;
     }
-    let has_short_sup = runs.iter().any(|r| {
-        let trimmed = r.text.trim();
-        r.is_superscript && !trimmed.is_empty() && trimmed.chars().count() <= 8
-    });
-    if !has_short_sup {
+    if !all_sups_look_like_affiliation_indices(runs) {
         return false;
     }
-    if runs
+    let Some(name_count) = count_personal_names_in_byline(runs) else {
+        return false;
+    };
+
+    let has_corr_marker = runs
         .iter()
-        .any(|r| r.is_superscript && r.text.chars().any(|c| matches!(c, '*' | '†' | '‡' | '§')))
-    {
+        .any(|r| r.text.chars().any(is_corresponding_marker));
+
+    // Context A: immediately precedes a parenthesized or numbered affiliation block
+    // (works in both front matter and post-bibliography English back matter).
+    if next_non_empty.is_some_and(|np| looks_like_affiliation_block(&np.plain_text)) {
         return true;
     }
-    let mut name_like_sup = false;
-    let mut prefix = String::new();
-    for r in runs {
-        if r.is_superscript {
-            let trimmed_pre = prefix.trim_end();
-            let last_tok = trimmed_pre
-                .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')'))
-                .next_back()
-                .unwrap_or("");
-            if last_tok
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())
-            {
-                name_like_sup = true;
-            }
-        }
-        prefix.push_str(&r.text);
+
+    // Context C: personal-name byline carrying corresponding-author marker (* / † / ‡ / §)
+    // anywhere in document.xml (including post-bibliography English back matter).
+    if part_name == "word/document.xml" && has_corr_marker {
+        return true;
     }
-    name_like_sup && (para_text.contains(',') || para_text.contains(" and "))
+
+    // Context B: near the front of document.xml (before Abstract/Introduction) or
+    // immediately following a Title/Subtitle/Heading paragraph.
+    let near_front = part_name == "word/document.xml" && !seen_body_section && para_idx < 30;
+    let after_title =
+        prev_non_empty.is_some_and(|pp| is_title_or_heading_style(pp.style.as_deref()));
+    if near_front || after_title {
+        if name_count >= 2 || has_corr_marker || after_title {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn is_ordinal_superscript(sup: &str, preceding_raw: &str) -> bool {
@@ -976,8 +1241,21 @@ fn make_para_snippet(para_text: &str, needle: &str) -> String {
 pub fn scan_superscript_findings_in_part(
     part_name: &str,
     xml: &str,
-    _index: &DocumentIndex,
+    index: &DocumentIndex,
 ) -> Vec<SuperscriptFinding> {
+    let max_idx = index
+        .paragraphs
+        .iter()
+        .map(|p| p.index)
+        .max()
+        .map_or(0, |m| m + 1);
+    let mut para_by_idx: Vec<Option<&wordx_span::ParagraphSpan>> = vec![None; max_idx];
+    for p in &index.paragraphs {
+        if let Some(slot) = para_by_idx.get_mut(p.index) {
+            *slot = Some(p);
+        }
+    }
+
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
@@ -1028,11 +1306,27 @@ pub fn scan_superscript_findings_in_part(
         if coalesced.iter().all(|r| !r.is_superscript) {
             return;
         }
-        if is_affiliation_paragraph(p_idx, trimmed_para, seen_body_section)
-            || is_author_list_paragraph(p_idx, trimmed_para, &coalesced, seen_body_section)
-        {
-            return;
-        }
+
+        let prev_non_empty = (0..p_idx)
+            .rev()
+            .take(4)
+            .filter_map(|k| para_by_idx.get(k).and_then(|o| *o))
+            .find(|p| !p.plain_text.trim().is_empty());
+        let next_non_empty = ((p_idx + 1)..para_by_idx.len())
+            .take(4)
+            .filter_map(|k| para_by_idx.get(k).and_then(|o| *o))
+            .find(|p| !p.plain_text.trim().is_empty());
+
+        let skip_naked_citation = is_affiliation_paragraph(p_idx, trimmed_para, seen_body_section)
+            || is_author_list_paragraph(
+                part_name,
+                p_idx,
+                trimmed_para,
+                &coalesced,
+                seen_body_section,
+                prev_non_empty,
+                next_non_empty,
+            );
 
         let mut preceding = String::new();
         for piece in &coalesced {
@@ -1040,28 +1334,33 @@ pub fn scan_superscript_findings_in_part(
                 let sup_trim = piece.text.trim();
                 if !sup_trim.is_empty() && !is_unit_or_exponent_context(sup_trim, &preceding) {
                     if is_missing_citation_placeholder(sup_trim) {
-                        findings.push(SuperscriptFinding {
-                            kind: SuperscriptIssueKind::NakedCitation,
-                            part: part_name.to_string(),
-                            para_idx: Some(p_idx),
-                            para_id: para_id.clone(),
-                            text: sup_trim.to_string(),
-                            snippet: make_para_snippet(trimmed_para, sup_trim),
-                            reason:
-                                "missing-citation superscript placeholder outside dynamic field"
-                                    .to_string(),
-                        });
+                        if !skip_naked_citation {
+                            findings.push(SuperscriptFinding {
+                                kind: SuperscriptIssueKind::NakedCitation,
+                                part: part_name.to_string(),
+                                para_idx: Some(p_idx),
+                                para_id: para_id.clone(),
+                                text: sup_trim.to_string(),
+                                snippet: make_para_snippet(trimmed_para, sup_trim),
+                                reason:
+                                    "missing-citation superscript placeholder outside dynamic field"
+                                        .to_string(),
+                            });
+                        }
                     } else if is_naked_numeric_citation(sup_trim) {
-                        findings.push(SuperscriptFinding {
-                            kind: SuperscriptIssueKind::NakedCitation,
-                            part: part_name.to_string(),
-                            para_idx: Some(p_idx),
-                            para_id: para_id.clone(),
-                            text: sup_trim.to_string(),
-                            snippet: make_para_snippet(trimmed_para, sup_trim),
-                            reason: "naked hardcoded superscript citation outside dynamic field"
-                                .to_string(),
-                        });
+                        if !skip_naked_citation {
+                            findings.push(SuperscriptFinding {
+                                kind: SuperscriptIssueKind::NakedCitation,
+                                part: part_name.to_string(),
+                                para_idx: Some(p_idx),
+                                para_id: para_id.clone(),
+                                text: sup_trim.to_string(),
+                                snippet: make_para_snippet(trimmed_para, sup_trim),
+                                reason:
+                                    "naked hardcoded superscript citation outside dynamic field"
+                                        .to_string(),
+                            });
+                        }
                     } else {
                         let non_space_chars =
                             sup_trim.chars().filter(|c| !c.is_whitespace()).count();
@@ -1606,11 +1905,124 @@ impl MetadataHygieneTracker {
     }
 }
 
+fn extract_original_var_keys(csl: &Value) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    if let Some(obj) = csl.as_object() {
+        for (k, v) in obj {
+            let k_lower = k.to_ascii_lowercase();
+            if k_lower.starts_with("original-") {
+                let non_empty = match v {
+                    Value::String(s) => !s.trim().is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(o) => !o.is_empty(),
+                    Value::Null => false,
+                    Value::Bool(_) | Value::Number(_) => true,
+                };
+                if non_empty {
+                    keys.insert(k_lower);
+                }
+            }
+        }
+    }
+    for field in ["note", "extra"] {
+        if let Some(raw) = csl.get(field).and_then(|v| v.as_str()) {
+            let parsed = parse_zotero_extra(raw);
+            for (k, v) in parsed.csl_vars {
+                let k_lower = k.to_ascii_lowercase();
+                if k_lower.starts_with("original-") && !v.trim().is_empty() {
+                    keys.insert(k_lower);
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn extract_author_surnames_for_drift(csl: &Value) -> Vec<String> {
+    let Some(arr) = csl.get("author").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|creator| {
+            creator
+                .get("family")
+                .and_then(|v| v.as_str())
+                .or_else(|| creator.get("literal").and_then(|v| v.as_str()))
+                .or_else(|| creator.get("name").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+fn detect_db_uri_drift_reasons(embedded: &Value, live_csl: &Value) -> Vec<String> {
+    let mut reasons = Vec::new();
+
+    // (a1) Embedded itemData carries language missing from live Zotero DB.
+    let emb_lang = embedded
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let live_lang = live_csl
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(lang) = emb_lang
+        && live_lang.is_none()
+    {
+        reasons.push(format!(
+            "embedded itemData has language '{lang}' missing from live Zotero DB"
+        ));
+    }
+
+    // (a2) Embedded itemData carries original-* metadata in note/extra/top-level missing from live DB.
+    let emb_orig = extract_original_var_keys(embedded);
+    let live_orig = extract_original_var_keys(live_csl);
+    let missing_orig: Vec<&str> = emb_orig
+        .difference(&live_orig)
+        .map(String::as_str)
+        .collect();
+    if !missing_orig.is_empty() {
+        reasons.push(format!(
+            "embedded itemData has {} missing from live Zotero DB",
+            missing_orig.join(", ")
+        ));
+    }
+
+    // (b) Author count or surname casing diverges between live DB and embedded itemData.
+    let emb_authors = extract_author_surnames_for_drift(embedded);
+    let live_authors = extract_author_surnames_for_drift(live_csl);
+    if !emb_authors.is_empty() || !live_authors.is_empty() {
+        if emb_authors.len() != live_authors.len() {
+            reasons.push(format!(
+                "author count diverges (embedded={} vs live DB={})",
+                emb_authors.len(),
+                live_authors.len()
+            ));
+        } else {
+            for (ea, la) in emb_authors.iter().zip(live_authors.iter()) {
+                if ea != la && ea.to_lowercase() == la.to_lowercase() {
+                    reasons.push(format!(
+                        "author surname casing diverges (embedded='{ea}' vs live DB='{la}')"
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    reasons
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_zotero_citation_items(
     val: &Value,
     location: &CitationLocation,
     library_checked: bool,
+    check_db_uri_drift: bool,
     lib_by_uri: &HashMap<&str, &BibEntry>,
     lib_by_key: &HashMap<&str, &BibEntry>,
     unique_cited_identities: &mut HashSet<String>,
@@ -1618,6 +2030,7 @@ fn inspect_zotero_citation_items(
     cited_uris: &mut HashSet<String>,
     missing_map: &mut BTreeMap<String, MissingCitedItem>,
     stale_map: &mut BTreeMap<String, StaleCitedItem>,
+    db_uri_drift_map: &mut BTreeMap<(String, String), AuditFinding>,
     dup_work_tracker: &mut DuplicateWorkTracker,
     hygiene_tracker: &mut MetadataHygieneTracker,
     lang_tracker: &mut LanguageAuditTracker,
@@ -1841,6 +2254,42 @@ fn inspect_zotero_citation_items(
                         }
                     }
                     stale.locations.push(location.clone());
+                }
+
+                if check_db_uri_drift
+                    && let Some(emb_data) = item_data
+                    && let Some(live_uri) = uris.iter().copied().find(|u| is_live_zotero_uri(u))
+                {
+                    let drift_reasons = detect_db_uri_drift_reasons(emb_data, &lib_entry.csl_json);
+                    if !drift_reasons.is_empty() {
+                        let resolved_key = if primary_key.is_empty() {
+                            lib_entry.key.clone()
+                        } else {
+                            primary_key.to_string()
+                        };
+                        let resolved_title = embedded_title.clone().or_else(|| {
+                            (!lib_entry.title.is_empty()).then(|| lib_entry.title.clone())
+                        });
+                        let suggested = rewrite_live_zotero_uri_to_local(live_uri);
+                        db_uri_drift_map
+                            .entry((identity.clone(), live_uri.to_string()))
+                            .or_insert_with(|| AuditFinding {
+                                code: "ZOTERO_DB_URI_DRIFT".to_string(),
+                                severity: "warning".to_string(),
+                                part: location.part.clone(),
+                                para_idx: location.para_idx,
+                                field_index: location.field_index,
+                                citation_id: location.citation_id.clone(),
+                                item_key: Some(resolved_key.clone()),
+                                title: resolved_title,
+                                current_value: Some(live_uri.to_string()),
+                                suggested_value: suggested,
+                                message: format!(
+                                    "Cited item '{resolved_key}' binds live Zotero URI '{live_uri}' whose DB record diverges from embedded itemData ({}); Zotero Refresh may overwrite embedded metadata",
+                                    drift_reasons.join("; ")
+                                ),
+                            });
+                    }
                 }
             }
         }
@@ -3053,16 +3502,34 @@ impl BibCrossCheckTracker {
                 let lines = extract_rendered_bibl_lines(disp_xml);
                 if !lines.is_empty() {
                     self.has_rendered_zotero_bibl = true;
-                    for line in lines {
-                        let leading_num = parse_leading_bib_number(&line);
-                        self.rendered_entries.push(RenderedRefEntry {
-                            source_is_zotero_bibl: true,
-                            part: part_name.to_string(),
-                            para_idx: field.para_idx,
-                            field_index: Some(field.index),
-                            text: line,
-                            leading_num,
-                        });
+                    let parsed: Vec<(String, Option<usize>)> = lines
+                        .into_iter()
+                        .map(|line| {
+                            let leading_num = parse_leading_bib_number(&line);
+                            (line, leading_num)
+                        })
+                        .collect();
+                    let has_numbered = parsed.iter().any(|(_, num)| num.is_some());
+                    let start_len = self.rendered_entries.len();
+                    for (line, leading_num) in parsed {
+                        if has_numbered
+                            && leading_num.is_none()
+                            && self.rendered_entries.len() > start_len
+                            && let Some(prev) = self.rendered_entries.last_mut()
+                            && prev.leading_num.is_some()
+                        {
+                            prev.text.push(' ');
+                            prev.text.push_str(&line);
+                        } else {
+                            self.rendered_entries.push(RenderedRefEntry {
+                                source_is_zotero_bibl: true,
+                                part: part_name.to_string(),
+                                para_idx: field.para_idx,
+                                field_index: Some(field.index),
+                                text: line,
+                                leading_num,
+                            });
+                        }
                     }
                 }
             }
@@ -3074,6 +3541,7 @@ impl BibCrossCheckTracker {
         part_name: &str,
         para_idx: usize,
         text: &str,
+        seen_numbered_in_section: bool,
     ) {
         let trimmed = text.trim();
         if trimmed.chars().count() < 5 {
@@ -3081,6 +3549,17 @@ impl BibCrossCheckTracker {
         }
         self.has_rendered_references = true;
         let leading_num = parse_leading_bib_number(trimmed);
+        if seen_numbered_in_section
+            && leading_num.is_none()
+            && looks_like_bib_reference_line(trimmed)
+            && let Some(prev) = self.rendered_entries.last_mut()
+            && !prev.source_is_zotero_bibl
+            && prev.leading_num.is_some()
+        {
+            prev.text.push(' ');
+            prev.text.push_str(trimmed);
+            return;
+        }
         self.rendered_entries.push(RenderedRefEntry {
             source_is_zotero_bibl: false,
             part: part_name.to_string(),
@@ -3614,6 +4093,11 @@ fn parse_single_author_year_segment(seg: &str) -> Option<(String, String)> {
     for i in 0..=bytes.len() - 4 {
         let slice = &bytes[i..i + 4];
         if slice.iter().all(|b| b.is_ascii_digit()) {
+            let prev_is_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_is_digit = bytes.get(i + 4).is_some_and(|b| b.is_ascii_digit());
+            if prev_is_digit || next_is_digit {
+                continue;
+            }
             let s = std::str::from_utf8(slice).ok()?;
             if s.starts_with("18") || s.starts_with("19") || s.starts_with("20") {
                 year_info = Some((i, s.to_string()));
@@ -3621,8 +4105,22 @@ fn parse_single_author_year_segment(seg: &str) -> Option<(String, String)> {
         }
     }
     let (year_pos, year) = year_info?;
-    let before = t[..year_pos]
-        .trim()
+    let raw_before = t[..year_pos].trim_end();
+    let after_year = t[year_pos + 4..].trim_start();
+    // Skip segments where the matched 4-digit year is part of a year range or CJK year phrasing ending in 年.
+    if raw_before
+        .ends_with(|c: char| matches!(c, '-' | '–' | '—' | '\u{2212}' | '~' | '～' | '至' | '到'))
+        || after_year.starts_with(|c: char| {
+            matches!(
+                c,
+                '-' | '–' | '—' | '\u{2212}' | '~' | '～' | '年' | '至' | '到'
+            )
+        })
+    {
+        return None;
+    }
+
+    let before = raw_before
         .trim_end_matches(|c: char| matches!(c, ',' | '，' | ' '))
         .trim();
     if before.is_empty() {
@@ -3634,6 +4132,25 @@ fn parse_single_author_year_segment(seg: &str) -> Option<(String, String)> {
         .unwrap_or("")
         .trim();
     if first_word.chars().count() < 2 {
+        return None;
+    }
+    const CJK_MULTI_CHAR_CONNECTORS: &[&str] = &[
+        "例如", "比如", "譬如", "截至", "始于", "终于", "约于", "大约", "自从", "基于",
+    ];
+    const CJK_SINGLE_CHAR_PREPOSITIONS: &[&str] = &["即", "自", "从", "约", "于", "在"];
+    let has_year_separator =
+        t[..year_pos].ends_with(|c: char| matches!(c, ',' | '，' | ' ' | '\t'));
+    if first_word
+        .chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '-' | '–' | '—' | '\u{2212}' | '~' | '～'))
+        || CJK_MULTI_CHAR_CONNECTORS
+            .iter()
+            .any(|conn| before.contains(conn))
+        || (!has_year_separator
+            && CJK_SINGLE_CHAR_PREPOSITIONS
+                .iter()
+                .any(|conn| before.ends_with(conn)))
+    {
         return None;
     }
     let first_lower = first_word.to_ascii_lowercase();
@@ -3859,6 +4376,197 @@ fn extract_paragraph_text_outside_fields(
     out
 }
 
+fn starts_with_back_matter_label(lower: &str, label: &str) -> bool {
+    let Some(rest) = lower.strip_prefix(label) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(|c: char| matches!(c, ':' | '：' | ' ' | '\t' | '-' | '–' | '—' | '.'))
+}
+
+fn is_post_references_boundary(plain_text: &str, style: Option<&str>) -> bool {
+    if is_post_references_heading(plain_text, style) {
+        return true;
+    }
+    let trimmed = plain_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if style.is_some_and(|st| {
+        let sl = st.to_ascii_lowercase();
+        (sl.starts_with("title") || sl.starts_with("subtitle")) && !is_references_heading(trimmed)
+    }) {
+        return true;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if starts_with_back_matter_label(&lower, "abstract")
+        || starts_with_back_matter_label(&lower, "key words")
+        || starts_with_back_matter_label(&lower, "keywords")
+        || starts_with_back_matter_label(&lower, "key word")
+        || starts_with_back_matter_label(&lower, "keyword")
+        || starts_with_back_matter_label(&lower, "appendix")
+        || starts_with_back_matter_label(&lower, "appendices")
+        || starts_with_back_matter_label(&lower, "acknowledgements")
+        || starts_with_back_matter_label(&lower, "acknowledgments")
+        || starts_with_back_matter_label(&lower, "acknowledgement")
+        || starts_with_back_matter_label(&lower, "acknowledgment")
+        || starts_with_back_matter_label(&lower, "funding")
+        || starts_with_back_matter_label(&lower, "author contributions")
+        || starts_with_back_matter_label(&lower, "competing interests")
+        || starts_with_back_matter_label(&lower, "conflict of interest")
+        || starts_with_back_matter_label(&lower, "data availability")
+    {
+        return !looks_like_bib_reference_line(trimmed);
+    }
+
+    const CJK_BACK_MATTER_PREFIXES: &[&str] = &[
+        "致谢",
+        "鸣谢",
+        "谢辞",
+        "附录",
+        "补充材料",
+        "摘要",
+        "关键词",
+        "作者简介",
+        "基金项目",
+        "中图分类号",
+        "通讯作者",
+        "通信作者",
+    ];
+    for pfx in CJK_BACK_MATTER_PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(pfx) {
+            if rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    matches!(c, ':' | '：' | ' ' | '\t' | '　' | '—' | '-' | '–')
+                        || (*pfx == "附录"
+                            && (c.is_ascii_alphanumeric()
+                                || matches!(
+                                    c,
+                                    '一' | '二'
+                                        | '三'
+                                        | '四'
+                                        | '五'
+                                        | '六'
+                                        | '七'
+                                        | '八'
+                                        | '九'
+                                        | '十'
+                                )))
+                })
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn has_standalone_4digit_year(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 4 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 4 {
+        let slice = &bytes[i..i + 4];
+        if slice.iter().all(|b| b.is_ascii_digit()) {
+            let prev_is_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_is_digit = bytes.get(i + 4).is_some_and(|b| b.is_ascii_digit());
+            if !prev_is_digit
+                && !next_is_digit
+                && let Ok(s) = std::str::from_utf8(slice)
+                && (s.starts_with("18") || s.starts_with("19") || s.starts_with("20"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_bib_reference_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const DOC_TYPE_MARKERS: &[&str] = &[
+        "[J]", "[M]", "[C]", "[D]", "[R]", "[S]", "[P]", "[N]", "[Z]", "[EB/OL]", "[J/OL]",
+        "[M/OL]", "[DB/OL]",
+    ];
+    if DOC_TYPE_MARKERS.iter().any(|m| trimmed.contains(m)) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("doi:") || lower.contains("doi.org/") || lower.contains("arxiv:") {
+        return true;
+    }
+    has_standalone_4digit_year(trimmed)
+        && (trimmed.contains('.') || trimmed.contains('(') || trimmed.contains(':'))
+}
+
+fn is_post_ref_byline_or_affiliation(text: &str, para_xml: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || looks_like_bib_reference_line(trimmed) {
+        return false;
+    }
+    if looks_like_affiliation_block(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !ends_with_prose_sentence(trimmed)
+        && AFFILIATION_KEYWORDS.iter().any(|kw| lower.contains(kw))
+    {
+        return true;
+    }
+    if parse_leading_bib_number(trimmed).is_some() || ends_with_prose_sentence(trimmed) {
+        return false;
+    }
+    // Author byline after numbered references: e.g. "ZHANG San^1, LI Si^2*" or "Zhang San1, Li Si2*"
+    if para_xml.contains(r#"w:val="superscript""#) {
+        return true;
+    }
+    let has_corr_or_aff_digits = trimmed.chars().any(is_corresponding_marker)
+        || trimmed
+            .split(|c: char| matches!(c, ',' | '，' | '、' | ';'))
+            .any(|part| {
+                let p = part.trim();
+                let has_letter = p
+                    .chars()
+                    .any(|c| c.is_alphabetic() || contains_cjk_ideograph(p));
+                let ends_with_small_digit = p
+                    .trim_end_matches(is_corresponding_marker)
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_digit());
+                has_letter && ends_with_small_digit
+            });
+    has_corr_or_aff_digits && trimmed.chars().count() <= 200
+}
+
+fn upcoming_paras_signal_back_matter(rest: &[wordx_span::ParagraphSpan], xml: &str) -> bool {
+    let mut checked = 0usize;
+    for np in rest {
+        let t = np.plain_text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        checked += 1;
+        if parse_leading_bib_number(t).is_some() && looks_like_bib_reference_line(t) {
+            return false;
+        }
+        if is_post_references_boundary(t, np.style.as_deref())
+            || is_post_ref_byline_or_affiliation(t, np.span.slice(xml))
+        {
+            return true;
+        }
+        if checked >= 3 {
+            break;
+        }
+    }
+    false
+}
+
 fn scan_part_paragraphs_for_language_and_refs(
     part_name: &str,
     xml: &str,
@@ -3870,9 +4578,11 @@ fn scan_part_paragraphs_for_language_and_refs(
 ) {
     let is_main_doc = part_name == "word/document.xml" || part_name.ends_with("/document.xml");
     let mut in_references_section = false;
+    let mut seen_zotero_bibl_in_refs = false;
+    let mut seen_numbered_ref_in_section = false;
     let mut prose_outside_refs: Vec<(usize, String)> = Vec::new();
 
-    for p in &index.paragraphs {
+    for (i, p) in index.paragraphs.iter().enumerate() {
         let overlaps_zotero_bibl = zotero_bibl_spans
             .iter()
             .any(|sp| sp.start < p.span.end && p.span.start < sp.end);
@@ -3884,16 +4594,48 @@ fn scan_part_paragraphs_for_language_and_refs(
                     lang_tracker.note_doc_cjk_signal();
                 }
                 in_references_section = true;
+                seen_zotero_bibl_in_refs = false;
+                seen_numbered_ref_in_section = false;
                 continue;
-            }
-            if in_references_section && is_post_references_heading(text, p.style.as_deref()) {
-                in_references_section = false;
             }
             if in_references_section {
-                if !overlaps_zotero_bibl && !text.is_empty() {
-                    bib_crosscheck.record_rendered_reference_paragraph(part_name, p.index, text);
+                if overlaps_zotero_bibl {
+                    seen_zotero_bibl_in_refs = true;
+                    continue;
                 }
-                continue;
+                if seen_zotero_bibl_in_refs {
+                    // Passed the end of ADDIN ZOTERO_BIBL (`fldChar="end"`): stop feeding
+                    // subsequent post-bibliography paragraphs into rendered reference scanning.
+                    in_references_section = false;
+                    seen_zotero_bibl_in_refs = false;
+                    seen_numbered_ref_in_section = false;
+                } else if !text.is_empty() {
+                    let p_xml = p.span.slice(xml);
+                    let is_boundary = is_post_references_boundary(text, p.style.as_deref())
+                        || (seen_numbered_ref_in_section
+                            && is_post_ref_byline_or_affiliation(text, p_xml))
+                        || (seen_numbered_ref_in_section
+                            && parse_leading_bib_number(text).is_none()
+                            && !looks_like_bib_reference_line(text)
+                            && upcoming_paras_signal_back_matter(&index.paragraphs[i + 1..], xml));
+                    if is_boundary {
+                        in_references_section = false;
+                        seen_numbered_ref_in_section = false;
+                    } else {
+                        if parse_leading_bib_number(text).is_some() {
+                            seen_numbered_ref_in_section = true;
+                        }
+                        bib_crosscheck.record_rendered_reference_paragraph(
+                            part_name,
+                            p.index,
+                            text,
+                            seen_numbered_ref_in_section,
+                        );
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
             }
         }
 
@@ -4677,6 +5419,7 @@ mod tests {
             crate::bib_sync::SyncPreviewOptions {
                 with_bib: true,
                 bilingual: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4713,5 +5456,340 @@ mod tests {
         );
         assert_eq!(audit_rep.total_citations, 5);
         assert_eq!(audit_rep.total_bibliographies, 1);
+    }
+
+    #[test]
+    fn issue_273_plain_prose_author_year_ignores_cjk_year_ranges_and_keeps_valid_citations() {
+        let prose_ranges = concat!(
+            "历史阶段（例如1965–1989年为冷期）与现代观测（自1980–2020年）对比显示变化显著，",
+            "基准期（1980-2020）和扩展期（约1990~2010年；截至2022年；从1970至2000年；",
+            "于2015年采样；比如1985年；譬如1995年；即2020年；在2018年观测；主要在2020）均无虚假引用。",
+            "有效引文包括（张三，2020）、（于洋，2020）、（张自强，2021）以及 (Smith, 2021)。"
+        );
+        let parsed = extract_parenthetical_author_year(prose_ranges);
+        assert_eq!(
+            parsed,
+            vec![
+                ("张三".to_string(), "2020".to_string()),
+                ("于洋".to_string(), "2020".to_string()),
+                ("张自强".to_string(), "2021".to_string()),
+                ("Smith".to_string(), "2021".to_string()),
+            ],
+            "parsed={parsed:?}"
+        );
+
+        let doc = wrap_doc(&format!(
+            concat!(
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>{prose}</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>参考文献</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>张三. 2020. 合成气候研究[J]. 气象学报, 78(1): 1-10.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>于洋. 2020. 区域水文模拟[J]. 科学通报, 65(2): 20-30.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>张自强. 2021. 大气边界层分析[J]. 物理学报, 70(3): 40-50.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Smith A. (2021). Synthetic Ocean Analysis. Nature, 590: 1-8.</w:t></w:r></w:p>"#,
+                r#"</w:body>"#
+            ),
+            prose = prose_ranges
+        ));
+        let rep =
+            audit_citations_in_parts(&[("word/document.xml", &doc)], None, None, None).unwrap();
+        assert!(
+            !rep.findings
+                .iter()
+                .any(|f| f.code == "REFERENCES_MISSING_CITED"
+                    || f.code == "REFERENCES_UNCITED_ENTRY"),
+            "unexpected findings: {:?}",
+            rep.findings
+        );
+    }
+
+    #[test]
+    fn issue_276_1_bilingual_two_para_zotero_bibl_merges_parallel_english_lines_without_uncited_fp()
+    {
+        let mut e1 = make_entry("BIKEY01", "区域水文变化分析", "2024", 1);
+        e1.csl_json["author"] =
+            json!([{ "family": "张", "given": "三" }, { "family": "李", "given": "四" }]);
+        e1.csl_json["language"] = json!("zh-CN");
+
+        let mut e2 = make_entry("BIKEY02", "Coupled Atmospheric Dynamics", "2023", 2);
+        e2.csl_json["author"] = json!([{ "family": "Author A", "given": "Alex" }]);
+        e2.csl_json["language"] = json!("en");
+
+        let f1 = ZoteroLiveBuilder::build_field_xml("cidBi1", &[e1.clone()], "[1]", true).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("cidBi2", &[e2.clone()], "[2]", true).unwrap();
+
+        let bibl_instr = wordx_span::escape_xml_text(
+            r#" ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY "#,
+        );
+        let bibl_paras = format!(
+            concat!(
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr>"#,
+                r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+                r#"<w:r><w:instrText xml:space="preserve">{bibl_instr}</w:instrText></w:r>"#,
+                r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+                r#"<w:r><w:t>[1] 张三, 李四. 区域水文变化分析[J]. 气象学报, 2024, 82(1): 10-20.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>Zhang S, Li S. Regional hydrological change analysis[J]. Acta Meteorologica Sinica, 2024, 82(1): 10-20.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>[2] Author A. Coupled Atmospheric Dynamics[J]. Journal of Synthetic Science, 2023, 15(2): 30-45.</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            bibl_instr = bibl_instr,
+        );
+
+        let doc = wrap_doc(&format!(
+            "<w:body><w:p><w:r><w:t>正文引用</w:t></w:r>{f1}{f2}</w:p><w:p><w:r><w:t>参考文献：</w:t></w:r></w:p>{bibl_paras}</w:body>"
+        ));
+        let (custom, _) = ensure_zotero_prefs(
+            None,
+            Some("http://www.zotero.org/styles/china-national-standard-gb-t-7714-2015-numeric"),
+            "sess_bi276",
+        )
+        .unwrap();
+        let custom_bib = custom
+            .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
+
+        let rep = audit_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            Some(&custom_bib),
+            Some(&[e1, e2]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            rep.is_clean,
+            "expected clean bilingual 2-para ZOTERO_BIBL audit, got: {:?}",
+            rep.findings
+        );
+    }
+
+    #[test]
+    fn issue_276_2_ignores_post_bibliography_english_back_matter_for_zotero_bibl_and_plain_refs() {
+        // Case A: ADDIN ZOTERO_BIBL inside 参考文献： followed by English Title/Authors/Affiliations/Abstract/Key words
+        let mut e1 = make_entry("BMKEY01", "气候变化合成模型", "2024", 1);
+        e1.csl_json["author"] = json!([{ "family": "张", "given": "三" }]);
+        e1.csl_json["language"] = json!("zh-CN");
+        let f1 = ZoteroLiveBuilder::build_field_xml("cidBm1", &[e1.clone()], "[1]", true).unwrap();
+
+        let bibl_instr = wordx_span::escape_xml_text(
+            r#" ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY "#,
+        );
+        let doc_zotero = wrap_doc(&format!(
+            concat!(
+                r#"<w:body>"#,
+                r#"<w:p><w:r><w:t>正文结论</w:t></w:r>{f1}</w:p>"#,
+                r#"<w:p><w:r><w:t>参考文献：</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve">{bibl_instr}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>[1] 张三. 气候变化合成模型[J]. 气象学报, 2024, 82(1): 1-10.</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Impact of Climate Variability on Regional Ecosystems</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>ZHANG San</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,2</w:t></w:r><w:r><w:t>, LI Si</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2*</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>(1. School of Earth Sciences, Example University, Beijing 100000, China; 2. Institute of Example, Beijing 100000, China)</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Abstract: This study evaluates synthetic climate variability across regions.</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>Key words: climate variability; ecosystem; synthetic model</w:t></w:r></w:p>"#,
+                r#"</w:body>"#
+            ),
+            f1 = f1,
+            bibl_instr = bibl_instr,
+        ));
+        let (custom, _) = ensure_zotero_prefs(
+            None,
+            Some("http://www.zotero.org/styles/china-national-standard-gb-t-7714-2015-numeric"),
+            "sess_bm276",
+        )
+        .unwrap();
+        let custom_bib = custom
+            .replace(r#"hasBibliography="0""#, r#"hasBibliography="1""#)
+            .replace(
+                "hasBibliography=&quot;0&quot;",
+                "hasBibliography=&quot;1&quot;",
+            );
+
+        let rep_z = audit_citations_in_parts(
+            &[("word/document.xml", &doc_zotero)],
+            Some(&custom_bib),
+            Some(&[e1]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            rep_z.is_clean,
+            "expected clean audit with post-ZOTERO_BIBL English back matter, got findings={:?}, naked={:?}",
+            rep_z.findings, rep_z.naked_superscripts
+        );
+
+        // Case B: Plain-text References without ZOTERO_BIBL followed by English back matter & 致谢
+        let doc_plain = wrap_doc(concat!(
+            r#"<w:body>"#,
+            r#"<w:p><w:r><w:t>As shown in prior analysis [1], trends are robust.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>参考文献：</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>[1] 张三. 气候变化合成模型[J]. 气象学报, 2024, 82(1): 1-10.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Zhang S. Synthetic climate change model[J]. Acta Meteorologica Sinica, 2024, 82(1): 1-10.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>[2] 李四. 未引用文献测试[J]. 科学通报, 2023, 68(2): 20-30.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Impact of Climate Variability on Regional Ecosystems</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>ZHANG San1, LI Si2*</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>(1. School of Earth Sciences, Example University, Beijing 100000, China)</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Abstract: This study evaluates synthetic climate variability.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Keywords: climate variability; ecosystem</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>致谢：感谢合成基金项目支持。</w:t></w:r></w:p>"#,
+            r#"</w:body>"#
+        ));
+        let rep_p =
+            audit_citations_in_parts(&[("word/document.xml", &doc_plain)], None, None, None)
+                .unwrap();
+        let uncited: Vec<&AuditFinding> = rep_p
+            .findings
+            .iter()
+            .filter(|f| f.code == "REFERENCES_UNCITED_ENTRY")
+            .collect();
+        // ONLY genuine uncited entry [2] should be flagged; none of English Title/Authors/Affiliations/Abstract/Keywords/致谢!
+        assert_eq!(uncited.len(), 1, "uncited findings: {uncited:?}");
+        assert!(
+            uncited[0]
+                .current_value
+                .as_deref()
+                .is_some_and(|v| v.contains("[2]"))
+        );
+    }
+
+    #[test]
+    fn issue_276_3_excludes_cjk_and_backmatter_author_bylines_while_flagging_real_naked_cites() {
+        let doc = wrap_doc(concat!(
+            r#"<w:body>"#,
+            // Front matter title + Chinese author byline (comma-separated, no *) + affiliation
+            r#"<w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>区域气候变化合成研究</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>张三</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,2</w:t></w:r><w:r><w:t>，李四</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t>，王五</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>（1. 某某大学地球科学学院，北京 100000；2. 某某研究所，上海 200000）</w:t></w:r></w:p>"#,
+            // Space-separated Chinese byline
+            r#"<w:p><w:r><w:t>张 三</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t xml:space="preserve">  李 四</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2*</w:t></w:r></w:p>"#,
+            // Body section marker
+            r#"<w:p><w:r><w:t>摘要：本文采用合成数据评估气候变化。</w:t></w:r></w:p>"#,
+            // Real naked citations in body prose (MUST be flagged!)
+            r#"<w:p><w:r><w:t>Previous results</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>[1]</w:t></w:r><w:r><w:t xml:space="preserve"> and earlier study</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,2</w:t></w:r><w:r><w:t> confirm this.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>结果表明该模型精度显著提高</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>3,4</w:t></w:r><w:r><w:t>。</w:t></w:r></w:p>"#,
+            // Post-bibliography English back-matter author byline (with and without *) + affiliation block
+            r#"<w:p><w:r><w:t>Impact of Climate Variability on Regional Ecosystems</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>ZHANG San</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1,2</w:t></w:r><w:r><w:t>, LI Si</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2†</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Author A</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>1</w:t></w:r><w:r><w:t>, Author B</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>(1. School of Earth Sciences, Example University, Beijing 100000, China; 2. Institute of Example, Beijing 100000, China)</w:t></w:r></w:p>"#,
+            r#"</w:body>"#
+        ));
+
+        let idx = DocumentIndex::parse(&doc).unwrap();
+        let findings = scan_superscript_findings_in_part("word/document.xml", &doc, &idx);
+        let naked: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.kind == SuperscriptIssueKind::NakedCitation)
+            .map(|f| f.text.as_str())
+            .collect();
+        assert_eq!(naked, vec!["[1]", "1,2", "3,4"], "findings={findings:?}");
+    }
+
+    #[test]
+    fn issue_276_7_check_db_uri_drift_flags_metadata_and_author_divergence_only_on_live_uris() {
+        // 1. Live user URI with language + original-* missing from DB
+        let mut emb_lang_orig = make_entry("DRFT1", "区域气候评估", "2024", 1);
+        emb_lang_orig.uri = "http://zotero.org/users/99999/items/DRFT1".to_string();
+        emb_lang_orig.csl_json["language"] = json!("zh-CN");
+        emb_lang_orig.csl_json["note"] = json!("original-title: Regional Climate Assessment");
+        emb_lang_orig.csl_json["author"] = json!([{ "family": "Zhao", "given": "C Y" }]);
+
+        // 2. Live group URI with author surname casing divergence ("Zhao" vs "ZHAO")
+        let mut emb_case = make_entry("DRFT2", "Hydrological Trends", "2023", 2);
+        emb_case.uri = "http://zotero.org/groups/88888/items/DRFT2".to_string();
+        emb_case.csl_json["language"] = json!("en");
+        emb_case.csl_json["author"] = json!([{ "family": "Zhao", "given": "Chunyan" }]);
+
+        // 3. Detached local/0 URI MUST NOT emit ZOTERO_DB_URI_DRIFT even when diverging
+        let mut emb_detached = make_entry("DETC3", "Detached Local Study", "2022", 3);
+        emb_detached.uri = "http://zotero.org/users/local/0/items/DETC3".to_string();
+        emb_detached.csl_json["language"] = json!("zh-CN");
+        emb_detached.csl_json["note"] = json!("original-title: Detached Parallel");
+        emb_detached.csl_json["author"] = json!([
+            { "family": "Zhang", "given": "San" },
+            { "family": "Li", "given": "Si" }
+        ]);
+
+        let f1 =
+            ZoteroLiveBuilder::build_field_xml("cidDr1", &[emb_lang_orig], "[1]", true).unwrap();
+        let f2 = ZoteroLiveBuilder::build_field_xml("cidDr2", &[emb_case], "[2]", true).unwrap();
+        let f3 =
+            ZoteroLiveBuilder::build_field_xml("cidDr3", &[emb_detached], "[3]", true).unwrap();
+        let doc = wrap_doc(&format!("<w:body><w:p>{f1}{f2}{f3}</w:p></w:body>"));
+
+        let mut db_1 = make_entry("DRFT1", "区域气候评估", "2024", 1);
+        db_1.uri = "http://zotero.org/users/99999/items/DRFT1".to_string();
+        db_1.csl_json["author"] = json!([{ "family": "Zhao", "given": "C Y" }]);
+
+        let mut db_2 = make_entry("DRFT2", "Hydrological Trends", "2023", 2);
+        db_2.uri = "http://zotero.org/groups/88888/items/DRFT2".to_string();
+        db_2.csl_json["language"] = json!("en");
+        db_2.csl_json["author"] = json!([{ "family": "ZHAO", "given": "Chunyan" }]);
+
+        let mut db_3 = make_entry("DETC3", "Detached Local Study", "2022", 3);
+        db_3.uri = "http://zotero.org/users/99999/items/DETC3".to_string();
+        db_3.csl_json["author"] = json!([{ "family": "ZHANG", "given": "San" }]);
+
+        let (custom, _) = ensure_zotero_prefs(None, None, "sess_drift_audit").unwrap();
+        let lib = vec![db_1, db_2, db_3];
+
+        // Default audit (check_db_uri_drift = false) emits ZERO ZOTERO_DB_URI_DRIFT
+        let rep_default = audit_citations_in_parts(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            Some(&lib),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !rep_default
+                .findings
+                .iter()
+                .any(|f| f.code == "ZOTERO_DB_URI_DRIFT")
+        );
+
+        // With check_db_uri_drift = true, emits ZOTERO_DB_URI_DRIFT for DRFT1 & DRFT2, NOT DETC3
+        let rep_drift = audit_citations_in_parts_with_options(
+            &[("word/document.xml", &doc)],
+            Some(&custom),
+            Some(&lib),
+            None,
+            CitationAuditOptions {
+                check_db_uri_drift: true,
+            },
+        )
+        .unwrap();
+        let drift_keys: Vec<&str> = rep_drift
+            .findings
+            .iter()
+            .filter(|f| f.code == "ZOTERO_DB_URI_DRIFT")
+            .filter_map(|f| f.item_key.as_deref())
+            .collect();
+        assert_eq!(
+            drift_keys,
+            vec!["DRFT1", "DRFT2"],
+            "findings={:?}",
+            rep_drift.findings
+        );
+        let drft1 = rep_drift
+            .findings
+            .iter()
+            .find(|f| f.code == "ZOTERO_DB_URI_DRIFT" && f.item_key.as_deref() == Some("DRFT1"))
+            .unwrap();
+        assert!(drft1.message.contains("language"));
+        assert!(drft1.message.contains("original-title"));
+        assert_eq!(
+            drft1.suggested_value.as_deref(),
+            Some("http://zotero.org/users/local/0/items/DRFT1")
+        );
+        let drft2 = rep_drift
+            .findings
+            .iter()
+            .find(|f| f.code == "ZOTERO_DB_URI_DRIFT" && f.item_key.as_deref() == Some("DRFT2"))
+            .unwrap();
+        assert!(drft2.message.contains("casing"));
+        assert_eq!(
+            drft2.suggested_value.as_deref(),
+            Some("http://zotero.org/users/local/0/items/DRFT2")
+        );
     }
 }
