@@ -54,7 +54,7 @@ body:
       options:
         - npm / npx (`wordx`)
         - Homebrew (`QianyeSu/tap/wordx`)
-        - Cargo (`cargo install wordx`)
+        - Cargo (`cargo install --git https://github.com/QianyeSu/WordX wordx-cli`)
         - GitHub Release binary
         - Built from source
     validations:

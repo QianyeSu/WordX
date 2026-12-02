@@ -20,7 +20,8 @@ confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"
-wildcards = "deny"
+# Internal workspace crates use path-only dependencies and are not published to crates.io.
+wildcards = "warn"
 allow-wildcard-paths = true
 highlight = "all"
 
