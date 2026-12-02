@@ -1,0 +1,31 @@
+name: Feature Request
+description: Propose a new OOXML capability, CLI subcommand, or MCP tool improvement
+title: "[Feat]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea to make WordX more accurate, faster, or easier to automate? Tell us about the use case!
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem or use case
+      description: What workflow or document editing task is currently missing or difficult?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the CLI flag, MCP tool behavior, or OOXML output you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any existing WordX commands or workarounds you tried.
+    validations:
+      required: false

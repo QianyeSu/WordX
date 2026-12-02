@@ -6,12 +6,14 @@ on:
     paths:
       - "Cargo.toml"
       - "crates/**/Cargo.toml"
+      - "deny.toml"
       - ".github/workflows/security.yml"
   pull_request:
     branches: [main]
     paths:
       - "Cargo.toml"
       - "crates/**/Cargo.toml"
+      - "deny.toml"
       - ".github/workflows/security.yml"
   schedule:
     - cron: "0 6 * * 1"
@@ -36,13 +38,16 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit
+          tool: cargo-audit,cargo-deny
 
       - name: Audit dependencies against RustSec advisories
         run: |
           set -euo pipefail
           cargo generate-lockfile
           cargo audit
+
+      - name: Enforce cargo-deny policies (advisories, licenses, bans, sources)
+        run: cargo deny check advisories licenses bans sources
 
       - name: Advisory Clippy summary
         run: cargo clippy --workspace --all-targets --profile fast-test --message-format=short || true
