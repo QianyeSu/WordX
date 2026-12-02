@@ -287,6 +287,13 @@ enum Commands {
         action: TableCmd,
     },
     /// Execute a transactional JSON batch of surgical edits, table updates, and review actions
+    #[command(after_help = concat!(
+        "Example script.json (atomic single-write execution; prefer over shell `for` loops to save SSD writes):\n",
+        "  {\"ops\":[",
+        "{\"op\":\"replace_text\",\"para\":\"p0\",\"old\":\"draft\",\"new\":\"final\"},",
+        "{\"op\":\"format_para\",\"range\":\"p1-p5\",\"space_before\":\"0pt\",\"space_after\":\"6pt\"}",
+        "]}"
+    ))]
     Batch {
         file: PathBuf,
         #[arg(long)]
@@ -1064,6 +1071,9 @@ enum TableCmd {
         margin_left: Option<u32>,
         #[arg(long)]
         margin_right: Option<u32>,
+        /// Enable or disable cell Fit Text (<w:tcFitText/>) on targeted cells
+        #[arg(long, action = clap::ArgAction::Set)]
+        fit_text: Option<bool>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -2460,6 +2470,7 @@ enum FormatCmd {
         file: PathBuf,
         #[arg(long)]
         all: bool,
+        /// Include paragraphs inside tables when using --all (--para and --range already target table paragraphs)
         #[arg(long)]
         include_tables: bool,
         #[arg(long)]
@@ -2488,6 +2499,9 @@ enum FormatCmd {
         underline: Option<String>,
         #[arg(long)]
         highlight: Option<String>,
+        /// Strip explicit character spacing (<w:spacing>) and width scaling (<w:w>) from matched runs
+        #[arg(long)]
+        clear_char_spacing: bool,
         #[arg(long)]
         sync_numbering: bool,
         #[arg(short, long)]
@@ -2506,6 +2520,7 @@ enum FormatCmd {
         file: PathBuf,
         #[arg(long)]
         all: bool,
+        /// Include paragraphs inside tables when using --all (--para and --range already target table paragraphs)
         #[arg(long)]
         include_tables: bool,
         #[arg(long)]
@@ -2521,9 +2536,9 @@ enum FormatCmd {
         #[arg(long)]
         line_spacing: Option<String>,
         #[arg(long)]
-        space_before: Option<f32>,
+        space_before: Option<String>,
         #[arg(long)]
-        space_after: Option<f32>,
+        space_after: Option<String>,
         #[arg(long)]
         first_line: Option<String>,
         #[arg(long)]
@@ -3752,6 +3767,7 @@ fn run_main() -> u8 {
                 caps,
                 underline,
                 highlight,
+                clear_char_spacing,
                 sync_numbering,
                 output,
                 dry_run,
@@ -3776,6 +3792,7 @@ fn run_main() -> u8 {
                 caps.as_deref(),
                 underline.as_deref(),
                 highlight.as_deref(),
+                clear_char_spacing,
                 sync_numbering,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
@@ -3823,8 +3840,8 @@ fn run_main() -> u8 {
                 style.as_deref(),
                 align.as_deref(),
                 line_spacing.as_deref(),
-                space_before,
-                space_after,
+                space_before.as_deref(),
+                space_after.as_deref(),
                 first_line.as_deref(),
                 hanging.as_deref(),
                 left_indent.as_deref(),
@@ -4500,6 +4517,7 @@ fn run_main() -> u8 {
                 margin_bottom,
                 margin_left,
                 margin_right,
+                fit_text,
                 output,
                 dry_run,
                 word_sync,
@@ -4522,6 +4540,7 @@ fn run_main() -> u8 {
                 margin_bottom,
                 margin_left,
                 margin_right,
+                fit_text,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -6566,6 +6585,126 @@ mod tests {
                         assert!(!json);
                     }
                     _ => panic!("expected Commands::Undo via restore-backup alias"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn cli_parses_v14_ranges_lists_pt_spacing_fit_text_clear_char_spacing_and_batch_help() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                use clap::CommandFactory;
+
+                // 1. --range p1-p3
+                let read_cli =
+                    Cli::try_parse_from(["wordx", "read", "paper.docx", "--range", "p1-p3"])
+                        .unwrap();
+                match read_cli.command {
+                    Commands::Read { range, .. } => assert_eq!(range.as_deref(), Some("p1-p3")),
+                    _ => panic!("expected Commands::Read"),
+                }
+
+                // 2. --para p0,p2 and --clear-char-spacing on format text
+                let fmt_text_cli = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "text",
+                    "paper.docx",
+                    "--para",
+                    "p0,p2",
+                    "--clear-char-spacing",
+                ])
+                .unwrap();
+                match fmt_text_cli.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::Text {
+                                para,
+                                clear_char_spacing,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(para.as_deref(), Some("p0,p2"));
+                        assert!(clear_char_spacing);
+                    }
+                    _ => panic!("expected FormatCmd::Text"),
+                }
+
+                // 3. --space-before 0pt on format para
+                let fmt_para_cli = Cli::try_parse_from([
+                    "wordx",
+                    "format",
+                    "para",
+                    "paper.docx",
+                    "--range",
+                    "p1-p3",
+                    "--space-before",
+                    "0pt",
+                ])
+                .unwrap();
+                match fmt_para_cli.command {
+                    Commands::Format {
+                        action:
+                            FormatCmd::Para {
+                                range,
+                                space_before,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(range.as_deref(), Some("p1-p3"));
+                        assert_eq!(space_before.as_deref(), Some("0pt"));
+                    }
+                    _ => panic!("expected FormatCmd::Para"),
+                }
+
+                // 4. --rows 1-3 and --fit-text false on table props
+                let tbl_cli = Cli::try_parse_from([
+                    "wordx",
+                    "table",
+                    "props",
+                    "paper.docx",
+                    "--rows",
+                    "1-3",
+                    "--fit-text",
+                    "false",
+                ])
+                .unwrap();
+                match tbl_cli.command {
+                    Commands::Table {
+                        action: TableCmd::Props { rows, fit_text, .. },
+                    } => {
+                        assert_eq!(rows.as_deref(), Some("1-3"));
+                        assert_eq!(fit_text, Some(false));
+                    }
+                    _ => panic!("expected TableCmd::Props"),
+                }
+
+                // 5. batch --help contains JSON example & format --include-tables clarifies --all
+                let mut cmd = Cli::command();
+                let batch_help = cmd
+                    .find_subcommand_mut("batch")
+                    .unwrap()
+                    .render_help()
+                    .to_string();
+                assert!(batch_help.contains(r#"{"ops":["#), "{batch_help}");
+                assert!(batch_help.contains("replace_text"), "{batch_help}");
+                assert!(batch_help.contains("format_para"), "{batch_help}");
+
+                let fmt_sub = cmd.find_subcommand_mut("format").unwrap();
+                for sub_name in ["text", "para"] {
+                    let sub_help = fmt_sub
+                        .find_subcommand_mut(sub_name)
+                        .unwrap()
+                        .render_help()
+                        .to_string();
+                    assert!(
+                        sub_help.contains("--para and --range already target table paragraphs"),
+                        "missing clarified --include-tables help in format {sub_name}: {sub_help}"
+                    );
                 }
             })
             .unwrap()

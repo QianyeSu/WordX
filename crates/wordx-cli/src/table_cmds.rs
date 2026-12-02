@@ -996,16 +996,46 @@ pub fn cmd_table_widths(
 }
 
 pub fn parse_usize_list(raw: &str, flag: &str) -> Result<Vec<usize>, String> {
+    const MAX_RANGE_SPAN: usize = 100_000;
     let mut out = Vec::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let val = trimmed
-            .parse::<usize>()
-            .map_err(|_| format!("invalid integer '{trimmed}' in {flag}"))?;
-        out.push(val);
+        if let Some((a, b)) = trimmed.split_once("..").or_else(|| trimmed.split_once('-')) {
+            let a_t = a.trim();
+            let b_t = b.trim();
+            if a_t.is_empty() || b_t.is_empty() {
+                return Err(format!(
+                    "invalid range '{trimmed}' in {flag} (expected N-M or N..M)"
+                ));
+            }
+            let start = a_t
+                .parse::<usize>()
+                .map_err(|_| format!("invalid range start '{a_t}' in {flag}"))?;
+            let end = b_t
+                .parse::<usize>()
+                .map_err(|_| format!("invalid range end '{b_t}' in {flag}"))?;
+            if start > end {
+                return Err(format!(
+                    "invalid range '{trimmed}' in {flag}: start ({start}) > end ({end})"
+                ));
+            }
+            if end - start > MAX_RANGE_SPAN {
+                return Err(format!(
+                    "range '{trimmed}' in {flag} exceeds maximum span ({MAX_RANGE_SPAN})"
+                ));
+            }
+            for idx in start..=end {
+                out.push(idx);
+            }
+        } else {
+            let val = trimmed
+                .parse::<usize>()
+                .map_err(|_| format!("invalid integer '{trimmed}' in {flag}"))?;
+            out.push(val);
+        }
     }
     if out.is_empty() {
         return Err(format!("{flag} cannot be empty"));
@@ -1028,6 +1058,7 @@ pub fn build_table_props_spec(
     margin_bottom: Option<u32>,
     margin_left: Option<u32>,
     margin_right: Option<u32>,
+    fit_text: Option<bool>,
 ) -> Result<TablePropsSpec, String> {
     let parsed_valign = v_align
         .map(CellVAlign::parse)
@@ -1074,6 +1105,7 @@ pub fn build_table_props_spec(
         h_align: parsed_halign,
         preset: parsed_preset,
         cell_margins,
+        fit_text,
     })
 }
 
@@ -1108,6 +1140,7 @@ pub fn cmd_table_props(
     margin_bottom: Option<u32>,
     margin_left: Option<u32>,
     margin_right: Option<u32>,
+    fit_text: Option<bool>,
     commit: CommitOptions,
     json_out: bool,
 ) -> Result<(), String> {
@@ -1131,6 +1164,7 @@ pub fn cmd_table_props(
         margin_bottom,
         margin_left,
         margin_right,
+        fit_text,
     )?;
 
     let dest = output.unwrap_or(input);
@@ -1489,6 +1523,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         apply_table_props(&mut pkg, 0, &spec).unwrap();
@@ -1691,5 +1726,70 @@ mod tests {
         assert!(tbl_xml.contains("<w:t>Line2</w:t>"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_usize_list_and_table_props_fit_text_false_work() {
+        assert_eq!(parse_usize_list("1-3", "--rows").unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            parse_usize_list("1-6", "--rows").unwrap(),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(parse_usize_list("0..2", "--cols").unwrap(), vec![0, 1, 2]);
+        assert_eq!(
+            parse_usize_list("0,2-4", "--cols").unwrap(),
+            vec![0, 2, 3, 4]
+        );
+        for bad in ["", ",", "3-1", "1-", "-2", "abc"] {
+            assert!(
+                parse_usize_list(bad, "--rows").is_err(),
+                "expected error for '{bad}'"
+            );
+        }
+
+        let _dir_guard = crate::config::TempDirGuard::create_unique("wordx_tbl_fit_text");
+        let dir = _dir_guard.path();
+        let path = dir.join("tbl_fit.docx");
+        apply_new(&path, "blank", "a4", Some("Tbl"), Some("Tester"), false).unwrap();
+        let mut pkg = DocxPackage::open(&path).unwrap();
+        pkg.set_part_string(
+            "word/document.xml",
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+                r#"<w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:t>H</w:t></w:r></w:p></w:tc></w:tr>"#,
+                r#"<w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:tr>"#,
+                r#"<w:tr><w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr>"#,
+                r#"</w:tbl><w:sectPr/></w:body></w:document>"#,
+            ),
+        );
+        commit_package(&mut pkg, &path, &path, false, CommitOptions::default()).unwrap();
+
+        cmd_table_props(
+            &path,
+            None,
+            0,
+            Some("1-2"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            CommitOptions::default(),
+            false,
+        )
+        .unwrap();
+
+        let pkg_after = DocxPackage::open(&path).unwrap();
+        let xml = pkg_after.read_part_string("word/document.xml").unwrap();
+        assert_eq!(xml.matches("<w:tcFitText/>").count(), 1);
     }
 }

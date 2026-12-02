@@ -1424,7 +1424,7 @@ fn parse_date_to_csl_value(raw: &str) -> Option<Value> {
     let segs: Vec<&str> = primary.split('-').collect();
     if !segs.is_empty() && segs[0].len() == 4 {
         if let Ok(y) = segs[0].parse::<i64>() {
-            if (1800..=2100).contains(&y) {
+            if (1000..=2100).contains(&y) {
                 let mut parts = vec![y];
                 if let Some(m_str) = segs.get(1) {
                     if let Ok(m) = m_str.trim().parse::<i64>() {
@@ -1470,7 +1470,7 @@ fn extract_year(raw: &str) -> Option<String> {
         if win.iter().all(|b| b.is_ascii_digit()) {
             let s = std::str::from_utf8(win).ok()?;
             if let Ok(y) = s.parse::<u16>() {
-                if (1800..=2100).contains(&y) {
+                if (1000..=2100).contains(&y) {
                     return Some(s.to_string());
                 }
             }
@@ -2469,5 +2469,34 @@ ER  -
         let reparsed = parse_bibtex(&exported).unwrap();
         assert_eq!(reparsed[0].title, e.title);
         assert_eq!(reparsed[0].first_author, "Schrödinger");
+    }
+
+    #[test]
+    fn parses_pre_1800_years_in_bibtex_and_csl_dates() {
+        let bib = r#"
+@book{Newton1687,
+  author = {Newton, Isaac},
+  title = {Philosophiae Naturalis Principia Mathematica},
+  date = {1687-07-05}
+}
+@book{Linnaeus1735,
+  author = {Linnaeus, Carl},
+  title = {Systema Naturae},
+  year = {1735}
+}
+"#;
+        let entries = parse_bibtex(bib).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].year, "1687");
+        assert_eq!(
+            entries[0].csl_json["issued"]["date-parts"],
+            json!([[1687, 7, 5]])
+        );
+        assert_eq!(entries[1].year, "1735");
+        assert_eq!(entries[1].csl_json["issued"]["date-parts"], json!([[1735]]));
+
+        assert_eq!(extract_year("1000"), Some("1000".to_string()));
+        assert_eq!(extract_year("0999"), None);
+        assert_eq!(extract_year("2101"), None);
     }
 }

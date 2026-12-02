@@ -790,6 +790,9 @@ pub fn bib_entry_to_connector_item_with_options(
     if let Some(publisher) = csl_field_str(csl, &["publisher"]) {
         obj.insert("publisher".to_string(), json!(publisher));
     }
+    if let Some(place) = csl_field_str(csl, &["publisher-place", "address", "location"]) {
+        obj.insert("place".to_string(), json!(place));
+    }
     if let Some(lang) = csl_field_str(csl, &["language", "langid"]) {
         obj.insert("language".to_string(), json!(lang));
     }
@@ -1358,13 +1361,18 @@ pub fn import_bib_entries_with_opts(
     let mut session_ids = Vec::new();
     for batch in connector_items.chunks(DEFAULT_CONNECTOR_BATCH_SIZE) {
         let session_id = connector_save_items_batch(port, batch)?;
-        if target_collection_id.is_some() || !opts.tags.is_empty() {
-            connector_update_session(
-                port,
-                &session_id,
-                target_collection_id.as_deref(),
-                &opts.tags,
-            )?;
+        if let Some(target_id) = target_collection_id.as_deref()
+            && let Err(err) =
+                connector_update_session(port, &session_id, Some(target_id), &opts.tags)
+        {
+            let detail = match err {
+                CiteError::Connector(msg) => msg,
+                other => other.to_string(),
+            };
+            return Err(CiteError::Connector(format!(
+                "{detail}; note: {} item(s) in batch (sessionID={session_id}) were already saved to Zotero via /connector/saveItems before updateSession failed — do not blindly retry with `--skip-duplicates false`",
+                batch.len()
+            )));
         }
         session_ids.push(session_id);
     }
@@ -2355,5 +2363,239 @@ mod tests {
         assert_eq!(body["items"][0]["language"], "zh-CN");
         assert_eq!(body["items"][1]["language"], "en");
         assert_eq!(body["items"][2]["language"], "zh-TW");
+    }
+
+    #[test]
+    fn maps_place_from_publisher_place_address_and_location() {
+        let bib = r#"
+@book{Newton1687,
+  author = {Newton, Isaac},
+  title = {Philosophiae Naturalis Principia Mathematica},
+  publisher = {Royal Society},
+  address = {London},
+  year = {1687}
+}
+@book{Linnaeus1735,
+  author = {Linnaeus, Carl},
+  title = {Systema Naturae},
+  publisher = {Theodor Haak},
+  location = {Leiden},
+  year = {1735}
+}
+"#;
+        let bib_entries = parse_bibtex(bib).unwrap();
+        assert_eq!(bib_entries.len(), 2);
+
+        let newton = bib_entry_to_connector_item(&bib_entries[0], &[]);
+        assert_eq!(newton["place"], "London");
+        assert_eq!(newton["date"], "1687");
+
+        let linnaeus = bib_entry_to_connector_item(&bib_entries[1], &[]);
+        assert_eq!(linnaeus["place"], "Leiden");
+        assert_eq!(linnaeus["date"], "1735");
+
+        let csl_place = BibEntry {
+            key: "P1".to_string(),
+            uri: "urn:wordx:test:P1".to_string(),
+            title: "Place Field Precedence".to_string(),
+            first_author: "Doe".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "type": "book",
+                "title": "Place Field Precedence",
+                "publisher-place": "Geneva",
+                "address": "Zurich",
+                "location": "Basel"
+            }),
+        };
+        assert_eq!(
+            bib_entry_to_connector_item(&csl_place, &[])["place"],
+            "Geneva"
+        );
+
+        let csl_address = BibEntry {
+            key: "P2".to_string(),
+            uri: "urn:wordx:test:P2".to_string(),
+            title: "Address Fallback".to_string(),
+            first_author: "Doe".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "type": "book",
+                "title": "Address Fallback",
+                "address": "Zurich",
+                "location": "Basel"
+            }),
+        };
+        assert_eq!(
+            bib_entry_to_connector_item(&csl_address, &[])["place"],
+            "Zurich"
+        );
+
+        let csl_location = BibEntry {
+            key: "P3".to_string(),
+            uri: "urn:wordx:test:P3".to_string(),
+            title: "Location Fallback".to_string(),
+            first_author: "Doe".to_string(),
+            year: "2024".to_string(),
+            csl_json: json!({
+                "type": "book",
+                "title": "Location Fallback",
+                "location": "Basel"
+            }),
+        };
+        assert_eq!(
+            bib_entry_to_connector_item(&csl_location, &[])["place"],
+            "Basel"
+        );
+    }
+
+    #[test]
+    fn import_with_tags_without_collection_never_calls_update_session() {
+        let dir = make_temp_dir("tags_only");
+        let bib_path = dir.join("refs.bib");
+        fs::write(
+            &bib_path,
+            "@article{K1735, author={Linnaeus, C.}, title={Historical Taxonomy}, year={1735}}\n",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        // Expect ONLY 3 calls: ping, getSelectedCollection, saveItems (NO updateSession).
+        let handle = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/connector/ping") => (
+                        "HTTP/1.1 200 OK",
+                        r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
+                    ),
+                    ("POST", "/connector/getSelectedCollection") => (
+                        "HTTP/1.1 200 OK",
+                        json!({ "id": 1, "key": "COL1", "name": "My Library", "targets": [] })
+                            .to_string(),
+                    ),
+                    ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
+                    other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
+                };
+                recorded_srv.lock().unwrap().push(req);
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let opts = CiteImportOptions {
+            port: Some(port),
+            collection: None,
+            tags: vec!["hist-tag".to_string(), "botany".to_string()],
+            skip_duplicates: false,
+            dry_run: false,
+            ..Default::default()
+        };
+        let rep = import_bib_files_to_zotero_with_opts(&[bib_path], &opts).unwrap();
+        handle.join().unwrap();
+        assert_eq!(rep.imported_count, 1);
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs.iter().all(|r| r.path != "/connector/updateSession"));
+        let save_req = reqs
+            .iter()
+            .find(|r| r.path == "/connector/saveItems")
+            .unwrap();
+        let body: Value = serde_json::from_str(&save_req.body).unwrap();
+        assert_eq!(body["items"][0]["date"], "1735");
+        assert_eq!(
+            body["items"][0]["tags"],
+            json!([{ "tag": "hist-tag" }, { "tag": "botany" }])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_session_failure_after_save_items_warns_against_blind_retry() {
+        let dir = make_temp_dir("upd_fail");
+        let bib_path = dir.join("refs.bib");
+        fs::write(
+            &bib_path,
+            "@article{K2024, author={Doe, J.}, title={Saved Before Update Failed}, year={2024}}\n",
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded: Arc<Mutex<Vec<RecordedHttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_srv = Arc::clone(&recorded);
+
+        let handle = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_http_request(&mut stream);
+                let (status_line, resp_body) = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/connector/ping") => (
+                        "HTTP/1.1 200 OK",
+                        r#"{"prefs":{"automaticSnapshots":true}}"#.to_string(),
+                    ),
+                    ("POST", "/connector/getSelectedCollection") => (
+                        "HTTP/1.1 200 OK",
+                        json!({
+                            "id": 7,
+                            "key": "COLROOT1",
+                            "name": "Target Folder",
+                            "targets": [{ "id": "C7", "name": "Target Folder", "children": [] }]
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/connector/saveItems") => ("HTTP/1.1 201 Created", "[]".to_string()),
+                    ("POST", "/connector/updateSession") => (
+                        "HTTP/1.1 500 Internal Server Error",
+                        "target not editable".to_string(),
+                    ),
+                    other => ("HTTP/1.1 404 Not Found", format!("unexpected: {other:?}")),
+                };
+                recorded_srv.lock().unwrap().push(req);
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let opts = CiteImportOptions {
+            port: Some(port),
+            collection: Some("Target Folder".to_string()),
+            skip_duplicates: false,
+            dry_run: false,
+            ..Default::default()
+        };
+        let err = import_bib_files_to_zotero_with_opts(&[bib_path], &opts)
+            .unwrap_err()
+            .to_string();
+        handle.join().unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        let save_req = reqs
+            .iter()
+            .find(|r| r.path == "/connector/saveItems")
+            .unwrap();
+        let save_body: Value = serde_json::from_str(&save_req.body).unwrap();
+        let sent_session_id = save_body["sessionID"].as_str().unwrap();
+
+        assert!(err.contains("/connector/saveItems"), "err was: {err}");
+        assert!(err.contains(sent_session_id), "err was: {err}");
+        assert!(err.contains("--skip-duplicates false"), "err was: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

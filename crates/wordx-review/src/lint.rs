@@ -597,6 +597,40 @@ fn year_hyphen_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\b(1\d{3}|20\d{2})-(1\d{3}|20\d{2})\b").unwrap())
 }
 
+fn is_horizontal_ws(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\n' | '\r')
+}
+
+fn ends_with_word_ci(s: &str, word: &str) -> bool {
+    if s.len() < word.len() {
+        return false;
+    }
+    let split = s.len() - word.len();
+    if !s.is_char_boundary(split) {
+        return false;
+    }
+    let (before, tail) = s.split_at(split);
+    if !tail.eq_ignore_ascii_case(word) {
+        return false;
+    }
+    before
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
+fn is_preceded_by_page_range_marker(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches(is_horizontal_ws);
+    if trimmed.ends_with(':') || trimmed.ends_with('：') {
+        return true;
+    }
+    if ends_with_word_ci(trimmed, "pp.") || ends_with_word_ci(trimmed, "p.") {
+        return true;
+    }
+    let had_ws = trimmed.len() < prefix.len();
+    had_ws && (ends_with_word_ci(trimmed, "pages") || ends_with_word_ci(trimmed, "page"))
+}
+
 fn ascii_neg_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?:^|[^A-Za-z0-9_−–-])(-\d+(?:\.\d+)?)").unwrap())
@@ -1014,6 +1048,10 @@ pub fn lint_document_with_settings(
         let re_year_hyphen = year_hyphen_regex();
         let re_ascii_neg = ascii_neg_regex();
         let re_upper_p = upper_p_regex();
+        let bib_field_paras = collect_bibliography_field_para_indices(index);
+        let styles_info = styles_xml
+            .map(parse_styles_pagination_info)
+            .unwrap_or_default();
 
         for p in &index.paragraphs {
             // SUB001: Hidden text (<w:vanish/> / <w:webHidden/>) leak check.
@@ -1062,7 +1100,13 @@ pub fn lint_document_with_settings(
 
             // W005: ASCII hyphen in year ranges or negative numbers.
             if text.contains('-') {
-                if let Some(m) = re_year_hyphen.find(text) {
+                let is_bib_para = bib_field_paras.contains(&p.index)
+                    || is_reference_or_bibliography_style_para(p, &styles_info);
+                if !is_bib_para
+                    && let Some(m) = re_year_hyphen
+                        .find_iter(text)
+                        .find(|m| !is_preceded_by_page_range_marker(&text[..m.start()]))
+                {
                     issues.push(LintIssue {
                         code: "W005".to_string(),
                         severity: LintSeverity::Warning,
@@ -3310,6 +3354,35 @@ fn parse_xml_on_off(e: &quick_xml::events::BytesStart<'_>) -> bool {
     }
 }
 
+fn is_nonzero_char_spacing(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        n != 0
+    } else if let Ok(f) = trimmed.parse::<f64>() {
+        f != 0.0
+    } else {
+        trimmed != "0"
+    }
+}
+
+fn is_non_100_width_scale(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let num_part = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    if let Ok(n) = num_part.parse::<i64>() {
+        n != 100
+    } else if let Ok(f) = num_part.parse::<f64>() {
+        (f - 100.0).abs() > f64::EPSILON
+    } else {
+        trimmed != "100"
+    }
+}
+
 fn is_bibliography_style_name(name_or_id: &str) -> bool {
     let low = name_or_id.trim().to_ascii_lowercase();
     let compact = low.replace(' ', "");
@@ -3337,7 +3410,18 @@ struct ScannedRunFmt {
     font_east_asia: Option<String>,
     size_half_pt: Option<u32>,
     color: Option<String>,
+    char_spacing: Option<String>,
+    width_scale: Option<String>,
     text: String,
+}
+
+#[derive(Default)]
+struct PendingTcFitScan {
+    tc_pr_depth: usize,
+    tc_pr_change_depth: usize,
+    has_tc_fit_text: bool,
+    first_cjk_para_idx: Option<usize>,
+    first_cjk_snippet: String,
 }
 
 #[derive(Default)]
@@ -3436,6 +3520,7 @@ fn check_format_numbering_and_layout_rules(
         HashMap::with_capacity(index.paragraphs.len());
     let mut any_active_line_pitch = false;
     let mut linenum_issues: Vec<LintIssue> = Vec::new();
+    let mut fit_text_issues: Vec<LintIssue> = Vec::new();
 
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
@@ -3453,6 +3538,7 @@ fn check_format_numbering_and_layout_rules(
     let mut pending_neg_anchors: Vec<(Option<usize>, i64, &'static str)> = Vec::new();
 
     let mut tbl_stack: Vec<PendingTableScan> = Vec::new();
+    let mut tc_stack: Vec<PendingTcFitScan> = Vec::new();
     let mut tbl_pr_depth = 0usize;
     let mut tbl_borders_depth = 0usize;
 
@@ -3463,6 +3549,7 @@ fn check_format_numbering_and_layout_rules(
 
     let mut cur_run: Option<ScannedRunFmt> = None;
     let mut in_run_rpr = false;
+    let mut rpr_change_depth = 0usize;
     let mut in_wt = false;
     let mut in_instr = false;
     let mut instr_buf = String::new();
@@ -3522,6 +3609,30 @@ fn check_format_numbering_and_layout_rules(
                 match qn.as_ref() {
                     "w:tbl" => {
                         tbl_stack.push(PendingTableScan::default());
+                    }
+                    "w:tc" => {
+                        tc_stack.push(PendingTcFitScan::default());
+                    }
+                    "w:tcPr" if !tc_stack.is_empty() => {
+                        if let Some(tc) = tc_stack.last_mut() {
+                            tc.tc_pr_depth += 1;
+                        }
+                    }
+                    "w:tcPrChange" if tc_stack.last().is_some_and(|tc| tc.tc_pr_depth > 0) => {
+                        if let Some(tc) = tc_stack.last_mut() {
+                            tc.tc_pr_change_depth += 1;
+                        }
+                    }
+                    "w:tcFitText"
+                        if tc_stack.last().is_some_and(|tc| {
+                            tc.tc_pr_depth == 1 && tc.tc_pr_change_depth == 0
+                        }) =>
+                    {
+                        if parse_xml_on_off(e)
+                            && let Some(tc) = tc_stack.last_mut()
+                        {
+                            tc.has_tc_fit_text = true;
+                        }
                     }
                     "w:tblPr" if !tbl_stack.is_empty() && p_stack.is_empty() => {
                         tbl_pr_depth += 1;
@@ -3592,8 +3703,13 @@ fn check_format_numbering_and_layout_rules(
                     {
                         cur_run = Some(ScannedRunFmt::default());
                         in_run_rpr = false;
+                        rpr_change_depth = 0;
                     }
-                    "w:rPr" if cur_run.is_some() => in_run_rpr = true,
+                    "w:rPr" if cur_run.is_some() => {
+                        in_run_rpr = true;
+                        rpr_change_depth = 0;
+                    }
+                    "w:rPrChange" if in_run_rpr => rpr_change_depth += 1,
                     "w:t" if cur_run.is_some() => in_wt = true,
                     "w:instrText" if !p_stack.is_empty() => {
                         in_instr = true;
@@ -3679,7 +3795,7 @@ fn check_format_numbering_and_layout_rules(
                                 .and_then(|v| v.trim().parse::<u32>().ok());
                         }
                     }
-                    "w:color" if in_run_rpr => {
+                    "w:color" if in_run_rpr && rpr_change_depth == 0 => {
                         if let Some(r) = cur_run.as_mut() {
                             if let Some(c) = read_xml_attr(e, "w:val") {
                                 let t = c.trim();
@@ -3687,6 +3803,22 @@ fn check_format_numbering_and_layout_rules(
                                     r.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
                                 }
                             }
+                        }
+                    }
+                    "w:spacing" if in_run_rpr && rpr_change_depth == 0 => {
+                        if let Some(v) = read_xml_attr(e, "w:val")
+                            && is_nonzero_char_spacing(&v)
+                            && let Some(r) = cur_run.as_mut()
+                        {
+                            r.char_spacing = Some(v.trim().to_string());
+                        }
+                    }
+                    "w:w" if in_run_rpr && rpr_change_depth == 0 => {
+                        if let Some(v) = read_xml_attr(e, "w:val")
+                            && is_non_100_width_scale(&v)
+                            && let Some(r) = cur_run.as_mut()
+                        {
+                            r.width_scale = Some(v.trim().to_string());
                         }
                     }
                     _ => {}
@@ -3774,6 +3906,17 @@ fn check_format_numbering_and_layout_rules(
                             }
                         }
                     }
+                    "w:tcFitText"
+                        if tc_stack.last().is_some_and(|tc| {
+                            tc.tc_pr_depth == 1 && tc.tc_pr_change_depth == 0
+                        }) =>
+                    {
+                        if parse_xml_on_off(e)
+                            && let Some(tc) = tc_stack.last_mut()
+                        {
+                            tc.has_tc_fit_text = true;
+                        }
+                    }
                     "w:snapToGrid" if ppr_depth > 0 => {
                         if let Some(&p_idx) = p_stack.last() {
                             if let Some(info) = para_scans.get_mut(&p_idx) {
@@ -3845,7 +3988,7 @@ fn check_format_numbering_and_layout_rules(
                                 .and_then(|v| v.trim().parse::<u32>().ok());
                         }
                     }
-                    "w:color" if in_run_rpr => {
+                    "w:color" if in_run_rpr && rpr_change_depth == 0 => {
                         if let Some(r) = cur_run.as_mut() {
                             if let Some(c) = read_xml_attr(e, "w:val") {
                                 let t = c.trim();
@@ -3853,6 +3996,22 @@ fn check_format_numbering_and_layout_rules(
                                     r.color = Some(t.trim_start_matches('#').to_ascii_uppercase());
                                 }
                             }
+                        }
+                    }
+                    "w:spacing" if in_run_rpr && rpr_change_depth == 0 => {
+                        if let Some(v) = read_xml_attr(e, "w:val")
+                            && is_nonzero_char_spacing(&v)
+                            && let Some(r) = cur_run.as_mut()
+                        {
+                            r.char_spacing = Some(v.trim().to_string());
+                        }
+                    }
+                    "w:w" if in_run_rpr && rpr_change_depth == 0 => {
+                        if let Some(v) = read_xml_attr(e, "w:val")
+                            && is_non_100_width_scale(&v)
+                            && let Some(r) = cur_run.as_mut()
+                        {
+                            r.width_scale = Some(v.trim().to_string());
                         }
                     }
                     _ => {}
@@ -3896,6 +4055,32 @@ fn check_format_numbering_and_layout_rules(
                     "w:tblBorders" => tbl_borders_depth = tbl_borders_depth.saturating_sub(1),
                     "w:tblPr" if tbl_pr_depth > 0 && p_stack.is_empty() => {
                         tbl_pr_depth = tbl_pr_depth.saturating_sub(1);
+                    }
+                    "w:tcPrChange"
+                        if tc_stack.last().is_some_and(|tc| tc.tc_pr_change_depth > 0) =>
+                    {
+                        if let Some(tc) = tc_stack.last_mut() {
+                            tc.tc_pr_change_depth = tc.tc_pr_change_depth.saturating_sub(1);
+                        }
+                    }
+                    "w:tcPr" if tc_stack.last().is_some_and(|tc| tc.tc_pr_depth > 0) => {
+                        if let Some(tc) = tc_stack.last_mut() {
+                            tc.tc_pr_depth = tc.tc_pr_depth.saturating_sub(1);
+                        }
+                    }
+                    "w:tc" => {
+                        if let Some(tc) = tc_stack.pop()
+                            && tc.has_tc_fit_text
+                            && let Some(p_idx) = tc.first_cjk_para_idx
+                        {
+                            fit_text_issues.push(LintIssue {
+                                code: "CJK_TABLE_FIT_TEXT".to_string(),
+                                severity: LintSeverity::Warning,
+                                para_idx: Some(p_idx),
+                                message: "table cell contains <w:tcFitText/> alongside CJK text, causing character squishing/overlap; clear with `wordx table props --fit-text false` (and `wordx format text --clear-char-spacing` if character spacing/scaling persists)".to_string(),
+                                snippet: tc.first_cjk_snippet,
+                            });
+                        }
                     }
                     "w:tbl" => {
                         if let Some(t) = tbl_stack.pop() {
@@ -3953,16 +4138,27 @@ fn check_format_numbering_and_layout_rules(
                         instr_buf.clear();
                     }
                     "w:t" => in_wt = false,
-                    "w:rPr" if cur_run.is_some() => in_run_rpr = false,
+                    "w:rPrChange" if in_run_rpr => {
+                        rpr_change_depth = rpr_change_depth.saturating_sub(1);
+                    }
+                    "w:rPr" if cur_run.is_some() && rpr_change_depth == 0 => in_run_rpr = false,
                     "w:r" => {
                         if let Some(r) = cur_run.take() {
-                            if let Some(&p_idx) = p_stack.last() {
-                                if let Some(info) = para_scans.get_mut(&p_idx) {
-                                    info.runs.push(r);
-                                }
+                            if r.text.chars().any(is_cjk_char)
+                                && let Some(tc) = tc_stack.last_mut()
+                                && tc.first_cjk_para_idx.is_none()
+                            {
+                                tc.first_cjk_para_idx = p_stack.last().copied();
+                                tc.first_cjk_snippet = r.text.trim().chars().take(100).collect();
+                            }
+                            if let Some(&p_idx) = p_stack.last()
+                                && let Some(info) = para_scans.get_mut(&p_idx)
+                            {
+                                info.runs.push(r);
                             }
                         }
                         in_run_rpr = false;
+                        rpr_change_depth = 0;
                         in_wt = false;
                     }
                     "w:del" if ppr_depth == 0 => del_depth = del_depth.saturating_sub(1),
@@ -3980,6 +4176,7 @@ fn check_format_numbering_and_layout_rules(
     }
 
     issues.extend(linenum_issues);
+    issues.extend(fit_text_issues);
 
     let re_caps = hidden_caps_unit_panel_regex();
     let mut first_heading_num_by_lvl: BTreeMap<u8, (usize, u64)> = BTreeMap::new();
@@ -4111,6 +4308,48 @@ fn check_format_numbering_and_layout_rules(
                         snippet: p.final_text.trim().chars().take(100).collect(),
                     });
                 }
+            }
+        }
+
+        // 3b. CJK_TABLE_FIT_TEXT: CJK runs inside tables carrying hardcoded w:spacing or w:w scaling.
+        if p.in_table {
+            let mut drift_details: Vec<String> = Vec::new();
+            let mut drift_snippet: Option<String> = None;
+            for r in &scan.runs {
+                if !r.text.chars().any(is_cjk_char) {
+                    continue;
+                }
+                if r.char_spacing.is_none() && r.width_scale.is_none() {
+                    continue;
+                }
+                if let Some(ref sp) = r.char_spacing {
+                    let item = format!("w:spacing w:val=\"{sp}\"");
+                    if !drift_details.contains(&item) {
+                        drift_details.push(item);
+                    }
+                }
+                if let Some(ref w) = r.width_scale {
+                    let item = format!("w:w w:val=\"{w}\"");
+                    if !drift_details.contains(&item) {
+                        drift_details.push(item);
+                    }
+                }
+                if drift_snippet.is_none() {
+                    drift_snippet = Some(r.text.trim().chars().take(100).collect());
+                }
+            }
+            if let Some(snippet) = drift_snippet {
+                issues.push(LintIssue {
+                    code: "CJK_TABLE_FIT_TEXT".to_string(),
+                    severity: LintSeverity::Warning,
+                    para_idx: Some(p.index),
+                    message: format!(
+                        "CJK run inside table carries hardcoded {} at p{}; clear with `wordx format text --clear-char-spacing` (or `wordx table props --fit-text false` if <w:tcFitText/> is set)",
+                        drift_details.join(", "),
+                        p.index
+                    ),
+                    snippet,
+                });
             }
         }
 
@@ -6120,6 +6359,127 @@ mod tests {
             clean_issues
                 .iter()
                 .all(|i| i.code != "FIELD_UPDATE_ON_OPEN")
+        );
+    }
+
+    #[test]
+    fn issue_266_w005_exempts_bib_fields_bib_styles_and_page_ranges() {
+        let styles = concat!(
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Bibliography"><w:name w:val="Bibliography"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="ZoteroBibliography"><w:name w:val="Zotero Bibliography"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="Bibliography1"><w:name w:val="Bibliography 1"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            // p0..=p1: Multi-paragraph ZOTERO_BIBL field with ASCII page numbers 1999-2049 & 1800-1820
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN ZOTERO_BIBL {} CSL_BIBLIOGRAPHY </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Smith, A. Journal 12, 1999-2049 (2020).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Jones, B. Archive 4, 1800-1820 (2021).</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // p2: EndNoteReflist
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ADDIN EN.REFLIST </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Lee, C. Review 8, 1999-2049 (2022).</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            // p3: NoteExpressBib
+            r#"<w:p><w:fldSimple w:instr=" ADDIN NoteExpressBib "><w:r><w:t>Chen, D. Study 5, 1999-2049 (2023).</w:t></w:r></w:fldSimple></w:p>"#,
+            // p4..=p6: Bibliography / ZoteroBibliography / Bibliography1 styled paragraphs
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography"/></w:pPr><w:r><w:t>Wang, E. Report 3, 1999-2049 (2019).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="ZoteroBibliography"/></w:pPr><w:r><w:t>Zhou, F. Survey 7, 1999-2049 (2018).</w:t></w:r></w:p>"#,
+            r#"<w:p><w:pPr><w:pStyle w:val="Bibliography1"/></w:pPr><w:r><w:t>Lin, G. Notes 9, 1999-2049 (2017).</w:t></w:r></w:p>"#,
+            // p7..=p12: Body prose page-range markers exempt
+            r#"<w:p><w:r><w:t>Journal 12: 1999-2049.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>第12期：1999-2049。</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>See Smith (2020, p. 1999-2049) for details.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>See Smith (2020, pp. 1999-2049) for details.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Refer to page  1999-2049 in the appendix.</w:t></w:r></w:p>"#,
+            r#"<w:p><w:r><w:t>Refer to pages 1999-2049 in the appendix.</w:t></w:r></w:p>"#,
+            // p13: Page range first, then genuine prose year range -> MUST still warn on 1990-2020!
+            r#"<w:p><w:r><w:t>See pp. 1999-2049 for data spanning 1990-2020.</w:t></w:r></w:p>"#,
+            // p14: Classic prose year range -> MUST warn!
+            r#"<w:p><w:r><w:t>From 1990-2020 observations increased.</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+
+        let idx = DocumentIndex::parse(doc).unwrap();
+        for prof in [
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            let issues = lint_document_with_styles(doc, Some(styles), &idx, prof);
+            let w005: Vec<_> = issues.iter().filter(|i| i.code == "W005").collect();
+            assert_eq!(w005.len(), 2, "unexpected W005 findings: {w005:?}");
+            assert_eq!(w005[0].para_idx, Some(13));
+            assert_eq!(w005[0].snippet, "1990-2020");
+            assert_eq!(w005[1].para_idx, Some(14));
+            assert_eq!(w005[1].snippet, "1990-2020");
+        }
+    }
+
+    #[test]
+    fn issue_267_cjk_table_fit_text_detects_tc_fit_text_and_run_spacing_scaling() {
+        let bad_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl>"#,
+            r#"<w:tr>"#,
+            // Cell 0 (p0): <w:tcFitText/> with CJK text -> triggers
+            r#"<w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/></w:rPr><w:t>指标名称</w:t></w:r></w:p></w:tc>"#,
+            // Cell 1 (p1): CJK run with hardcoded w:spacing != 0 and w:w != 100 -> triggers
+            r#"<w:tc><w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/><w:spacing w:val="-10"/><w:w w:val="85"/></w:rPr><w:t>观测数据</w:t></w:r></w:p></w:tc>"#,
+            // Cell 2 (p2): <w:tcFitText/> with Latin-only text -> must NOT trigger
+            r#"<w:tc><w:tcPr><w:tcFitText/></w:tcPr><w:p><w:r><w:t>Metric</w:t></w:r></w:p></w:tc>"#,
+            // Cell 3 (p3): Latin run with w:spacing="-10" inside table -> must NOT trigger
+            r#"<w:tc><w:p><w:r><w:rPr><w:spacing w:val="-10"/><w:w w:val="85"/></w:rPr><w:t>Value</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr>"#,
+            r#"</w:tbl>"#,
+            // p4: CJK run outside table with w:spacing="-10" -> must NOT trigger CJK_TABLE_FIT_TEXT
+            r#"<w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/><w:spacing w:val="-10"/></w:rPr><w:t>表外中文正文。</w:t></w:r></w:p>"#,
+            r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_bad = DocumentIndex::parse(bad_doc).unwrap();
+        assert!(
+            lint_document(bad_doc, &idx_bad, LintProfile::General)
+                .iter()
+                .all(|i| i.code != "CJK_TABLE_FIT_TEXT")
+        );
+
+        for prof in [
+            LintProfile::Academic,
+            LintProfile::Nature,
+            LintProfile::Submission,
+        ] {
+            let issues = lint_document(bad_doc, &idx_bad, prof);
+            let hits: Vec<_> = issues
+                .iter()
+                .filter(|i| i.code == "CJK_TABLE_FIT_TEXT")
+                .collect();
+            assert_eq!(
+                hits.len(),
+                2,
+                "expected 2 CJK_TABLE_FIT_TEXT hits: {hits:?}"
+            );
+            assert!(hits.iter().all(|i| i.severity == LintSeverity::Warning
+                && i.message.contains("wordx table props --fit-text false")
+                && i.message.contains("wordx format text --clear-char-spacing")));
+            assert!(hits.iter().any(|i| i.para_idx == Some(0)));
+            assert!(hits.iter().any(|i| i.para_idx == Some(1)));
+        }
+
+        // Clean counterpart: tcFitText disabled (w:val="0" or absent), w:spacing="0", w:w="100".
+        let clean_doc = concat!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl><w:tr>"#,
+            r#"<w:tc><w:tcPr><w:tcFitText w:val="0"/></w:tcPr><w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/></w:rPr><w:t>指标名称</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:rPr><w:rFonts w:eastAsia="宋体"/><w:spacing w:val="0"/><w:w w:val="100"/></w:rPr><w:t>观测数据</w:t></w:r></w:p></w:tc>"#,
+            r#"</w:tr></w:tbl>"#,
+            r#"<w:sectPr><w:docGrid w:type="lines" w:linePitch="312"/></w:sectPr>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let idx_clean = DocumentIndex::parse(clean_doc).unwrap();
+        let clean_issues = lint_document(clean_doc, &idx_clean, LintProfile::Nature);
+        assert!(
+            clean_issues.iter().all(|i| i.code != "CJK_TABLE_FIT_TEXT"),
+            "{clean_issues:?}"
         );
     }
 }

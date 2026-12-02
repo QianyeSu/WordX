@@ -88,7 +88,7 @@ pub use format::{
     PageLayoutSpec, PaperKind, ParaFormatSpec, ParaScope, TextFormatSpec, audit_font_table,
     clean_stray_outline_levels, format_math, format_page, format_para, format_preset, format_text,
     inspect_formatting, is_safe_standard_font, normalize_color, parse_font_size_pt,
-    parse_length_twips,
+    parse_length_twips, parse_pt_value,
 };
 pub use hyperlinks::{
     AddHyperlinkResult, BrokenHyperlink, HyperlinkItem, UpdateHyperlinkOptions,
