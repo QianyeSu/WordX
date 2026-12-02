@@ -1,5 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use quick_xml::Reader;
+use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wordx_span::{
@@ -13,6 +15,7 @@ use crate::backend::{
     resolved_item_to_citation_item,
 };
 use crate::bib_sync::format_author_year_items;
+use crate::endnote::{extract_4digit_year, strip_doi_prefix};
 
 /// A single temporary citation marker replaced with a live Zotero field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -711,6 +714,1503 @@ fn collect_note_spans(part_name: &str, xml: &str) -> Vec<(u64, usize, usize)> {
     spans
 }
 
+/// Confidence tier emitted by [`relink_plain_citations`] for each scanned plain-text marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelinkConfidence {
+    High,
+    Medium,
+    Ambiguous,
+    Unmatched,
+}
+
+/// Single plain-text citation marker evaluated by [`relink_plain_citations`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelinkMatchItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    pub para_idx: usize,
+    pub marker: String,
+    pub confidence: RelinkConfidence,
+    pub score: f32,
+    pub reason: String,
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub citation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
+}
+
+/// Summary report produced by [`relink_plain_citations`] and [`relink_plain_citations_in_parts`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelinkPlainReport {
+    pub dry_run: bool,
+    pub markers_scanned: usize,
+    pub markers_relinked: usize,
+    pub high_confidence: usize,
+    pub medium_confidence: usize,
+    pub ambiguous: usize,
+    pub unmatched: usize,
+    pub references_parsed: usize,
+    pub items: Vec<RelinkMatchItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Conservatively matches unlinked plain-text citation markers in `doc_xml` against
+/// `entries` (from Zotero SQLite or `.bib`/`.ris`/`.json`) and an optional in-document
+/// `References` / `Bibliography` numbered list.
+///
+/// Supports `(Author et al., Year)`, `(Author & Author, Year)`, `(Author, Year)`, and
+/// numeric `[1]` / `[1,2]` / superscript numbers (when backed by an in-document numbered
+/// reference list). Existing `ADDIN ZOTERO_ITEM` / `ADDIN EN.CITE` fields are preserved
+/// untouched. When `dry_run` is `true`, makes zero edits and returns `doc_xml` unchanged.
+pub fn relink_plain_citations(
+    doc_xml: &str,
+    entries: &[BibEntry],
+    dry_run: bool,
+) -> Result<(String, RelinkPlainReport), CiteError> {
+    let (mut parts, mut rep) =
+        relink_plain_citations_in_parts(&[("word/document.xml", doc_xml)], entries, dry_run)?;
+    for it in &mut rep.items {
+        it.part = None;
+    }
+    let updated = parts
+        .pop()
+        .map(|(_, xml)| xml)
+        .unwrap_or_else(|| doc_xml.to_string());
+    Ok((updated, rep))
+}
+
+/// Multi-part variant of [`relink_plain_citations`] scanning `word/document.xml`,
+/// `word/footnotes.xml`, and `word/endnotes.xml` while sharing the main document's
+/// parsed `References` / `Bibliography` numbered list.
+pub fn relink_plain_citations_in_parts(
+    parts: &[(&str, &str)],
+    entries: &[BibEntry],
+    dry_run: bool,
+) -> Result<(Vec<(String, String)>, RelinkPlainReport), CiteError> {
+    // Parse numbered References / Bibliography from the main document part (if present).
+    let doc_xml_opt = parts
+        .iter()
+        .find(|(name, _)| *name == "word/document.xml")
+        .map(|(_, xml)| *xml)
+        .or_else(|| parts.first().map(|(_, xml)| *xml));
+
+    let (ref_map, ref_para_indices, references_parsed) = if let Some(main_xml) = doc_xml_opt {
+        let main_index = DocumentIndex::parse(main_xml)?;
+        parse_document_references(main_xml, &main_index, entries)?
+    } else {
+        (HashMap::new(), HashSet::new(), 0)
+    };
+
+    let mut report = RelinkPlainReport {
+        dry_run,
+        references_parsed,
+        ..Default::default()
+    };
+    let mut updated_parts = Vec::new();
+
+    for &(part_name, xml) in parts {
+        let index = DocumentIndex::parse(xml)?;
+        let note_spans = collect_note_spans(part_name, xml);
+        let mut patches = PatchSet::new();
+
+        for para in &index.paragraphs {
+            if part_name == "word/document.xml" && ref_para_indices.contains(&para.index) {
+                continue;
+            }
+            let note_index = if part_name == "word/document.xml" {
+                0
+            } else {
+                note_spans
+                    .iter()
+                    .find(|(_, s, e)| para.span.start >= *s && para.span.end <= *e)
+                    .map(|(id, _, _)| *id)
+                    .unwrap_or(1)
+            };
+
+            let clusters = extract_editable_clusters(xml, para.span)?;
+            let para_tpl = extract_para_style_template(para.span.slice(xml));
+
+            for cluster in &clusters {
+                let candidates = scan_plain_citation_candidates(cluster);
+                if candidates.is_empty() {
+                    continue;
+                }
+
+                let mut resolved_matches: Vec<ResolvedMatch> = Vec::new();
+                for cand in candidates {
+                    report.markers_scanned += 1;
+                    let marker_str = &cluster.combined_text[cand.start..cand.end];
+                    let outcome = resolve_plain_candidate(&cand, marker_str, entries, &ref_map);
+
+                    match outcome {
+                        PlainResolution::Matched {
+                            items,
+                            confidence,
+                            score,
+                            reason,
+                        } => {
+                            match confidence {
+                                RelinkConfidence::High => report.high_confidence += 1,
+                                RelinkConfidence::Medium => report.medium_confidence += 1,
+                                _ => {}
+                            }
+                            let keys: Vec<String> =
+                                items.iter().map(|i| i.entry.key.clone()).collect();
+                            let display_text = cand.display_text.clone();
+                            if dry_run {
+                                report.items.push(RelinkMatchItem {
+                                    part: Some(part_name.to_string()),
+                                    para_idx: para.index,
+                                    marker: marker_str.to_string(),
+                                    confidence,
+                                    score,
+                                    reason,
+                                    applied: false,
+                                    citation_id: None,
+                                    keys,
+                                    candidate_keys: Vec::new(),
+                                    display_text: Some(display_text),
+                                });
+                            } else {
+                                let cid = generate_citation_id();
+                                let field_xml =
+                                    ZoteroLiveBuilder::build_field_xml_with_specs_and_note_index(
+                                        &cid,
+                                        &items,
+                                        &display_text,
+                                        cand.superscript,
+                                        &para_tpl.run_style,
+                                        note_index,
+                                    )?;
+                                let wrapped_field = if let Some(ref ins) = cluster.ins_wrapper {
+                                    format!("</w:ins>{field_xml}{}", ins.open_tag)
+                                } else {
+                                    field_xml
+                                };
+                                report.markers_relinked += 1;
+                                report.items.push(RelinkMatchItem {
+                                    part: Some(part_name.to_string()),
+                                    para_idx: para.index,
+                                    marker: marker_str.to_string(),
+                                    confidence,
+                                    score,
+                                    reason,
+                                    applied: true,
+                                    citation_id: Some(cid),
+                                    keys,
+                                    candidate_keys: Vec::new(),
+                                    display_text: Some(display_text),
+                                });
+                                resolved_matches.push(ResolvedMatch {
+                                    start: cand.start,
+                                    end: cand.end,
+                                    field_xml: wrapped_field,
+                                });
+                            }
+                        }
+                        PlainResolution::Ambiguous {
+                            candidate_keys,
+                            reason,
+                        } => {
+                            report.ambiguous += 1;
+                            report.warnings.push(format!(
+                                "{part_name} p{}: {marker_str}: {reason}",
+                                para.index
+                            ));
+                            report.items.push(RelinkMatchItem {
+                                part: Some(part_name.to_string()),
+                                para_idx: para.index,
+                                marker: marker_str.to_string(),
+                                confidence: RelinkConfidence::Ambiguous,
+                                score: 0.0,
+                                reason,
+                                applied: false,
+                                citation_id: None,
+                                keys: Vec::new(),
+                                candidate_keys,
+                                display_text: None,
+                            });
+                        }
+                        PlainResolution::Unmatched { reason } => {
+                            report.unmatched += 1;
+                            report.warnings.push(format!(
+                                "{part_name} p{}: {marker_str}: {reason}",
+                                para.index
+                            ));
+                            report.items.push(RelinkMatchItem {
+                                part: Some(part_name.to_string()),
+                                para_idx: para.index,
+                                marker: marker_str.to_string(),
+                                confidence: RelinkConfidence::Unmatched,
+                                score: 0.0,
+                                reason,
+                                applied: false,
+                                citation_id: None,
+                                keys: Vec::new(),
+                                candidate_keys: Vec::new(),
+                                display_text: None,
+                            });
+                        }
+                    }
+                }
+
+                if !dry_run && !resolved_matches.is_empty() {
+                    apply_matches_to_cluster(cluster, &resolved_matches, &mut patches);
+                }
+            }
+        }
+
+        if !dry_run && !patches.is_empty() {
+            let new_xml = patches.apply(xml)?;
+            updated_parts.push((part_name.to_string(), new_xml));
+        }
+    }
+
+    Ok((updated_parts, report))
+}
+
+#[derive(Clone)]
+enum RefListResolution {
+    Unique {
+        entry: BibEntry,
+        confidence: RelinkConfidence,
+        score: f32,
+        reason: String,
+    },
+    Ambiguous {
+        candidate_keys: Vec<String>,
+        reason: String,
+    },
+    Unmatched {
+        reason: String,
+    },
+}
+
+fn extract_para_text_and_meta(para_xml: &str) -> (String, bool, Option<String>) {
+    let mut reader = Reader::from_str(para_xml);
+    reader.config_mut().trim_text(false);
+    let mut text = String::new();
+    let mut has_num_pr = false;
+    let mut p_style = None;
+    let mut del_depth = 0usize;
+    let mut fallback_depth = 0usize;
+    let mut in_wt = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth += 1,
+                "w:del" if fallback_depth == 0 => del_depth += 1,
+                "w:numPr" if fallback_depth == 0 && del_depth == 0 => has_num_pr = true,
+                "w:t" | "w:delText" if fallback_depth == 0 && del_depth == 0 => in_wt = true,
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => {
+                if fallback_depth > 0 || del_depth > 0 {
+                    continue;
+                }
+                match e.name().as_ref() {
+                    "w:numPr" => has_num_pr = true,
+                    "w:tab" => text.push(' '),
+                    "w:br" | "w:cr" => text.push(' '),
+                    "w:pStyle" => {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == "w:val" {
+                                p_style = Some(attr.value.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(ref e)) => match e.name().as_ref() {
+                "mc:Fallback" => fallback_depth = fallback_depth.saturating_sub(1),
+                "w:del" if fallback_depth == 0 => del_depth = del_depth.saturating_sub(1),
+                "w:t" | "w:delText" => in_wt = false,
+                _ => {}
+            },
+            Ok(Event::Text(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+                text.push_str(&e.xml10_content());
+            }
+            Ok(Event::GeneralRef(ref e)) if in_wt && fallback_depth == 0 && del_depth == 0 => {
+                if let Ok(decoded) = wordx_span::decode_general_ref(e) {
+                    text.push_str(&decoded);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (text, has_num_pr, p_style)
+}
+
+fn is_references_heading(plain: &str) -> bool {
+    let trimmed = plain.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    let stripped = trimmed
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | ' '))
+        .trim()
+        .trim_end_matches(':')
+        .trim_end_matches('：')
+        .to_ascii_lowercase();
+    matches!(
+        stripped.as_str(),
+        "references"
+            | "bibliography"
+            | "works cited"
+            | "literature cited"
+            | "reference list"
+            | "参考文献"
+    )
+}
+
+fn is_post_references_heading(plain: &str, p_style: Option<&str>) -> bool {
+    let trimmed = plain.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 {
+        return false;
+    }
+    let lower = trimmed
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | ' '))
+        .trim()
+        .trim_end_matches(':')
+        .to_ascii_lowercase();
+    let is_known_tail = matches!(
+        lower.as_str(),
+        "appendix"
+            | "appendices"
+            | "acknowledgements"
+            | "acknowledgments"
+            | "supplementary information"
+            | "supplementary material"
+            | "supporting information"
+            | "figure legends"
+            | "figures"
+            | "tables"
+            | "author contributions"
+            | "competing interests"
+            | "data availability"
+            | "code availability"
+            | "funding"
+            | "致谢"
+            | "附录"
+    );
+    if is_known_tail {
+        return true;
+    }
+    p_style.is_some_and(|st| {
+        let sl = st.to_ascii_lowercase();
+        sl.starts_with("heading") || sl.starts_with("标题")
+    })
+}
+
+fn parse_numbered_reference_line(plain: &str) -> Option<(usize, &str)> {
+    let trimmed = plain.trim();
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let digits_len = after_open
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len > 0 && digits_len <= 4 && after_open[digits_len..].starts_with(']') {
+            let n = after_open[..digits_len].parse::<usize>().ok()?;
+            if (1..=999).contains(&n) {
+                let body = after_open[digits_len + 1..].trim();
+                if !body.is_empty() {
+                    return Some((n, body));
+                }
+            }
+        }
+    }
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len > 0 && digits_len <= 3 {
+        let rest = &trimmed[digits_len..];
+        if let Some(after_sep) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+            if after_sep.starts_with(char::is_whitespace) {
+                let n = trimmed[..digits_len].parse::<usize>().ok()?;
+                let body = after_sep.trim();
+                if (1..=999).contains(&n) && !body.is_empty() {
+                    return Some((n, body));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_document_references(
+    doc_xml: &str,
+    index: &DocumentIndex,
+    entries: &[BibEntry],
+) -> Result<(HashMap<usize, RefListResolution>, HashSet<usize>, usize), CiteError> {
+    let mut ref_map: HashMap<usize, RefListResolution> = HashMap::new();
+    let mut ref_para_indices: HashSet<usize> = HashSet::new();
+    let mut in_refs = false;
+    let mut next_auto_num = 0usize;
+
+    for para in &index.paragraphs {
+        let p_xml = para.span.slice(doc_xml);
+        let (plain, has_num_pr, p_style) = extract_para_text_and_meta(p_xml);
+        let trimmed = plain.trim();
+
+        if !in_refs {
+            if is_references_heading(trimmed) {
+                in_refs = true;
+                ref_para_indices.insert(para.index);
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if is_post_references_heading(trimmed, p_style.as_deref()) {
+            in_refs = false;
+            continue;
+        }
+
+        if let Some((num, body)) = parse_numbered_reference_line(trimmed) {
+            ref_para_indices.insert(para.index);
+            next_auto_num = num;
+            ref_map.insert(num, match_reference_text(body, entries));
+        } else if has_num_pr {
+            ref_para_indices.insert(para.index);
+            next_auto_num += 1;
+            ref_map.insert(next_auto_num, match_reference_text(trimmed, entries));
+        } else if trimmed.len() >= 15 && extract_4digit_year(trimmed).is_some() {
+            // Continuation or unnumbered ref-like paragraph inside References section: protect from relinking.
+            ref_para_indices.insert(para.index);
+        }
+    }
+
+    let count = ref_map.len();
+    Ok((ref_map, ref_para_indices, count))
+}
+
+fn extract_doi_from_text(text: &str) -> Option<String> {
+    for tok in text.split_whitespace() {
+        let cleaned = strip_doi_prefix(tok)
+            .trim_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | ']' | '>'))
+            .to_ascii_lowercase();
+        if cleaned.starts_with("10.") && cleaned.contains('/') && cleaned.len() >= 8 {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+fn normalize_alnum_words(s: &str) -> Vec<String> {
+    let folded = fold_latin_accents(s);
+    folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect()
+}
+
+fn match_reference_text(ref_body: &str, entries: &[BibEntry]) -> RefListResolution {
+    if entries.is_empty() {
+        return RefListResolution::Unmatched {
+            reason: "reference library is empty".to_string(),
+        };
+    }
+
+    // 1. Exact DOI match if present in reference line.
+    if let Some(ref_doi) = extract_doi_from_text(ref_body) {
+        let doi_hits: Vec<&BibEntry> = entries
+            .iter()
+            .filter(|e| {
+                e.csl_json
+                    .get("DOI")
+                    .or_else(|| e.csl_json.get("doi"))
+                    .and_then(|v| v.as_str())
+                    .map(|d| strip_doi_prefix(d).to_ascii_lowercase())
+                    .is_some_and(|d| d == ref_doi)
+            })
+            .collect();
+        if doi_hits.len() == 1 {
+            return RefListResolution::Unique {
+                entry: doi_hits[0].clone(),
+                confidence: RelinkConfidence::High,
+                score: 0.99,
+                reason: format!("matched reference entry via DOI {ref_doi}"),
+            };
+        } else if doi_hits.len() > 1 {
+            return RefListResolution::Ambiguous {
+                candidate_keys: doi_hits.iter().map(|e| e.key.clone()).collect(),
+                reason: format!("DOI {ref_doi} matched {} library entries", doi_hits.len()),
+            };
+        }
+    }
+
+    let ref_norm_joined = normalize_alnum_words(ref_body).join(" ");
+    let ref_words: HashSet<String> = normalize_alnum_words(ref_body).into_iter().collect();
+
+    let mut title_hits: Vec<(&BibEntry, bool, bool)> = Vec::new();
+    let mut author_year_hits: Vec<(&BibEntry, bool, usize)> = Vec::new();
+
+    for entry in entries {
+        let yr_ok = !entry.year.trim().is_empty() && ref_body.contains(entry.year.trim());
+        let auth_ok = !entry.first_author.trim().is_empty()
+            && entry.first_author != "Unknown"
+            && author_surname_matches_text(&entry.first_author, ref_body);
+
+        let title_words = normalize_alnum_words(&entry.title);
+        let title_joined = title_words.join(" ");
+        let exact_title_hit = title_words.len() >= 2
+            && title_joined.len() >= 10
+            && ref_norm_joined.contains(&title_joined);
+
+        let sig_words: Vec<&String> = title_words.iter().filter(|w| w.len() >= 4).collect();
+        let overlap_count = sig_words.iter().filter(|w| ref_words.contains(**w)).count();
+        let strong_title_overlap = !sig_words.is_empty()
+            && overlap_count * 10 >= sig_words.len() * 7
+            && overlap_count >= 2;
+
+        if exact_title_hit && (yr_ok || auth_ok || entry.year.trim().is_empty()) {
+            title_hits.push((entry, auth_ok, yr_ok));
+        } else if auth_ok && yr_ok {
+            let journal_hit = entry
+                .csl_json
+                .get("container-title")
+                .and_then(|v| v.as_str())
+                .map(normalize_alnum_words)
+                .filter(|jw| !jw.is_empty())
+                .is_some_and(|jw| ref_norm_joined.contains(&jw.join(" ")));
+            author_year_hits.push((entry, journal_hit || strong_title_overlap, overlap_count));
+        }
+    }
+
+    if title_hits.len() == 1 {
+        return RefListResolution::Unique {
+            entry: title_hits[0].0.clone(),
+            confidence: RelinkConfidence::High,
+            score: 0.95,
+            reason: "matched reference list entry by title and author/year".to_string(),
+        };
+    } else if title_hits.len() > 1 {
+        let refined: Vec<&BibEntry> = title_hits
+            .iter()
+            .filter(|(_, a, y)| *a && *y)
+            .map(|(e, _, _)| *e)
+            .collect();
+        if refined.len() == 1 {
+            return RefListResolution::Unique {
+                entry: refined[0].clone(),
+                confidence: RelinkConfidence::High,
+                score: 0.93,
+                reason: "matched reference list entry by title, author, and year".to_string(),
+            };
+        }
+        return RefListResolution::Ambiguous {
+            candidate_keys: title_hits.iter().map(|(e, _, _)| e.key.clone()).collect(),
+            reason: format!(
+                "reference entry title matched {} library items",
+                title_hits.len()
+            ),
+        };
+    }
+
+    if author_year_hits.len() == 1 {
+        let (entry, extra_ok, _) = author_year_hits[0];
+        let (conf, score, reason) = if extra_ok {
+            (
+                RelinkConfidence::High,
+                0.88,
+                "matched reference list entry by author, year, and journal/title overlap"
+                    .to_string(),
+            )
+        } else {
+            (
+                RelinkConfidence::Medium,
+                0.76,
+                "matched reference list entry uniquely by first author and year".to_string(),
+            )
+        };
+        return RefListResolution::Unique {
+            entry: entry.clone(),
+            confidence: conf,
+            score,
+            reason,
+        };
+    } else if author_year_hits.len() > 1 {
+        let strong: Vec<&BibEntry> = author_year_hits
+            .iter()
+            .filter(|(_, extra, _)| *extra)
+            .map(|(e, _, _)| *e)
+            .collect();
+        if strong.len() == 1 {
+            return RefListResolution::Unique {
+                entry: strong[0].clone(),
+                confidence: RelinkConfidence::High,
+                score: 0.86,
+                reason: "disambiguated reference list entry via journal/title overlap".to_string(),
+            };
+        }
+        return RefListResolution::Ambiguous {
+            candidate_keys: author_year_hits
+                .iter()
+                .map(|(e, _, _)| e.key.clone())
+                .collect(),
+            reason: format!(
+                "reference list entry matched {} library items on author + year",
+                author_year_hits.len()
+            ),
+        };
+    }
+
+    RefListResolution::Unmatched {
+        reason: "no library entry matched this numbered reference".to_string(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthorPatternKind {
+    Single,
+    TwoAuthors,
+    EtAl,
+}
+
+struct AuthorYearSeg {
+    author1: String,
+    author2: Option<String>,
+    year: String,
+    kind: AuthorPatternKind,
+    prefix: Option<String>,
+    locator: Option<String>,
+    label: Option<String>,
+}
+
+enum CandidateKind {
+    AuthorYear(Vec<AuthorYearSeg>),
+    Numeric(Vec<usize>),
+}
+
+struct PlainCandidate {
+    start: usize,
+    end: usize,
+    display_text: String,
+    superscript: bool,
+    kind: CandidateKind,
+}
+
+fn scan_plain_citation_candidates(cluster: &EditableCluster) -> Vec<PlainCandidate> {
+    let mut out = Vec::new();
+    let mut covered_ranges: Vec<(usize, usize)> = Vec::new();
+
+    // 1. Scan contiguous superscript numeric runs first (e.g. `1`, `1,2`, `1–3`, `[1]`).
+    let mut run_offset = 0usize;
+    let runs = &cluster.runs;
+    let mut r_idx = 0usize;
+    while r_idx < runs.len() {
+        let r_start = run_offset;
+        if is_superscript_rpr(runs[r_idx].rpr_xml.as_deref()) {
+            let mut group_end = r_start + runs[r_idx].text.len();
+            let mut group_text = runs[r_idx].text.clone();
+            let mut j = r_idx + 1;
+            while j < runs.len() && is_superscript_rpr(runs[j].rpr_xml.as_deref()) {
+                group_end += runs[j].text.len();
+                group_text.push_str(&runs[j].text);
+                j += 1;
+            }
+            let trimmed = group_text.trim();
+            let before_text = &cluster.combined_text[..r_start];
+            if !trimmed.is_empty() && !looks_like_math_or_unit_superscript(before_text, trimmed) {
+                let inner = trimmed
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(trimmed);
+                if let Some(nums) = parse_numeric_list(inner) {
+                    let lead_ws = group_text.len() - group_text.trim_start().len();
+                    let trail_ws = group_text.len() - group_text.trim_end().len();
+                    let s = r_start + lead_ws;
+                    let e = group_end - trail_ws;
+                    if s < e {
+                        covered_ranges.push((s, e));
+                        out.push(PlainCandidate {
+                            start: s,
+                            end: e,
+                            display_text: trimmed.to_string(),
+                            superscript: true,
+                            kind: CandidateKind::Numeric(nums),
+                        });
+                    }
+                }
+            }
+            run_offset = group_end;
+            r_idx = j;
+        } else {
+            run_offset += runs[r_idx].text.len();
+            r_idx += 1;
+        }
+    }
+
+    // 2. Scan plain-text `(...)` author-year and `[...]` numeric markers in combined_text.
+    let text = &cluster.combined_text;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if covered_ranges.iter().any(|&(s, e)| i >= s && i < e) {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            if let Some(rel_close) = find_simple_paren_close(&text[i + 1..]) {
+                let end = i + 1 + rel_close + 1;
+                if !covered_ranges.iter().any(|&(s, e)| i < e && end > s) {
+                    let inner = &text[i + 1..end - 1];
+                    if let Some(segs) = parse_parenthetical_author_year(inner) {
+                        out.push(PlainCandidate {
+                            start: i,
+                            end,
+                            display_text: text[i..end].to_string(),
+                            superscript: false,
+                            kind: CandidateKind::AuthorYear(segs),
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        } else if bytes[i] == b'[' {
+            if let Some(rel_close) = text[i + 1..].find(']') {
+                let end = i + 1 + rel_close + 1;
+                let inner = &text[i + 1..end - 1];
+                if !inner.contains('[')
+                    && !inner.contains('\n')
+                    && !covered_ranges.iter().any(|&(s, e)| i < e && end > s)
+                {
+                    if let Some(nums) = parse_numeric_list(inner) {
+                        out.push(PlainCandidate {
+                            start: i,
+                            end,
+                            display_text: text[i..end].to_string(),
+                            superscript: false,
+                            kind: CandidateKind::Numeric(nums),
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+
+    out.sort_by_key(|c| c.start);
+    out
+}
+
+fn is_superscript_rpr(rpr_xml: Option<&str>) -> bool {
+    let Some(raw) = rpr_xml else {
+        return false;
+    };
+    raw.contains("vertAlign") && raw.contains("superscript")
+}
+
+fn looks_like_math_or_unit_superscript(before: &str, sup_trimmed: &str) -> bool {
+    if sup_trimmed.starts_with('-')
+        || sup_trimmed.starts_with('\u{2212}')
+        || sup_trimmed.starts_with('+')
+    {
+        return true;
+    }
+    let b = before.trim_end();
+    if b.is_empty() {
+        return true;
+    }
+    if b.ends_with("10")
+        || b.ends_with('=')
+        || b.ends_with('+')
+        || b.ends_with('-')
+        || b.ends_with('\u{2212}')
+        || b.ends_with('^')
+        || b.ends_with('*')
+        || b.ends_with('/')
+        || b.ends_with('(')
+    {
+        return true;
+    }
+    // Single-letter or unit abbreviations right before superscript (e.g. m^2, s^-1, km^2, x^2).
+    if let Some(last_tok) = b
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | ',' | ';'))
+        .last()
+    {
+        if matches!(
+            last_tok,
+            "m" | "cm"
+                | "mm"
+                | "km"
+                | "s"
+                | "kg"
+                | "g"
+                | "yr"
+                | "hPa"
+                | "Pa"
+                | "K"
+                | "W"
+                | "J"
+                | "N"
+                | "V"
+                | "A"
+                | "Hz"
+                | "x"
+                | "y"
+                | "z"
+                | "n"
+                | "R"
+                | "r"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_simple_paren_close(after_open: &str) -> Option<usize> {
+    for (idx, ch) in after_open.char_indices() {
+        if ch == '(' || ch == '\n' || ch == '\r' {
+            return None;
+        }
+        if ch == ')' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn parse_numeric_list(raw: &str) -> Option<Vec<usize>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('@') {
+        return None;
+    }
+    let mut nums = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            return None;
+        }
+        let range_sep = if p.contains('\u{2013}') {
+            Some('\u{2013}')
+        } else if p.contains('-') {
+            Some('-')
+        } else {
+            None
+        };
+        if let Some(sep) = range_sep {
+            let (a_str, b_str) = p.split_once(sep)?;
+            let a = a_str.trim().parse::<usize>().ok()?;
+            let b = b_str.trim().parse::<usize>().ok()?;
+            if a == 0 || b < a || b - a > 20 || b > 999 {
+                return None;
+            }
+            for n in a..=b {
+                nums.push(n);
+            }
+        } else {
+            let n = p.parse::<usize>().ok()?;
+            if !(1..=999).contains(&n) {
+                return None;
+            }
+            nums.push(n);
+        }
+    }
+    if nums.is_empty() { None } else { Some(nums) }
+}
+
+fn parse_parenthetical_author_year(inner: &str) -> Option<Vec<AuthorYearSeg>> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() || trimmed.contains('=') || trimmed.contains('<') || trimmed.contains('>')
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    for raw_seg in trimmed.split(';') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        out.push(parse_single_author_year_seg(seg)?);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn parse_single_author_year_seg(seg: &str) -> Option<AuthorYearSeg> {
+    let mut body = seg.trim();
+    let mut prefix: Option<String> = None;
+    for pfx in [
+        "see also ",
+        "see ",
+        "cf. ",
+        "e.g., ",
+        "e.g. ",
+        "for example, ",
+    ] {
+        if body.len() > pfx.len() && body[..pfx.len()].eq_ignore_ascii_case(pfx) {
+            prefix = Some(body[..pfx.len()].to_string());
+            body = body[pfx.len()..].trim();
+            break;
+        }
+    }
+
+    // Optional trailing locator after year, e.g. "Smith et al., 2020, p. 12".
+    let (head_with_year, locator, label) = split_trailing_locator(body);
+
+    // Must end with a 4-digit year in 1800..=2100.
+    let h_trimmed = head_with_year.trim();
+    if h_trimmed.len() < 6 {
+        return None;
+    }
+    let bytes = h_trimmed.as_bytes();
+    let tail_start = h_trimmed.len().checked_sub(4)?;
+    let year_slice = &h_trimmed[tail_start..];
+    if !bytes[tail_start..].iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y_num: u16 = year_slice.parse().ok()?;
+    if !(1800..=2100).contains(&y_num) {
+        return None;
+    }
+    // Ensure year is preceded by whitespace or comma (not e.g. `foo2020`).
+    let before_year = &h_trimmed[..tail_start];
+    if !before_year.ends_with(|c: char| c.is_whitespace() || c == ',') {
+        return None;
+    }
+    let author_part = before_year
+        .trim_end_matches(|c: char| c.is_whitespace() || c == ',')
+        .trim();
+    if author_part.is_empty() {
+        return None;
+    }
+
+    let (author1, author2, kind) = if let Some(base) = strip_et_al_suffix(author_part) {
+        (base.to_string(), None, AuthorPatternKind::EtAl)
+    } else if let Some((a1, a2)) = split_two_authors(author_part) {
+        (
+            a1.to_string(),
+            Some(a2.to_string()),
+            AuthorPatternKind::TwoAuthors,
+        )
+    } else {
+        (author_part.to_string(), None, AuthorPatternKind::Single)
+    };
+
+    if !is_plausible_author_token(&author1) {
+        return None;
+    }
+    if let Some(ref a2) = author2 {
+        if !is_plausible_author_token(a2) {
+            return None;
+        }
+    }
+
+    Some(AuthorYearSeg {
+        author1,
+        author2,
+        year: year_slice.to_string(),
+        kind,
+        prefix,
+        locator,
+        label,
+    })
+}
+
+fn split_trailing_locator(body: &str) -> (&str, Option<String>, Option<String>) {
+    for marker in [", pp.", ", p.", ", chap.", ", sec.", ", Fig.", ", Table"] {
+        if let Some(idx) = body.find(marker) {
+            let head = &body[..idx];
+            let rest = body[idx + 2..].trim();
+            let (loc, lbl, _) = parse_bracket_locator_and_suffix(rest);
+            if loc.is_some() {
+                return (head, loc, lbl);
+            }
+        }
+    }
+    (body, None, None)
+}
+
+fn strip_et_al_suffix(s: &str) -> Option<&str> {
+    let t = s.trim();
+    for sfx in ["et al.", "et al", "等"] {
+        if t.len() > sfx.len() && t[t.len() - sfx.len()..].eq_ignore_ascii_case(sfx) {
+            let head = t[..t.len() - sfx.len()].trim_end_matches(',').trim();
+            if !head.is_empty() {
+                return Some(head);
+            }
+        }
+    }
+    None
+}
+
+fn split_two_authors(s: &str) -> Option<(&str, &str)> {
+    for sep in [" & ", " and ", "、"] {
+        if let Some((a, b)) = s.split_once(sep) {
+            let at = a.trim().trim_end_matches(',');
+            let bt = b.trim();
+            if !at.is_empty() && !bt.is_empty() && !bt.contains('&') {
+                return Some((at, bt));
+            }
+        }
+    }
+    None
+}
+
+fn is_plausible_author_token(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.is_empty() || t.len() > 64 {
+        return false;
+    }
+    if t.chars()
+        .any(|c| c.is_ascii_digit() || matches!(c, '=' | '<' | '>' | '/' | '*' | ':'))
+    {
+        return false;
+    }
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.is_empty() || words.len() > 5 {
+        return false;
+    }
+    let first_lower = words[0].trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        first_lower.as_str(),
+        "fig"
+            | "figure"
+            | "table"
+            | "eq"
+            | "equation"
+            | "section"
+            | "sec"
+            | "chapter"
+            | "appendix"
+            | "supplement"
+            | "panel"
+            | "model"
+            | "run"
+            | "case"
+            | "step"
+            | "scenario"
+            | "phase"
+            | "part"
+            | "page"
+            | "vol"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "for"
+            | "from"
+            | "since"
+            | "until"
+            | "before"
+            | "after"
+            | "during"
+            | "between"
+            | "around"
+            | "circa"
+            | "ca"
+            | "early"
+            | "late"
+            | "mid"
+            | "year"
+            | "years"
+            | "january"
+            | "february"
+            | "march"
+            | "april"
+            | "may"
+            | "june"
+            | "july"
+            | "august"
+            | "september"
+            | "october"
+            | "november"
+            | "december"
+            | "spring"
+            | "summer"
+            | "autumn"
+            | "fall"
+            | "winter"
+    ) {
+        return false;
+    }
+    // Must contain at least one uppercase ASCII letter or non-ASCII alphabetic char (e.g. CJK/accented).
+    t.chars()
+        .any(|c| c.is_ascii_uppercase() || (!c.is_ascii() && c.is_alphabetic()))
+}
+
+fn fold_latin_accents(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
+            'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' | 'Ā' | 'Ă' | 'Ą' => out.push('A'),
+            'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => out.push('e'),
+            'É' | 'È' | 'Ê' | 'Ë' | 'Ē' | 'Ė' | 'Ę' | 'Ě' => out.push('E'),
+            'í' | 'ì' | 'î' | 'ï' | 'ī' | 'į' | 'ı' => out.push('i'),
+            'Í' | 'Ì' | 'Î' | 'Ï' | 'Ī' | 'Į' | 'İ' => out.push('I'),
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' | 'ő' => out.push('o'),
+            'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' | 'Ō' | 'Ő' => out.push('O'),
+            'ú' | 'ù' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => out.push('u'),
+            'Ú' | 'Ù' | 'Û' | 'Ü' | 'Ū' | 'Ů' | 'Ű' => out.push('U'),
+            'ñ' | 'ń' | 'ň' => out.push('n'),
+            'Ñ' | 'Ń' | 'Ň' => out.push('N'),
+            'ç' | 'ć' | 'č' | 'ċ' => out.push('c'),
+            'Ç' | 'Ć' | 'Č' | 'Ċ' => out.push('C'),
+            'š' | 'ś' | 'ş' => out.push('s'),
+            'Š' | 'Ś' | 'Ş' => out.push('S'),
+            'ž' | 'ź' | 'ż' => out.push('z'),
+            'Ž' | 'Ź' | 'Ż' => out.push('Z'),
+            'ř' => out.push('r'),
+            'Ř' => out.push('R'),
+            'ł' => out.push('l'),
+            'Ł' => out.push('L'),
+            'ý' | 'ÿ' => out.push('y'),
+            'Ý' | 'Ÿ' => out.push('Y'),
+            'ß' => out.push_str("ss"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn normalize_surname(s: &str) -> String {
+    let t = s.trim();
+    fold_latin_accents(t).to_lowercase()
+}
+
+fn author_surname_matches_text(surname: &str, text: &str) -> bool {
+    let norm_sur = normalize_surname(surname);
+    if norm_sur.is_empty() {
+        return false;
+    }
+    let norm_text = fold_latin_accents(text).to_lowercase();
+    for (idx, _) in norm_text.match_indices(&norm_sur) {
+        let before_ok = idx == 0
+            || !norm_text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric());
+        let after_idx = idx + norm_sur.len();
+        let after_ok = after_idx == norm_text.len()
+            || !norm_text[after_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn entry_authors_surnames(entry: &BibEntry) -> Vec<String> {
+    if let Some(arr) = entry.csl_json.get("author").and_then(|v| v.as_array()) {
+        let list: Vec<String> = arr
+            .iter()
+            .filter_map(|p| {
+                p.get("family")
+                    .or_else(|| p.get("literal"))
+                    .or_else(|| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .collect();
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    if !entry.first_author.trim().is_empty() && entry.first_author != "Unknown" {
+        vec![entry.first_author.trim().to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+enum PlainResolution {
+    Matched {
+        items: Vec<ResolvedCitationItem>,
+        confidence: RelinkConfidence,
+        score: f32,
+        reason: String,
+    },
+    Ambiguous {
+        candidate_keys: Vec<String>,
+        reason: String,
+    },
+    Unmatched {
+        reason: String,
+    },
+}
+
+fn resolve_plain_candidate(
+    cand: &PlainCandidate,
+    marker_raw: &str,
+    entries: &[BibEntry],
+    ref_map: &HashMap<usize, RefListResolution>,
+) -> PlainResolution {
+    match &cand.kind {
+        CandidateKind::Numeric(nums) => {
+            if ref_map.is_empty() {
+                return PlainResolution::Unmatched {
+                    reason: format!(
+                        "no in-document References/Bibliography list found to resolve numeric marker {marker_raw}"
+                    ),
+                };
+            }
+            let mut items = Vec::with_capacity(nums.len());
+            let mut min_conf = RelinkConfidence::High;
+            let mut min_score = 1.0f32;
+            let mut reasons = Vec::new();
+            for &n in nums {
+                match ref_map.get(&n) {
+                    Some(RefListResolution::Unique {
+                        entry,
+                        confidence,
+                        score,
+                        reason,
+                    }) => {
+                        if *confidence == RelinkConfidence::Medium {
+                            min_conf = RelinkConfidence::Medium;
+                        }
+                        min_score = min_score.min(*score);
+                        reasons.push(format!("[{n}] {reason}"));
+                        items.push(ResolvedCitationItem {
+                            entry: entry.clone(),
+                            spec: CitationItemSpec {
+                                key: entry.key.clone(),
+                                ..Default::default()
+                            },
+                        });
+                    }
+                    Some(RefListResolution::Ambiguous {
+                        candidate_keys,
+                        reason,
+                    }) => {
+                        return PlainResolution::Ambiguous {
+                            candidate_keys: candidate_keys.clone(),
+                            reason: format!("reference [{n}] is ambiguous: {reason}"),
+                        };
+                    }
+                    Some(RefListResolution::Unmatched { reason }) => {
+                        return PlainResolution::Unmatched {
+                            reason: format!("reference [{n}] unmatched: {reason}"),
+                        };
+                    }
+                    None => {
+                        return PlainResolution::Unmatched {
+                            reason: format!("reference [{n}] not found in References list"),
+                        };
+                    }
+                }
+            }
+            PlainResolution::Matched {
+                items,
+                confidence: min_conf,
+                score: min_score,
+                reason: reasons.join("; "),
+            }
+        }
+        CandidateKind::AuthorYear(segs) => {
+            let mut items = Vec::with_capacity(segs.len());
+            let mut min_conf = RelinkConfidence::High;
+            let mut min_score = 1.0f32;
+            let mut reasons = Vec::new();
+
+            for seg in segs {
+                let target_a1 = normalize_surname(&seg.author1);
+                let year_hits: Vec<&BibEntry> = entries
+                    .iter()
+                    .filter(|e| e.year.trim() == seg.year)
+                    .filter(|e| {
+                        let fa = normalize_surname(&e.first_author);
+                        fa == target_a1 || fa.split_whitespace().last() == Some(target_a1.as_str())
+                    })
+                    .collect();
+
+                if year_hits.is_empty() {
+                    return PlainResolution::Unmatched {
+                        reason: format!(
+                            "no library entry matched author '{}' year {}",
+                            seg.author1, seg.year
+                        ),
+                    };
+                }
+
+                let (chosen, conf, score, rsn) = match seg.kind {
+                    AuthorPatternKind::TwoAuthors => {
+                        let target_a2 = normalize_surname(seg.author2.as_deref().unwrap_or(""));
+                        let exact_two: Vec<&BibEntry> = year_hits
+                            .iter()
+                            .copied()
+                            .filter(|e| {
+                                let auths = entry_authors_surnames(e);
+                                auths.len() >= 2 && normalize_surname(&auths[1]) == target_a2
+                            })
+                            .collect();
+                        if exact_two.len() == 1 {
+                            (
+                                exact_two[0],
+                                RelinkConfidence::High,
+                                0.96,
+                                format!(
+                                    "matched two-author citation ({} & {}, {})",
+                                    seg.author1,
+                                    seg.author2.as_deref().unwrap_or(""),
+                                    seg.year
+                                ),
+                            )
+                        } else if exact_two.len() > 1 {
+                            return PlainResolution::Ambiguous {
+                                candidate_keys: exact_two.iter().map(|e| e.key.clone()).collect(),
+                                reason: format!(
+                                    "{} entries matched {} & {} ({})",
+                                    exact_two.len(),
+                                    seg.author1,
+                                    seg.author2.as_deref().unwrap_or(""),
+                                    seg.year
+                                ),
+                            };
+                        } else if year_hits.len() == 1
+                            && entry_authors_surnames(year_hits[0]).len() <= 1
+                        {
+                            (
+                                year_hits[0],
+                                RelinkConfidence::Medium,
+                                0.72,
+                                format!(
+                                    "matched first author + year ({}) with incomplete coauthor metadata",
+                                    seg.year
+                                ),
+                            )
+                        } else {
+                            return PlainResolution::Unmatched {
+                                reason: format!(
+                                    "second author '{}' did not match candidate entries for {} {}",
+                                    seg.author2.as_deref().unwrap_or(""),
+                                    seg.author1,
+                                    seg.year
+                                ),
+                            };
+                        }
+                    }
+                    AuthorPatternKind::EtAl => {
+                        let multi: Vec<&BibEntry> = year_hits
+                            .iter()
+                            .copied()
+                            .filter(|e| entry_authors_surnames(e).len() >= 2)
+                            .collect();
+                        let pool = if !multi.is_empty() {
+                            &multi
+                        } else {
+                            &year_hits
+                        };
+                        if pool.len() == 1 {
+                            let acount = entry_authors_surnames(pool[0]).len();
+                            if acount >= 3 {
+                                (
+                                    pool[0],
+                                    RelinkConfidence::High,
+                                    0.94,
+                                    format!(
+                                        "unique multi-author match for {} et al. ({})",
+                                        seg.author1, seg.year
+                                    ),
+                                )
+                            } else {
+                                (
+                                    pool[0],
+                                    RelinkConfidence::Medium,
+                                    0.80,
+                                    format!(
+                                        "unique first-author + year match for {} et al. ({})",
+                                        seg.author1, seg.year
+                                    ),
+                                )
+                            }
+                        } else {
+                            return PlainResolution::Ambiguous {
+                                candidate_keys: pool.iter().map(|e| e.key.clone()).collect(),
+                                reason: format!(
+                                    "{} entries matched {} et al. ({})",
+                                    pool.len(),
+                                    seg.author1,
+                                    seg.year
+                                ),
+                            };
+                        }
+                    }
+                    AuthorPatternKind::Single => {
+                        let single_auth: Vec<&BibEntry> = year_hits
+                            .iter()
+                            .copied()
+                            .filter(|e| entry_authors_surnames(e).len() <= 1)
+                            .collect();
+                        let pool = if !single_auth.is_empty() {
+                            &single_auth
+                        } else {
+                            &year_hits
+                        };
+                        if pool.len() == 1 {
+                            (
+                                pool[0],
+                                RelinkConfidence::High,
+                                0.90,
+                                format!(
+                                    "unique author + year match ({}, {})",
+                                    seg.author1, seg.year
+                                ),
+                            )
+                        } else {
+                            return PlainResolution::Ambiguous {
+                                candidate_keys: pool.iter().map(|e| e.key.clone()).collect(),
+                                reason: format!(
+                                    "{} entries matched ({}, {})",
+                                    pool.len(),
+                                    seg.author1,
+                                    seg.year
+                                ),
+                            };
+                        }
+                    }
+                };
+
+                if conf == RelinkConfidence::Medium {
+                    min_conf = RelinkConfidence::Medium;
+                }
+                min_score = min_score.min(score);
+                reasons.push(rsn);
+                items.push(ResolvedCitationItem {
+                    entry: chosen.clone(),
+                    spec: CitationItemSpec {
+                        key: chosen.key.clone(),
+                        locator: seg.locator.clone(),
+                        label: seg.label.clone(),
+                        prefix: seg.prefix.clone(),
+                        suffix: None,
+                        suppress_author: false,
+                    },
+                });
+            }
+
+            PlainResolution::Matched {
+                items,
+                confidence: min_conf,
+                score: min_score,
+                reason: reasons.join("; "),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,5 +2268,159 @@ mod tests {
         let idx = DocumentIndex::parse(&updated).unwrap();
         assert_eq!(idx.fields.len(), 2);
         assert!(validate_citations(&updated, &idx).is_ok());
+    }
+
+    fn lib_entry_authors(
+        key: &str,
+        authors: &[&str],
+        year: &str,
+        title: &str,
+        doi: &str,
+    ) -> BibEntry {
+        let author_objs: Vec<Value> = authors.iter().map(|a| json!({ "family": a })).collect();
+        let csl = json!({
+            "id": format!("http://zotero.org/users/99/items/{key}"),
+            "citation-key": key,
+            "type": "article-journal",
+            "title": title,
+            "author": author_objs,
+            "DOI": doi,
+            "issued": { "date-parts": [[year.parse::<i64>().unwrap_or(2024)]] }
+        });
+        BibEntry {
+            key: key.to_string(),
+            uri: format!("http://zotero.org/users/99/items/{key}"),
+            title: title.to_string(),
+            first_author: authors.first().copied().unwrap_or("Unknown").to_string(),
+            year: year.to_string(),
+            csl_json: csl,
+        }
+    }
+
+    #[test]
+    fn relink_plain_citations_matches_author_year_numbered_refs_skips_ambiguous_and_preserves_live()
+    {
+        let entries = vec![
+            lib_entry_authors(
+                "Smith2020",
+                &["Smith", "Jones", "Taylor"],
+                "2020",
+                "Tropical Circulation Trends in Coupled Models",
+                "10.1038/s41558-020-0001",
+            ),
+            lib_entry_authors(
+                "ChenWu2022",
+                &["Chen", "Wu"],
+                "2022",
+                "Subpolar Gyre Heat Transport",
+                "10.1029/2022GL0001",
+            ),
+            lib_entry_authors(
+                "Lee2021a",
+                &["Lee"],
+                "2021",
+                "First Paper on Boundary Layers",
+                "10.1000/lee.2021a",
+            ),
+            lib_entry_authors(
+                "Lee2021b",
+                &["Lee"],
+                "2021",
+                "Second Paper on Boundary Layers",
+                "10.1000/lee.2021b",
+            ),
+            lib_entry_authors(
+                "Existing2019",
+                &["Garcia"],
+                "2019",
+                "Existing Live Citation Work",
+                "10.1000/garcia.2019",
+            ),
+        ];
+
+        let live_field = ZoteroLiveBuilder::build_field_xml(
+            "cidLive1",
+            &[entries[4].clone()],
+            "(Garcia, 2019)",
+            false,
+        )
+        .unwrap();
+
+        let doc = format!(
+            concat!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Earlier work (Smith et al., 2020) and (Chen &amp; Wu, 2022) showed shifts, also see [1] and [1,2].</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Superscript ref</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t xml:space="preserve"> plus ambiguous (Lee, 2021) and unmatched (Unknown, 2099).</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t xml:space="preserve">Live stays: </w:t></w:r>{live}</w:p>"#,
+                r#"<w:p><w:r><w:t>References</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>[1] Smith, A., Jones, B., &amp; Taylor, C. (2020). Tropical Circulation Trends in Coupled Models. doi:10.1038/s41558-020-0001</w:t></w:r></w:p>"#,
+                r#"<w:p><w:r><w:t>[2] Chen, W. &amp; Wu, H. (2022). Subpolar Gyre Heat Transport.</w:t></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            live = live_field
+        );
+
+        // 1. Dry run must perform zero XML edits
+        let (dry_xml, dry_rep) = relink_plain_citations(&doc, &entries, true).unwrap();
+        assert_eq!(dry_xml, doc);
+        assert!(dry_rep.dry_run);
+        assert_eq!(dry_rep.references_parsed, 2);
+        assert_eq!(dry_rep.markers_scanned, 7);
+        assert_eq!(dry_rep.markers_relinked, 0);
+        assert_eq!(dry_rep.high_confidence, 5);
+        assert_eq!(dry_rep.ambiguous, 1);
+        assert_eq!(dry_rep.unmatched, 1);
+
+        // 2. Apply mode splices valid Zotero fields, skips ambiguous/unmatched, preserves live field & References list
+        let (applied_xml, rep) = relink_plain_citations(&doc, &entries, false).unwrap();
+        assert!(!rep.dry_run);
+        assert_eq!(rep.markers_relinked, 5);
+        assert_eq!(rep.ambiguous, 1);
+        assert_eq!(rep.unmatched, 1);
+        assert!(applied_xml.contains("cidLive1"));
+        assert!(applied_xml.contains("(Lee, 2021)"));
+        assert!(applied_xml.contains("(Unknown, 2099)"));
+        assert!(applied_xml.contains("[1] Smith, A."));
+        assert!(!applied_xml.contains("Earlier work (Smith et al., 2020)"));
+        assert!(!applied_xml.contains("see [1] and [1,2]."));
+
+        let amb = rep
+            .items
+            .iter()
+            .find(|it| it.marker == "(Lee, 2021)")
+            .unwrap();
+        assert_eq!(amb.confidence, RelinkConfidence::Ambiguous);
+        assert_eq!(amb.candidate_keys, vec!["Lee2021a", "Lee2021b"]);
+        assert!(!amb.applied);
+
+        let idx = DocumentIndex::parse(&applied_xml).unwrap();
+        // 5 newly relinked + 1 preserved live field = 6 valid Zotero fields
+        assert_eq!(idx.fields.len(), 6);
+        assert!(validate_citations(&applied_xml, &idx).is_ok());
+    }
+
+    #[test]
+    fn relink_plain_citations_skips_numeric_without_references_and_ignores_unit_superscripts() {
+        let entries = vec![lib_entry_authors(
+            "Smith2020",
+            &["Smith"],
+            "2020",
+            "Atmospheric Dynamics",
+            "10.1000/smith.2020",
+        )];
+        let doc = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:p><w:r><w:t>Flux is 10</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t> m</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r><w:r><w:t> and [1] without reference list, plus (in 2020).</w:t></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        let (out, rep) = relink_plain_citations(doc, &entries, false).unwrap();
+        assert_eq!(out, doc);
+        assert_eq!(rep.markers_relinked, 0);
+        assert_eq!(rep.markers_scanned, 1);
+        assert_eq!(rep.unmatched, 1);
+        assert_eq!(rep.items[0].marker, "[1]");
+        assert_eq!(rep.items[0].confidence, RelinkConfidence::Unmatched);
     }
 }

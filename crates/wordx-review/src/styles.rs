@@ -2250,6 +2250,571 @@ pub fn harden_toc_styles(
     ))
 }
 
+const DEFAULT_BIB_HANGING_TWIPS: u32 = 420;
+const DEFAULT_BIB_SPACE_AFTER_TWIPS: u32 = 120;
+const DEFAULT_BIB_LINE_TWIPS: u32 = 240;
+
+fn default_bib_hanging_twips() -> u32 {
+    DEFAULT_BIB_HANGING_TWIPS
+}
+
+/// Options controlling [`harden_bibliography_styles`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardenBibliographyStyleOptions {
+    /// Latin font family (defaults to `"Times New Roman"` when `None` or empty).
+    #[serde(default)]
+    pub font: Option<String>,
+    /// East Asian (CJK) font family (defaults to `"SimSun"` when `None` or empty).
+    #[serde(default)]
+    pub east_asia_font: Option<String>,
+    /// Hanging indentation in twips applied to `w:left` and `w:hanging` (defaults to `420`).
+    #[serde(default = "default_bib_hanging_twips")]
+    pub hanging_twips: u32,
+    /// Optional paragraph space before in twips (`w:before`).
+    #[serde(default)]
+    pub space_before_twips: Option<u32>,
+    /// Optional paragraph space after in twips (`w:after`).
+    #[serde(default)]
+    pub space_after_twips: Option<u32>,
+    /// Optional line spacing specification (`w:line` / `w:lineRule`).
+    #[serde(default)]
+    pub line_spacing: Option<LineSpacingSpec>,
+    /// Create a `"Bibliography"` paragraph style if none is present (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub create_if_missing: bool,
+    /// Also create `"ZoteroBibliography"` if missing (defaults to `false`).
+    #[serde(default)]
+    pub create_zotero_bibliography: bool,
+    /// When `true`, compute report without mutating `styles_xml`.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl Default for HardenBibliographyStyleOptions {
+    fn default() -> Self {
+        Self {
+            font: None,
+            east_asia_font: None,
+            hanging_twips: DEFAULT_BIB_HANGING_TWIPS,
+            space_before_twips: None,
+            space_after_twips: None,
+            line_spacing: None,
+            create_if_missing: true,
+            create_zotero_bibliography: false,
+            dry_run: false,
+        }
+    }
+}
+
+/// Summary returned by [`harden_bibliography_styles`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardenBibliographyStyleReport {
+    pub latin_font: String,
+    pub east_asia_font: String,
+    pub hanging_twips: u32,
+    pub styles_updated: usize,
+    pub styles_created: usize,
+    pub updated_styles: Vec<String>,
+    pub created_styles: Vec<String>,
+    pub unchanged_styles: Vec<String>,
+    pub dry_run: bool,
+}
+
+fn normalize_bib_key(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_'))
+        .collect()
+}
+
+fn is_bibliography_style_alias(raw: &str) -> bool {
+    matches!(
+        normalize_bib_key(raw).as_str(),
+        "bibliography" | "zoterobibliography" | "参考文献"
+    )
+}
+
+fn is_zotero_bibliography_alias(raw: &str) -> bool {
+    normalize_bib_key(raw) == "zoterobibliography"
+}
+
+fn rfonts_already_hardened(existing: Option<&str>, latin: &str, east_asia: &str) -> bool {
+    let Some(raw) = existing else {
+        return false;
+    };
+    let mut reader = Reader::from_str(raw);
+    let (Ok(Event::Empty(e)) | Ok(Event::Start(e))) = reader.read_event() else {
+        return false;
+    };
+    let mut ascii = None;
+    let mut h_ansi = None;
+    let mut cs = None;
+    let mut ea = None;
+    for attr in e.attributes().flatten() {
+        let k = attr.key.as_ref();
+        if matches!(
+            k,
+            "w:asciiTheme" | "w:hAnsiTheme" | "w:eastAsiaTheme" | "w:cstheme"
+        ) {
+            return false;
+        }
+        let val = attr.value.to_string();
+        match k {
+            "w:ascii" => ascii = Some(val),
+            "w:hAnsi" => h_ansi = Some(val),
+            "w:cs" => cs = Some(val),
+            "w:eastAsia" => ea = Some(val),
+            _ => {}
+        }
+    }
+    ascii.as_deref() == Some(latin)
+        && h_ansi.as_deref() == Some(latin)
+        && cs.as_deref() == Some(latin)
+        && ea.as_deref() == Some(east_asia)
+}
+
+fn snap_to_grid_already_zero(existing: Option<&str>) -> bool {
+    let Some(raw) = existing else {
+        return false;
+    };
+    let mut reader = Reader::from_str(raw);
+    if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+        return read_attr(&e, "w:val").is_some_and(|v| v.trim() == "0");
+    }
+    false
+}
+
+fn build_bib_ind_xml(existing: Option<&str>, hanging_twips: u32) -> (String, bool) {
+    let target_str = hanging_twips.to_string();
+    let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+    let mut already_matches = false;
+    if let Some(raw) = existing {
+        let mut reader = Reader::from_str(raw);
+        if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+            let mut left = None;
+            let mut hanging = None;
+            let mut has_first_line = false;
+            for attr in e.attributes().flatten() {
+                let k = attr.key.as_ref().to_string();
+                let v = attr.value.to_string();
+                match k.as_str() {
+                    "w:left" => left = Some(v.clone()),
+                    "w:hanging" => hanging = Some(v.clone()),
+                    "w:firstLine" => {
+                        has_first_line = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                attrs.insert(k, v);
+            }
+            if left.as_deref() == Some(target_str.as_str())
+                && hanging.as_deref() == Some(target_str.as_str())
+                && !has_first_line
+            {
+                already_matches = true;
+            }
+        }
+    }
+    if already_matches {
+        return (existing.unwrap().to_string(), false);
+    }
+    attrs.insert("w:left".to_string(), target_str.clone());
+    attrs.insert("w:hanging".to_string(), target_str);
+    let rendered: Vec<String> = attrs
+        .into_iter()
+        .map(|(k, v)| format!(r#"{k}="{}""#, escape_xml_attr(&v)))
+        .collect();
+    (format!("<w:ind {}/>", rendered.join(" ")), true)
+}
+
+fn line_spacing_attrs(ls: LineSpacingSpec) -> (String, &'static str) {
+    match ls {
+        LineSpacingSpec::Multiple(m) => (((m * 240.0).round() as u32).to_string(), "auto"),
+        LineSpacingSpec::ExactPt(pt) => (((pt * 20.0).round() as u32).to_string(), "exact"),
+        LineSpacingSpec::AtLeastPt(pt) => (((pt * 20.0).round() as u32).to_string(), "atLeast"),
+    }
+}
+
+fn build_bib_spacing_xml(
+    existing: Option<&str>,
+    opts: &HardenBibliographyStyleOptions,
+) -> (String, bool) {
+    let has_explicit = opts.space_before_twips.is_some()
+        || opts.space_after_twips.is_some()
+        || opts.line_spacing.is_some();
+
+    if let Some(raw) = existing {
+        if !has_explicit {
+            return (raw.to_string(), false);
+        }
+        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
+        let mut reader = Reader::from_str(raw);
+        if let Ok(Event::Empty(e)) | Ok(Event::Start(e)) = reader.read_event() {
+            for attr in e.attributes().flatten() {
+                attrs.insert(attr.key.as_ref().to_string(), attr.value.to_string());
+            }
+        }
+        let mut changed = false;
+        if let Some(b) = opts.space_before_twips {
+            let bs = b.to_string();
+            if attrs.get("w:before") != Some(&bs) {
+                attrs.insert("w:before".to_string(), bs);
+                changed = true;
+            }
+        }
+        if let Some(a) = opts.space_after_twips {
+            let as_str = a.to_string();
+            if attrs.get("w:after") != Some(&as_str) {
+                attrs.insert("w:after".to_string(), as_str);
+                changed = true;
+            }
+        }
+        if let Some(ls) = opts.line_spacing {
+            let (lv, lr) = line_spacing_attrs(ls);
+            if attrs.get("w:line") != Some(&lv)
+                || attrs.get("w:lineRule").map(String::as_str) != Some(lr)
+            {
+                attrs.insert("w:line".to_string(), lv);
+                attrs.insert("w:lineRule".to_string(), lr.to_string());
+                changed = true;
+            }
+        }
+        if !changed {
+            return (raw.to_string(), false);
+        }
+        let rendered: Vec<String> = attrs
+            .into_iter()
+            .map(|(k, v)| format!(r#"{k}="{}""#, escape_xml_attr(&v)))
+            .collect();
+        return (format!("<w:spacing {}/>", rendered.join(" ")), true);
+    }
+
+    let mut parts = Vec::new();
+    if let Some(b) = opts.space_before_twips {
+        parts.push(format!(r#"w:before="{b}""#));
+    }
+    let after = opts
+        .space_after_twips
+        .unwrap_or(DEFAULT_BIB_SPACE_AFTER_TWIPS);
+    if opts.space_after_twips.is_some() || !has_explicit {
+        parts.push(format!(r#"w:after="{after}""#));
+    }
+    if let Some(ls) = opts.line_spacing {
+        let (lv, lr) = line_spacing_attrs(ls);
+        parts.push(format!(r#"w:line="{lv}" w:lineRule="{lr}""#));
+    } else if !has_explicit {
+        parts.push(format!(
+            r#"w:line="{DEFAULT_BIB_LINE_TWIPS}" w:lineRule="auto""#
+        ));
+    }
+    (format!("<w:spacing {}/>", parts.join(" ")), true)
+}
+
+fn ensure_sorted_by_rank(children: &mut Vec<(String, String)>, rank_fn: fn(&str) -> u8) {
+    let sorted = children
+        .windows(2)
+        .all(|w| rank_fn(&w[0].0) <= rank_fn(&w[1].0));
+    if !sorted {
+        children.sort_by_key(|(name, _)| rank_fn(name));
+    }
+}
+
+fn harden_existing_bib_style_xml(
+    existing_style_xml: &str,
+    opts: &HardenBibliographyStyleOptions,
+    latin_font: &str,
+    east_asia_font: &str,
+) -> Result<String, ReviewError> {
+    let (open_tag, mut children) = parse_direct_children(existing_style_xml)?;
+
+    // 1. Harden <w:pPr> in strict CT_PPr order: snapToGrid (23) -> spacing (24) -> ind (25)
+    let existing_ppr = children
+        .iter()
+        .find(|(n, _)| n == "w:pPr")
+        .map(|(_, r)| r.as_str())
+        .map(str::to_string);
+    let (ppr_open, mut ppr_children) = if let Some(ref raw) = existing_ppr {
+        parse_direct_children(raw)?
+    } else {
+        ("<w:pPr>".to_string(), Vec::new())
+    };
+
+    let existing_snap = ppr_children
+        .iter()
+        .find(|(n, _)| n == "w:snapToGrid")
+        .map(|(_, r)| r.as_str());
+    if !snap_to_grid_already_zero(existing_snap) {
+        upsert_ranked_child(
+            &mut ppr_children,
+            "w:snapToGrid",
+            r#"<w:snapToGrid w:val="0"/>"#.to_string(),
+            toc_ppr_child_rank,
+        );
+    }
+
+    let existing_spacing = ppr_children
+        .iter()
+        .find(|(n, _)| n == "w:spacing")
+        .map(|(_, r)| r.as_str());
+    let (spacing_xml, spacing_changed) = build_bib_spacing_xml(existing_spacing, opts);
+    if spacing_changed {
+        upsert_ranked_child(
+            &mut ppr_children,
+            "w:spacing",
+            spacing_xml,
+            toc_ppr_child_rank,
+        );
+    }
+
+    let existing_ind = ppr_children
+        .iter()
+        .find(|(n, _)| n == "w:ind")
+        .map(|(_, r)| r.as_str());
+    let (ind_xml, ind_changed) = build_bib_ind_xml(existing_ind, opts.hanging_twips);
+    if ind_changed {
+        upsert_ranked_child(&mut ppr_children, "w:ind", ind_xml, toc_ppr_child_rank);
+    }
+
+    ensure_sorted_by_rank(&mut ppr_children, toc_ppr_child_rank);
+    let ppr_inner: String = ppr_children.into_iter().map(|(_, r)| r).collect();
+    let new_ppr = format!("{ppr_open}{ppr_inner}</w:pPr>");
+    if existing_ppr.as_deref() != Some(new_ppr.as_str()) {
+        upsert_ranked_child(&mut children, "w:pPr", new_ppr, toc_style_child_rank);
+    }
+
+    // 2. Harden <w:rPr> in strict CT_RPr order: rFonts (2) -> ...
+    let existing_rpr = children
+        .iter()
+        .find(|(n, _)| n == "w:rPr")
+        .map(|(_, r)| r.as_str())
+        .map(str::to_string);
+    let (rpr_open, mut rpr_children) = if let Some(ref raw) = existing_rpr {
+        parse_direct_children(raw)?
+    } else {
+        ("<w:rPr>".to_string(), Vec::new())
+    };
+    let existing_rfonts = rpr_children
+        .iter()
+        .find(|(n, _)| n == "w:rFonts")
+        .map(|(_, r)| r.as_str());
+    if !rfonts_already_hardened(existing_rfonts, latin_font, east_asia_font) {
+        let new_rfonts = merge_rfonts_explicit(existing_rfonts, latin_font, east_asia_font);
+        upsert_ranked_child(&mut rpr_children, "w:rFonts", new_rfonts, ln_rpr_child_rank);
+    }
+    ensure_sorted_by_rank(&mut rpr_children, ln_rpr_child_rank);
+    let rpr_inner: String = rpr_children.into_iter().map(|(_, r)| r).collect();
+    let new_rpr = format!("{rpr_open}{rpr_inner}</w:rPr>");
+    if existing_rpr.as_deref() != Some(new_rpr.as_str()) {
+        upsert_ranked_child(&mut children, "w:rPr", new_rpr, toc_style_child_rank);
+    }
+
+    ensure_sorted_by_rank(&mut children, toc_style_child_rank);
+    let inner: String = children.into_iter().map(|(_, r)| r).collect();
+    Ok(format!("{open_tag}{inner}</w:style>"))
+}
+
+fn build_new_bibliography_style_xml(
+    style_id: &str,
+    display_name: &str,
+    based_on: Option<&str>,
+    opts: &HardenBibliographyStyleOptions,
+    latin_font: &str,
+    east_asia_font: &str,
+) -> String {
+    let mut xml = format!(
+        r#"<w:style w:type="paragraph" w:styleId="{}"><w:name w:val="{}"/>"#,
+        escape_xml_attr(style_id),
+        escape_xml_attr(display_name)
+    );
+    if let Some(base) = based_on {
+        let eb = escape_xml_attr(base);
+        xml.push_str(&format!(
+            r#"<w:basedOn w:val="{eb}"/><w:next w:val="{eb}"/>"#
+        ));
+    }
+    xml.push_str(r#"<w:uiPriority w:val="39"/><w:qFormat/>"#);
+    let (spacing_xml, _) = build_bib_spacing_xml(None, opts);
+    let hanging = opts.hanging_twips;
+    xml.push_str(&format!(
+        r#"<w:pPr><w:snapToGrid w:val="0"/>{spacing_xml}<w:ind w:left="{hanging}" w:hanging="{hanging}"/></w:pPr>"#
+    ));
+    let rfonts = merge_rfonts_explicit(None, latin_font, east_asia_font);
+    xml.push_str(&format!("<w:rPr>{rfonts}</w:rPr></w:style>"));
+    xml
+}
+
+/// Hardens `Bibliography` and/or `Zotero Bibliography` styles in `word/styles.xml`
+/// with `<w:snapToGrid w:val="0"/>`, portable Latin/CJK `<w:rFonts>` (stripping theme
+/// attributes), hanging indentation (`<w:ind w:left="..." w:hanging="..."/>`), and
+/// `<w:spacing>` in strict ECMA-376 `CT_Style` / `CT_PPr` / `CT_RPr` order.
+///
+/// Creates `"Bibliography"` if no bibliography style exists (when `opts.create_if_missing`
+/// is `true`). When all targeted styles are already hardened (`styles_updated == 0` and
+/// `styles_created == 0`), returns `styles_xml` unchanged (zero-touch).
+pub fn harden_bibliography_styles(
+    styles_xml: &str,
+    opts: &HardenBibliographyStyleOptions,
+) -> Result<(String, HardenBibliographyStyleReport), ReviewError> {
+    let latin_font = opts
+        .font
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TOC_LATIN_FONT)
+        .to_string();
+    let east_asia_font = opts
+        .east_asia_font
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_TOC_CJK_FONT)
+        .to_string();
+
+    let base_styles_xml = if styles_xml.trim().is_empty() {
+        if opts.create_if_missing || opts.create_zotero_bibliography {
+            DEFAULT_STYLES_XML
+        } else {
+            return Ok((
+                styles_xml.to_string(),
+                HardenBibliographyStyleReport {
+                    latin_font,
+                    east_asia_font,
+                    hanging_twips: opts.hanging_twips,
+                    dry_run: opts.dry_run,
+                    ..Default::default()
+                },
+            ));
+        }
+    } else {
+        styles_xml
+    };
+
+    let all_styles = list_styles(base_styles_xml)?;
+    let mut target_ids: Vec<String> = Vec::new();
+    let mut has_zotero_bib = false;
+
+    for st in &all_styles {
+        if !(st.style_type == "paragraph" || st.style_type.is_empty()) {
+            continue;
+        }
+        let id_match = is_bibliography_style_alias(&st.style_id);
+        let name_match = st.name.as_deref().is_some_and(is_bibliography_style_alias);
+        if id_match || name_match {
+            if is_zotero_bibliography_alias(&st.style_id)
+                || st.name.as_deref().is_some_and(is_zotero_bibliography_alias)
+            {
+                has_zotero_bib = true;
+            }
+            if !target_ids.contains(&st.style_id) {
+                target_ids.push(st.style_id.clone());
+            }
+        }
+    }
+
+    if target_ids.is_empty() {
+        if let Some(resolved) = resolve_paragraph_style_id(base_styles_xml, "Bibliography") {
+            target_ids.push(resolved);
+        }
+    }
+
+    let mut patches = PatchSet::new();
+    let mut updated_styles = Vec::new();
+    let mut unchanged_styles = Vec::new();
+    let mut created_styles = Vec::new();
+    let mut new_styles_buf = String::new();
+
+    for sid in &target_ids {
+        if let Some(span) = find_style_span(base_styles_xml, sid)? {
+            let existing = span.slice(base_styles_xml);
+            let hardened =
+                harden_existing_bib_style_xml(existing, opts, &latin_font, &east_asia_font)?;
+            if hardened != existing {
+                patches.replace(span, hardened);
+                updated_styles.push(sid.clone());
+            } else {
+                unchanged_styles.push(sid.clone());
+            }
+        }
+    }
+
+    let normal_id = resolve_paragraph_style_id(base_styles_xml, "Normal");
+    if target_ids.is_empty() && opts.create_if_missing {
+        new_styles_buf.push_str(&build_new_bibliography_style_xml(
+            "Bibliography",
+            "Bibliography",
+            normal_id.as_deref(),
+            opts,
+            &latin_font,
+            &east_asia_font,
+        ));
+        created_styles.push("Bibliography".to_string());
+    }
+    if opts.create_zotero_bibliography && !has_zotero_bib {
+        new_styles_buf.push_str(&build_new_bibliography_style_xml(
+            "ZoteroBibliography",
+            "Zotero Bibliography",
+            normal_id.as_deref(),
+            opts,
+            &latin_font,
+            &east_asia_font,
+        ));
+        created_styles.push("ZoteroBibliography".to_string());
+    }
+
+    let styles_updated = updated_styles.len();
+    let styles_created = created_styles.len();
+
+    let out_xml = if opts.dry_run || (patches.is_empty() && new_styles_buf.is_empty()) {
+        styles_xml.to_string()
+    } else if !new_styles_buf.is_empty() {
+        if let Some(close_pos) = find_styles_close_offset(base_styles_xml) {
+            patches.insert_at(close_pos, new_styles_buf);
+            let applied = patches.apply(base_styles_xml)?;
+            verify_well_formed_xml(&applied)?;
+            applied
+        } else {
+            let trimmed = base_styles_xml.trim_end();
+            if let Some(prefix) = trimmed.strip_suffix("/>") {
+                let mid = if patches.is_empty() {
+                    base_styles_xml.to_string()
+                } else {
+                    patches.apply(base_styles_xml)?
+                };
+                let mid_trimmed = mid.trim_end();
+                let p = mid_trimmed.strip_suffix("/>").unwrap_or(prefix);
+                let rebuilt = format!("{p}>{new_styles_buf}</w:styles>");
+                verify_well_formed_xml(&rebuilt)?;
+                rebuilt
+            } else {
+                return Err(ReviewError::Edit(
+                    "missing </w:styles> closing tag in styles.xml".to_string(),
+                ));
+            }
+        }
+    } else {
+        let applied = patches.apply(base_styles_xml)?;
+        verify_well_formed_xml(&applied)?;
+        applied
+    };
+
+    Ok((
+        out_xml,
+        HardenBibliographyStyleReport {
+            latin_font,
+            east_asia_font,
+            hanging_twips: opts.hanging_twips,
+            styles_updated,
+            styles_created,
+            updated_styles,
+            created_styles,
+            unchanged_styles,
+            dry_run: opts.dry_run,
+        },
+    ))
+}
+
 /// Resolved style metadata extracted from `<w:docDefaults>` and `<w:style>` entries in `word/styles.xml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StyleRuntimeInfo {
@@ -3069,5 +3634,91 @@ mod tests {
         );
         assert!(loc_out.contains(r#"<w:basedOn w:val="a"/>"#));
         assert!(loc_out.contains(r#"<w:tab w:val="right" w:leader="dot" w:pos="9026"/>"#));
+    }
+
+    #[test]
+    fn harden_bibliography_styles_enforces_snap_fonts_hanging_indent_strict_order_and_idempotency()
+    {
+        // Out-of-order existing ZoteroBibliography + theme fonts + missing snapToGrid + missing Bibliography
+        let styles_in = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"<w:style w:type="paragraph" w:styleId="ZoteroBibliography"><w:rPr><w:sz w:val="20"/><w:rFonts w:asciiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia"/></w:rPr><w:name w:val="Zotero Bibliography"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:firstLine="240"/><w:spacing w:after="80"/></w:pPr></w:style>"#,
+            r#"</w:styles>"#,
+        );
+
+        let opts = HardenBibliographyStyleOptions::default();
+        let (hardened, rep) = harden_bibliography_styles(styles_in, &opts).unwrap();
+        verify_well_formed_xml(&hardened).unwrap();
+        assert_eq!(rep.styles_updated, 1);
+        assert_eq!(rep.styles_created, 0);
+        assert_eq!(rep.updated_styles, vec!["ZoteroBibliography"]);
+        assert_eq!(rep.latin_font, "Times New Roman");
+        assert_eq!(rep.east_asia_font, "SimSun");
+        assert_eq!(rep.hanging_twips, 420);
+
+        assert!(hardened.contains(r#"<w:snapToGrid w:val="0"/>"#));
+        assert!(hardened.contains(r#"w:ascii="Times New Roman""#));
+        assert!(hardened.contains(r#"w:eastAsia="SimSun""#));
+        assert!(!hardened.contains("asciiTheme"));
+        assert!(!hardened.contains("eastAsiaTheme"));
+        assert!(!hardened.contains("w:firstLine"));
+        assert!(hardened.contains(r#"<w:ind w:hanging="420" w:left="420"/>"#));
+        assert!(hardened.contains(r#"<w:spacing w:after="80"/>"#));
+
+        // Strict CT_Style, CT_PPr, CT_RPr child order
+        let zb = &hardened[hardened.find(r#"w:styleId="ZoteroBibliography""#).unwrap()..];
+        let pos = |t: &str| zb.find(t).unwrap();
+        assert!(pos("<w:name ") < pos("<w:basedOn "));
+        assert!(pos("<w:basedOn ") < pos("<w:pPr>"));
+        assert!(pos("<w:pPr>") < pos("<w:rPr>"));
+        assert!(pos("<w:snapToGrid ") < pos("<w:spacing "));
+        assert!(pos("<w:spacing ") < pos("<w:ind "));
+        assert!(pos("<w:rFonts ") < pos("<w:sz "));
+
+        // Zero-touch idempotency on second pass
+        let (again, rep2) = harden_bibliography_styles(&hardened, &opts).unwrap();
+        assert_eq!(rep2.styles_updated, 0);
+        assert_eq!(rep2.styles_created, 0);
+        assert_eq!(rep2.unchanged_styles, vec!["ZoteroBibliography"]);
+        assert_eq!(again, hardened);
+
+        // Creating Bibliography when missing with custom hanging twips and spacing
+        let minimal = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">"#,
+            r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#,
+            r#"</w:styles>"#,
+        );
+        let custom_opts = HardenBibliographyStyleOptions {
+            font: Some("Georgia".to_string()),
+            east_asia_font: Some("宋体".to_string()),
+            hanging_twips: 480,
+            space_before_twips: Some(0),
+            space_after_twips: Some(160),
+            line_spacing: Some(LineSpacingSpec::Multiple(1.15)),
+            create_if_missing: true,
+            create_zotero_bibliography: false,
+            dry_run: false,
+        };
+        let (created, crep) = harden_bibliography_styles(minimal, &custom_opts).unwrap();
+        verify_well_formed_xml(&created).unwrap();
+        assert_eq!(crep.styles_created, 1);
+        assert_eq!(crep.created_styles, vec!["Bibliography"]);
+        assert!(created.contains(r#"w:styleId="Bibliography""#));
+        assert!(created.contains(r#"<w:snapToGrid w:val="0"/>"#));
+        assert!(created.contains(r#"<w:ind w:left="480" w:hanging="480"/>"#));
+        assert!(created.contains(r#"w:before="0""#));
+        assert!(created.contains(r#"w:after="160""#));
+        assert!(created.contains(r#"w:line="276" w:lineRule="auto""#));
+        assert!(created.contains(r#"w:ascii="Georgia""#));
+        assert!(created.contains(r#"w:eastAsia="宋体""#));
+
+        // Second pass on created style is zero-touch idempotent
+        let (created_again, crep2) = harden_bibliography_styles(&created, &custom_opts).unwrap();
+        assert_eq!(crep2.styles_updated, 0);
+        assert_eq!(crep2.styles_created, 0);
+        assert_eq!(created_again, created);
     }
 }

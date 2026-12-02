@@ -901,11 +901,19 @@ pub(crate) fn strip_doi_prefix(raw: &str) -> String {
         "https://dx.doi.org/",
         "http://dx.doi.org/",
     ] {
-        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if trimmed
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
             return trimmed[prefix.len()..].trim().to_string();
         }
     }
-    if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("doi:") {
+    if trimmed
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"doi:"))
+    {
         return trimmed[4..].trim().to_string();
     }
     trimmed.to_string()
@@ -1019,5 +1027,19 @@ mod tests {
         let bad_idx = DocumentIndex::parse(&bad_doc).unwrap();
         let bad_rep = crate::validate::validate_citations(&bad_doc, &bad_idx);
         assert!(!bad_rep.is_ok());
+    }
+
+    #[test]
+    fn strip_doi_prefix_handles_multibyte_cjk_without_char_boundary_panic() {
+        assert_eq!(strip_doi_prefix("王明. 中文排版方法"), "王明. 中文排版方法");
+        assert_eq!(strip_doi_prefix("中"), "中");
+        assert_eq!(
+            strip_doi_prefix("DOI: 10.1000/test.2026"),
+            "10.1000/test.2026"
+        );
+        assert_eq!(
+            strip_doi_prefix("HTTPS://DOI.ORG/10.1000/test.2026"),
+            "10.1000/test.2026"
+        );
     }
 }

@@ -16,12 +16,14 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cite_cmds::{
-    CiteSwitchStyleOptions, cmd_cite_audit, cmd_cite_bib_init, cmd_cite_db_info, cmd_cite_edit,
-    cmd_cite_export_bib, cmd_cite_import, cmd_cite_inject_with_bbt, cmd_cite_merge,
-    cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_repair, cmd_cite_search,
-    cmd_cite_search_with_bbt, cmd_cite_styles_info, cmd_cite_styles_install, cmd_cite_styles_list,
-    cmd_cite_styles_search, cmd_cite_switch_style, cmd_cite_sync_preview,
-    cmd_cite_unformat_endnote, cmd_cite_upgrade_temp, parse_citation_mode,
+    CiteSwitchStyleOptions, cmd_cite_audit_in_library, cmd_cite_bib_init,
+    cmd_cite_db_info_with_opts, cmd_cite_edit_in_library, cmd_cite_export_bib,
+    cmd_cite_import_with_opts, cmd_cite_inject_with_bbt_and_library, cmd_cite_list_libraries,
+    cmd_cite_merge, cmd_cite_prefs_get, cmd_cite_prefs_set, cmd_cite_relink,
+    cmd_cite_repair_with_options, cmd_cite_search_with_bbt_and_library, cmd_cite_styles_info,
+    cmd_cite_styles_install, cmd_cite_styles_list, cmd_cite_styles_search, cmd_cite_switch_style,
+    cmd_cite_sync_preview, cmd_cite_unformat_endnote, cmd_cite_upgrade_temp_in_library,
+    parse_citation_mode,
 };
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -53,10 +55,11 @@ use figure_cmds::{
     cmd_figure_reorder, cmd_figure_replace, cmd_figure_sync, cmd_xref_list, cmd_xref_sync,
 };
 use format_cmds::{
-    FormatTocOptions, cmd_format_break, cmd_format_clean_outline, cmd_format_clear,
-    cmd_format_fonts, cmd_format_inspect, cmd_format_landscape, cmd_format_math, cmd_format_page,
-    cmd_format_page_border, cmd_format_page_break, cmd_format_page_num, cmd_format_para_with_opts,
-    cmd_format_preset, cmd_format_sections, cmd_format_style_set_with_opts, cmd_format_styles,
+    FormatBibStyleOptions, FormatTocOptions, cmd_format_bib_style, cmd_format_break,
+    cmd_format_clean_outline, cmd_format_clear, cmd_format_fonts, cmd_format_inspect,
+    cmd_format_landscape, cmd_format_math, cmd_format_page, cmd_format_page_border,
+    cmd_format_page_break, cmd_format_page_num, cmd_format_para_with_opts, cmd_format_preset,
+    cmd_format_sections, cmd_format_style_set_with_opts, cmd_format_styles,
     cmd_format_text_with_opts, cmd_format_toc_styles, cmd_format_toc_with_opts,
     cmd_format_watermark, cmd_header_footer_list, cmd_header_footer_set, cmd_header_footer_unlink,
 };
@@ -1380,6 +1383,10 @@ enum CiteCmd {
         db: Option<PathBuf>,
         #[arg(long)]
         bib: Option<PathBuf>,
+        #[arg(long, alias = "group")]
+        library: Option<String>,
+        #[arg(long)]
+        list_libraries: bool,
         #[arg(long)]
         collection: Option<String>,
         #[arg(long)]
@@ -1399,7 +1406,7 @@ enum CiteCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Deep cross-part citation audit (duplicates, orphan fldChars, Track Changes, prefs, missing/stale/uncited)
+    /// Deep cross-part citation audit (duplicates, orphan fldChars, Track Changes, prefs, missing/stale/uncited, language & bibliography cross-check)
     Audit {
         file: PathBuf,
         /// Explicit path to Zotero SQLite database (`zotero.sqlite`)
@@ -1411,12 +1418,19 @@ enum CiteCmd {
         /// Zotero collection name or key for uncited-item audit
         #[arg(long)]
         collection: Option<String>,
+        /// Zotero library filter (`libraryID`, `groupID`, group name, or `user`/`personal`)
+        #[arg(long, alias = "group")]
+        library: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Surgically repair broken Zotero RTF escapes, duplicate citationIDs, empty/desynced display runs, and ZOTERO_PREF_* chunks
+    /// Surgically repair broken Zotero RTF escapes, duplicate citationIDs, empty/desynced display runs, Track Changes hazards, and ZOTERO_PREF_* chunks
     Repair {
         file: PathBuf,
+        #[arg(long)]
+        unwrap_track_hazards: bool,
+        #[arg(long)]
+        harden_bib_style: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1447,6 +1461,8 @@ enum CiteCmd {
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
+        list_libraries: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Search local Zotero SQLite, Better BibTeX JSON-RPC (--bbt), or external .bib/.ris/.json file (read-only)
@@ -1463,6 +1479,10 @@ enum CiteCmd {
         bbt: bool,
         #[arg(long)]
         bbt_url: Option<String>,
+        #[arg(long, alias = "group")]
+        library: Option<String>,
+        #[arg(long)]
+        list_libraries: bool,
         #[arg(long)]
         collection: Option<String>,
         #[arg(long)]
@@ -1526,6 +1546,8 @@ enum CiteCmd {
         bbt: bool,
         #[arg(long)]
         bbt_url: Option<String>,
+        #[arg(long, alias = "group")]
+        library: Option<String>,
         #[arg(long)]
         style: Option<String>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -1590,6 +1612,8 @@ enum CiteCmd {
         db: Option<PathBuf>,
         #[arg(long)]
         bib: Option<PathBuf>,
+        #[arg(long, alias = "group")]
+        library: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1638,8 +1662,32 @@ enum CiteCmd {
         db: Option<PathBuf>,
         #[arg(long)]
         bib: Option<PathBuf>,
+        #[arg(long, alias = "group")]
+        library: Option<String>,
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         superscript: bool,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Conservatively relink unlinked plain-text citations ((Author, Year) or [1]) to live Zotero CSL fields
+    Relink {
+        file: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        bib: Option<PathBuf>,
+        #[arg(long, alias = "group")]
+        library: Option<String>,
+        #[arg(long)]
+        style: Option<String>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -1685,12 +1733,16 @@ enum CiteCmd {
         tags: Vec<String>,
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long, alias = "group")]
+        library: Option<String>,
         #[arg(long)]
         port: Option<u16>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         skip_duplicates: bool,
         #[arg(long)]
         split_cjk_names: bool,
+        #[arg(long)]
+        auto_language: bool,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -2677,6 +2729,34 @@ enum FormatCmd {
         cjk_font: Option<String>,
         #[arg(long)]
         levels: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        word_sync: bool,
+        #[arg(long)]
+        if_match: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Harden Bibliography and Zotero Bibliography styles (Latin/CJK fonts, snapToGrid=0, hanging indent)
+    BibStyle {
+        file: PathBuf,
+        #[arg(long)]
+        latin_font: Option<String>,
+        #[arg(long)]
+        cjk_font: Option<String>,
+        #[arg(long)]
+        hanging_indent: Option<String>,
+        #[arg(long)]
+        space_before_twips: Option<u32>,
+        #[arg(long)]
+        space_after_twips: Option<u32>,
+        #[arg(long)]
+        line_spacing: Option<String>,
+        #[arg(long)]
+        create_zotero_bib: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(long)]
@@ -3895,6 +3975,37 @@ fn run_main() -> u8 {
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
+            FormatCmd::BibStyle {
+                file,
+                latin_font,
+                cjk_font,
+                hanging_indent,
+                space_before_twips,
+                space_after_twips,
+                line_spacing,
+                create_zotero_bib,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_format_bib_style(
+                &file,
+                output.as_deref(),
+                &FormatBibStyleOptions {
+                    latin_font,
+                    cjk_font,
+                    hanging_indent,
+                    space_before_twips,
+                    space_after_twips,
+                    line_spacing,
+                    create_if_missing: None,
+                    create_zotero_bibliography: create_zotero_bib,
+                    dry_run,
+                },
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
             FormatCmd::CleanOutline {
                 file,
                 output,
@@ -4661,6 +4772,8 @@ fn run_main() -> u8 {
                 file,
                 db,
                 bib,
+                library,
+                list_libraries,
                 collection,
                 recursive,
                 tags,
@@ -4668,36 +4781,45 @@ fn run_main() -> u8 {
                 limit,
                 json,
             } => {
-                let has_lib_filters = db.is_some()
-                    || bib.is_some()
-                    || collection.is_some()
-                    || recursive
-                    || !tags.is_empty()
-                    || !item_types.is_empty();
-                match file {
-                    Some(path) if !has_lib_filters => cmd_cite_list(&path, json),
-                    Some(_) => Err(
-                        "specify either a .docx <FILE> or library filters (--db/--bib/--collection/--tag/--type), not both"
-                            .to_string(),
-                    ),
-                    None if has_lib_filters => cmd_cite_search(
-                        "",
-                        limit,
-                        db.as_deref(),
-                        cfg.zotero_db_path.as_deref(),
-                        bib.as_deref(),
-                        &ZoteroSearchFilter {
-                            collection,
-                            recursive,
-                            tags,
-                            item_types,
-                        },
-                        json,
-                    ),
-                    None => Err(
-                        "provide a .docx <FILE> or Zotero library filters (--db/--bib/--collection/--tag/--type)"
-                            .to_string(),
-                    ),
+                if list_libraries {
+                    cmd_cite_list_libraries(db.as_deref(), cfg.zotero_db_path.as_deref(), json)
+                } else {
+                    let has_lib_filters = db.is_some()
+                        || bib.is_some()
+                        || library.is_some()
+                        || collection.is_some()
+                        || recursive
+                        || !tags.is_empty()
+                        || !item_types.is_empty();
+                    match file {
+                        Some(path) if !has_lib_filters => cmd_cite_list(&path, json),
+                        Some(_) => Err(
+                            "specify either a .docx <FILE> or library filters (--db/--bib/--library/--collection/--tag/--type), not both"
+                                .to_string(),
+                        ),
+                        None if has_lib_filters => cmd_cite_search_with_bbt_and_library(
+                            "",
+                            limit,
+                            db.as_deref(),
+                            cfg.zotero_db_path.as_deref(),
+                            bib.as_deref(),
+                            &ZoteroSearchFilter {
+                                collection,
+                                recursive,
+                                tags,
+                                item_types,
+                            },
+                            false,
+                            None,
+                            library.as_deref(),
+                            false,
+                            json,
+                        ),
+                        None => Err(
+                            "provide a .docx <FILE> or Zotero library filters (--db/--bib/--library/--collection/--tag/--type)"
+                                .to_string(),
+                        ),
+                    }
                 }
             }
             CiteCmd::Validate { file, json } => cmd_validate(&file, json),
@@ -4706,25 +4828,33 @@ fn run_main() -> u8 {
                 db,
                 bib,
                 collection,
+                library,
                 json,
-            } => cmd_cite_audit(
+            } => cmd_cite_audit_in_library(
                 &file,
                 db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib.as_deref(),
                 collection.as_deref(),
+                library.as_deref(),
                 json,
             ),
             CiteCmd::Repair {
                 file,
+                unwrap_track_hazards,
+                harden_bib_style,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_cite_repair(
+            } => cmd_cite_repair_with_options(
                 &file,
                 output.as_deref(),
+                wordx_cite::RepairOptions {
+                    unwrap_track_hazards,
+                },
+                harden_bib_style,
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -4741,9 +4871,16 @@ fn run_main() -> u8 {
                 &kinds,
                 make_commit(dry_run, word_sync, &cfg, if_match),
             ),
-            CiteCmd::DbInfo { db, json } => {
-                cmd_cite_db_info(db.as_deref(), cfg.zotero_db_path.as_deref(), json)
-            }
+            CiteCmd::DbInfo {
+                db,
+                list_libraries,
+                json,
+            } => cmd_cite_db_info_with_opts(
+                db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                list_libraries,
+                json,
+            ),
             CiteCmd::Search {
                 query,
                 limit,
@@ -4751,12 +4888,14 @@ fn run_main() -> u8 {
                 bib,
                 bbt,
                 bbt_url,
+                library,
+                list_libraries,
                 collection,
                 recursive,
                 tags,
                 item_types,
                 json,
-            } => cmd_cite_search_with_bbt(
+            } => cmd_cite_search_with_bbt_and_library(
                 &query,
                 limit,
                 db.as_deref(),
@@ -4770,6 +4909,8 @@ fn run_main() -> u8 {
                 },
                 bbt,
                 bbt_url.as_deref(),
+                library.as_deref(),
+                list_libraries,
                 json,
             ),
             CiteCmd::Inject {
@@ -4796,6 +4937,7 @@ fn run_main() -> u8 {
                 bib,
                 bbt,
                 bbt_url,
+                library,
                 style,
                 superscript,
                 output,
@@ -4811,7 +4953,7 @@ fn run_main() -> u8 {
                     None => Ok(cfg.citation_mode),
                 };
                 match parsed_mode {
-                    Ok(m) => cmd_cite_inject_with_bbt(
+                    Ok(m) => cmd_cite_inject_with_bbt_and_library(
                         &file,
                         output.as_deref(),
                         part.as_deref(),
@@ -4837,6 +4979,7 @@ fn run_main() -> u8 {
                         bib.as_deref(),
                         bbt,
                         bbt_url.as_deref(),
+                        library.as_deref(),
                         style.as_deref(),
                         superscript,
                         track,
@@ -4878,12 +5021,13 @@ fn run_main() -> u8 {
                 update_attrs,
                 db,
                 bib,
+                library,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_cite_edit(
+            } => cmd_cite_edit_in_library(
                 &file,
                 output.as_deref(),
                 &field,
@@ -4899,6 +5043,7 @@ fn run_main() -> u8 {
                 db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib.as_deref(),
+                library.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -4931,19 +5076,43 @@ fn run_main() -> u8 {
                 file,
                 db,
                 bib,
+                library,
                 superscript,
                 output,
                 dry_run,
                 word_sync,
                 if_match,
                 json,
-            } => cmd_cite_upgrade_temp(
+            } => cmd_cite_upgrade_temp_in_library(
                 &file,
                 output.as_deref(),
                 db.as_deref(),
                 cfg.zotero_db_path.as_deref(),
                 bib.as_deref(),
+                library.as_deref(),
                 superscript,
+                make_commit(dry_run, word_sync, &cfg, if_match),
+                json,
+            ),
+            CiteCmd::Relink {
+                file,
+                db,
+                bib,
+                library,
+                style,
+                output,
+                dry_run,
+                word_sync,
+                if_match,
+                json,
+            } => cmd_cite_relink(
+                &file,
+                output.as_deref(),
+                db.as_deref(),
+                cfg.zotero_db_path.as_deref(),
+                bib.as_deref(),
+                library.as_deref(),
+                style.as_deref(),
                 make_commit(dry_run, word_sync, &cfg, if_match),
                 json,
             ),
@@ -5028,21 +5197,27 @@ fn run_main() -> u8 {
                 collection,
                 tags,
                 db,
+                library,
                 port,
                 skip_duplicates,
                 split_cjk_names,
+                auto_language,
                 dry_run,
                 json,
-            } => cmd_cite_import(
+            } => cmd_cite_import_with_opts(
                 &files,
-                collection.as_deref(),
-                &tags,
-                db.as_deref(),
-                cfg.zotero_db_path.as_deref(),
-                port,
-                skip_duplicates,
-                split_cjk_names,
-                dry_run,
+                &wordx_cite::CiteImportOptions {
+                    collection,
+                    tags,
+                    db,
+                    config_db: cfg.zotero_db_path.clone(),
+                    port,
+                    skip_duplicates,
+                    split_cjk_names,
+                    auto_language,
+                    library,
+                    dry_run,
+                },
                 json,
             ),
             CiteCmd::SwitchStyle {
