@@ -1,5 +1,5 @@
 /* ==========================================================================
-   wordx v0.1.3 Docs — Theme Toggle, Bilingual EN/中文,
+   wordx v0.1.4 Docs — Theme Toggle, Bilingual EN/中文,
    Auto-Cycling Split Hero Stage, Marquee, Sliding Tabs & Scroll Reveals
    ========================================================================== */
 
@@ -15,7 +15,7 @@
       'nav.quickstart': 'Quickstart',
       'theme.dark': 'Dark',
       'theme.light': 'Light',
-      'hero.kicker': 'DOCX ENGINE · V0.1.3',
+      'hero.kicker': 'DOCX ENGINE · V0.1.4',
       'hero.title': 'Edit Word at <em>byte</em> precision.',
       'hero.subtitle': 'Surgical UTF-8 span patching for .docx manuscripts—preserving native OMML math, Track Changes, and offline Zotero fields intact.',
       'hero.ctaPrimary': 'Quickstart',
@@ -87,7 +87,7 @@
       'qs.gh': 'Included <code>.readthedocs.yaml</code> deploys <code>docs/</code> automatically on push to <code>main</code>.',
       'qs.cf': 'Connect repo, set Framework preset to <code>None</code>, output directory <code>docs</code>.',
       'qs.vc': 'Import repository, set Root Directory to <code>docs</code>, and deploy with zero build command.',
-      'footer.copy': 'WordX v0.1.3 · MIT OR Apache-2.0 · Pure-Rust OOXML',
+      'footer.copy': 'WordX v0.1.4 · MIT OR Apache-2.0 · Pure-Rust OOXML',
       'footer.top': 'Top ↑',
       'btn.copy': 'Copy',
       'btn.copied': 'Copied'
@@ -100,7 +100,7 @@
       'nav.quickstart': '快速开始',
       'theme.dark': '暗色',
       'theme.light': '亮色',
-      'hero.kicker': 'DOCX ENGINE · V0.1.3',
+      'hero.kicker': 'DOCX ENGINE · V0.1.4',
       'hero.title': '以<em>字节级</em>精度，手术式编辑 Word。',
       'hero.subtitle': '基于 UTF-8 字节跨度切片原地修订 .docx 手稿——原生 OMML 公式、Track Changes 修订记录与离线 Zotero 域代码分毫不损。',
       'hero.ctaPrimary': '快速开始',
@@ -172,7 +172,7 @@
       'qs.gh': '仓库已内置 <code>.readthedocs.yaml</code>，推送至 <code>main</code> 即自动发布 <code>docs/</code>。',
       'qs.cf': '关联 Git 仓库，Framework preset 选 <code>None</code>，输出目录填 <code>docs</code>。',
       'qs.vc': '导入仓库后将 Root Directory 设为 <code>docs</code>，无需构建命令即可部署。',
-      'footer.copy': 'WordX v0.1.3 · MIT OR Apache-2.0 · 纯 Rust 外科手术级 OOXML',
+      'footer.copy': 'WordX v0.1.4 · MIT OR Apache-2.0 · 纯 Rust 外科手术级 OOXML',
       'footer.top': '顶部 ↑',
       'btn.copy': '复制',
       'btn.copied': '已复制'
@@ -284,7 +284,7 @@
           'Merge rectangular table cells (<code>gridSpan</code> + <code>vMerge</code>) and apply <code>--preset three-line</code>.',
           'Insert vector SVGs with automatic <code>asvg:svgBlip</code> + PNG fallback and native <code>numbering.xml</code> lists.'
         ],
-        label: 'wordx CLI · v0.1.3',
+        label: 'wordx CLI · v0.1.4',
         code: 'wordx inspect paper.docx --json\n' +
               'wordx edit replace-text paper.docx --para id:1A2B3C4D --old "a" --new "b" --if-match <SHA256> --track\n' +
               'wordx format landscape paper.docx --range p20..p24\n' +
@@ -301,7 +301,7 @@
           '原生矩形合并单元格（<code>gridSpan</code> + <code>vMerge</code>）与学术 <code>--preset three-line</code> 三线表。',
           '插入 SVG 自动装配 <code>asvg:svgBlip</code> + PNG 回退，并读写 <code>word/numbering.xml</code>。'
         ],
-        label: 'wordx CLI · v0.1.3',
+        label: 'wordx CLI · v0.1.4',
         code: 'wordx inspect paper.docx --json\n' +
               'wordx edit replace-text paper.docx --para id:1A2B3C4D --old "a" --new "b" --if-match <SHA256> --track\n' +
               'wordx format landscape paper.docx --range p20..p24\n' +
@@ -506,7 +506,7 @@
 
     split.innerHTML =
       '<div class="stage-pane stage-pane--term stage-animate">' +
-        '<div class="stage-pane-label"><span>TERMINAL</span><span>wordx v0.1.3</span></div>' +
+        '<div class="stage-pane-label"><span>TERMINAL</span><span>wordx v0.1.4</span></div>' +
         '<pre class="stage-cmd"><code>' + highlightCode(data.cmd) + '</code></pre>' +
         '<pre class="stage-out"><code>' + escapeHtml(data.out) + '</code></pre>' +
       '</div>' +
