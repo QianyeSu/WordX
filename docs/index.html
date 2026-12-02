@@ -68,13 +68,9 @@
 
         <div class="section-body section-body--hero">
           <div class="hero-brand-lockup">
-            <img class="hero-emblem" src="assets/wordx-tile-icon.svg" alt="WordX cobalt blue emblem" width="56" height="56" />
-            <img id="hero-wordmark" class="hero-wordmark" src="assets/wordx-wordmark.svg" alt="WORDX" width="204" height="30" />
-          </div>
-
-          <div class="hero-tag">
+            <img class="hero-emblem" src="assets/wordx-tile-icon.svg" alt="WordX cobalt blue emblem" width="48" height="48" />
             <span class="hero-tag__num hud-label">01</span>
-            <span class="hero-tag__name">Word<span class="hero-tag__accent">X</span></span>
+            <img id="hero-wordmark" class="hero-wordmark" src="assets/wordx-wordmark.svg" alt="WORDX" width="190" height="28" />
           </div>
 
           <h1 class="display-title display-title--hero" data-i18n="hero.title">
@@ -140,36 +136,36 @@
           </div>
 
           <div class="hairline-grid">
-            <article class="hairline-cell">
+            <div class="hairline-cell">
               <span class="cell-num hud-label">01</span>
               <h3 class="cell-title" data-i18n="hl.c1Title">OOXML Byte-Span Surgery</h3>
               <p class="cell-desc" data-i18n="hl.c1Desc">Indexes UTF-8 byte offsets across body, headers, footers, and notes; supports targeted <code>wordx read --para</code> slicing while skipping textbox Fallback duplicates and stray heading layout inheritance.</p>
-            </article>
-            <article class="hairline-cell">
+            </div>
+            <div class="hairline-cell">
               <span class="cell-num hud-label">02</span>
               <h3 class="cell-title" data-i18n="hl.c2Title">Native OMML Math</h3>
               <p class="cell-desc" data-i18n="hl.c2Desc">Compiles inline and display LaTeX into editable Word <code>&lt;m:oMath&gt;</code> fractions, delimiters, and right-aligned <code>#(n)</code> equations with native <code>Cambria Math</code> font validation.</p>
-            </article>
-            <article class="hairline-cell">
+            </div>
+            <div class="hairline-cell">
               <span class="cell-num hud-label">03</span>
               <h3 class="cell-title" data-i18n="hl.c3Title">Offline Zotero &amp; Bilingual CJK Audit</h3>
               <p class="cell-desc" data-i18n="hl.c3Desc">Reads <code>zotero.sqlite</code> strictly read-only, audits DB URI drift (<code>--check-db-uri-drift</code>), syncs CSL-JSON via <code>cite sync-itemdata</code>, and supports bilingual GB/T 7714 <code>--author-case title</code> &amp; <code>bib-style --keep-next-bilingual</code>.</p>
-            </article>
-            <article class="hairline-cell">
+            </div>
+            <div class="hairline-cell">
               <span class="cell-num hud-label">04</span>
               <h3 class="cell-title" data-i18n="hl.c4Title">Bilingual Thesis Cross-Refs</h3>
               <p class="cell-desc" data-i18n="hl.c4Desc">Auto-numbers Figures, Tables, and Equations across Nature Extended Data and Chinese chapter-numbered theses via native <code>SEQ</code>/<code>REF \h</code> fields with quiet-open cached sync.</p>
-            </article>
-            <article class="hairline-cell">
+            </div>
+            <div class="hairline-cell">
               <span class="cell-num hud-label">05</span>
               <h3 class="cell-title" data-i18n="hl.c5Title">Sandboxed 50-Tool MCP Server</h3>
               <p class="cell-desc" data-i18n="hl.c5Desc">Exposes 50 stdio JSON-RPC 2.0 tools confined to <code>--allow-dir</code> roots with <code>--toolset</code> scoping, <code>--read-only</code> audits, and <code>--untrusted-fence</code> prompt-injection isolation.</p>
-            </article>
-            <article class="hairline-cell">
+            </div>
+            <div class="hairline-cell">
               <span class="cell-num hud-label">06</span>
               <h3 class="cell-title" data-i18n="hl.c6Title">Zero-SSD Saves &amp; Mojibake Hygiene</h3>
               <p class="cell-desc" data-i18n="hl.c6Desc">Passthrough ZIP media copy, SHA-256 <code>--if-match</code> locks, clean <code>--word-sync</code> (skipping unmodified saves), <code>FONT_MOJIBAKE</code> CJK repair (<code>--replace-font</code>), and <code>format fonts --clean-unused</code>.</p>
-            </article>
+            </div>
           </div>
         </div>
       </div>
@@ -204,14 +200,14 @@
             <figure class="plate-frame">
               <figcaption class="plate-caption hud-label" data-i18n="arch.platePipe">FIG 02 · BYTE-SPAN PIPELINE — PASSTHROUGH ZIP · PATCHSET · ATOMIC COMMIT</figcaption>
               <div class="plate-inner plate-inner--paper">
-                <img src="assets/architecture-pipeline.svg" alt="4-stage surgical OOXML byte-span pipeline" width="960" height="280" loading="lazy" />
+                <img id="arch-pipeline-plate" src="assets/architecture-pipeline.svg" alt="4-stage surgical OOXML byte-span pipeline" width="960" height="280" loading="lazy" />
               </div>
             </figure>
 
             <figure class="plate-frame">
               <figcaption class="plate-caption hud-label" data-i18n="arch.plateZotero">FIG 03 · OFFLINE ZOTERO FLOW — 6-LEVEL READ-ONLY SQLITE · LIVE CSL FIELDS</figcaption>
               <div class="plate-inner plate-inner--paper">
-                <img src="assets/zotero-offline-flow.svg" alt="4-stage offline Zotero SQLite to Word field flow" width="960" height="280" loading="lazy" />
+                <img id="zotero-flow-plate" src="assets/zotero-offline-flow.svg" alt="4-stage offline Zotero SQLite to Word field flow" width="960" height="280" loading="lazy" />
               </div>
             </figure>
           </div>
@@ -396,8 +392,10 @@
                   <button type="button" id="copy-alt-btn" class="copy-btn hud-label" data-i18n="btn.copy">COPY</button>
                 </div>
                 <pre class="install-alt__pre"><code id="install-alt-cmd">brew install QianyeSu/tap/wordx
-cargo install --git https://github.com/QianyeSu/WordX wordx-cli
-wordx mcp --allow-dir ./manuscripts --toolset core,cite --untrusted-fence</code></pre>
+cargo install --git https://github.com/QianyeSu/WordX \
+  wordx-cli
+wordx mcp --allow-dir ./manuscripts \
+  --toolset core,cite --untrusted-fence</code></pre>
               </div>
             </div>
 

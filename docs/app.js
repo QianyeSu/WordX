@@ -434,13 +434,59 @@
         if (trimmed.indexOf('#') === 0) {
           return '<span class="syn-cmt">' + escapeHtml(line) + '</span>';
         }
-        var esc = escapeHtml(line);
-        esc = esc.replace(/^(\$\s*)?(wordx|cargo|brew|npm)\b/, function (_, dollar, cmd) {
-          return (dollar || '') + '<span class="syn-kw">' + cmd + '</span>';
-        });
-        esc = esc.replace(/("[^"]*")/g, '<span class="syn-str">$1</span>');
-        esc = esc.replace(/(\s)(--?[a-zA-Z0-9-]+)/g, '$1<span class="syn-fn">$2</span>');
-        return esc;
+        var out = '';
+        var i = 0;
+        var len = line.length;
+        var cmdMatch = /^(\$\s*)?(wordx|cargo|brew|npm)\b/.exec(line);
+        if (cmdMatch) {
+          if (cmdMatch[1]) {
+            out += escapeHtml(cmdMatch[1]);
+          }
+          out += '<span class="syn-kw">' + escapeHtml(cmdMatch[2]) + '</span>';
+          i = cmdMatch[0].length;
+        }
+        var plainStart = i;
+        while (i < len) {
+          var ch = line[i];
+          if (ch === '"' || ch === "'") {
+            var j = i + 1;
+            while (j < len) {
+              if (line[j] === '\\' && j + 1 < len) {
+                j += 2;
+                continue;
+              }
+              if (line[j] === ch) {
+                break;
+              }
+              j += 1;
+            }
+            if (j < len && line[j] === ch) {
+              if (i > plainStart) {
+                out += escapeHtml(line.slice(plainStart, i));
+              }
+              out += '<span class="syn-str">' + escapeHtml(line.slice(i, j + 1)) + '</span>';
+              i = j + 1;
+              plainStart = i;
+              continue;
+            }
+          } else if (ch === '-' && (i === 0 || /\s/.test(line[i - 1]))) {
+            var flagMatch = /^--?[a-zA-Z0-9-]+/.exec(line.slice(i));
+            if (flagMatch) {
+              if (i > plainStart) {
+                out += escapeHtml(line.slice(plainStart, i));
+              }
+              out += '<span class="syn-fn">' + escapeHtml(flagMatch[0]) + '</span>';
+              i += flagMatch[0].length;
+              plainStart = i;
+              continue;
+            }
+          }
+          i += 1;
+        }
+        if (plainStart < len) {
+          out += escapeHtml(line.slice(plainStart));
+        }
+        return out;
       })
       .join('\n');
   }
@@ -449,13 +495,26 @@
     return src
       .split('\n')
       .map(function (line) {
-        var esc = escapeHtml(line);
-        return esc.replace(/"([^"]*)"(\s*:)?/g, function (match, inner, colon) {
-          if (colon) {
-            return '<span class="syn-key">"' + inner + '"</span>' + colon;
+        var out = '';
+        var lastIdx = 0;
+        var re = /"((?:\\.|[^"\\])*)"(\s*:)?/g;
+        var m;
+        while ((m = re.exec(line)) !== null) {
+          if (m.index > lastIdx) {
+            out += escapeHtml(line.slice(lastIdx, m.index));
           }
-          return '<span class="syn-str">"' + inner + '"</span>';
-        });
+          var quoted = '"' + escapeHtml(m[1]) + '"';
+          if (m[2]) {
+            out += '<span class="syn-key">' + quoted + '</span>' + escapeHtml(m[2]);
+          } else {
+            out += '<span class="syn-str">' + quoted + '</span>';
+          }
+          lastIdx = re.lastIndex;
+        }
+        if (lastIdx < line.length) {
+          out += escapeHtml(line.slice(lastIdx));
+        }
+        return out;
       })
       .join('\n');
   }
@@ -484,23 +543,39 @@
       localStorage.setItem('wordx-theme', state.theme);
     } catch (e) {}
 
+    var isDark = state.theme === 'dark';
+
     var wordmark = document.getElementById('hero-wordmark');
     if (wordmark) {
-      wordmark.src = state.theme === 'dark'
+      wordmark.src = isDark
         ? 'assets/wordx-wordmark-dark.svg'
         : 'assets/wordx-wordmark.svg';
     }
 
     var whyPlate = document.getElementById('why-wordx-plate');
     if (whyPlate) {
-      whyPlate.src = state.theme === 'dark'
+      whyPlate.src = isDark
         ? 'assets/why-wordx-dark.svg'
         : 'assets/why-wordx.svg';
     }
 
+    var archPlate = document.getElementById('arch-pipeline-plate');
+    if (archPlate) {
+      archPlate.src = isDark
+        ? 'assets/architecture-pipeline-dark.svg'
+        : 'assets/architecture-pipeline.svg';
+    }
+
+    var zoteroPlate = document.getElementById('zotero-flow-plate');
+    if (zoteroPlate) {
+      zoteroPlate.src = isDark
+        ? 'assets/zotero-offline-flow-dark.svg'
+        : 'assets/zotero-offline-flow.svg';
+    }
+
     var icon = document.getElementById('theme-icon');
     if (icon) {
-      icon.textContent = state.theme === 'dark' ? '☀' : '◐';
+      icon.textContent = isDark ? '☀' : '◐';
     }
   }
 
