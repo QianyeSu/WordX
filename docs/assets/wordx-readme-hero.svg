@@ -20,7 +20,7 @@
   <circle cx="24" cy="23" r="5" fill="#3B82F6"/>
   <circle cx="42" cy="23" r="5" fill="#ffffff" fill-opacity="0.18"/>
   <circle cx="60" cy="23" r="5" fill="#ffffff" fill-opacity="0.18"/>
-  <text x="82" y="27" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="600" fill="#f2f1ee">wordx v0.1.4 — Surgical Byte-Span Workflow</text>
+  <text x="82" y="27" font-family="Menlo, Monaco, monospace" font-size="12.5" font-weight="600" fill="#f2f1ee">wordx v0.1.5 — Surgical Byte-Span Workflow</text>
   <rect x="1032" y="12" width="144" height="22" rx="4" fill="#1E4E8C" fill-opacity="0.45" stroke="#3B82F6" stroke-opacity="0.5" stroke-width="1"/>
   <text x="1104" y="27" text-anchor="middle" font-family="Menlo, Monaco, monospace" font-size="11.5" font-weight="600" fill="#93C5FD">ROOT IDENTICAL</text>
 
